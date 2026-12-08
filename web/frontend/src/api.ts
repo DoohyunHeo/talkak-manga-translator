@@ -1,0 +1,237 @@
+// 파이썬 서버(web/server.py)와 주고받는 모양과 부르는 함수.
+
+export type PageInfo = { name: string; typeset: boolean; translated: boolean; version: number }
+
+export type BookStatus = 'new' | 'partial' | 'needs_retry' | 'done' | 'missing'
+
+export type Book = {
+  id: string
+  title: string
+  input_dir: string
+  output_dir: string
+  status: BookStatus
+  page_count: number
+  typeset_count: number
+  translated_count: number
+  line_count: number
+  failed_lines: number
+  cover: string | null
+  cover_version?: number // 표지로 쓰는 쪽의 그림 버전 (아직 쓴 쪽이 없으면 0)
+  pages?: PageInfo[]
+}
+
+export type JobStatus = 'running' | 'done' | 'incomplete' | 'stopped' | 'error'
+export type JobStage = 'preparing' | 'reading' | 'translating' | 'typesetting'
+
+export type LineStatus = 'pending' | 'translated' | 'failed' | 'excluded'
+
+/** 쪽 하나의 대사 — box는 원본 그림 픽셀 좌표 (x1, y1, x2, y2). 글자 모양 값(font·size·style·slant·angle)이 비면 자동. */
+export type Line = {
+  id: string
+  kind: 'bubble' | 'freeform'
+  box: [number, number, number, number]
+  original: string
+  translation: string
+  status: LineStatus
+  note: string | null
+  font: string // 고른 글꼴 파일 이름 (빈 값 = 자동)
+  font_auto: string // 자동일 때 쓰는 글꼴 파일 이름 (글씨체 칸의 글꼴)
+  size: number | null // 정한 글자 크기 px
+  size_drawn: number | null // 지난번 식자가 그린 크기
+  size_source: number // 원문에서 잰 크기
+  style: string // 고른 글씨체 칸 (빈 값 = 자동)
+  style_auto: string // 책 단위 판정이 정한 글씨체 칸
+  slant: boolean | null // 기울여 쓰기 (null = 자동)
+  angle: number | null // 정한 회전 각도 ° (가로로 쓰는 글에만 먹는다)
+  angle_auto: number // 원문에서 잰 기울기 °
+  score: number | null // 글자 탐지 점수 (예전에 번역한 책은 없음)
+}
+
+/** 대사 하나에 저장할 고침 — 넣은 칸만 바꾼다. 글자 모양은 빈 값·null이면 자동으로 돌린다. */
+export type LineEdit = {
+  translation?: string
+  font?: string
+  size?: number | null
+  style?: string
+  slant?: boolean | null
+  angle?: number | null
+}
+
+export type PageLines = {
+  page: string
+  size: [number, number]
+  version: string
+  has_page: boolean
+  lines: Line[]
+  styles: Choice[] // 고를 수 있는 글씨체 칸
+  fonts: string[] // 고를 수 있는 글꼴 파일
+  font_labels?: Record<string, string> // 윈도우에 설치된 글꼴의 화면 이름 (파일 이름 → 글꼴 이름)
+  size_range: [number, number]
+  angle_range: [number, number]
+}
+
+export type Job = {
+  book_id: string
+  title: string
+  mode: RunMode
+  pages: string[]
+  status: JobStatus
+  stopping: boolean
+  stage: JobStage
+  substage: string
+  batch: number
+  batches: number
+  pages_done: number
+  pages_total: number
+  pages_skipped: number
+  eta_sec: number | null
+  elapsed_sec: number
+  stage_elapsed_sec: number
+  done_pages: { name: string; at: number }[]
+  notices: { level: string; message: string }[]
+  log: string[]
+  message: string
+  error_kind: string
+  activity: string
+  translation: { done: number; total: number } | null // 뒤에서 도는 번역 묶음 (읽는 동안에도)
+  download: { label: string; done: number; total: number; index: number; count: number } | null // 처음 한 번 받는 모델 파일
+  started_at: number
+  version: number
+  queue?: QueueItem[] // 이 작업 다음에 차례로 할 책들
+  received_at?: number
+}
+
+export type QueueItem = { book_id: string; title: string; mode: RunMode }
+
+// rebreak: 줄바꿈 다듬기 — 번역은 그대로 두고 끊어 읽을 자리만 물어 글자를 다시 쓴다
+export type RunMode = 'resume' | 'fresh' | 'retypeset' | 'rebreak'
+
+// horizontal_scale (읽기 전용): 말풍선 안 보통 크기 대사를 그 글씨체로 그릴 때의 장평 — 미리보기가 따른다
+export type FontChoice = { style: string; label: string; sample: string; file: string; horizontal_scale?: number }
+
+export type Settings = {
+  translation_backend: string // auto / antigravity / claude / codex
+  translation_choices: Choice[]
+  translation_active: string | null // 지금 실제로 쓰는 CLI
+  translation_models: Record<string, string>
+  translation_efforts: Record<string, string>
+  translation_effort_default: string // 읽기 전용 — 권장 표시와 저장 값이 없을 때 쓰는 값 (config.DEFAULT_TRANSLATION_EFFORT)
+  translation_backends: TranslationBackend[]
+  sessions: number
+  sessions_range: [number, number]
+  sessions_default: number
+  agy_path: string
+  vertical_text: boolean
+  low_vram: boolean
+  narration_as_standard: boolean
+  fit_translation: boolean // 좁은 말풍선만 짧은 번역을 한 번 더 받기 (기본 끔, config.ENABLE_FIT_TRANSLATION)
+  polish_translation?: boolean // 묶음마다 번역을 한 번 더 읽혀 번역한 티가 나는 대사 다듬기 (기본 끔, config.POLISH_TRANSLATION)
+  translate_sfx?: boolean // 효과음·의태어도 번역하고 지워 쓰기 (기본 끔)
+  slant_exclamations: boolean // 뾰족한 말풍선의 굵은 느낌표 대사를 가로쓰기일 때 글자마다 기울여 쓰기 (기본 끔, config.SLANT_EXCLAMATIONS)
+  // 그림 선·낙서를 글자로 잡은 상자 거르기 세기 — 저장할 때는 artwork_filter에 choices의 id (config.ARTWORK_FILTER)
+  artwork_filter?: { value: string; default: string; choices: Choice[] }
+  // 번역 지침(문체·말투·표기): value = 지금 쓰는 지침, default = 기본 지침, custom = 고친 지침을 쓰는지, max = 최대 글자 수.
+  // 저장할 때는 translation_guide에 글 — 비우거나 기본 지침과 같으면 기본 지침으로 돌아간다 (config.TRANSLATION_GUIDE)
+  translation_guide?: { value: string; default: string; custom: boolean; max: number }
+  fonts: FontChoice[]
+  // 굵은 대사: choice = 고른 글꼴 파일(빈 값 = 자동, 저장할 때는 bold_font에 파일 이름이나 빈 값),
+  // 나머지는 실제로 그릴 글꼴(읽기 전용) — synthetic = 자동인데 굵은 파일이 없어 보통 글꼴을 합성 굵게,
+  // emboldened = 굵은 파일이 있어도 획이 충분히 굵지 않아 합성 굵게를 더함 (synthetic이면 늘 true), horizontal_scale = 굵은 대사의 장평
+  bold_font: { choice: string; file: string; weight: number; synthetic: boolean; emboldened?: boolean; horizontal_scale?: number }
+  // 중간 굵기 대사(보통보다 굵고 굵은 대사보다 가는 원문): choice = 고른 글꼴 파일(빈 값 = 자동, 저장할 때는 middle_font에
+  // 파일 이름이나 빈 값), 나머지는 실제로 그릴 글꼴(읽기 전용) — synthetic = 사이 굵기 파일이 없어 평범한 대사 글꼴에
+  // 두께를 더해 그림, embolden = 그때 더하는 합성 굵기 배율(파일로 그리면 0), share = 그 배율이 굵은 대사 합성 굵기를 따라가는 몫, horizontal_scale = 중간 굵기 대사의 장평
+  middle_font?: { choice: string; file: string; weight: number; synthetic: boolean; embolden: number; share?: number; horizontal_scale?: number }
+  // 굵은 대사에 더하는 합성 굵기 배율: value = 지금 그릴 값(자동이면 글꼴로 정한 값), auto = 자동인지.
+  // 저장할 때는 bold_embolden에 0~max 숫자, 자동은 null
+  bold_embolden: { value: number; auto: boolean; max: number; step: number }
+  // 켜면 굵은 대사를 평범한 대사 글꼴로 그리고 두께만 bold_embolden만큼 키운다 — 중간 굵기 대사는 그 값의 middle_font.share배
+  // (굵은 대사·중간 굵기 대사 글꼴 고르기는 쓰지 않음)
+  bold_from_standard?: boolean
+  // 말풍선 밖 글자 테두리 두께 배율 (1 = 저절로 정한 두께 그대로, 0 = 테두리 없음). 저장할 때는 freeform_rim에 숫자
+  freeform_rim?: { value: number; max: number; step: number }
+  // 말풍선 밖 가로 글이 원래 자리에 원문 크기로 안 들어갈 때 먼저 할 일(글자 줄이기·자리 넓히기) — 저장할 때는
+  // freeform_fit_mode에 choices의 id. 줄이는 한도(원문 크기의 %, 저장은 freeform_shrink_min에 정수)와 넓히는 한도(원래
+  // 상자 폭의 배, 1 = 넓히지 않음, 저장은 freeform_widen_max에 숫자). 예시 그림은 /api/settings/freeform-preview
+  freeform_fit_mode?: { value: string; default: string; choices: Choice[] }
+  freeform_shrink_min?: { value: number; range: [number, number]; default: number; step: number }
+  freeform_widen_max?: { value: number; range: [number, number]; default: number; step: number }
+  // 말풍선 안 평범한 대사·중간 굵기 대사·굵은 대사의 장평(%) — 저장할 때는 dialogue_width에 range 안 정수
+  dialogue_width?: { value: number; range: [number, number]; default: number; step: number }
+  font_files: string[]
+  font_labels?: Record<string, string> // 윈도우에 설치된 글꼴의 화면 이름 (파일 이름 → 글꼴 이름)
+  locked: boolean
+}
+
+// 말풍선 밖 글 맞춤 설정의 예시 — image는 그 설정으로 식자한 PNG(data URL), size_percent는 그린 글자 크기(원문의 %),
+// width_ratio는 글을 앉힌 자리 폭(원래 자리의 배)
+export type FreeformPreview = { image: string; size_percent: number; width_ratio: number }
+
+// 사전 항목 — 번역할 원문에 source가 나오면 target 표기를 그대로 쓴다 (모든 책)
+export type DictionaryEntry = { source: string; target: string }
+// 이 책이 원문을 어떻게 옮겼는지 — old 짐작한 표기(모르면 빈 값, 새 표기와 같을 수 있음), lines 그 원문이 나오는 번역한 대사 수,
+// current 사전에 이미 있는 표기(없으면 빈 값)
+export type DictionaryGuess = { old: string; lines: number; current: string }
+// 사전에 넣은 결과 — lines 바꾼 대사 수, pages 대사가 바뀐 쪽, job 다시 쓰는 작업, retypeset_error 다른 작업 중이라 다시 쓰지 못한 까닭
+export type DictionaryAdd = DictionaryEntry & {
+  lines: number
+  pages: string[]
+  terms: DictionaryEntry[]
+  job: Job | null
+  retypeset_error?: string
+}
+
+export type System = {
+  agy_found: boolean // agy(Antigravity CLI)만의 뜻 — 번역 연결 여부는 translation_found
+  agy_path: string | null
+  translation_found: boolean
+  translation_backend: string | null
+  translation_label: string | null
+  translation_path: string | null
+  settings_reviewed: boolean // 처음 실행 때 설정을 끝까지 훑어봤는지
+  gpu: string | null
+  busy: boolean
+}
+
+export type Choice = { id: string; label: string }
+export type TranslationBackend = {
+  id: string
+  label: string
+  found: boolean
+  path: string | null
+  models: (Choice & { efforts?: Choice[] })[] // 첫 항목은 id ''(기본). efforts가 있으면 그 모델은 그 값만 받는다
+  efforts: Choice[] // 비면 생각 깊이 칸을 숨긴다
+}
+
+export class ApiError extends Error {
+  status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
+
+export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+  let res: Response
+  try {
+    res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...init })
+  } catch {
+    throw new ApiError('프로그램과 연결이 끊겼습니다. 딸깍을 실행한 창이 켜져 있는지 확인하세요.', 0)
+  }
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) throw new ApiError(data.message || `요청이 실패했습니다 (${res.status})`, res.status)
+  return data as T
+}
+
+export const post = <T>(path: string, body: unknown = {}) =>
+  api<T>(path, { method: 'POST', body: JSON.stringify(body) })
+
+export const put = <T>(path: string, body: unknown) => api<T>(path, { method: 'PUT', body: JSON.stringify(body) })
+
+export function pageUrl(bookId: string, name: string, kind: 'original' | 'translated', width = 0, version = 0) {
+  const params = new URLSearchParams()
+  if (width) params.set('w', String(width))
+  if (version) params.set('v', String(version))
+  const query = params.toString()
+  return `/api/books/${bookId}/pages/${encodeURIComponent(name)}/${kind}${query ? `?${query}` : ''}`
+}
