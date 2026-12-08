@@ -1,0 +1,464 @@
+import json
+import os
+import re
+import shutil
+from dataclasses import dataclass, field, fields
+from typing import Dict, Optional, Tuple
+
+import torch
+
+from src import system_fonts
+from src.font_family import BoldFont, bold_partner, chosen_bold, chosen_middle, middle_partner, standard_bold
+
+# CUDA를 처음 사용하기 전에 커널 디스크 캐시의 기본 한도를 4GB로 정한다.
+# 환경 변수에 이미 정한 값은 유지하며, 아래 DEVICE 판정보다 먼저 설정한다.
+os.environ.setdefault("CUDA_CACHE_MAXSIZE", str(4 * 1024 ** 3))
+
+CONFIG_PATH = os.path.join(os.path.dirname(os.path.dirname(__file__)), "config.json")
+PROMPT_PATH = os.path.join(os.path.dirname(CONFIG_PATH), "prompt.txt")
+# 사람이 넣은 사전 (원문 → 표기) — 모든 책의 번역 요청에 그 원문이 나오면 붙는다 (src/glossary.py)
+DICTIONARY_PATH = os.path.join(os.path.dirname(CONFIG_PATH), "dictionary.json")
+
+# 화면에 있는 것만 설정이다 — config.json에 저장하고 다시 읽는 값은 웹 화면에서 바꿀 수 있는 이것뿐이다.
+# 나머지 필드는 모두 코드 고정값이라 저장하지 않고, 예전 config.json에 남은 값도 읽지 않는다
+# (저장해 두면 코드 기본값을 고쳐도 반영되지 않는다). 실험 스크립트는 실행 중에 바꿔 쓰면 된다.
+USER_SETTINGS = {
+    "AGY_PATH",              # 번역 CLI(agy) 위치 — 자동으로 못 찾을 때만 적는다
+    "TRANSLATION_BACKEND",   # 번역에 쓸 CLI: auto / antigravity / claude / codex
+    "TRANSLATION_MODELS",    # CLI마다 고른 모델 (빈 값 = CLI 기본)
+    "TRANSLATION_EFFORTS",   # CLI마다 고른 생각 깊이 (예전 AGY_EFFORT '번역 품질'을 대신한다)
+    "AGY_SESSIONS",          # 번역 동시 진행: 번역 요청을 동시에 몇 묶음까지 보낼지 (1~8)
+    "FONT_MAP",              # 원문 글씨 모양별 글꼴
+    "BOLD_FONT_CHOICE",      # 굵은 대사 글꼴 (빈 값 = 평범한 대사 글꼴의 같은 가족 굵은 글꼴)
+    "MIDDLE_FONT_CHOICE",    # 중간 굵기 대사 글꼴 (빈 값 = 평범한 대사 글꼴과 굵은 대사 글꼴 사이 굵기)
+    "BOLD_FROM_STANDARD",    # 굵은 대사도 평범한 대사 글꼴로 그리고 두께만 합성으로 키우기
+    "BOLD_EMBOLDEN",         # 굵은 대사에 더하는 합성 굵기 (음수 = 자동)
+    "FREEFORM_RIM_SCALE",    # 말풍선 밖 글자 테두리 굵기 배율
+    "FREEFORM_FIT_MODE",     # 말풍선 밖 글이 자리보다 길 때 먼저 할 일: 글자 줄이기·자리 넓히기
+    "FREEFORM_SHRINK_MIN",   # 말풍선 밖 글을 먼저 줄일 때 줄일 수 있는 한도 (원문 크기의 %)
+    "FREEFORM_WIDEN_MAX",    # 말풍선 밖 글 자리를 넓힐 수 있는 한도 (원래 상자 폭의 배)
+    "DIALOGUE_WIDTH",        # 평범한·굵은 대사의 장평(글자 가로 폭 %)
+    "ENABLE_VERTICAL_TEXT",  # 좁고 긴 말풍선은 세로로 쓰기
+    "LOW_VRAM_MODE",         # 그래픽카드 메모리 아끼기
+    "NARRATION_AS_STANDARD", # 나레이션체(명조)도 평문체로 쓰기
+    "ENABLE_FIT_TRANSLATION",  # 좁은 말풍선은 짧은 번역을 한 번 더 받기
+    "POLISH_TRANSLATION",    # 번역한 티가 나는 대사를 한 번 더 다듬기
+    "TRANSLATE_SFX",         # 효과음·의태어도 번역하기
+    "SLANT_EXCLAMATIONS",    # 외침(느낌표 대사)은 기울여 쓰기
+    "ARTWORK_FILTER",        # 그림을 글자로 잡은 상자 거르기 세기
+    "TRANSLATION_GUIDE",     # 번역 지침(문체·말투·표기) — 빈 값이면 기본 지침(prompt.txt)
+}
+# INPUT_DIR·OUTPUT_DIR은 설정이 아니다 — 웹 화면은 책장(library.json)에서 책마다 폴더를 기억하고
+# 실행할 때 프로세스 안에서만 바꾼다. 스크립트도 실행 중에 바꿔 쓴다.
+AGY_SESSIONS_RANGE = (1, 8)
+# 굵은 대사 합성 굵기의 최대 배율 (1 = 글꼴 그리기 엔진의 기본 합성 굵게)
+BOLD_EMBOLDEN_MAX = 2.0
+# 말풍선 밖 글자 테두리 굵기 배율의 최대값 (1 = 자동으로 정한 두께 그대로)
+FREEFORM_RIM_SCALE_MAX = 2.0
+# 말풍선 밖 가로 글이 원래 자리에 원문 크기로 안 들어갈 때 먼저 할 일 — shrink: 글자를 FREEFORM_SHRINK_MIN%까지 줄여 보고
+# 더 작아져야 하면 자리를 넓힌다, widen: 원문 크기로 들어갈 때까지 자리를 먼저 넓힌다. 자리는 원래 상자 폭의
+# FREEFORM_WIDEN_MAX배까지, 칸 테두리 안에서만 넓히고, 넓혀도 안 들어가면 글자를 더 줄인다 (text_layout.FreeformFit)
+FREEFORM_FIT_MODES = ("shrink", "widen")
+FREEFORM_SHRINK_RANGE = (50, 100)
+FREEFORM_WIDEN_RANGE = (1.0, 3.0)
+# 평범한·굵은 대사 장평(%)으로 고를 수 있는 범위
+DIALOGUE_WIDTH_RANGE = (70, 100)
+# 그림을 글자로 잡은 상자 거르기 세기 → 탐지 점수 문턱. 점수가 문턱보다 낮고 세 판독이 모두 엇갈린 상자를 그림으로 본다
+ARTWORK_FILTER_LEVELS = {"off": 0.0, "weak": 0.2, "normal": 0.35, "strong": 0.5}
+# 같은 설정이 고르는 또 하나의 문턱 — 말풍선 밖의 한두 글자 조각은 판독이 엇갈리지 않아도 탐지 점수가 이보다 낮으면 그림으로 본다
+STRAY_FRAGMENT_LEVELS = {"off": 0.0, "weak": 0.1, "normal": 0.15, "strong": 0.2}
+# 같은 설정이 고르는 셋째 문턱 — 두 판독이 달라 다시 읽은 조각은 다시 읽은 판독의 확신(낱자 로그 확률의 평균)이 이보다 낮으면
+# 미덥지 않은 판독으로 표시한다: (어느 조각에나 쓰는 문턱, 세 판독이 모두 엇갈리고 탐지 점수도 높지 않은 조각에 쓰는 문턱).
+# 표시한 조각 가운데 말풍선 밖의 짧은 가나 조각을 글로 치지 않는다 (extractor · page_structure)
+UNSURE_READING_LEVELS = {"off": (float("-inf"), float("-inf")), "weak": (-0.8, -0.8), "normal": (-0.7, -0.4),
+                         "strong": (-0.7, -0.3)}
+# 화면에서 고친 번역 지침의 최대 글자 수
+TRANSLATION_GUIDE_MAX = 30000
+# 번역 CLI — auto면 설치된 것 중 이 순서로 고른다 (src/translation_cli.resolve_backend)
+TRANSLATION_BACKENDS = ("antigravity", "claude", "codex")
+TRANSLATION_BACKEND_CHOICES = ("auto",) + TRANSLATION_BACKENDS
+# CLI마다 받는 생각 깊이 — agy는 기본 모델이 받는 값(--help에는 max도 있지만 기본 모델은 거절한다), claude는 --help에
+# 적힌 값, Codex는 모델 목록(codex debug models)의 모델별 값을 합친 것.
+# 모델마다 받는 값이 다를 수 있어 화면은 translation_cli.backend_options로 고르게 한다
+TRANSLATION_EFFORT_LEVELS = {
+    "antigravity": ("low", "medium", "high", "xhigh"),
+    "claude": ("low", "medium", "high", "xhigh", "max"),
+    "codex": ("low", "medium", "high", "xhigh", "max", "ultra"),
+}
+# 번역 생각 깊이의 기본값. 화면에서 CLI·모델이 지원하는 다른 값으로 바꿀 수 있다.
+DEFAULT_TRANSLATION_EFFORT = "medium"
+# CLI에 넘기는 모델 이름 모양 (gemini-3.8-flash-high, opus, sonnet[1m], gpt-5.5 …)
+_MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,99}$")
+
+
+def valid_model_name(name: str) -> bool:
+    """CLI에 넘길 수 있는 모델 이름 모양인지 (빈 값 = CLI 기본은 따로 본다)."""
+    return bool(_MODEL_NAME.match(str(name or "")))
+
+# 메모리 아끼기를 켜면 절반으로 줄이는 묶음 크기 (끄면 이 값 그대로)
+_BATCH_SIZES = {
+    "OCR_BATCH_SIZE": 16,
+    "FONT_MODEL_BATCH_SIZE": 16,
+    "INPAINT_BATCH_SIZE": 8,
+    "PASS2_MICROBATCH_SIZE": 4,
+}
+
+
+@dataclass
+class PipelineConfig:
+    """파이프라인 전체 설정을 관리하는 데이터 클래스"""
+
+    # ── 번역 (Antigravity CLI · Claude Code · Codex CLI) ──
+    # agy 실행 파일 경로 — 비우면 PATH와 기본 설치 위치(%LOCALAPPDATA%\agy\bin)에서 찾는다.
+    # Claude Code·Codex는 PATH와 기본 설치 위치(홈 폴더의 .local\bin, %APPDATA%\npm)에서 찾는다
+    AGY_PATH: str = ""
+    # 번역에 쓸 CLI — auto면 설치된 것 중 agy → Claude Code → Codex 순 (TRANSLATION_BACKENDS)
+    TRANSLATION_BACKEND: str = "auto"
+    # CLI마다 고른 모델 — 빈 값이면 CLI 기본 모델. CLI를 바꿔도 각자 고른 값이 남는다
+    TRANSLATION_MODELS: Dict[str, str] = field(default_factory=lambda: {b: "" for b in TRANSLATION_BACKENDS})
+    # CLI마다 고른 생각 깊이 (TRANSLATION_EFFORT_LEVELS 가운데, 기본 medium). 짧은 번역·확인 같은 곁가지 요청은
+    # 이 값과 상관없이 low다 (translator.SIDE_EFFORT)
+    TRANSLATION_EFFORTS: Dict[str, str] = field(
+        default_factory=lambda: {b: DEFAULT_TRANSLATION_EFFORT for b in TRANSLATION_BACKENDS})
+    # 번역 요청을 동시에 몇 개까지 돌릴지 — 쪽을 읽는 동안 뒤에서 번역하고, 번역이 밀리면 함께 돌린다.
+    # 요청마다 새 대화를 열고 지침·해당 묶음·사전을 전달한다.
+    AGY_SESSIONS: int = 4
+    # 식자를 한 번 맞춰 보고 좁은 말풍선(원문보다 한참 작아지거나 어절이 끊기는 곳)만 번역기에 짧은 번역을 한 번 더
+    # 받는다 (src/fit_translation.py). 기본은 끔이며, 처리 이력에 없는 후보만 요청한다.
+    ENABLE_FIT_TRANSLATION: bool = False
+    # 묶음의 번역을 받은 바로 뒤 그 묶음을 번역기에 한 번 더 읽혀 번역한 티가 나는 대사만 고친다 (translator.polish_items).
+    # 기본은 끔 — 묶음마다 요청이 하나 더 든다
+    POLISH_TRANSLATION: bool = False
+    # 효과음·의태어도 번역한다 — 번역 지침에 효과음 번역 지침(translator.SFX_INSTRUCTION)을 덧붙이고, 말풍선 밖 큰 가타카나
+    # 효과음 거르기(text_filters.exclusion_reason)도 하지 않는다. 기본은 끔 — 글자 찾기 모델은 손글씨 크기를 넘는 큰
+    # 효과음을 찾지 않아, 번역되는 효과음과 원문으로 남는 효과음이 섞인다
+    TRANSLATE_SFX: bool = False
+    # 번역 요청 한 번을 기다리는 최대 시간 (초) — 생각을 오래 하는 모델은 한 번에 몇 분씩 걸리기도 한다
+    AGY_TIMEOUT_SEC: int = 1800
+    # 번역 지침(문체·말투·표기) — 화면에서 고친 지침, 빈 값이면 기본 지침(저장소의 prompt.txt)을 쓴다.
+    # 빠짐없이 번역·번역하지 않을 글자·사전 표기·답 형식 같은 고정 규칙은 translator가 따로 붙인다
+    TRANSLATION_GUIDE: str = ""
+    DEFAULT_TRANSLATION_GUIDE: str = ""  # prompt.txt — _load_config가 읽고 저장하지 않는다
+
+    # ── 디렉토리 ──
+    INPUT_DIR: str = "data/inputs/"
+    OUTPUT_DIR: str = "data/outputs"
+    # ── 모델 경로 ──
+    MODEL_PATH: str = "data/models/MangaTextDetector-RFDETR.pt"
+    # 원문 글씨를 생김새로 나누는 모양 6분류 모델 — 식자 직전에 책 단위로 글씨체를 정한다 (src/font_relative.py)
+    FONT_STYLE6_MODEL_PATH: str = "data/models/font_style6_analyzer.pth"
+    # 원문 글자 칸 크기·획 굵기 모델 — 1단계 측정과 책 단위 굵기 판정에 필요하며, 없거나 읽지 못하면 오류로 중단한다.
+    FONT_SIZE_MODEL_PATH: str = "data/models/font_size_weight.pth"
+    # 말풍선 대사의 획 굵기를 글자 내용에 흔들리지 않게 재는 모델 — 책 단위 굵기 판정에 필요하며, 없거나 읽지 못하면 오류로 중단한다.
+    FONT_WEIGHT_MODEL_PATH: str = "data/models/font_weight.pth"
+
+    # ── 디바이스 (런타임, JSON 제외) ──
+    DEVICE: str = field(default_factory=lambda: "cuda" if torch.cuda.is_available() else "cpu")
+
+    # ── 탐지 설정 ──
+    # 점수가 이보다 낮은 상자는 버린다 — 말풍선 밖 손글씨 목소리는 점수가 낮게 나오는 일이 많아 낮게 둔다
+    DETECTION_CONF_THRESHOLD: float = 0.10
+    TEXT_MERGE_OVERLAP_THRESHOLD: float = 0.2
+    # 그림 선·낙서를 글자로 잡은 상자 거르기 세기 (ARTWORK_FILTER_LEVELS의 키, src/extractor.py)
+    ARTWORK_FILTER: str = "normal"
+
+    # ── 배치 크기 ──
+    # 그래픽카드 메모리 아끼기 — 켜면 _BATCH_SIZES의 묶음 크기를 절반으로 (조금 느려짐)
+    LOW_VRAM_MODE: bool = False
+    # 쪽을 이만큼씩 읽고, 읽은 묶음은 번역에 넘긴 뒤 바로 다음 묶음을 읽는다 (번역은 뒤에서 돈다).
+    # 작을수록 첫 번역이 일찍 시작하고, 다 읽은 뒤 번역만 기다리는 시간이 짧다
+    TRANSLATION_BATCH_SIZE: int = 12
+    OCR_BATCH_SIZE: int = 16
+    OCR_NUM_BEAMS: int = 2
+    FONT_MODEL_BATCH_SIZE: int = 16
+    INPAINT_BATCH_SIZE: int = 8
+    PASS1_IMAGE_LOAD_WORKERS: int = 4
+    PASS2_MICROBATCH_SIZE: int = 4
+    PASS2_IMAGE_LOAD_WORKERS: int = 4
+
+    # ── 말풍선 레이아웃 ──
+    BUBBLE_EDGE_SAFE_MARGIN: int = 10
+    # 말풍선 가로·세로 크기에 이 비율을 곱한 여백을 각 변에서 뺀다.
+    BUBBLE_PADDING_RATIO: float = 0.10
+
+    # ── 후리가나 컬럼 제거 (세로 일본어 전용) ──
+    # 메인 한자 옆 좁은 후리가나(읽기용 작은 글자) 컬럼을 글자 폭 측정 크롭에서만 잘라낸다
+    # (src/font_analysis.strip_furigana_column). 글자 읽기와 크기·굵기 모델은 원래 크롭을 쓴다.
+    VERTICAL_FURIGANA_MIN_GAP_RATIO: float = 0.08
+
+    # ── 인페인팅 ──
+    # 만화/애니메이션 특화 LaMa — 읽지 못하면 범용 big-lama로 지운다 (model_loader.load_inpainting_model)
+    INPAINT_MANGA_MODEL_PATH: str = "data/models/anime_lama/lama_large_512px.ckpt"
+    # 지우기 모델에 보여 줄 주변 범위와 말풍선 안팎 마스크의 확장 폭.
+    INPAINT_CONTEXT_PADDING: int = 20
+    # 말풍선 밖 글자 지울 영역 확장 (px)
+    INPAINT_MASK_PADDING: int = 2
+    # 말풍선 안 글자 지울 영역 확장 (px) — 말풍선 테두리는 침범하지 않도록 자동 보호된다.
+    # 확장 범위는 지우기 단계에서 말풍선 테두리 안쪽으로 제한한다.
+    INPAINT_BUBBLE_MASK_PADDING: int = 3
+
+    # ── 텍스트 렌더링 ──
+    ENABLE_VERTICAL_TEXT: bool = True
+    # 원문이 명조(나레이션체)여도 평문체 글꼴로 쓴다 (굵기 판정도 평문체와 같이 한다)
+    NARRATION_AS_STANDARD: bool = False
+    # 굵게 쓰는 글씨체(중간 굵기 대사·굵은 대사·굵은 꾸밈 글꼴)의 뾰족한 말풍선 느낌표 대사를 가로쓰기일 때 기울여 쓴다
+    # (bubble_jobs._slanted_bubbles). 기본은 끔.
+    SLANT_EXCLAMATIONS: bool = False
+    MIN_ROTATION_ANGLE: int = 2
+
+    # ── 원문 크기 따라가기 ──
+    # 글씨 크기는 크기·굵기 모델(src/size_model.py)이 잰다.
+    # 번역문 크기는 원문 크기의 FLOOR_RATIO~CEILING_RATIO배 안에서 맞춘다 (상한은 넘지 않고, 하한 아래는 벌점 —
+    # src/text_fitting.py)
+    MODEL_FONT_SIZE_FLOOR_RATIO: float = 0.8
+    MODEL_FONT_SIZE_CEILING_RATIO: float = 1.2
+    MIN_READABLE_TEXT_SIZE: int = 16
+
+    # ── 말풍선 밖 텍스트 ──
+    FREEFORM_PADDING_RATIO: float = 0.05
+    # 가로쓰기 프리텍스트가 탐지 박스보다 이 비율만큼 더 넓게/높게 퍼지는 것을 허용
+    # (탐지 박스가 빠듯해 한국어 번역문이 들어가며 글씨가 너무 작아지는 것 방지)
+    FREEFORM_BOX_OVERFLOW_RATIO: float = 0.2
+    # 원래 자리에 안 들어갈 때 먼저 할 일·줄이는 한도(%)·넓히는 한도(배) — 기본은 원문 크기의 80%까지 줄여 보고,
+    # 더 작아져야 하면 자리를 1.5배까지 넓힌다 (FREEFORM_FIT_MODES)
+    FREEFORM_FIT_MODE: str = "shrink"
+    FREEFORM_SHRINK_MIN: int = 80
+    FREEFORM_WIDEN_MAX: float = 1.5
+    FREEFORM_FONT_COLOR: Tuple[int, int, int] = (0, 0, 0)
+    FREEFORM_STROKE_COLOR: Tuple[int, int, int] = (255, 255, 255)
+    FREEFORM_STROKE_WIDTH: int = 2
+
+    # ── 폰트 ──
+    FONT_DIR: str = "data/fonts"
+    FONT_MAP: Dict[str, str] = field(default_factory=lambda: {
+        "pop": "data/fonts/SDSamliphopangcheTTFOutline.ttf",
+        "angry": "data/fonts/a몬스터.ttf",  # 각진 글씨
+        "handwriting": "data/fonts/NanumPen.ttf",
+        "narration": "data/fonts/GowunBatang-Regular.ttf",  # 말풍선 밖 평문·가는명조 원문 (src/font_relative.py)
+        "scared": "data/fonts/흔적체.ttf",  # 호러 글씨
+        "shouting": "data/fonts/Pretendard-ExtraBold.otf",  # 저장하지 않는다 — normalize_settings가 정한다
+        "semibold": "data/fonts/Pretendard-SemiBold.otf",  # 저장하지 않는다 — normalize_settings가 정한다
+        "standard": "data/fonts/Pretendard-SemiBold.otf"
+    })
+    # 굵은 대사 글꼴: 화면에서 고른 글꼴 파일 경로, 빈 값이면 평범한 대사 글꼴의 같은 가족 굵은 글꼴. 실제로 그릴 글꼴
+    # (FONT_MAP["shouting"]·BOLD_FONT)은 설정을 읽거나 바꿀 때마다 normalize_settings가 다시 정하고(src/font_family.py)
+    # 저장하지 않는다. 자동인데 같은 가족 굵은 파일이 없으면 평범한 대사 글꼴 그대로 두고 합성 굵게로 그린다 (synthetic=True)
+    BOLD_FONT_CHOICE: str = ""
+    BOLD_FONT: Optional[BoldFont] = None
+    # 중간 굵기 대사 글꼴: 화면에서 고른 글꼴 파일 경로, 빈 값이면 평범한 대사 글꼴과 굵은 대사 글꼴 사이 굵기의 같은 가족
+    # 글꼴. 실제로 그릴 글꼴(FONT_MAP["semibold"]·MIDDLE_FONT)은 굵은 대사 글꼴과 함께 다시 정하고 저장하지 않는다.
+    # 자동인데 사이 굵기 파일이 없으면 평범한 대사 글꼴 그대로 두고 합성 굵게로 그린다 (font_strokes.middle_embolden_amount)
+    MIDDLE_FONT_CHOICE: str = ""
+    MIDDLE_FONT: Optional[BoldFont] = None
+    # 굵은 대사·중간 굵기 대사도 평범한 대사 글꼴 파일로 그리고 두께만 합성 굵게(BOLD_EMBOLDEN, 자동이면 1 — 중간 굵기는
+    # 그 절반)로 키운다 — 켜면 BOLD_FONT_CHOICE·MIDDLE_FONT_CHOICE는 쓰지 않고, 평범한 대사 글꼴을 바꾸면 함께 따라간다
+    BOLD_FROM_STANDARD: bool = False
+    # 굵은 대사에 더하는 합성 굵기 배율 — 0이면 글꼴 파일 그대로, 1이면 기본 합성 굵게, BOLD_EMBOLDEN_MAX까지.
+    # 음수면 자동: 굵은 대사 글꼴이 평범한 대사 글꼴보다 충분히 굵으면 0, 아니면 1 (font_strokes.bold_embolden_amount)
+    BOLD_EMBOLDEN: float = -1.0
+    # 말풍선 밖 글자 테두리 굵기 배율 — 원문 테두리·큰 제목·복잡한 바탕에 맞춰 정한 두께에 곱한다 (0이면 테두리 없음)
+    FREEFORM_RIM_SCALE: float = 1.0
+    # 평범한·굵은 대사의 장평(글자 가로 폭 %, 100 = 글꼴 그대로). 좁은 말풍선·작은 글자에도 그대로 쓰고,
+    # 글이 많은 세로로 긴 말풍선만 90%를 넘지 않게 한다 (text_layout.resolve_bubble_style)
+    DIALOGUE_WIDTH: int = 90
+
+    # ── 폰트 설정 ──
+    MIN_FONT_SIZE: int = 5
+    # 원문이 100px 넘는 붓글씨·큰 제목도 따라가게 넉넉히 둔다.
+    # 크기의 실제 상한은 원문 크기 × MODEL_FONT_SIZE_CEILING_RATIO와 상자 크기다
+    MAX_FONT_SIZE: int = 160
+    # 글자가 상자 넓이를 채울 최소 비율 — 목표 채움의 하한이고, 이보다 덜 채운 후보는 맞춤 점수를 깎는다
+    FONT_AREA_FILL_RATIO: float = 0.15
+
+
+    @property
+    def DEFAULT_FONT_PATH(self) -> str:
+        return self.FONT_MAP.get("standard", "")
+
+    def __post_init__(self):
+        if self.MIN_FONT_SIZE >= self.MAX_FONT_SIZE:
+            raise ValueError(f"MIN_FONT_SIZE({self.MIN_FONT_SIZE}) must be < MAX_FONT_SIZE({self.MAX_FONT_SIZE})")
+        self.normalize_settings()
+
+    def normalize_settings(self):
+        """사용자 설정에서 정해지는 값을 다시 맞춘다 — 번역 CLI 값 정리, 숫자 설정의 범위, 메모리 아끼기 묶음 크기,
+        굵은 대사 글꼴, 번역 지침 글. 설정을 읽거나 바꿀 때마다 부른다."""
+        self._normalize_translation()
+        guide = self.TRANSLATION_GUIDE if isinstance(self.TRANSLATION_GUIDE, str) else ""
+        self.TRANSLATION_GUIDE = guide.replace("\r\n", "\n").strip()[:TRANSLATION_GUIDE_MAX]
+        embolden = _number(self.BOLD_EMBOLDEN, float, PipelineConfig.BOLD_EMBOLDEN)
+        self.BOLD_EMBOLDEN = -1.0 if embolden < 0 else round(min(embolden, BOLD_EMBOLDEN_MAX), 2)
+        rim = _number(self.FREEFORM_RIM_SCALE, float, PipelineConfig.FREEFORM_RIM_SCALE)
+        self.FREEFORM_RIM_SCALE = round(min(max(rim, 0.0), FREEFORM_RIM_SCALE_MAX), 2)
+        if self.FREEFORM_FIT_MODE not in FREEFORM_FIT_MODES:
+            self.FREEFORM_FIT_MODE = PipelineConfig.FREEFORM_FIT_MODE
+        shrink = _number(self.FREEFORM_SHRINK_MIN, int, PipelineConfig.FREEFORM_SHRINK_MIN)
+        self.FREEFORM_SHRINK_MIN = min(max(shrink, FREEFORM_SHRINK_RANGE[0]), FREEFORM_SHRINK_RANGE[1])
+        widen = _number(self.FREEFORM_WIDEN_MAX, float, PipelineConfig.FREEFORM_WIDEN_MAX)
+        self.FREEFORM_WIDEN_MAX = round(min(max(widen, FREEFORM_WIDEN_RANGE[0]), FREEFORM_WIDEN_RANGE[1]), 2)
+        width = _number(self.DIALOGUE_WIDTH, int, PipelineConfig.DIALOGUE_WIDTH)
+        self.DIALOGUE_WIDTH = min(max(width, DIALOGUE_WIDTH_RANGE[0]), DIALOGUE_WIDTH_RANGE[1])
+        if self.ARTWORK_FILTER not in ARTWORK_FILTER_LEVELS:
+            self.ARTWORK_FILTER = PipelineConfig.ARTWORK_FILTER
+        for name, size in _BATCH_SIZES.items():
+            setattr(self, name, max(1, size // 2) if self.LOW_VRAM_MODE else size)
+        self._replace_missing_fonts()
+        self._resolve_bold_font()
+
+    def _replace_missing_fonts(self):
+        """글씨체 칸의 글꼴 파일이 없으면 Windows에 설치된 한글 글꼴로 바꾼다 — 글꼴을 아직 넣지 않은 컴퓨터에서도 한글이
+        그려지게. 굵은 대사·중간 굵기 대사 칸은 _resolve_bold_font가 정한다."""
+        for style, path in list(self.FONT_MAP.items()):
+            if style in ("shouting", "semibold") or os.path.isfile(str(path or "")):
+                continue
+            replacement = system_fonts.fallback(style)
+            if replacement:
+                self.FONT_MAP[style] = replacement
+
+    def _normalize_translation(self):
+        """번역 CLI·모델·생각 깊이·동시 요청 수 — CLI가 받지 않는 값은 남겨 두지 않는다 (모델은 이름 모양만 본다)."""
+        if self.TRANSLATION_BACKEND not in TRANSLATION_BACKEND_CHOICES:
+            self.TRANSLATION_BACKEND = "auto"
+        models = self.TRANSLATION_MODELS if isinstance(self.TRANSLATION_MODELS, dict) else {}
+        efforts = self.TRANSLATION_EFFORTS if isinstance(self.TRANSLATION_EFFORTS, dict) else {}
+        self.TRANSLATION_MODELS, self.TRANSLATION_EFFORTS = {}, {}
+        for backend in TRANSLATION_BACKENDS:
+            model = str(models.get(backend) or "").strip()
+            effort = str(efforts.get(backend) or "").strip().lower()
+            self.TRANSLATION_MODELS[backend] = model if valid_model_name(model) else ""
+            self.TRANSLATION_EFFORTS[backend] = (effort if effort in TRANSLATION_EFFORT_LEVELS[backend]
+                                                 else DEFAULT_TRANSLATION_EFFORT)
+        sessions = _number(self.AGY_SESSIONS, int, PipelineConfig.AGY_SESSIONS)
+        self.AGY_SESSIONS = min(max(sessions, AGY_SESSIONS_RANGE[0]), AGY_SESSIONS_RANGE[1])
+
+    def _resolve_bold_font(self):
+        """굵은 대사 글꼴 = '평범한 대사 글꼴로 두께만 키우기'를 켰으면 평범한 대사 글꼴(합성 굵게), 아니면 고른 글꼴,
+        고르지 않았거나 그 파일이 없어졌으면 평범한 대사 글꼴의 같은 가족 굵은 글꼴 (저장된 shouting 값은 쓰지 않는다)."""
+        standard = self.FONT_MAP.get("standard")
+        choice = str(self.BOLD_FONT_CHOICE or "")
+        self.BOLD_FONT_CHOICE = choice if choice and os.path.isfile(choice) else ""
+        if self.BOLD_FROM_STANDARD and standard:
+            self.BOLD_FONT = standard_bold(standard)
+            self.FONT_MAP["shouting"] = self.BOLD_FONT.path
+        elif self.BOLD_FONT_CHOICE:
+            self.BOLD_FONT = chosen_bold(self.BOLD_FONT_CHOICE, standard)
+            self.FONT_MAP["shouting"] = self.BOLD_FONT.path
+        elif standard:
+            self.BOLD_FONT = bold_partner(standard, self.FONT_DIR)
+            self.FONT_MAP["shouting"] = self.BOLD_FONT.path
+        self._resolve_middle_font(standard)
+
+    def _resolve_middle_font(self, standard):
+        """중간 굵기 대사 글꼴 = '평범한 대사 글꼴로 두께만 키우기'를 켰으면 평범한 대사 글꼴(합성 굵게), 아니면 고른 글꼴,
+        고르지 않았거나 그 파일이 없어졌으면 평범한 대사 글꼴과 굵은 대사 글꼴 사이 굵기의 같은 가족 글꼴 (없으면 합성 굵게)."""
+        choice = str(self.MIDDLE_FONT_CHOICE or "")
+        self.MIDDLE_FONT_CHOICE = choice if choice and os.path.isfile(choice) else ""
+        if not standard:
+            return
+        if self.BOLD_FROM_STANDARD:
+            self.MIDDLE_FONT = standard_bold(standard)
+        elif self.MIDDLE_FONT_CHOICE:
+            self.MIDDLE_FONT = chosen_middle(self.MIDDLE_FONT_CHOICE, standard, self.BOLD_FONT)
+        else:
+            self.MIDDLE_FONT = middle_partner(standard, self.BOLD_FONT, self.FONT_DIR)
+        self.FONT_MAP["semibold"] = self.MIDDLE_FONT.path
+
+    # ── JSON 저장/로드 ──
+
+    def to_dict(self) -> dict:
+        """JSON에 저장할 사용자 설정(USER_SETTINGS)만 딕셔너리로."""
+        d = {}
+        for f in fields(self):
+            if f.name in _EXCLUDED_FIELDS:
+                continue
+            val = getattr(self, f.name)
+            if f.name == "FONT_MAP":  # 굵은·중간 굵기 대사 글꼴은 고른 값(…_FONT_CHOICE)으로 저장한다 — 이 칸은 그때그때 정하는 값
+                val = {style: path for style, path in val.items() if style not in _RESOLVED_FONT_SLOTS}
+            d[f.name] = val
+        return d
+
+    def save(self, path: str = None):
+        """설정을 JSON 파일로 저장합니다. 예전처럼 모든 값을 담은 파일은 처음 한 번 .bak으로 남긴다."""
+        path = path or CONFIG_PATH
+        _backup_full_config(path)
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
+
+    def update_from_dict(self, d: dict):
+        """딕셔너리에서 사용자 설정만 읽어 현재 설정에 반영합니다 (그 밖의 값은 코드 고정값)."""
+        for f in fields(self):
+            if f.name in d and f.name not in _EXCLUDED_FIELDS:
+                setattr(self, f.name, d[f.name])
+        # 예전 설정의 번역 품질(AGY_EFFORT)은 Antigravity의 생각 깊이로 옮긴다 (다음 저장부터는 새 이름으로)
+        if "TRANSLATION_EFFORTS" not in d and d.get("AGY_EFFORT"):
+            self.TRANSLATION_EFFORTS = {**self.TRANSLATION_EFFORTS, "antigravity": str(d["AGY_EFFORT"])}
+        # 글꼴은 기본 FONT_MAP에 있는 칸만 쓴다 — 저장된 설정에 그 밖의 칸이 있으면 버린다
+        self.FONT_MAP = {style: path for style, path in self.FONT_MAP.items() if style in _FONT_SLOTS}
+        # 굵은 대사 글꼴·묶음 크기 같은 정해지는 값은 읽은 설정으로 다시 맞춘다
+        self.normalize_settings()
+
+
+# 사용자 설정이 아닌 필드 전부 — 저장하지도 읽지도 않는다
+_EXCLUDED_FIELDS = {f.name for f in fields(PipelineConfig)} - USER_SETTINGS
+# 글꼴 칸 — 기본 FONT_MAP의 키 (shouting·semibold는 normalize_settings가 고른 글꼴이나 standard에서 정한다)
+_FONT_SLOTS = frozenset(PipelineConfig.__dataclass_fields__["FONT_MAP"].default_factory())
+_RESOLVED_FONT_SLOTS = ("shouting", "semibold")
+
+
+def _number(value, cast, default):
+    """설정 값을 숫자로 — 읽지 못하면 기본값."""
+    try:
+        return cast(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _backup_full_config(path: str):
+    """사용자 설정 밖의 값이 든 예전 config.json을 처음 한 번 config.json.bak으로 남긴다."""
+    backup = path + ".bak"
+    if not os.path.exists(path) or os.path.exists(backup):
+        return
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            stored = json.load(f)
+    except (OSError, ValueError):
+        return
+    if isinstance(stored, dict) and set(stored) - USER_SETTINGS:
+        shutil.copy2(path, backup)
+
+
+def _load_config() -> PipelineConfig:
+    """config.json이 있으면 사용자 설정을 읽고, 없으면 기본값으로 만든다. 기본 번역 지침은 늘 prompt.txt."""
+    cfg = PipelineConfig()
+    if os.path.exists(CONFIG_PATH):
+        with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        cfg.update_from_dict(data)
+    else:
+        cfg.save()
+    if os.path.exists(PROMPT_PATH):
+        with open(PROMPT_PATH, 'r', encoding='utf-8') as f:
+            cfg.DEFAULT_TRANSLATION_GUIDE = f.read().replace("\r\n", "\n").strip()
+    return cfg
+
+
+def translation_guide() -> str:
+    """번역에 쓸 지침 — 화면에서 고친 지침, 없으면 기본 지침(prompt.txt)."""
+    return _config.TRANSLATION_GUIDE or _config.DEFAULT_TRANSLATION_GUIDE
+
+
+# 싱글톤 인스턴스
+_config = _load_config()
+
+
+def save():
+    """현재 설정을 JSON 파일로 저장합니다."""
+    _config.save()
+
+
+def __getattr__(name):
+    """모듈 레벨에서 config.CONSTANT_NAME 접근을 지원합니다."""
+    try:
+        return getattr(_config, name)
+    except AttributeError:
+        raise AttributeError(f"module 'src.config' has no attribute '{name}'")

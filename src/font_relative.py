@@ -1,0 +1,906 @@
+"""책 단위 글씨체 판정 — 글자 조각마다 모양 6분류 모델로 글씨체를 고르고, 굵기는 책 안의 보통체 기준으로 잰다.
+
+- 모양 6분류(보통체·가는명조·손글씨·팝·각진·호러)는 생김새만 본다. 분류마다 저장된 글꼴 설정 키(FONT_MAP)로 옮긴다
+  (_SHAPE_TO_FONT_KEY) — 설정에서 고른 글꼴이 그대로 이어진다.
+- 가는명조는 확신할 때만(MINCHO_MIN_PROB) 해설 글꼴로, 아니면 보통체. 말풍선 밖 보통체(굵지 않은 평문)도 어두운 바탕의 흰
+  글자가 아니면, 꼬리 없는 네모 해설 상자(bubble_shape.is_caption_box)의 보통체도 해설 글꼴로 쓴다. 설정 '나레이션체를
+  평문체로'(NARRATION_AS_STANDARD)를 켜면 모두 보통체로 그린다.
+- 굵기 = 크기·굵기 모델(src/size_model.py)이 잰 획 두께 ÷ 글자 칸 — 원문 획만으로 정한다 (대사집의 stroke_per_em, 없으면
+  여기서 모델로 잰다). 글자 폭(세로쓰기 열 폭)과 흰 바탕 여부는 잉크로 잰다(measure_glyph). 보통체 조각의 굵기를 책의 보통
+  대사 굵기(가장 흔한 굵기 — 굵은 글씨가 더 흔한 책은 그 아래의 봉우리, regular_weight)로 나눈 배율에 글자 크기를 반영한
+  점수(_BoldRule.score)와 세로획 배율(_BoldRule.stem_ratio)의 기하 평균으로 세 단을 가른다 — _JOINT_BOLD 이상이면 굵은 대사
+  글꼴(shouting), _JOINT_MIDDLE 이상이거나 점수가 _MIDDLE_SCORE를 넘으면 중간 굵기 대사 글꼴(semibold)이다 (글꼴은
+  src/font_family.py). 세로획을 쓸 수 없는 짧은 조각·작은 글·말풍선 밖 글은 점수만으로 가른다(_MIDDLE_SCORE ·
+  _BOLD_SCORE). 크게 쓴 글은 같은
+  배율이어도 더 굵은 글씨로 읽혀 점수를 올리고, 한 글자짜리 조각은 굵기가 높게 재져 점수를 내린다. 3자 이하·흰 바탕이 아닌
+  조각(톤·그림·검은 바탕 위)과 작은 글자(1단계 크기가 기준 가운데 값의 0.7배 미만)는 기준에서만 빼고 판정은 한다. 검은 바탕 흰
+  글자와 점만 있는 조각은 기준에서 빼고 판정도 하지 않는다.
+- 검은·회색 바탕의 흰 글자는 뒤집어서 모델에 넣는다. 그런 조각의 굵기는 크기·굵기 모델이 배운 모양(흰 바탕의 검은 글자)으로
+  바꾼 그림에서 다시 재서 판정한다 — 한 색 어두운 바탕의 흰 글자는 뒤집고, 흰 외곽선 두른 검은 글자는 채움만 남긴다
+  (이때는 글자 크기와 글자 폭도 그 그림에서 다시 잰다). 그렇게 바꿀 수 없는 조각(줄무늬·그림 바탕)은 판정하지 않는다.
+- 조각마다 원문 획 굵기(stroke_weight), 보통 대사에 견준 굵기(boldness — _BoldRule.boldness), 세로획 배율(stem_ratio)을 대사
+  객체에 붙인다. 식자가 이어지는 말의 굵기를 맞출 때 쓴다(speech_weights.unify_speech_styles).
+- 원문 글의 기울기도 여기서 조각마다 잰다(glyph_metrics.estimate_text_angle) — 식자가 그 각도로 글을 돌려 그린다.
+- 조각마다 확률·굵기·기울기를 출력 폴더의 font_style.json에 저장하고, 캐시 표식과 필요한 조각 목록이 맞으면 재사용한다.
+  책 단위 글씨체·크기 보정과 기울기는 메모리의 요소에 적용하며 대사집(translation_data.json)에는 쓰지 않는다.
+"""
+import json
+import logging
+import math
+import os
+import re
+from typing import NamedTuple, Optional
+
+import cv2
+import numpy as np
+import torch
+import torchvision.transforms as transforms
+from PIL import Image
+
+from src import config
+from src.bubble_shape import is_caption_box
+from src.font_attributes import outlined_fill_view
+from src.glyph_metrics import estimate_text_angle
+from src.progress import PipelinePhase, ProgressEvent
+from src.utils import Letterbox, read_image_bgr, replace_file
+
+logger = logging.getLogger(__name__)
+
+STYLE_FILE = "font_style.json"
+_MEASURE_VERSION = 17
+_MEASURE_PAD_PX = 8          # 글자 폭은 상자를 이만큼 넓힌 조각에서 잰다 (가장자리에 닿는 바탕 덩어리를 가려내려고)
+_INNER_INK_MIN_SHARE = 0.3   # 가장자리에 닿지 않는 잉크가 이 비율 이상 남을 때만 바탕 덩어리를 뺀다
+_GLYPH_HINT_RATIO = 1.5
+_SIZE_PER_GLYPH = 1.18       # 1단계 글자 크기를 잉크 폭 측정의 보조 기준으로 환산할 때 나누는 값
+# 모양 6분류 → 글꼴 설정 키(FONT_MAP)의 여섯 칸: 보통체 → standard, 가는명조 → narration, 손글씨 → handwriting,
+# 팝 → pop, 각진 글씨 → angry, 호러 글씨 → scared. 중간 굵기 대사(semibold)와 굵은 대사(shouting)는 굵기 판정이 따로 정한다
+_SHAPE_TO_FONT_KEY = {"standard": "standard", "mincho": "narration", "handwriting": "handwriting",
+                      "pop": "pop", "angular": "angry", "horror": "scared"}
+# 모양 모델은 정답 분류의 목표 확률을 0.917로 낮춰(레이블 스무딩) 배웠다 — 확신하는 조각의 1위 확률이 좁은 띠에 몰리고
+# 그 위로는 거의 나오지 않는다 (지금 모델은 보통체 조각의 가운데 값이 0.91, 열에 여덟이 0.90~0.92). 문턱을 그 띠 안에 두면
+# 확신한 조각끼리 갈리고, 띠 위에 두면 아무것도 넘지 못한다. 띠의 자리는 모델마다 다르다 — 모델 파일을 바꾸면 아래 문턱도
+# 그 모델의 띠에 맞춰 다시 잡는다.
+# 가는명조 확률이 이 값 미만이면 보통체로 바꾼다 — 띠의 가운데보다 0.04 아래.
+MINCHO_MIN_PROB = 0.87
+# 손글씨 확률이 이 값 미만이면 보통체로 바꾸고 굵기 판정도 적용한다 (어두운 바탕의 흰 글자를 뒤집어 넣은 조각도 같다).
+HANDWRITING_MIN_PROB = 0.7
+# 팝·각진 글씨·호러 확률이 해당 문턱 미만이면 굵은 보통체로 바꾼다.
+SHAPE_MIN_PROB = {"pop": 0.8, "angular": 0.8, "horror": 0.8}
+_COMMON_BANDWIDTH = 0.04   # 가장 흔한 굵기를 찾을 때 로그 굵기마다 씌우는 가우스 띠 폭
+# 보통 대사의 굵기로 볼 수 있는 범위 — 책마다 가장 흔한 굵기는 0.10~0.15에 모인다. 외침이 대부분인 짧은 화처럼 굵은 글씨
+# 무리가 가장 흔한 책은 가장 흔한 굵기가 위쪽 끝을 넘는다 — 그때는 이 범위 안에서 가장 흔한 굵기를 보통 대사 굵기로 본다
+# (regular_weight). 범위 안에서 다시 찾을 때는 남은 조각이 적어 띠를 넓게 씌우고(_REGULAR_BANDWIDTH), 가장 높은 봉우리의
+# _REGULAR_MIN_SHARE배에 못 미치는 봉우리는 보통 대사 무리로 보지 않는다
+_REGULAR_MIN_WEIGHT = 0.085
+_REGULAR_MAX_WEIGHT = 0.165
+_REGULAR_BANDWIDTH = 0.08
+_REGULAR_MIN_SHARE = 0.5
+# 굵기 점수 = 획 굵기 ÷ '그 글자 크기의 보통 대사라면 재졌을 굵기'. 스캔·축소로 번진 획은 글자가 작을수록 글자 칸에 견줘
+# 굵게 재진다 — 재진 굵기를 '번지지 않은 몫 + _BLUR_PX ÷ 글자 크기'로 보고, 번지지 않은 몫은 책에서 가장 흔한 굵기에서
+# 기준 크기의 번짐 몫을 뺀 값(가장 흔한 굵기의 _THIN_SHARE_MIN배 아래로는 내리지 않는다)으로 잡는다. 그래서 크게 쓴 글은
+# 같은 굵기 배율이어도 점수가 높고 작은 글은 낮다. 세로획을 쓸 수 없는 조각(짧은 조각·작은 글·말풍선 밖 글)은 점수가
+# _MIDDLE_SCORE를 넘으면 중간 굵기 대사 글꼴, _BOLD_SCORE를 넘으면 굵은 대사 글꼴로 쓴다
+_BLUR_PX = 1.3
+_THIN_SHARE_MIN = 0.25
+# 기준 크기의 이 배보다 작은 조각은 그 크기의 글로 보고 점수를 낸다 — 작게 쓴 굵은 글씨가 번짐 몫에 묻혀 보통 대사로
+# 떨어지지 않게 (작은 글의 점수는 이 크기에서 깎이는 만큼까지만 깎인다)
+_SCORE_MIN_SIZE_RATIO = 0.9
+_MIDDLE_SCORE = 1.40
+_BOLD_SCORE = 1.50
+# 부호를 뺀 글자가 하나뿐인 조각은 같은 글씨여도 굵기가 이 배쯤 높게 재진다 — 굵기 점수를 이 값으로 나눈다
+_SINGLE_CHAR_GAIN = 1.2
+# 세로획 굵기 — 명조풍 글씨는 가로획이 가늘어 모델이 재는 획 굵기가 보통 대사와 비슷하게 나온다. 눈에 굵게 보이는 것은 세로획이라
+# 조각에서 세로획 두께를 따로 재서(measure_stem) 글자 크기로 나눈 값을 책의 보통 대사 세로획(_BoldRule.stem — 굵기 점수가
+# _STEM_REGULAR_SCORES 사이인 기준 조각의 가운데 값)과 견준다. 말풍선 대사 가운데 글자 크기가 기준 크기의
+# _STEM_MIN_SIZE_RATIO배 이상이고 부호를 뺀 글자가 _STEM_MIN_CHARS 이상인 줄만 세로획을 판정에 쓴다
+_STEM_ZOOM = 3             # 세로획을 잴 때 조각을 키우는 배율
+_STEM_MIN_PX = 50          # 키운 조각에서 세로획·가로획 화소가 각각 이보다 적으면 재지 않는다
+_STEM_REGULAR_SCORES = (0.85, 1.15)
+_STEM_MIN_CHARS = 3
+# 한자가 많은 글은 세로획이 가늘게 재진다(획이 빽빽해 한 획이 가늘다) — 같은 말풍선의 조각끼리 견주면 세로획 배율의 로그가
+# 한자 비율에 이 기울기로 내려간다. 세로획 배율에 exp(_STEM_KANJI_SLOPE × (한자 비율 − _STEM_KANJI_SHARE))를 곱해
+# 한자 비율이 _STEM_KANJI_SHARE(보통 대사의 흔한 값)인 글의 값으로 맞춘다
+_STEM_KANJI_SLOPE = 0.15
+_STEM_KANJI_SHARE = 0.25
+# 작은 글은 번진 몫만큼 세로획이 굵게 재진다 — 보통 대사의 세로획 배율이 글자 크기에 반비례해 오른다. 기준 크기보다 작은 글의
+# 세로획 배율은 그 크기의 보통 대사에서 재질 값 (1 + _STEM_BLUR_SHARE × 기준 크기 ÷ 글자 크기) ÷ (1 + _STEM_BLUR_SHARE)로
+# 나눠서 견준다. 글자 크기가 기준 크기의 _STEM_MIN_SIZE_RATIO배에 못 미치면 획이 너무 적어 세로획을 보지 않는다
+_STEM_BLUR_SHARE = 0.35
+_STEM_MIN_SIZE_RATIO = 0.6
+# 세로획을 쓸 수 있는 줄의 굵기 칸은 굵기 점수와 세로획 배율의 기하 평균(_BoldRule.boldness)으로 정한다 — _JOINT_MIDDLE
+# 이상이면 중간 굵기 대사, _JOINT_BOLD 이상이면 굵은 대사. 굵기 점수는 잰 글자 크기가 크게 나올수록 높아지고 세로획 배율은
+# 그만큼 낮아져, 둘을 따로 문턱에 대면 같은 글씨가 크기 측정에 따라 다른 칸으로 갈린다. 기하 평균은 그 흔들림이 상쇄되어 한
+# 말풍선의 조각끼리 가장 덜 어긋나고, 눈으로 매긴 굵기와도 가장 잘 맞는다. _JOINT_MIDDLE은 눈으로 '보통'과 '조금 굵음'이
+# 갈리는 자리다. _JOINT_BOLD는 '조금 굵음'과 '뚜렷이 굵음'이 반반으로 갈리는 자리(1.35쯤)보다 낮게 잡는다 — 한눈에 굵은
+# 글씨(굵은 명조풍 글씨는 가로획이 가늘어 값이 낮게 재진다)가 중간 굵기로 가늘게 나오는 쪽이, 조금 굵은 글씨가 굵게 나오는
+# 쪽보다 훨씬 눈에 거슬린다. 굵기 점수가 _MIDDLE_SCORE를 넘는 줄은 기하 평균이 _JOINT_MIDDLE에 못 미쳐도 중간 굵기 대사로
+# 쓴다 — 획이 고른 굵은 고딕은 세로획이 보통 대사와 비슷하게 재져 기하 평균만으로는 보통 대사로 떨어진다
+_JOINT_MIDDLE = 1.18
+_JOINT_BOLD = 1.28
+_MIN_BASE_ELEMENTS = 15    # 기준을 잡을 보통체 조각이 이보다 적으면 굵기 판정을 하지 않는다
+# 책 기준에는 1단계 글자 크기가 기준 조각 가운데 값의 이 배 이상인 조각만 — 작은 안내문·크레딧은 가는 글꼴이 많아
+# 보통 굵기를 끌어내린다 (판정은 작은 글자도 한다)
+_BASE_MIN_SIZE_RATIO = 0.7
+_MIN_PLAIN_BG = 0.9        # 잉크 밖이 흰 바탕인 비율이 이보다 낮으면 톤·그림 위 글씨
+_VIEW_FALLBACK_SIZE = 20    # 1단계 글자 크기가 없는 조각에서 외곽선을 찾을 때 쓰는 크기
+_SHORT_CHARS = 3           # 이 글자 수 이하는 굵기를 믿지 않는다 (책 기준에서 빼고, 맞닿은 말풍선 굵기 맞추기에도 안 쓴다)
+_MIN_GLYPH_PX = 12         # 글자 폭이 이보다 작으면 보이는 크기 맞추기(_match_visible_size)를 하지 않는다
+_DOTS_ONLY = re.compile(r"[\s・…‥⋯、。.．･]+")  # 점만 있는 조각 — 굵기를 판정하지 않는다
+_PUNCT = re.compile(r"[\s・…、。！？!?\-ー―~〜「」『』()（）.,]")
+_TRANSFORM = transforms.Compose([Letterbox((224, 224)), transforms.ToTensor(),
+                                 transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])])
+
+
+def _key(page_name, element):
+    return f"{page_name}|{','.join(str(int(round(v))) for v in element.text_box[:4])}"
+
+
+def _stamp():
+    path = config.FONT_STYLE6_MODEL_PATH
+    return {"model": os.path.basename(path), "model_mtime": int(os.path.getmtime(path)) if os.path.exists(path) else 0,
+            "measure": _MEASURE_VERSION}
+
+
+# ── 글자 폭·바탕 측정 ──
+
+def _runs(profile):
+    runs, start = [], None
+    for i, value in enumerate(list(profile) + [False]):
+        if value and start is None:
+            start = i
+        if not value and start is not None:
+            runs.append((start, i))
+            start = None
+    return runs
+
+
+def _darkness_gray(pil):
+    """RGB 세 값 가운데 가장 작은 값 — 보라·빨강 같은 색 잉크도 검정처럼 어둡게 잡힌다 (흑백 그림은 밝기와 같다)."""
+    return np.asarray(pil.convert("RGB")).min(axis=2)
+
+
+def _ink(gray):
+    """오쓰 문턱으로 가른 잉크와, 밝은 쪽을 잉크로 뒤집었는가 (검은 바탕 흰 글자)."""
+    threshold, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    ink = gray <= threshold  # 순수 흑백이면 문턱이 0이라 '<'로는 잉크가 하나도 안 남는다
+    flipped = bool(ink.mean() > 0.5)
+    return (~ink if flipped else ink), flipped
+
+
+def measure_glyph(crop_pil, padded_pil=None, glyph_hint=None):
+    """(흰 바탕 위 글씨인가, 글자 폭 px — 세로쓰기 열 폭, 가로쓰기는 줄 높이). 못 재면 글자 폭 None.
+
+    padded_pil(상자를 몇 px 넓힌 조각)이 오면 글자 폭은 거기서 재고, 조각 가장자리에 닿는 잉크 덩어리(톤·집중선·그림
+    바탕)는 뺀다 — 테두리 두른 글자는 테두리가 글자를 바탕과 떼어 놓는다. glyph_hint(1단계가 잰 글자 높이)가 오면 글자
+    폭이 그 1.5배를 넘을 때(괄호·후리가나·바탕이 한 덩어리로 잡힘) 그 값을 글자 폭으로 쓴다.
+    """
+    from src.font_analysis import strip_furigana_column
+    gray = _darkness_gray(strip_furigana_column(crop_pil))
+    ink, flipped = _ink(gray)
+    white_bg = float((gray[~ink] > 200).mean()) if (~ink).any() else 0.0
+    plain = not flipped and white_bg >= _MIN_PLAIN_BG
+    if padded_pil is not None:
+        gray = _darkness_gray(strip_furigana_column(padded_pil))
+        ink, flipped = _ink(gray)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+        h, w = ink.shape
+        inner = np.zeros(count, bool)
+        for i in range(1, count):
+            x, y, bw, bh, _ = stats[i]
+            inner[i] = x > 0 and y > 0 and x + bw < w and y + bh < h
+        kept = inner[labels]
+        if kept.sum() >= _INNER_INK_MIN_SHARE * ink.sum():
+            ink = kept
+    if gray.shape[0] < gray.shape[1]:
+        ink = ink.T  # 가로쓰기는 돌려서 줄을 열로 본다
+    columns = _runs(ink.any(axis=0))
+    if not columns or ink.sum() < 30:
+        return plain, None
+    widest = max(b - a for a, b in columns)
+    glyph = float(np.median([b - a for a, b in columns if b - a >= 0.62 * widest]))
+    if glyph_hint and glyph > _GLYPH_HINT_RATIO * glyph_hint:
+        glyph = float(glyph_hint)
+    return plain, glyph
+
+
+_GLYPH_VIEW_MIN_DOT = 0.10   # 한 변이 글자 크기의 이 배인 정사각형보다 작은 잉크 덩어리는 톤 점·티로 보고 뺀다
+_GLYPH_VIEW_MIN_INK = 30     # 남은 잉크 화소가 이보다 적으면 그림을 만들지 않는다
+
+
+def glyph_view(padded_pil, font_size):
+    """조각에서 글자 잉크만 흰 바탕에 옮긴 회색 그림 — 잉크를 가르지 못하면 None.
+
+    잉크는 오쓰 문턱으로 가르고, 조각 가장자리에 닿는 덩어리(칸 선·그림·이웃 글)와 작은 점(톤)은 뺀다 — 가장자리에 닿지 않는
+    잉크가 _INNER_INK_MIN_SHARE 미만이면 작은 점만 뺀다. 크기·굵기 모델은 흰 바탕의 글자만 배워, 톤·그림이 섞인 조각은
+    굵기가 흔들려 재진다.
+    """
+    gray = _darkness_gray(padded_pil)
+    ink, flipped = _ink(gray)
+    if flipped:
+        gray = 255 - gray
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    h, w = ink.shape
+    x, y, bw, bh, area = (stats[:, k] for k in range(5))
+    big = area >= max(6, int((_GLYPH_VIEW_MIN_DOT * max(8, font_size or _VIEW_FALLBACK_SIZE)) ** 2))
+    inner = (x > 0) & (y > 0) & (x + bw < w) & (y + bh < h)
+    big[0] = inner[0] = False
+    kept = (inner & big)[labels]
+    if kept.sum() < _INNER_INK_MIN_SHARE * ink.sum():
+        kept = big[labels]
+    if kept.sum() < _GLYPH_VIEW_MIN_INK:
+        return None
+    near = cv2.dilate(kept.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    view = np.full(gray.shape, 255, np.uint8)
+    view[near] = gray[near]
+    return Image.fromarray(view)
+
+
+def _run_lengths(ink):
+    """잉크 화소마다 그 줄에서 가로로 이어진 잉크의 길이 — 잉크가 아닌 곳은 0."""
+    width = ink.shape[1]
+    index = np.arange(width)[None, :]
+    left = np.maximum.accumulate(np.where(ink, -1, index), axis=1)
+    right = np.minimum.accumulate(np.where(ink, width, index)[:, ::-1], axis=1)[:, ::-1]
+    return np.where(ink, right - left - 1, 0)
+
+
+def measure_stem(crop_pil):
+    """세로획 두께 px — 세로로 이어진 길이가 가로로 이어진 길이의 두 배 이상인 잉크 화소들의 가로 길이 가운데 값. 못 재면 None.
+
+    획이 고른 고딕은 모델이 재는 획 굵기와 나란히 가고, 가로획이 가는 명조풍 글씨는 세로획만 굵게 재진다. 조각을 _STEM_ZOOM배
+    키워 재고(작은 쪽의 획은 두세 화소뿐이다), 어두운 바탕의 밝은 글자는 밝은 쪽을 잉크로 본다.
+    """
+    gray = _darkness_gray(crop_pil)
+    if min(gray.shape) < 6:
+        return None
+    threshold, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    ink = cv2.resize(gray, None, fx=_STEM_ZOOM, fy=_STEM_ZOOM, interpolation=cv2.INTER_CUBIC) <= threshold
+    if ink.mean() > 0.5:
+        ink = ~ink
+    across, down = _run_lengths(ink), _run_lengths(ink.T).T
+    upright, level = ink & (down >= 2 * across), ink & (across >= 2 * down)
+    if upright.sum() < _STEM_MIN_PX or level.sum() < _STEM_MIN_PX:
+        return None
+    return float(np.median(across[upright])) / _STEM_ZOOM
+
+
+_BORDER_RATIO = 0.05       # 바탕 밝기를 볼 조각 테두리 띠 (바깥 5%)
+_DARK_BG = 110             # 테두리 밝기 중앙값이 이보다 어두우면 검은 바탕
+_LIGHT_BG = 200            # 이 사이면 회색 바탕 — 글자가 바탕보다 밝을 때만 뒤집는다
+
+
+def to_dark_on_light(crop_pil):
+    """검은·회색 바탕의 흰 글자를 흰 바탕 검은 글자로 뒤집는다 (모양 모델은 검은 바탕 글자를 거의 못 봤다).
+
+    (뒤집은 조각, 뒤집었는가). 흰 바탕이거나 글자가 바탕보다 어두우면 그대로 둔다.
+    """
+    gray = np.asarray(crop_pil.convert("L"))
+    h, w = gray.shape
+    band = max(1, int(round(min(h, w) * _BORDER_RATIO)))
+    border = np.concatenate([gray[:band].ravel(), gray[-band:].ravel(), gray[:, :band].ravel(), gray[:, -band:].ravel()])
+    background = float(np.median(border))
+    invert = background < _DARK_BG
+    if not invert and background < _LIGHT_BG:
+        threshold, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        bright, dark = gray[gray > threshold], gray[gray <= threshold]
+        if bright.size and dark.size:
+            # 바탕에서 더 먼 쪽이 글자 — 그쪽이 밝으면 흰 글자
+            invert = abs(float(bright.mean()) - background) > abs(float(dark.mean()) - background)
+    if not invert:
+        return crop_pil, False
+    return Image.fromarray(255 - np.asarray(crop_pil.convert("RGB"))), True
+
+
+# ── 책 전체 측정 ──
+
+_TINTED_INK_SPREAD = 40    # 뒤집은 조각의 잉크에서 RGB 가장 큰 값과 가장 작은 값의 차(가운뎃값)가 이 이상이면 색 글자
+
+
+def _dark_view(crop, inverted_pil, font_size):
+    """어두운 바탕 조각을 크기·굵기 모델이 배운 모양(흰 바탕의 검은 글자)으로 바꾼 (그림, 외곽선 글자였는가).
+
+    흰 외곽선 두른 검은 글자는 채움만 남긴 그림, 한 색 어두운 바탕의 흰 글자는 뒤집은 그림. 색 글자는 뒤집으면 밝기가
+    옅어 모델이 획을 가늘게 재므로, 색 잉크도 검정처럼 어두운 회색 그림(_darkness_gray)으로 준다. 그렇게 볼 수 없는
+    조각(줄무늬·그림 바탕)은 (None, False)."""
+    fill = outlined_fill_view(crop, font_size or _VIEW_FALLBACK_SIZE)
+    if fill is not None:
+        return Image.fromarray(fill), True
+    gray = _darkness_gray(inverted_pil)
+    ink, flipped = _ink(gray)
+    if not flipped and (~ink).any() and float((gray[~ink] > 200).mean()) >= _MIN_PLAIN_BG:
+        rgb = np.asarray(inverted_pil.convert("RGB")).astype(np.int16)
+        if float(np.median((rgb.max(axis=2) - rgb.min(axis=2))[ink])) >= _TINTED_INK_SPREAD:
+            return Image.fromarray(gray), False
+        return inverted_pil, False
+    return None, False
+
+
+def _view_glyph(view, font_size):
+    """채움만 남긴 그림에서 잰 글자 폭 — 외곽선까지 잰 폭을 대신한다 (단이 붙어 한 덩어리로 잡히면 글자 크기 기준으로)."""
+    return measure_glyph(view, None, font_size / _SIZE_PER_GLYPH if font_size else None)[1]
+
+
+def _use_model_strokes(records, strokes, unmeasured, views, glyph_views):
+    """조각 굵기(w)에 크기·굵기 모델 값(획 두께 ÷ 글자 칸)을 넣는다 — 대사집에 값이 없는 조각(unmeasured)은 여기서 잰다.
+
+    어두운 바탕 조각을 바꾼 그림(views: {열쇠: (그림, 외곽선 글자였는가)})은 그 그림으로 다시 재서 굵기를 바꾸고(wv 표시),
+    외곽선 글자였으면 글자 크기와 글자 폭도 바꾼다(sv 표시). 짧은 글(short)은 크기를 다시 재지 않고, 외곽선까지 잰 글자 폭만
+    채움의 폭으로 바꾼다. 글자 잉크만 남긴 그림(glyph_views: {열쇠: 그림})으로 잰 굵기는 따로 적는다(wg) — 책 기준을 잡는
+    굵기(w)는 그대로 둔다."""
+    if unmeasured or views or glyph_views:
+        from src.size_model import EM_PER_FONT_SIZE, load_size_model
+        size_model = load_size_model()
+        for key, (_, stroke) in zip(glyph_views, size_model.measure(list(glyph_views.values()))):
+            if stroke:
+                records[key]["wg"] = round(stroke, 5)
+        for key, (_, stroke) in zip(unmeasured, size_model.measure(list(unmeasured.values()))):
+            strokes[key] = stroke
+        for (key, (view, outlined)), (em, stroke) in zip(views.items(), size_model.measure([v for v, _ in views.values()])):
+            short = records[key]["short"]
+            if outlined and short:
+                records[key]["g"] = _view_glyph(view, records[key]["size"]) or records[key]["g"]
+            if not stroke:
+                continue
+            strokes[key] = stroke
+            records[key]["wv"] = True
+            if outlined and em and not short:
+                records[key]["size"] = max(1, int(round(em / EM_PER_FONT_SIZE)))
+                records[key]["sv"] = True
+                records[key]["g"] = _view_glyph(view, records[key]["size"]) or records[key]["g"]
+        del size_model
+    for key, stroke in strokes.items():
+        records[key]["w"] = round(stroke, 5) if stroke else None
+
+
+def _measure(book_pages, input_dir):
+    """책 전체 글자 조각의 {열쇠: {p: 분류 확률, w: 굵기, v: 세로획 두께 px, plain: 흰 바탕, short: 3자 이하, tilt: 기울기 °,
+    wv·sv: 어두운 바탕 조각을 바꾼 그림으로 굵기·크기를 다시 쟀는가, wg: 밝은 바탕의 말풍선 밖 글을 글자 잉크만 남긴
+    그림(glyph_view)으로 잰 굵기, ws: 밝은 바탕의 말풍선 대사를 대사 굵기 모델로 잰 굵기}}와 분류 이름."""
+    from src.font_model import cuda_autocast_context, load_font_checkpoint, resolve_style_name
+
+    # 번역 제외된 글자도 잰다 — 책 기준(굵기·글자 폭)이 그 실행의 번역 결과('번역 불가' 답)에 따라 흔들리지 않게
+    wanted = [(page, element) for page in book_pages for element in page.text_elements()]
+    if not wanted:
+        return {}, []
+    model = load_font_checkpoint(config.FONT_STYLE6_MODEL_PATH, "style6")
+    if model is None:
+        return {}, []
+    names = [resolve_style_name(model, i) for i in range(len(model.style_mapping))]
+    device = next(model.parameters()).device
+    keys, tensors, records, image_cache = [], [], {}, {}
+    strokes, unmeasured, views, glyph_views = {}, {}, {}, {}
+    loose = {id(text) for page in book_pages for text in page.freeform_texts}
+    speech = {}
+    for page, element in wanted:
+        image = page.image_rgb
+        if image is None:
+            if page.source_page not in image_cache:
+                image_cache = {page.source_page: read_image_bgr(os.path.join(input_dir, page.source_page))}
+            bgr = image_cache[page.source_page]
+            image = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB) if bgr is not None else None
+        if image is None:
+            continue
+        x1, y1, x2, y2 = (int(v) for v in element.text_box[:4])
+        crop = image[max(0, y1):y2, max(0, x1):x2]
+        if crop.size == 0 or min(crop.shape[:2]) < 4:
+            continue
+        crop_pil = Image.fromarray(crop)
+        key = _key(page.source_page, element)
+        pad = _MEASURE_PAD_PX
+        padded = Image.fromarray(image[max(0, y1 - pad):y2 + pad, max(0, x1 - pad):x2 + pad])
+        hint = element.font_size / _SIZE_PER_GLYPH if element.font_size else None
+        plain, glyph = measure_glyph(crop_pil, padded, hint)
+        stem = measure_stem(crop_pil)
+        records[key] = {"w": None, "plain": plain, "g": glyph, "size": element.font_size,
+                        "v": round(stem, 2) if stem else None,
+                        "short": len(_PUNCT.sub("", element.original_text or "")) <= _SHORT_CHARS,
+                        "dots": bool(_DOTS_ONLY.fullmatch(element.original_text or "")),
+                        "tilt": int(round(estimate_text_angle(crop_pil)))}
+        keys.append(key)
+        strokes[key] = element.stroke_per_em
+        if element.stroke_per_em is None:
+            unmeasured[key] = crop_pil
+        # 학습 때처럼 원래 조각 그대로 (후리가나 열을 떼지 않는다) — 검은·회색 바탕 흰 글자만 뒤집는다
+        model_input, records[key]["inv"] = to_dark_on_light(crop_pil)
+        tensors.append(_TRANSFORM(model_input.convert("RGB")))
+        if records[key]["inv"]:
+            view, outlined = _dark_view(crop, model_input, element.font_size)
+            # 뒤집기만 한 짧은 글은 다시 재지 않는다 (긴 줄표 하나에 굵기가 흔들린다) — 외곽선 글자는 짧아도 채움으로 굵기를 다시 잰다
+            if view is not None and (outlined or not records[key]["short"]):
+                views[key] = (view, outlined)
+        elif id(element) in loose:
+            view = glyph_view(padded, element.font_size)
+            if view is not None:
+                glyph_views[key] = view
+        else:
+            speech[key] = crop_pil
+    _use_model_strokes(records, strokes, unmeasured, views, glyph_views)
+    if speech:
+        # 밝은 바탕의 말풍선 대사는 대사 굵기 모델로도 잰다 (ws) — 크기·굵기 모델은 같은 글꼴도 든 글자에 따라 굵기를 달리 잰다
+        from src.size_model import load_weight_model
+        weight_model = load_weight_model()
+        for key, (_, stroke) in zip(speech, weight_model.measure(list(speech.values()))):
+            if stroke:
+                records[key]["ws"] = round(stroke, 5)
+        del weight_model
+    batch_size = max(1, int(config.FONT_MODEL_BATCH_SIZE))  # 메모리 아끼기(LOW_VRAM_MODE)면 절반
+    with torch.inference_mode():
+        for i in range(0, len(tensors), batch_size):
+            batch = torch.stack(tensors[i:i + batch_size]).to(device)
+            with cuda_autocast_context():
+                probs = torch.softmax(model(batch)["style"].float(), dim=1).cpu().numpy()
+            for key, row in zip(keys[i:i + batch_size], probs):
+                records[key]["p"] = [round(float(v), 4) for v in row]
+    del model
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return {k: r for k, r in records.items() if "p" in r}, names
+
+
+def load_or_measure(book_pages, output_dir, input_dir, callback=None):
+    """출력 폴더의 font_style.json을 읽는다. 없거나 책·모델이 바뀌었으면 책 전체로 다시 재서 저장한다."""
+    path = os.path.join(output_dir, STYLE_FILE)
+    wanted = {_key(page.source_page, element) for page in book_pages for element in page.text_elements()}
+    try:
+        with open(path, encoding="utf-8") as f:
+            saved = json.load(f)
+        if saved.get("stamp") == _stamp() and wanted <= set(saved.get("elements", {})) | set(saved.get("skipped", [])):
+            return saved
+    except (OSError, ValueError):
+        pass
+    if callback:
+        callback(ProgressEvent(PipelinePhase.LOADING_MODELS, 0, len(book_pages), "책의 글씨체를 판정하는 중",
+                               extras={"base_font": True}))
+    elements, names = _measure(book_pages, input_dir)
+    record = {"stamp": _stamp(), "classes": names, "elements": elements, "skipped": sorted(wanted - set(elements))}
+    if elements:
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(record, f, ensure_ascii=False)
+            replace_file(tmp, path)  # Windows에서 누가 잠깐 열어 두었으면 기다렸다 다시
+        except OSError as exc:
+            logger.warning(f"글씨체 판정 기록을 저장하지 못했습니다: {exc}")
+    if callback:
+        callback(ProgressEvent(PipelinePhase.LOADING_MODELS, len(book_pages), len(book_pages),
+                               f"책의 글씨체를 판정했습니다 — 조각 {len(elements)}곳", extras={"base_font": True}))
+    return record
+
+
+def read_tilts(output_dir):
+    """출력 폴더 판정 기록의 {조각 열쇠: 원문 기울기 °} — 기록이 없거나 읽지 못하면 빈 dict (재지 않고 읽기만 한다)."""
+    try:
+        with open(os.path.join(output_dir, STYLE_FILE), encoding="utf-8") as f:
+            elements = json.load(f).get("elements") or {}
+    except (OSError, ValueError):
+        return {}
+    return {key: r["tilt"] for key, r in elements.items() if isinstance(r, dict) and "tilt" in r}
+
+
+def tilt_of(tilts, page_name, element):
+    """read_tilts가 준 기록에서 그 글의 원문 기울기 — 기록에 없으면 None."""
+    return tilts.get(_key(page_name, element))
+
+
+def _weighable(r):
+    """책 기준을 잡는 데 쓸 조각 — 흰 바탕, 4자 이상."""
+    return r["w"] is not None and r["plain"] and not r["short"]
+
+
+def _judgeable(r):
+    """굵기를 판정할 조각 — 짧은 외침·작은 글자·톤 위 글씨도 판정한다 (기준에서만 뺀다).
+
+    어두운 바탕 조각은 모델이 배운 모양으로 바꿔 다시 잰 것(wv)만 판정하고, 점만 있는 조각은 판정하지 않는다.
+    """
+    return r["w"] is not None and (not r.get("inv") or r.get("wv")) and not r.get("dots")
+
+
+def _density(log_weights, bandwidth):
+    """(굵기 로그값 눈금, 눈금마다 가우스 띠를 씌워 더한 밀도)."""
+    v = np.asarray(log_weights)
+    grid = np.linspace(v.min() - 0.1, v.max() + 0.1, 400)
+    return grid, np.exp(-0.5 * ((grid[:, None] - v[None, :]) / bandwidth) ** 2).sum(axis=1)
+
+
+def common_weight(log_weights):
+    """가장 흔한 굵기 — 굵기 로그값마다 가우스 띠(_COMMON_BANDWIDTH)를 씌워 더한 밀도가 가장 높은 자리."""
+    grid, density = _density(log_weights, _COMMON_BANDWIDTH)
+    return float(np.exp(grid[int(np.argmax(density))]))
+
+
+def regular_weight(log_weights):
+    """보통 대사의 굵기 — 가장 흔한 굵기. 그 값이 보통 대사로 보기 어렵게 굵으면(_REGULAR_MAX_WEIGHT 초과) 보통 대사 굵기
+    범위(_REGULAR_MIN_WEIGHT ~ _REGULAR_MAX_WEIGHT) 안에서 가장 높은 밀도 봉우리를 쓴다. 그런 봉우리가 없거나 가장 높은
+    봉우리의 _REGULAR_MIN_SHARE배에 못 미치면 가장 흔한 굵기 그대로."""
+    common = common_weight(log_weights)
+    if common <= _REGULAR_MAX_WEIGHT:
+        return common
+    grid, density = _density(log_weights, _REGULAR_BANDWIDTH)
+    floor = _REGULAR_MIN_SHARE * density.max()
+    lower = [i for i in range(1, len(grid) - 1)
+             if density[i - 1] < density[i] >= density[i + 1] and density[i] >= floor
+             and _REGULAR_MIN_WEIGHT <= np.exp(grid[i]) <= _REGULAR_MAX_WEIGHT]
+    if not lower:
+        return common
+    return float(np.exp(grid[max(lower, key=lambda i: density[i])]))
+
+
+class _BoldRule(NamedTuple):
+    """책의 굵기 기준 — 가장 흔한 굵기(common), 기준 조각의 1단계 글자 크기 가운데 값(size), 보통 대사의 세로획 두께 ÷ 글자
+    크기(stem, 잴 조각이 모자라면 None)."""
+    common: float
+    size: float
+    stem: Optional[float] = None
+
+    def score(self, weight, size, chars):
+        """굵기 점수 — 그 글자 크기의 보통 대사라면 재졌을 굵기에 견준 배율. 한 글자짜리 조각의 높게 재진 굵기는 바로잡는다.
+        size는 그 조각의 1단계 글자 크기(모르면 기준 크기로 본다), chars는 부호를 뺀 글자 수."""
+        expected = self.common
+        if self.size:
+            thin = max(self.common - _BLUR_PX / self.size, _THIN_SHARE_MIN * self.common)
+            expected = thin + _BLUR_PX / max(size or self.size, _SCORE_MIN_SIZE_RATIO * self.size)
+        score = weight / expected
+        return score / _SINGLE_CHAR_GAIN if chars <= 1 else score
+
+    def stem_usable(self, size, chars):
+        """세로획을 판정에 쓸 조각인가 — 부호를 뺀 글자가 _STEM_MIN_CHARS 이상이고 글자 크기가 기준 크기의
+        _STEM_MIN_SIZE_RATIO배 이상."""
+        return chars >= _STEM_MIN_CHARS and (size or self.size) >= _STEM_MIN_SIZE_RATIO * self.size
+
+    def stem_ratio(self, size, stem_px, kanji=None):
+        """세로획 배율 — 세로획 두께 ÷ 글자 크기 ÷ 보통 대사의 세로획. 기준 크기보다 작은 글은 번져서 굵게 재지는 만큼
+        나누고(_STEM_BLUR_SHARE), kanji(원문의 한자 비율)를 주면 한자가 많아 가늘게 재지는 만큼 바로잡는다
+        (_STEM_KANJI_SLOPE). 못 쟀으면 None."""
+        size = size or self.size
+        if not self.stem or not stem_px or not size:
+            return None
+        ratio = stem_px / size / self.stem
+        if self.size and size < self.size:
+            ratio /= (1 + _STEM_BLUR_SHARE * self.size / size) / (1 + _STEM_BLUR_SHARE)
+        if kanji is not None:
+            ratio *= math.exp(_STEM_KANJI_SLOPE * (kanji - _STEM_KANJI_SHARE))
+        return ratio
+
+    def boldness(self, weight, size, chars, stem_px=None, kanji=None):
+        """보통 대사에 견준 굵기 — 굵기 점수와 세로획 배율의 기하 평균. 세로획을 못 쟀거나 글자 크기가 기준 크기의
+        _STEM_MIN_SIZE_RATIO배에 못 미치면 굵기 점수 그대로."""
+        score = self.score(weight, size, chars)
+        ratio = self.stem_ratio(size, stem_px, kanji)
+        if ratio is None or (size or self.size) < _STEM_MIN_SIZE_RATIO * self.size:
+            return score
+        return math.sqrt(score * ratio)
+
+    def style(self, weight, size, chars, stem_px=None, kanji=None):
+        """그 굵기의 보통체 조각을 쓸 (글꼴 칸, 이유) — 굵게 쓰지 않으면 None.
+
+        stem_px(세로획 두께)를 주었고 세로획을 쓸 수 있는 조각이면(stem_usable) 굵기 점수와 세로획 배율의 기하 평균으로
+        가르되 굵기 점수만으로도 중간 굵기 대사가 될 수 있고, 아니면 굵기 점수로 가른다. kanji는 원문의 한자 비율 (세로획
+        배율을 바로잡는 데 쓴다)."""
+        score = self.score(weight, size, chars)
+        ratio = self.stem_ratio(size, stem_px, kanji)
+        if ratio is not None and self.stem_usable(size, chars):
+            joint = math.sqrt(score * ratio)
+            if joint >= _JOINT_BOLD:
+                return "shouting", "bold_weight"
+            if joint >= _JOINT_MIDDLE or score > _MIDDLE_SCORE:
+                return "semibold", "medium_weight"
+            return None
+        if score > _BOLD_SCORE:
+            return "shouting", "bold_weight"
+        if score > _MIDDLE_SCORE:
+            return "semibold", "medium_weight"
+        return None
+
+
+def _char_count(element):
+    """부호를 뺀 글자 수."""
+    return len(_PUNCT.sub("", element.original_text or ""))
+
+
+_KANJI = re.compile("[%s-%s%s%s]" % (chr(0x4E00), chr(0x9FFF), chr(0x3005), chr(0x3006)))
+
+
+def weight_tier(boldness):
+    """보통 대사에 견준 굵기(boldness)가 드는 굵기 칸의 글씨체 — "standard" / "semibold" / "shouting"."""
+    return "shouting" if boldness >= _JOINT_BOLD else "semibold" if boldness >= _JOINT_MIDDLE else "standard"
+
+
+def score_tier(score):
+    """굵기 점수만으로 가른 굵은 글씨체 — "semibold" / "shouting", 굵게 쓰지 않으면 None."""
+    return "shouting" if score > _BOLD_SCORE else "semibold" if score > _MIDDLE_SCORE else None
+
+
+_KATAKANA = re.compile("[%s-%s]" % (chr(0x30A0), chr(0x30FF)))
+
+
+def text_letters(element):
+    """(원문에서 부호를 뺀 글자 수, 그 가운데 가타카나의 비율) — 글자가 없으면 (0, 0.0)."""
+    text = _PUNCT.sub("", element.original_text or "")
+    return (len(text), len(_KATAKANA.findall(text)) / len(text)) if text else (0, 0.0)
+
+
+def _kanji_share(element):
+    """원문에서 부호를 뺀 글자 가운데 한자의 비율 — 글자가 없으면 None."""
+    text = _PUNCT.sub("", element.original_text or "")
+    return len(_KANJI.findall(text)) / len(text) if text else None
+
+
+def _bold_rule(record, names):
+    """책의 굵기 기준(_BoldRule). 기준 조각이 모자라면 None.
+
+    기준은 흰 바탕·4자 이상 보통체 조각. 글자 크기 기준은 그 조각들의 1단계 글자 크기 가운데 값이고, 보통 대사의 굵기는 그 가운데
+    글자 크기가 가운데 값의 _BASE_MIN_SIZE_RATIO배 이상인 조각의 굵기에서 찾는다 (regular_weight). 보통 대사의 세로획은 기준 조각
+    가운데 굵기 점수가 _STEM_REGULAR_SCORES 사이인 것들의 세로획 두께 ÷ 글자 크기의 가운데 값이다.
+    """
+    standard = names.index("standard") if "standard" in names else None
+    if standard is None:
+        return None
+    base = [r for r in record["elements"].values() if int(np.argmax(r["p"])) == standard and _weighable(r)]
+    if not base:
+        return None
+    size = float(np.median([r.get("size") or 0 for r in base]))
+    weights = [r["w"] for r in base if (r.get("size") or 0) >= _BASE_MIN_SIZE_RATIO * size]
+    if len(weights) < _MIN_BASE_ELEMENTS:
+        return None
+    rule = _BoldRule(regular_weight(np.log(weights)), size)
+    low, high = _STEM_REGULAR_SCORES
+    stems = [r["v"] / r["size"] for r in base
+             if r.get("v") and r.get("size") and low <= rule.score(r["w"], r["size"], _SHORT_CHARS + 1) <= high]
+    return rule._replace(stem=float(np.median(stems))) if len(stems) >= _MIN_BASE_ELEMENTS else rule
+
+
+def _speech_weight(r):
+    """말풍선 대사의 굵기 — 크기·굵기 모델이 잰 굵기(w)와 대사 굵기 모델이 잰 굵기(ws, 밝은 바탕의 대사만 있다) 가운데 큰 쪽.
+    두 모델은 같은 글씨를 서로 다르게 낮게 잴 때가 있고, 굵게 쓴 대사가 보통으로 나오는 쪽이 그 반대보다 훨씬 눈에 거슬린다 —
+    어느 쪽으로든 굵게 재진 대사는 굵게 쓴다."""
+    return max(r["w"], r.get("ws") or 0.0)
+
+
+def _free_weight(r, bold_rule, chars):
+    """말풍선 밖 글의 굵기 점수 — 조각 그대로 잰 굵기(w)와 글자 잉크만 남긴 그림으로 잰 굵기(wg, 밝은 바탕의 글만 있다)
+    가운데 큰 쪽의 굵기 점수. 톤·그림 위의 글은 조각 그대로 재면 낮게 재지고, 흰 테두리 두른 글·색 글자·아주 큰 제목은 잉크만
+    남기면 낮게 재진다 — 어느 쪽으로든 굵게 재진 글은 굵게 쓴다."""
+    return bold_rule.score(max(r["w"], r.get("wg") or 0.0), r.get("size"), chars)
+
+
+def _choose(r, names, bold_rule, narration_as_standard, chars=0, in_bubble=False, kanji=None):
+    """조각 하나의 (글꼴 설정 키, 이유). chars는 부호를 뺀 글자 수 (굵기 점수가 쓴다), kanji는 원문의 한자 비율 (세로획
+    배율을 바로잡는 데 쓴다). 말풍선 대사(in_bubble)는 굵기 점수와 세로획 배율로 가르고(_BoldRule.style), 말풍선 밖 글은
+    말풍선 밖 글의 굵기 점수(_free_weight)만으로 가른다 (score_tier)."""
+    probs = r["p"]
+    shape = names[int(np.argmax(probs))]
+    reason = "shape_model"
+    if shape == "handwriting" and probs[names.index("handwriting")] < HANDWRITING_MIN_PROB:
+        shape, reason = "standard", "handwriting_threshold"
+    if shape in SHAPE_MIN_PROB and probs[names.index(shape)] < SHAPE_MIN_PROB[shape]:
+        # 장식 글씨로 볼 만큼 확신하진 않아도 굵은 제목·외침 글씨인 것은 맞다 — 가는 보통체로 떨어지지 않게 굵은 보통체로
+        return "shouting", "shape_threshold_bold"
+    if shape == "mincho":
+        if narration_as_standard:
+            shape, reason = "standard", "mincho_setting"
+        elif probs[names.index("mincho")] < MINCHO_MIN_PROB:
+            shape, reason = "standard", "mincho_threshold"
+    if shape == "standard" and bold_rule is not None and _judgeable(r):
+        if in_bubble:
+            bold = bold_rule.style(_speech_weight(r), r.get("size"), chars, r.get("v"), kanji)
+        else:
+            tier = score_tier(_free_weight(r, bold_rule, chars))
+            bold = (tier, "bold_weight" if tier == "shouting" else "medium_weight") if tier else None
+        if bold is not None:
+            return bold
+    return _SHAPE_TO_FONT_KEY.get(shape, "standard"), reason
+
+
+def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=None) -> None:
+    """식자할 쪽(target_pages)의 글씨체를 책 단위 판정으로 정한다. 판정 모델이 없으면 1단계 판정을 그대로 둔다.
+
+    대사 객체만 메모리에서 고치고 대사집 파일에는 쓰지 않는다.
+    """
+    record = load_or_measure(book_pages, output_dir, input_dir, callback)
+    names = record.get("classes") or []
+    elements = record.get("elements") or {}
+    if not elements or not names:
+        logger.warning("글씨체 판정 모델이 없어 1단계 판정을 그대로 씁니다")
+        return
+    # 굵기 기준은 지금 책의 조각으로만 — 기록에 남은 지운 쪽·옛 좌표 조각이 기준을 흔들지 않게
+    current = {_key(page.source_page, element) for page in book_pages for element in page.text_elements()}
+    bold_rule = _bold_rule({"elements": {k: r for k, r in elements.items() if k in current}}, names)
+    narration_as_standard = bool(config.NARRATION_AS_STANDARD)
+    changed = 0
+    book_size = _book_dialogue_size(book_pages, elements, names, bold_rule, narration_as_standard)
+    for page in target_pages:
+        page.book_dialogue_px = book_size  # 말풍선이 적은 쪽의 대사 크기 기준 (식자가 쓴다)
+        loose = {id(text) for text in page.freeform_texts}
+        for element in page.text_elements():
+            r = elements.get(_key(page.source_page, element))
+            if r is None:
+                continue
+            kanji = _kanji_share(element)
+            style, reason = _choose(r, names, bold_rule, narration_as_standard, _char_count(element),
+                                    in_bubble=id(element) not in loose, kanji=kanji)
+            if style == "standard" and id(element) in loose and not narration_as_standard and not r.get("inv"):
+                style = "narration"  # 말풍선 밖 평문(해설·속말)은 해설 글꼴로 — 어두운 바탕의 흰 글자(화면·채팅 글자)는 빼고
+            order = np.argsort(r["p"])[::-1][:3]
+            element.font_style_raw = names[int(order[0])]
+            element.font_style_scores = {names[int(i)]: r["p"][int(i)] for i in order}
+            element.font_style_reason = reason
+            element.style_inverted = bool(r.get("inv"))  # 어두운 바탕을 뒤집어 잰 흰 글자 (채팅 화면 줄 묶음에 쓴다)
+            # 손글씨 글꼴로 쓸 글 가운데 굵기 점수가 굵은 대사만큼인 것 — 글꼴은 그대로 두고 획을 키워 그린다 (text_layout)
+            element.heavy_hand = bool(
+                style == "handwriting" and bold_rule is not None and _judgeable(r)
+                and bold_rule.score(r["w"], r.get("size"), _char_count(element)) > _BOLD_SCORE)
+            # 원문 획 굵기 — 짧은 조각은 획이 적어 튀므로 없음으로 (이어지는 말의 굵기 맞추기가 쓴다)
+            weight = _speech_weight(r) if r.get("w") and id(element) not in loose else r.get("w")
+            element.stroke_weight = weight if not r.get("short") else None
+            # 보통 대사에 견준 굵기와 세로획 배율 (이어지는 말의 굵기 맞추기가 쓴다) — 굵기를 판정하지 않는 조각은 없음으로
+            judged = bold_rule is not None and _judgeable(r)
+            element.boldness = (bold_rule.boldness(weight, r.get("size"), _char_count(element), r.get("v"), kanji)
+                                if judged else None)
+            element.stem_ratio = bold_rule.stem_ratio(r.get("size"), r.get("v"), kanji) if judged else None
+            # 세로획 배율을 섞지 않은 굵기 점수 (같은 칸의 굵은 대사 곁 대사를 올릴 때 쓴다)
+            element.stroke_score = (bold_rule.score(weight, r.get("size"), _char_count(element))
+                                    if judged else None)
+            # 말풍선 밖 글의 굵기 점수 (같은 칸 말풍선 밖 글의 굵기 칸 맞추기가 쓴다)
+            element.weight_score = (_free_weight(r, bold_rule, _char_count(element))
+                                    if judged and id(element) in loose else None)
+            element.angle = r.get("tilt", element.angle)
+            if r.get("sv") and r.get("size") and element.font_size and r["size"] != element.font_size:
+                if element.font_char_ratio:
+                    element.font_char_ratio *= r["size"] / element.font_size
+                element.font_size = r["size"]
+            if element.font_style != style:
+                element.font_style = style
+                changed += 1
+    logger.info("책 단위 글씨체 판정: %d곳을 바꿈 (굵기 기준 %s)", changed,
+                "없음" if bold_rule is None
+                else f"가장 흔한 굵기 {bold_rule.common:.4f}, 기준 글자 크기 {bold_rule.size:.0f}")
+    if not narration_as_standard:
+        _caption_boxes_in_narration(target_pages, input_dir)
+    _match_visible_size(target_pages, elements)
+    _soften_sizes(target_pages, book_size)
+
+
+def _caption_boxes_in_narration(pages, input_dir):
+    """꼬리 없는 네모 해설 상자에 든 보통체 대사를 해설 글꼴로 쓴다. 바꾼 수를 돌려준다."""
+    changed = 0
+    for page in pages:
+        candidates = [b for b in page.speech_bubbles
+                      if b.text_element.font_style == "standard" and (b.text_element.translated_text or "").strip()]
+        image = read_image_bgr(os.path.join(input_dir, page.source_page)) if candidates else None
+        if image is None:
+            continue
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        for bubble in candidates:
+            if is_caption_box(gray, bubble.bubble_box, bubble.text_element.text_box):
+                bubble.text_element.font_style = "narration"
+                changed += 1
+    if changed:
+        logger.info("네모 해설 상자 %d곳을 해설 글꼴로 씁니다", changed)
+    return changed
+
+
+# 원문 글자 폭과 선택한 글꼴의 한글 몸통 높이 비로 식자 기준 크기를 보정한다.
+# 목표 크기는 원문 글자 폭 × _VISIBLE_FILL ÷ 한글 높이 비이며, 현재 크기에 _VISIBLE_CHANGE를 곱한 범위로 제한한다.
+# 이후 실제 목표 영역에 맞추는 단계에서는 줄바꿈과 크기를 다시 고른다.
+_VISIBLE_FILL = 0.95
+_VISIBLE_CHANGE = (1.0, 1.3)  # 현재 크기에서 줄이지 않고 최대 1.3배까지 키운다.
+# 한글 높이 비는 두 표본으로 재서 낮은 쪽을 쓴다 — 받침 있는 글자가 많은 표본과, 받침 없는 글자가 실제 글만큼 섞인 흔한 음절
+# 표본. 받침 없는 글자를 낮게 그리는 글꼴(손글씨)은 앞의 표본만으로는 실제 글보다 크게 재져 글이 작게 식자된다. 글자 높이가
+# 고른 글꼴은 두 값이 비슷하다
+_VISIBLE_SAMPLE = "한글식자기준본문"
+_VISIBLE_COMMON_SAMPLE = "이다가는하고지에서도아니그리을한사있없것"
+_BODY_RATIO_CACHE = {}
+
+
+def _hangul_body_ratio(style_name):
+    """그 글씨체 글꼴로 한글을 그렸을 때 잉크 높이 ÷ 글자 크기 (글꼴 파일·글씨체마다 한 번 잰다)."""
+    from src.text_renderer import DEFAULT_STYLES, measure_character_body_size
+    font_path = config.FONT_MAP.get(style_name, config.DEFAULT_FONT_PATH)
+    # 같은 가족 굵은 파일이 없으면 중간 굵기·굵은 대사도 평범한 대사 글꼴(합성 굵게)이라 파일만으로는 못 가른다 — 그릴 때와
+    # 같은 합성 굵기로 재고, 그 굵기도 캐시 열쇠에 넣는다 (설정에서 바꿀 수 있다)
+    from src.font_strokes import synthetic_bold_amount
+    amount = synthetic_bold_amount(style_name)
+    key = (font_path, style_name, amount)
+    if key not in _BODY_RATIO_CACHE:
+        from dataclasses import replace
+        style = DEFAULT_STYLES.get(style_name, DEFAULT_STYLES["standard"])
+        if amount is not None:
+            style = replace(style, embolden=amount > 0, embolden_amount=amount if amount > 0 else 1.0)
+        try:
+            bodies = [measure_character_body_size(sample, font_path, 100, style)[1]
+                      for sample in (_VISIBLE_SAMPLE, _VISIBLE_COMMON_SAMPLE)]
+            body = min((value for value in bodies if value > 0), default=0.0)
+            _BODY_RATIO_CACHE[key] = body / 100.0 if body > 0 else None
+        except Exception:  # noqa: BLE001 — 글꼴을 못 읽으면 보정하지 않는다
+            _BODY_RATIO_CACHE[key] = None
+    return _BODY_RATIO_CACHE[key]
+
+
+def _visible_size(size, glyph, body_ratio):
+    """(식자 기준 크기, 원문 글자 폭 기준 크기) — 글자 폭을 못 쟀거나 글꼴의 한글 높이 비를 모르면 (크기 그대로, None)."""
+    if not glyph or glyph < _MIN_GLYPH_PX or not body_ratio or not size:
+        return size, None
+    wanted = _VISIBLE_FILL * glyph / body_ratio
+    low, high = _VISIBLE_CHANGE
+    return int(round(min(high * size, max(low * size, wanted)))), wanted
+
+
+def _book_dialogue_size(book_pages, elements, names, bold_rule, narration_as_standard):
+    """책 전체 말풍선 대사의 식자 기준 크기 가운데 값 (말풍선이 적으면 None).
+
+    쪽마다의 대사 크기(_match_visible_size로 고친 크기)와 같은 눈금이 되도록, 판정 기록의 1단계 크기와 글자 폭으로 셈한다 —
+    대사 객체의 크기는 읽지도 고치지도 않아, 어느 쪽을 먼저 고쳤는지와 상관없이 값이 같다.
+    """
+    from src.text_filters import median_size
+    sizes = []
+    for page in book_pages:
+        for bubble in page.speech_bubbles:
+            element = bubble.text_element
+            r = elements.get(_key(page.source_page, element))
+            if r is None:
+                sizes.append(element.font_size)
+                continue
+            style, _ = _choose(r, names, bold_rule, narration_as_standard, _char_count(element), in_bubble=True,
+                               kanji=_kanji_share(element))
+            sizes.append(_visible_size(r.get("size") or element.font_size, r.get("g"), _hangul_body_ratio(style))[0])
+    return median_size(sizes)
+
+
+def _match_visible_size(target_pages, elements):
+    """식자할 글자 크기를 원문 글자 폭과 글꼴의 한글 높이에 맞춘다. 바꾼 수를 돌려준다."""
+    changed = 0
+    for page in target_pages:
+        for element in page.text_elements():
+            r = elements.get(_key(page.source_page, element))
+            new_size, wanted = _visible_size(element.font_size, r.get("g") if r else None,
+                                             _hangul_body_ratio(element.font_style))
+            if wanted is None:
+                continue
+            # 식자 키우기 상한의 기준으로 쓴다 (bubble_jobs._reference_size) — 실행 중 값, 대사집에는 쓰지 않는다
+            element.visible_size = wanted
+            if new_size == element.font_size:
+                continue
+            if element.font_char_ratio:
+                element.font_char_ratio *= new_size / element.font_size
+            element.font_size = new_size
+            changed += 1
+    if changed:
+        logger.info("글꼴의 한글 높이에 맞춰 글자 크기 %d곳을 원문 글자 폭 기준으로 고침", changed)
+    return changed
+
+
+# 말풍선 글의 크기는 책의 보통 대사 크기에서 벗어난 만큼을 눌러서 쓴다 — 식자 기준 크기 = 책 대사 크기 × (크기 ÷ 책 대사
+# 크기)^_SIZE_SOFTEN_POWER. 사람이 식자한 책은 큰 글씨를 원문 비율보다 덜 키우고 작은 글씨도 덜 줄인다. 한글은 같은 말에
+# 글자 수가 늘어, 원문 비율 그대로 키우면 말풍선을 원문보다 꽉 채우고 큰 글씨만 쪽에서 튄다. 1이면 누르지 않는다
+_SIZE_SOFTEN_POWER = 0.75
+
+
+def _soften_sizes(target_pages, book_size):
+    """말풍선 글의 식자 기준 크기를 책 대사 크기(book_size) 쪽으로 누른다. 바꾼 수를 돌려준다.
+
+    말풍선 밖 글과 번역 고치기에서 크기를 정한 줄, 탐지기가 말풍선 밖 글자로 본 말풍선 대사(outside_score)는 그대로 둔다.
+    원문 글자 폭 기준 크기(visible_size)와 글자 높이 비도 같은 배율로 고쳐, 키우기 상한과 줄바꿈 채점이 누른 크기를 기준으로
+    삼게 한다."""
+    if not book_size or _SIZE_SOFTEN_POWER >= 1.0:
+        return 0
+    changed = 0
+    for page in target_pages:
+        for bubble in page.speech_bubbles:
+            element = bubble.text_element
+            size = float(element.font_size or 0)
+            if size <= 0 or element.size_choice is not None or element.outside_score is not None:
+                continue
+            new_size = max(1, int(round(book_size * (size / book_size) ** _SIZE_SOFTEN_POWER)))
+            if new_size == size:
+                continue
+            ratio = new_size / size
+            if element.font_char_ratio:
+                element.font_char_ratio *= ratio
+            if getattr(element, "visible_size", None):
+                element.visible_size *= ratio
+            element.font_size = new_size
+            changed += 1
+    if changed:
+        logger.info("말풍선 글 %d곳의 크기를 책 대사 크기(%s) 쪽으로 눌러 씀", changed, book_size)
+    return changed
+

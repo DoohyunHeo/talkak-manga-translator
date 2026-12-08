@@ -1,0 +1,413 @@
+"""사람이 넣은 사전과 번역문 속 표기 고치기.
+
+- 사전은 프로그램 폴더의 사전 파일(config.DICTIONARY_PATH) 하나다 — 원문 → 표기. 번역 고치기에서 원문을 골라 넣거나
+  설정에서 넣고 지우며, 모든 책에 쓴다
+- 번역 요청에는 그 요청의 원문에 나오는 항목만 붙인다 (dictionary_lines)
+- 사전에 넣을 때 지금 책이 그 원문을 어떻게 옮겼는지 짐작하고(guess_rendering), 그 표기를 새 표기로 바꾼다 (rename)
+- 번역문 속 이름은 낱말로 쓰인 자리만 바꾸고 바로 뒤 조사를 새 표기의 받침에 맞춘다 (replace_rendering)
+- 같은 인물의 ちゃん 호칭 꼴(이름만 / 이름 짱)은 책에서 더 많이 쓴 꼴로 맞춘다 (unify_honorifics)
+- 번역문이 가나 읽기를 소리대로 적었는지 본다 (sounds_like) — 후리가나로 읽힌 이름을 다른 대사가 따랐는지 볼 때 쓴다
+"""
+import difflib
+import json
+import logging
+import re
+import unicodedata
+from collections import Counter
+from typing import Dict, Iterable, List, Optional, Tuple
+
+from src.data_models import TranslationStatus
+from src.kana_hangul import hangul_for_kana
+from src.utils import replace_file
+
+logger = logging.getLogger(__name__)
+
+_MAX_PROMPT_TERMS = 60   # 한 요청에 붙이는 사전 항목 수 상한
+_MAX_SOURCE_LEN = 40
+_MAX_TARGET_LEN = 30
+# 옛 표기로 짐작하려면 새 표기(가나 원문이면 그 소리)와 자모 단위로 이만큼은 닮아야 한다
+_GUESS_MIN_SIMILARITY = 0.6
+
+# 호환 한자 범위는 번호로 만든다 — 글자로 적으면 정규화로 통합 한자가 되어 범위가 한글까지 넓어진다
+_KANJI = "㐀-䶿一-鿿" + chr(0xF900) + "-" + chr(0xFAFF) + "々〆"
+_KATAKANA = "ァ-ヺーヽ-ヿㇰ-ㇿｦ-ﾝ"
+_KANJI_CHAR = re.compile(f"[{_KANJI}]")
+_KATAKANA_CHAR = re.compile(f"[{_KATAKANA}]")
+_HIRAGANA = re.compile("[ぁ-ゖゝ-ゟ]")
+_JAPANESE = re.compile(f"[ぁ-ゖ{_KANJI}{_KATAKANA}]")
+_HANGUL_WORD = re.compile("[가-힣]+")
+
+# 이름 뒤에 붙는 호칭 — 원문에서 이름 바로 뒤에 와도 이름이 끝난 것으로 본다
+_JP_HONORIFICS = ("ちゃん", "くん", "さん", "さま", "先輩", "先生", "様", "君", "殿", "氏")
+# 대명사를 소리대로 적은 표기 — 의심 대사 확인이 대명사를 이 소리로 바꾼 고침은 받지 않는다 (translator)
+PRONOUN_TARGETS = {"와시", "오레", "보쿠", "와타시", "와타쿠시", "아타시", "아타이", "우치", "오이라", "오라", "와이",
+                   "와가하이", "오누시", "오마에", "안타", "아나타", "키사마", "테메", "테메에", "소나타", "키미", "셋샤"}
+
+# 번역문에서 이름 바로 뒤에 올 수 있는 조사·호칭 — 이 밖의 글자가 붙으면 더 긴 낱말의 일부로 본다
+_NAME_ENDINGS = ("이에요", "예요", "이었", "였", "이랑", "랑", "이나", "이여", "이라", "라", "이야", "야", "으로", "로",
+                 "은", "는", "을", "를", "과", "와", "이", "가", "의", "에게", "에겐", "에서", "에", "께", "도", "만",
+                 "한테", "하고", "아", "여", "씨", "군", "짱", "쨩", "님", "선배", "선생", "네", "들", "까지", "부터",
+                 "처럼", "보다", "뿐")
+# 한 글자 표기는 흔한 낱말과 겹치기 쉬워 조사가 분명할 때만 바꾼다
+_SHORT_NAME_ENDINGS = ("이", "가", "은", "는", "을", "를", "의", "에게", "한테", "도", "만", "와", "과", "랑", "이랑",
+                       "아", "야", "씨", "군", "짱", "쨩", "님")
+
+
+def normalize_source(text) -> str:
+    """원문 비교용 — 반각 가나를 전각으로 맞추고 공백·줄바꿈을 뺀다."""
+    return "".join(unicodedata.normalize("NFKC", str(text or "")).split())
+
+
+_KANA_ONLY = re.compile("^[ぁ-ゖァ-ヺー・]+$")
+_READING_MARKS = re.compile(r"[\s—·ー・]")  # 띄어쓰기·늘임표·가운뎃점은 소리 비교에서 뺀다 (띄어 쓴 이름과 붙여 쓴 이름을 같게 본다)
+
+
+def _kana_reading(source: str) -> str:
+    """가나로만 쓴 원문을 소리대로 옮긴 한글 (그 밖이면 빈 문자열)."""
+    if not _KANA_ONLY.match(source or ""):
+        return ""
+    return _READING_MARKS.sub("", hangul_for_kana(source))
+
+
+def _is_hangul(ch: str) -> bool:
+    return "가" <= ch <= "힣"
+
+
+def _has_final(ch: str) -> bool:
+    return _is_hangul(ch) and (ord(ch) - 0xAC00) % 28 != 0
+
+
+def _final_is_rieul(ch: str) -> bool:
+    return _is_hangul(ch) and (ord(ch) - 0xAC00) % 28 == 8
+
+
+def _jamo(text: str) -> List[int]:
+    """한글을 첫소리·가운뎃소리·끝소리 번호로 푼 목록 (받침 없는 글자는 끝소리를 넣지 않는다, 한글이 아니면 글자 번호)."""
+    out = []
+    for ch in text:
+        code = ord(ch) - 0xAC00
+        if 0 <= code < 11172:
+            out += [code // 588, 100 + (code % 588) // 28]
+            if code % 28:
+                out.append(200 + code % 28)
+        else:
+            out.append(1000 + ord(ch))
+    return out
+
+
+# 표기법에 따라 갈리는 첫소리 — 예사소리·거센소리·된소리는 같은 소리로 본다 (가토 / 카토)
+_SAME_INITIAL = {15: 0, 1: 0, 16: 3, 4: 3, 17: 7, 8: 7, 14: 12, 13: 12, 10: 9}
+# 긴소리를 적는 가나 — 한글로는 흔히 빼고 적는다 (こう → 코, ゆう → 유)
+_LONG_VOWEL = re.compile("(?<=[おこそとのほもよろごぞどぼぽょうくすつぬふむゆるぐずづぶぷゅ])う|(?<=[おこそとのほもよろごぞどぼぽょ])お")
+_SOUND_MIN_SIMILARITY = 0.8
+_SPACED_NAME_MIN = 4
+
+
+def _sound(text: str) -> List[int]:
+    return [_SAME_INITIAL.get(part, part) for part in _jamo(text)]
+
+
+def sounds_like(translation: str, reading: str) -> bool:
+    """번역문에 가나 읽기(reading)를 소리대로 적은 한글 낱말이 있는가 — 긴소리를 빼고 적은 꼴과 표기법에 따라 갈리는
+    첫소리(가토 / 카토)도 같은 소리로 본다. 긴 읽기(_SPACED_NAME_MIN자 이상)는 띄어 쓴 표기(성 이름)와도 맞춰 본다."""
+    kana = "".join(chr(ord(ch) - 0x60) if "ァ" <= ch <= "ヶ" else ch for ch in reading or "")
+    targets = {_READING_MARKS.sub("", hangul_for_kana(form)) for form in (kana, _LONG_VOWEL.sub("", kana))}
+    targets = [target for target in targets if target and all(_is_hangul(ch) for ch in target)]
+    words = _HANGUL_WORD.findall(translation or "")
+    joined = _HANGUL_WORD.findall(_READING_MARKS.sub("", translation or ""))
+    for target in targets:
+        for word in (joined if len(target) >= _SPACED_NAME_MIN else words):
+            wanted = _sound(target)
+            for size in range(max(1, len(target) - 1), len(target) + 2):
+                for start in range(0, len(word) - size + 1):
+                    ratio = difflib.SequenceMatcher(None, _sound(word[start:start + size]), wanted).ratio()
+                    if ratio >= _SOUND_MIN_SIMILARITY:
+                        return True
+    return False
+
+
+def _script(ch: str) -> str:
+    if _KANJI_CHAR.match(ch):
+        return "kanji"
+    if _KATAKANA_CHAR.match(ch):
+        return "katakana"
+    return ""
+
+
+def _appears_as_word(original: str, term: str) -> bool:
+    """원문에 term이 더 긴 한자어·가타카나어의 일부가 아니게 나오는지 (田中先輩의 田中는 이름으로 본다)."""
+    start = original.find(term)
+    while start >= 0:
+        end = start + len(term)
+        before = original[start - 1] if start else ""
+        rest = original[end:]
+        joined_before = bool(before) and _script(before) == _script(term[0]) != ""
+        joined_after = (bool(rest) and _script(rest[0]) == _script(term[-1]) != ""
+                        and not rest.startswith(_JP_HONORIFICS))
+        if not joined_before and not joined_after:
+            return True
+        start = original.find(term, start + 1)
+    return False
+
+
+def term_appears(text, source: str) -> bool:
+    """원문 text에 사전 원문 source가 더 긴 낱말의 일부가 아니게 나오는지."""
+    text, source = normalize_source(text), normalize_source(source)
+    return bool(source) and source in text and _appears_as_word(text, source)
+
+
+def clean_entry(source, target) -> Optional[Tuple[str, str]]:
+    """사전 항목 한 쌍을 저장할 모양으로 — 원문은 공백 없이(반각·전각 맞춤), 표기는 띄어쓰기 하나로. 원문이 비었거나
+    _MAX_SOURCE_LEN자를 넘거나, 표기가 비었거나 _MAX_TARGET_LEN자를 넘거나 일본 글자가 섞였으면 None."""
+    source = normalize_source(source)
+    target = " ".join(str(target or "").split())
+    if (not source or len(source) > _MAX_SOURCE_LEN or not target or len(target) > _MAX_TARGET_LEN
+            or _JAPANESE.search(target)):
+        return None
+    return source, target
+
+
+def load_dictionary(path: str) -> Dict[str, str]:
+    """사전 (원문 → 표기). 없거나 깨졌으면 빈 dict."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return {str(source): str(target) for source, target in (data.get("terms") or {}).items()}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return {}
+
+
+def save_dictionary(path: str, terms: Dict[str, str]):
+    """사전을 저장한다 (원문 순서로)."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"terms": dict(sorted(terms.items()))}, f, ensure_ascii=False, indent=1)
+    replace_file(tmp, path)
+
+
+def dictionary_terms(dictionary: Optional[Dict[str, str]], texts: Iterable[str]) -> List[Tuple[str, str]]:
+    """이 원문들에 나오는 사전 항목 (원문, 표기) — 긴 원문부터, 많아야 _MAX_PROMPT_TERMS개."""
+    if not dictionary:
+        return []
+    haystack = "\n".join(normalize_source(text) for text in texts)
+    found = [(source, target) for source, target in dictionary.items()
+             if source in haystack and _appears_as_word(haystack, source)]
+    return sorted(found, key=lambda item: -len(item[0]))[:_MAX_PROMPT_TERMS]
+
+
+def dictionary_lines(dictionary: Optional[Dict[str, str]], texts: Iterable[str]) -> List[str]:
+    """요청에 붙일 사전 줄 — 이 원문들에 나오는 항목만 '- 원문 → 표기'로."""
+    return [f"- {source} → {target}" for source, target in dictionary_terms(dictionary, texts)]
+
+
+def _fix_particle(rest: str, old: str, new: str) -> str:
+    """표기를 바꾼 뒤 바로 뒤 조사를 새 표기의 받침에 맞춘다 (rest = 이름 뒤 글자들)."""
+    old_final, new_final = _has_final(old[-1]), _has_final(new[-1])
+    if old_final == new_final:
+        if old_final and _final_is_rieul(new[-1]) != _final_is_rieul(old[-1]):
+            if rest.startswith("으로") and _final_is_rieul(new[-1]):
+                return "로" + rest[2:]
+            if rest.startswith("로") and _final_is_rieul(old[-1]):
+                return "으" + rest
+        return rest
+    if old_final:  # 받침 있음 → 없음
+        for a, b in (("이에요", "예요"), ("이었", "였"), ("으로", "로"), ("은", "는"), ("을", "를"), ("과", "와")):
+            if rest.startswith(a):
+                return b + rest[len(a):]
+        if rest.startswith("이"):
+            # 켄이야 → 하루토야 (이다의 '이'는 빠진다), 켄이 → 하루토가
+            return rest[1:] if len(rest) > 1 and _is_hangul(rest[1]) else "가" + rest[1:]
+        if rest.startswith("아") and not (len(rest) > 1 and _is_hangul(rest[1])):
+            return "야" + rest[1:]
+        return rest
+    # 받침 없음 → 있음 (뜻이 둘로 갈리는 야·나는 그대로 둔다)
+    for a, b in (("예요", "이에요"), ("였", "이었"), ("랑", "이랑"), ("라", "이라"), ("는", "은"), ("를", "을"),
+                 ("와", "과"), ("가", "이")):
+        if rest.startswith(a):
+            return b + rest[len(a):]
+    if rest.startswith("로") and not _final_is_rieul(new[-1]):
+        return "으" + rest
+    return rest
+
+
+def _inside(text: str, at: int, part: str, whole: str) -> bool:
+    """text[at:]의 part가 whole 표기의 일부로 쓰인 것인지 (하루 → 하루토에서 '하루토'는 건드리지 않는다)."""
+    offset = whole.find(part)
+    while offset >= 0:
+        if at - offset >= 0 and text[at - offset:at - offset + len(whole)] == whole:
+            return True
+        offset = whole.find(part, offset + 1)
+    return False
+
+
+def _rendering_spots(text: str, old: str, new: str) -> List[int]:
+    """번역문에서 old 표기가 낱말(이름)로 쓰인 자리들."""
+    spots = []
+    at = text.find(old)
+    while at >= 0:
+        rest = text[at + len(old):]
+        if len(old) == 1:
+            # 한 글자는 '할 수'·'난 몰라'처럼 흔한 낱말과 겹친다 — 조사나 문장부호가 바로 붙을 때만
+            ends = not rest or (not _is_hangul(rest[0]) and not rest[0].isspace()) or rest.startswith(_SHORT_NAME_ENDINGS)
+        else:
+            ends = not rest or not _is_hangul(rest[0]) or rest.startswith(_NAME_ENDINGS)
+        if ends and not (at and _is_hangul(text[at - 1])) and not _inside(text, at, old, new):
+            spots.append(at)
+        at = text.find(old, at + 1)
+    return spots
+
+
+def replace_rendering(text: str, old: str, new: str, most: Optional[int] = None) -> str:
+    """번역문에서 낱말로 쓰인 old 표기를 new로 바꾸고 조사를 받침에 맞춘다.
+
+    most를 주면 바꿀 자리가 그보다 많을 때 손대지 않는다 (원문의 이름 수보다 많으면 흔한 낱말이 섞였다).
+    """
+    if not old or old == new:
+        return text
+    spots = _rendering_spots(text, old, new)
+    if most is not None and len(spots) > most:
+        return text
+    for at in reversed(spots):  # 뒤에서부터 바꿔야 앞 자리가 밀리지 않는다
+        text = text[:at] + new + _fix_particle(text[at + len(old):], old, new)
+    return text
+
+
+def guess_rendering(pairs: Iterable[Tuple[str, str]], source: str, target: str) -> Optional[str]:
+    """(원문, 번역문) 짝들에서 source를 어떻게 옮겼는지 짐작한 표기 — source가 나오는 번역문에서 낱말로 쓰인 한글 조각
+    가운데 target(가나 원문이면 그 소리도)과 자모 단위로 가장 닮은 것. 그런 번역문의 절반 이상에 나오고 닮음이
+    _GUESS_MIN_SIMILARITY 이상이어야 한다 — 없으면 None."""
+    source = normalize_source(source)
+    lines = [translation for original, translation in pairs if translation and term_appears(original, source)]
+    if not lines:
+        return None
+    references = [_jamo(target)] + ([_jamo(_kana_reading(source))] if _kana_reading(source) else [])
+    counts = Counter()
+    for text in lines:
+        stems = set()
+        for word in _HANGUL_WORD.finditer(text):
+            for end in range(word.start() + 1, word.end() + 1):
+                stem = text[word.start():end]
+                if (len(stem) > 1 or len(target) == 1) and _rendering_spots(text, stem, ""):
+                    stems.add(stem)
+        counts.update(stems)
+    need = (len(lines) + 1) // 2
+
+    def similarity(stem):
+        parts = _jamo(stem)
+        return max(difflib.SequenceMatcher(None, parts, ref).ratio() for ref in references)
+
+    candidates = [(similarity(stem), count, len(stem), stem) for stem, count in counts.items() if count >= need]
+    candidates = [c for c in candidates if c[0] >= _GUESS_MIN_SIMILARITY]
+    return max(candidates)[3] if candidates else None
+
+
+def rename(pages, source: str, old: str, new: str) -> list:
+    """source가 나오는 번역문에서 낱말로 쓰인 old 표기를 new로 바꾼다 — 원문에 source가 나온 수보다 old가 많으면 그
+    대사는 그대로 둔다. 바뀐 대사들을 돌려준다."""
+    source = normalize_source(source)
+    changed = []
+    if not source or not old or old == new:
+        return changed
+    for page in pages:
+        for element in page.text_elements():
+            if element.translation_status != TranslationStatus.TRANSLATED or not element.translated_text:
+                continue
+            original = normalize_source(element.original_text)
+            if source not in original or not _appears_as_word(original, source):
+                continue
+            fixed = replace_rendering(element.translated_text, old, new, most=original.count(source))
+            if fixed != element.translated_text:
+                element.translated_text = fixed
+                changed.append(element)
+    return changed
+
+
+_CHAN = "ちゃん"
+_KO_CHAN = re.compile(r"([가-힣]{1,6})( ?)([짱쨩])")
+
+
+def _chan_name_run(original: str, at: int) -> str:
+    """원문 at 자리(ちゃん) 바로 앞 이름 — 바로 앞 글자와 같은 문자 종류(한자·가타카나·히라가나)가 이어진 만큼."""
+    kinds = (_KANJI_CHAR, _KATAKANA_CHAR, _HIRAGANA)
+    if at <= 0:
+        return ""
+    kind = next((k for k in kinds if k.match(original[at - 1])), None)
+    if kind is None:
+        return ""
+    start = at
+    while start > 0 and kind.match(original[start - 1]):
+        start -= 1
+    return original[start:at]
+
+
+def unify_honorifics(pages) -> List[Tuple[str, str, str]]:
+    """같은 인물의 ちゃん 호칭을 책 전체에서 한 꼴로 맞춘다 — 쪽마다 '이름'과 '이름 짱'이 섞이지 않게.
+
+    ちゃん 하나에 '이름 짱' 하나로 옮긴 대사에서 원문 이름과 한국어 이름을 짝짓고, 그 이름이 나오는
+    대사들 가운데 더 많이 쓴 꼴(같으면 앞 쪽에서 쓴 꼴)로 나머지를 고친다. 한 대사에 아는 이름이 둘 이상이면 건드리지 않는다.
+    고친 대사마다 (원문 이름+ちゃん, 옛 표기, 새 표기)를 돌려준다.
+    """
+    rows = []
+    for page in pages:
+        for element in page.text_elements():
+            if element.translation_status != TranslationStatus.TRANSLATED or not element.translated_text:
+                continue
+            original = normalize_source(element.original_text)
+            if _CHAN in original:
+                rows.append((element, original))
+    # 한국어 이름 → 원문 이름 후보 (ちゃん 하나·짱 하나인 대사에서)
+    runs: Dict[str, List[str]] = {}
+    spelling: Dict[str, Counter] = {}
+    for element, original in rows:
+        matches = list(_KO_CHAN.finditer(element.translated_text))
+        if original.count(_CHAN) != 1 or len(matches) != 1:
+            continue
+        run = _chan_name_run(original, original.find(_CHAN))
+        if run:
+            name = matches[0].group(1)
+            runs.setdefault(name, []).append(run)
+            spelling.setdefault(name, Counter())[matches[0].group(2) + matches[0].group(3)] += 1
+    sources = {}
+    for name, found in runs.items():
+        shortest = min(found, key=len)
+        if all(run.endswith(shortest) for run in found):  # 모든 꼴이 가장 짧은 꼴로 끝나면 그 꼴로 (앞 감탄사가 붙어 읽힌 이름)
+            sources[name] = shortest
+    changes = []
+    for name, source in sources.items():
+        # 짱은 이름에 붙여 쓴다 (한국어판 표기) — 띄어 쓰면 식자가 이름과 짱 사이에서 줄을 바꿀 수 있다
+        chan = spelling[name].most_common(1)[0][0].strip()
+        forms = []  # (대사, 원문, 짱을 붙였는지) — 읽는 순서
+        for element, original in rows:
+            text = element.translated_text
+            if source + _CHAN not in original or sum(1 for other in sources if _rendering_spots(text, other, "")) > 1:
+                continue
+            if any(name + suffix in text for suffix in (" 짱", "짱", " 쨩", "쨩")):
+                spaced = text
+                for suffix in (" 짱", " 쨩"):
+                    spaced = replace_rendering(spaced, name + suffix, name + suffix.strip())
+                if spaced != text:
+                    logger.info(f"호칭 붙여 쓰기 ({source}{_CHAN}): {text} → {spaced}")
+                    changes.append((source + _CHAN, text, spaced))
+                    element.translated_text = spaced
+                forms.append((element, original, True))
+            elif _rendering_spots(text, name, name + chan):
+                forms.append((element, original, False))
+        with_chan = sum(1 for form in forms if form[2])
+        if not with_chan or with_chan == len(forms):
+            continue
+        keep = with_chan > len(forms) - with_chan or (with_chan * 2 == len(forms) and forms[0][2])
+        for element, original, has_chan in forms:
+            if has_chan == keep:
+                continue
+            text = element.translated_text
+            if keep:
+                fixed = replace_rendering(text, name, name + chan, most=original.count(source + _CHAN))
+            else:
+                fixed = text
+                for suffix in (" 짱", "짱", " 쨩", "쨩"):
+                    fixed = replace_rendering(fixed, name + suffix, name)
+            if fixed != text:
+                logger.info(f"호칭 꼴 맞춤 ({source}{_CHAN}): {text} → {fixed}")
+                changes.append((source + _CHAN, name if keep else name + chan, name + chan if keep else name))
+                element.translated_text = fixed
+    return changes

@@ -1,0 +1,100 @@
+"""원문 글자 칸 크기(em)·획 굵기 모델 — 글자 상자 조각을 보고 원문 글자 한 칸의 크기(px)와 획 굵기를 잰다.
+
+조각을 회색으로 바꿔 가로세로 비를 지키며 SIZE×SIZE 흰 바탕 가운데에 꽉 차게 넣고, 모델이 내는 '넣은 그림 좌표의 글자 칸
+크기의 로그'를 넣은 배율로 나눠 원래 픽셀로 돌린다. 굵기는 '획 두께 ÷ 글자 칸'의 로그 — 넣은 배율과 상관없는 값이라
+그대로 쓴다. 바탕은 convnext_tiny(features_only)의 마지막 특징 평균, 머리는 크기·굵기 값 하나씩.
+"""
+import logging
+import os
+
+import numpy as np
+import timm
+import torch
+import torch.nn as nn
+from PIL import Image
+
+from src import config
+
+logger = logging.getLogger(__name__)
+
+SIZE = 320
+BACKBONE = "convnext_tiny.dinov3_lvd1689m"
+BATCH = 32
+# 글자 칸 크기 ÷ 이 값 = 1단계 글자 크기(font_size) 눈금 (잉크 높이 × 1.18로 재던 크기와 같은 눈금)
+EM_PER_FONT_SIZE = 0.953
+_MIN_CROP_PX = 4
+
+
+class _SizeNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = timm.create_model(BACKBONE, pretrained=False, features_only=True)
+        channels = self.model.feature_info.channels()[-1]
+        self.head = nn.Linear(channels, 1)
+        self.head_w = nn.Linear(channels, 1)
+
+    def forward(self, x):
+        pooled = self.model(x)[-1].mean(dim=(2, 3))
+        return self.head(pooled).squeeze(1), self.head_w(pooled).squeeze(1)
+
+
+def _letterbox(crop):
+    """(넣은 그림 float32 0~1, 넣은 배율)."""
+    gray = crop.convert("L")
+    w, h = gray.size
+    scale = SIZE / max(w, h)
+    nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    canvas = Image.new("L", (SIZE, SIZE), 255)
+    canvas.paste(gray.resize((nw, nh), Image.BILINEAR), ((SIZE - nw) // 2, (SIZE - nh) // 2))
+    return np.asarray(canvas, dtype=np.float32) / 255.0, scale
+
+
+class SizeModel:
+    def __init__(self, path, device):
+        self.device = device
+        self.half = str(device).startswith("cuda")
+        net = _SizeNet()
+        net.load_state_dict({k: v.float() for k, v in torch.load(path, map_location="cpu").items()})
+        net = net.to(device).eval()
+        self.net = net.half() if self.half else net
+
+    def measure(self, crops):
+        """조각마다 (원문 글자 칸 크기 px, 획 두께 ÷ 글자 칸). 너무 작은 조각은 (None, None)."""
+        out = [(None, None)] * len(crops)
+        todo = [i for i, c in enumerate(crops) if c is not None and min(c.size) >= _MIN_CROP_PX]
+        for start in range(0, len(todo), BATCH):
+            chunk = todo[start:start + BATCH]
+            arrays, scales = zip(*(_letterbox(crops[i]) for i in chunk))
+            x = torch.from_numpy((np.stack(arrays) - 0.5) / 0.25)[:, None].repeat(1, 3, 1, 1).to(self.device)
+            with torch.inference_mode():
+                size_logs, weight_logs = self.net(x.half() if self.half else x)
+            for i, value, weight, scale in zip(chunk, size_logs.float().cpu().numpy(), weight_logs.float().cpu().numpy(), scales):
+                out[i] = (float(np.exp(value)) / scale, float(np.exp(weight)))
+        return out
+
+
+def load_size_model():
+    """글자 칸 크기·굵기 모델 — 파일이 없거나 읽지 못하면 이유를 담아 멈춘다 (글자 크기·굵기를 이 모델만으로 잰다)."""
+    path = config.FONT_SIZE_MODEL_PATH
+    if not path or not os.path.exists(path):
+        raise RuntimeError(f"글자 크기·굵기 모델 파일이 없습니다: {path} — 프로그램을 다시 시작하면 내려받습니다")
+    try:
+        model = SizeModel(path, config.DEVICE)
+    except Exception as e:  # noqa: BLE001 — 깨진 파일은 원인을 붙여 알린다
+        raise RuntimeError(f"글자 크기·굵기 모델을 읽지 못했습니다: {path} ({e}) — 파일을 지우고 다시 시작하면 다시 내려받습니다") from e
+    logger.info("글자 크기 모델 로드 완료: %s", path)
+    return model
+
+
+def load_weight_model():
+    """대사 굵기 모델 — 그물은 크기·굵기 모델과 같고, 같은 대사 조각의 두 쪽이 같은 굵기를 내도록 다듬은 것이다 (굵기만 쓴다).
+    파일이 없거나 읽지 못하면 이유를 담아 멈춘다."""
+    path = config.FONT_WEIGHT_MODEL_PATH
+    if not path or not os.path.exists(path):
+        raise RuntimeError(f"대사 굵기 모델 파일이 없습니다: {path} — 프로그램을 다시 시작하면 내려받습니다")
+    try:
+        model = SizeModel(path, config.DEVICE)
+    except Exception as e:  # noqa: BLE001 — 깨진 파일은 원인을 붙여 알린다
+        raise RuntimeError(f"대사 굵기 모델을 읽지 못했습니다: {path} ({e}) — 파일을 지우고 다시 시작하면 다시 내려받습니다") from e
+    logger.info("대사 굵기 모델 로드 완료: %s", path)
+    return model

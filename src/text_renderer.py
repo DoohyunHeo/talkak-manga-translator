@@ -1,0 +1,970 @@
+"""
+skia-python 기반 텍스트 렌더링 엔진.
+만화 식자 품질의 텍스트 렌더링을 제공합니다.
+- 자간 (letter spacing)
+- 평체 (horizontal scale, 가로 90% = 세로로 길쭉)
+- 행간 (line spacing)
+- 스트로크 (외곽선) — 전체 줄 외곽선 → 전체 줄 본체 2-pass로 줄 간 침범 없음
+- 글리프 폴백 — 지정 폰트에 없는 문자(♪★♡ 등)는 다른 폰트로 자동 대체
+- 세로쓰기 다단(multi-column) — 한 단에 안 들어가면 우→좌로 단을 나눔
+- 서브픽셀 안티앨리어싱
+
+글자마다 skia의 textToGlyphs로 글리프를 고르고 allocRunPosH로 줄 위에 놓는다 (셰이핑 엔진은 쓰지 않는다).
+"""
+import contextlib
+import contextvars
+import functools
+import logging
+import re
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import skia
+from PIL import Image
+
+from src import config
+
+logger = logging.getLogger(__name__)
+
+# 한국어 조판 금칙 (text_wrapping에서 re-export하여 사용)
+# 행두 금지: 닫는 괄호류·문장 부호·말줄임표·장식 기호는 줄(또는 세로 단)의 머리에 올 수 없다.
+LINE_HEAD_FORBIDDEN = frozenset(")）]}〉》」』】〕’”.．。,，、!！?？…⋯‥·:;~〜～‼⁉♪♬♡♥☆★―—–")
+# 행말 금지: 여는 괄호류는 줄 끝에 올 수 없다.
+LINE_TAIL_FORBIDDEN = frozenset("([{〈《「『【〔‘“")
+
+# 세로쓰기에서 다음 한 글자 기호는 시계 방향으로 90도 돌린다.
+# 느낌표·물음표가 이어진 여러 글자 토큰은 돌리지 않는다.
+VERTICAL_ROTATE_CHARS = frozenset({
+    # 줄표와 물결표 (전각 포함)
+    '~', '〜', '～', '〰', '-', '－', '—', '―', '─', 'ー', '−', '–',
+    # 괄호류 (전각 포함)
+    '(', ')', '[', ']', '{', '}',
+    '（', '）', '［', '］', '｛', '｝', '〈', '〉', '《', '》',
+    '「', '」', '『', '』', '【', '】', '〔', '〕',
+    # 말줄임표는 회전해 점을 세로로 나열한다.
+    '⋯', '…',
+})
+
+# 세로쓰기에서 쉼표·마침표는 글자 칸의 오른쪽 위에 놓는다 — 앞 글자 바로 아래 오른쪽에 붙어 그 글자에 딸린 부호로 읽힌다.
+# 가로쓰기 자리(칸 아래쪽 가운데)에 두면 앞 글자와 멀어져 다음 글자에 붙고, 마침표가 가운뎃점과 구별되지 않는다.
+# 그렇게 놓을 부호는 세로 단을 짤 때 전각 꼴로 바꿔 표시해 두고(_vertical_forms) 그 글꼴의 쉼표·마침표로 그린다.
+# 수의 자릿점·소수점, 로마자·숫자 바로 뒤의 점(머리글자·약어)과 점을 이어 쓴 말줄임표는 표시하지 않는다
+_VERTICAL_COMMA = re.compile(r",(?![0-9０-９])")
+_VERTICAL_PERIOD = re.compile(r"(?<![.A-Za-z0-9０-９])\.(?![.0-9０-９])")
+VERTICAL_CORNER_MARKS = frozenset("，．、。")
+_CORNER_MARK_GLYPHS = {"，": ",", "．": "."}
+# 그 부호 한 칸의 높이와 칸 위 끝에서 부호까지의 틈 (글자 크기 대비), 단 가운데에서 오른쪽으로 옮기는 폭 (단 폭 대비)
+_VERTICAL_MARK_ADVANCE = 0.5
+_VERTICAL_MARK_TOP = 0.10
+_VERTICAL_MARK_SHIFT = 0.30
+_FULL_CELL_MARKS = contextvars.ContextVar("full_cell_marks", default=False)
+
+# 세로쓰기에서 공백 한 칸이 차지하는 높이 (글자 크기 대비)
+_VERTICAL_SPACE_RATIO = 0.35
+_VERTICAL_ADVANCE = 0.98
+# 세로쓰기 단(컬럼) 사이 간격 (글자 크기 대비)
+_VERTICAL_COLUMN_GAP_RATIO = 0.18
+
+# 지정 폰트에 글리프가 없을 때 시도할 시스템 폰트 (음표·하트·별 등 기호 보강)
+_FALLBACK_SYSTEM_FAMILIES = ("Malgun Gothic", "Segoe UI Symbol", "Yu Gothic", "MS Gothic")
+
+
+@dataclass
+class TextStyle:
+    """텍스트 스타일 프리셋."""
+    color: Tuple[int, int, int] = (0, 0, 0)
+    letter_spacing: float = -0.6       # px, 음수=좁게
+    horizontal_scale: float = 0.94     # 장평. 1.0보다 작을수록 세로로 길쭉한 인상
+    line_spacing: float = 1.18         # 행간 배율
+    stroke_width: float = 0.0          # 외곽선 두께 (0=없음)
+    stroke_color: Tuple[int, int, int] = (255, 255, 255)
+    embolden: bool = False
+    # 합성 굵게의 굵기 배율 (embolden일 때만) — 1이면 skia 기본 합성 굵게, 아니면 같은 색 획을 그만큼 덧칠한다
+    embolden_amount: float = 1.0
+    oversample_scale: int = 2
+    # 가로쓰기 기울임 (tan 각도, + = 윗부분이 오른쪽으로) — 설정 '외침은 기울여 쓰기'가 느낌표 대사에만 준다.
+    # 글꼴에 넣어 글자마다 제자리에서 기울인다 — 줄마다 놓인 자리와 정렬은 그대로다
+    slant: float = 0.0
+    # 획 폭 하한 px (0=없음) — 그릴 획 폭(stroke_per_em × 글자 크기 + 합성 굵게)이 이보다 가늘면 모자란 만큼 같은 색 획을
+    # 덧칠한다. stroke_per_em은 그 글꼴의 획 폭 ÷ 글자 크기 (0이면 하한을 쓰지 않는다)
+    min_stroke_px: float = 0.0
+    stroke_per_em: float = 0.0
+
+
+# 스타일별 프리셋 (만화 식자 표준)
+DEFAULT_STYLES: Dict[str, TextStyle] = {
+    # 글씨체별 기본 색·자간·장평·행간·합성 굵기를 정한다.
+    # 실제 배치에서는 text_layout이 사용자 설정과 글자·목표 영역 크기를 반영한다.
+    "standard": TextStyle(color=(0, 0, 0), letter_spacing=-0.6, horizontal_scale=0.90, line_spacing=1.27),
+    # 중간 굵기 대사는 평범한 대사와 같은 자간·행간에 글꼴 굵기만 다르다
+    "semibold": TextStyle(color=(0, 0, 0), letter_spacing=-0.6, horizontal_scale=0.90, line_spacing=1.27),
+    "shouting": TextStyle(
+        color=(0, 0, 0), letter_spacing=-0.35, horizontal_scale=0.90, line_spacing=1.33,
+        embolden=True, oversample_scale=3
+    ),
+    "narration": TextStyle(color=(12, 12, 12), letter_spacing=-0.15, horizontal_scale=0.96, line_spacing=1.22),
+    "handwriting": TextStyle(color=(10, 10, 10), letter_spacing=0.0, horizontal_scale=0.98, line_spacing=1.12),
+    "pop": TextStyle(
+        color=(0, 0, 0), letter_spacing=-0.4, horizontal_scale=0.91, line_spacing=1.05,
+        embolden=True, oversample_scale=3
+    ),
+    "angry": TextStyle(
+        color=(0, 0, 0), letter_spacing=-0.35, horizontal_scale=0.89, line_spacing=1.06,
+        embolden=True, oversample_scale=3
+    ),
+    "scared": TextStyle(color=(0, 0, 0), letter_spacing=-0.1, horizontal_scale=0.98, line_spacing=1.12),
+}
+
+# 말풍선 밖 텍스트 기본 스타일 (외곽선 포함). 줄 간격은 식자된 결과에서 잰 줄 윗선 사이 ÷ 줄 잉크 높이가 정식 한국어판의
+# 말풍선 밖 글(가운데 값 1.36)과 같아지는 값이다
+FREEFORM_STYLE = TextStyle(
+    color=(0, 0, 0), letter_spacing=-0.25, horizontal_scale=0.94,
+    line_spacing=1.20, stroke_width=2.0, stroke_color=(255, 255, 255),
+    embolden=True, oversample_scale=3,
+)
+
+
+@functools.lru_cache(maxsize=64)
+def _load_typeface(font_path: str) -> skia.Typeface:
+    """폰트 로드 (캐시됨). "system:<패밀리명>" 형식은 시스템 설치 폰트를 사용."""
+    if font_path.startswith("system:"):
+        return skia.Typeface(font_path[len("system:"):])
+    tf = skia.Typeface.MakeFromFile(font_path)
+    if tf is None:
+        logger.warning(f"폰트 로드 실패: {font_path}, 기본 폰트 사용")
+        tf = skia.Typeface()
+    return tf
+
+
+@functools.lru_cache(maxsize=8192)
+def _has_glyph(font_path: str, char: str) -> bool:
+    """폰트가 특정 문자의 글리프를 가지고 있는지 확인합니다 (캐시됨).
+
+    글리프 번호가 없거나 공백이 아닌 글자의 윤곽이 비어 있으면 없는 것으로 본다.
+    이런 글자는 폴백 글꼴을 찾으며, 공백은 윤곽이 없어도 지원하는 것으로 본다.
+    """
+    typeface = _load_typeface(font_path)
+    font = skia.Font(typeface, 12)
+    glyphs = font.textToGlyphs(char)
+    if len(glyphs) == 0 or glyphs[0] == 0:
+        return False
+    if char.isspace():
+        return True
+    path = font.getPath(glyphs[0])
+    return path is not None and not path.isEmpty()
+
+
+def _fallback_font_paths(primary_path: str) -> Tuple[str, ...]:
+    """글리프 폴백 후보: FONT_MAP의 다른 폰트 → 시스템 기호 폰트 순."""
+    candidates: List[str] = []
+    font_map = config.FONT_MAP or {}
+    for key in ("standard", "narration"):
+        path = font_map.get(key)
+        if path:
+            candidates.append(path)
+    candidates.extend(path for path in font_map.values() if path)
+    candidates.extend(f"system:{family}" for family in _FALLBACK_SYSTEM_FAMILIES)
+
+    seen = {primary_path}
+    ordered = []
+    for cand in candidates:
+        if cand not in seen:
+            seen.add(cand)
+            ordered.append(cand)
+    return tuple(ordered)
+
+
+@functools.lru_cache(maxsize=4096)
+def _resolve_char_font(char: str, primary_path: str) -> str:
+    """문자를 그릴 폰트를 결정합니다. 지정 폰트 우선, 없으면 폴백 체인."""
+    if char.isspace() or _has_glyph(primary_path, char):
+        return primary_path
+    for cand in _fallback_font_paths(primary_path):
+        if _has_glyph(cand, char):
+            return cand
+    return primary_path
+
+
+def _any_font_has_glyph(char: str, primary_path: str) -> bool:
+    return _resolve_char_font(char, primary_path) != primary_path or _has_glyph(primary_path, char)
+
+
+def _style_cache_key(style: TextStyle) -> Tuple:
+    """스타일별 측정·렌더 캐시에 사용할 해시 가능한 키를 만든다."""
+    if style is None:
+        style = DEFAULT_STYLES["standard"]
+    return (
+        style.color,
+        style.letter_spacing,
+        style.horizontal_scale,
+        style.line_spacing,
+        style.stroke_width,
+        style.stroke_color,
+        style.embolden,
+        style.oversample_scale,
+        style.slant,
+        style.embolden_amount,
+        style.min_stroke_px,
+        style.stroke_per_em,
+    )
+
+
+def _style_from_cache_key(style_key: Tuple) -> TextStyle:
+    return TextStyle(
+        color=style_key[0],
+        letter_spacing=style_key[1],
+        horizontal_scale=style_key[2],
+        line_spacing=style_key[3],
+        stroke_width=style_key[4],
+        stroke_color=style_key[5],
+        embolden=style_key[6],
+        oversample_scale=style_key[7],
+        slant=style_key[8],
+        embolden_amount=style_key[9],
+        min_stroke_px=style_key[10],
+        stroke_per_em=style_key[11],
+    )
+
+
+# 한글을 글자 크기(em)에 견줘 작게 그리는 글꼴(손글씨 글꼴)은 그만큼 키워 그린다 — 같은 글자 크기 값이 글꼴이 달라도 비슷한
+# 보이는 크기가 되게. 잣대는 받침 있는 글자가 많은 표본(_HANGUL_BODY_SAMPLE)의 윤곽 높이 가운데 값이고, 그 값이 글자 크기의
+# _NORMAL_HANGUL_BODY배에 못 미치는 만큼만 키운다: 가장 큰 글자들이 보통 글꼴의 글자만 해지는 데까지라, 줄 사이와 세로 칸에서
+# 글자끼리 닿지 않는다. 받침 없는 글자가 여전히 작은 몫은 식자 기준 크기 보정이 메운다 (font_relative._hangul_body_ratio)
+_NORMAL_HANGUL_BODY = 0.85
+_HANGUL_BODY_SAMPLE = "한글식자기준본문"
+
+
+@functools.lru_cache(maxsize=64)
+def font_em_scale(font_path: str) -> float:
+    """그 글꼴을 키워 그릴 배율 (1 이상) — 한글이 없는 글꼴은 1."""
+    font = skia.Font(_load_typeface(font_path), 100)
+    glyphs = font.textToGlyphs(_HANGUL_BODY_SAMPLE)
+    _, bounds = font.getWidthsBounds(glyphs, None)
+    heights = [float(rect.height()) for glyph, rect in zip(glyphs, bounds) if glyph and rect.height() > 0]
+    if len(heights) < len(_HANGUL_BODY_SAMPLE):
+        return 1.0
+    return max(1.0, _NORMAL_HANGUL_BODY * 100.0 / float(np.median(heights)))
+
+
+@functools.lru_cache(maxsize=256)
+def _make_font_cached(font_path: str, font_size: int, style_key: Tuple) -> skia.Font:
+    """측정과 렌더링에 사용할 skia.Font를 스타일별로 캐시해 돌려준다 (글꼴마다 font_em_scale배로 키운 크기)."""
+    style = _style_from_cache_key(style_key)
+    typeface = _load_typeface(font_path)
+    font = skia.Font(typeface, font_size * font_em_scale(font_path))
+    font.setScaleX(style.horizontal_scale)
+    font.setSubpixel(True)
+    font.setBaselineSnap(True)
+    font.setLinearMetrics(True)
+    font.setEmbolden(style.embolden and style.embolden_amount == 1.0)  # 다른 배율은 _embolden_width로 덧칠한다
+    if style.slant:
+        font.setSkewX(-style.slant)  # skia는 음수가 윗부분을 오른쪽으로 민다
+    font.setEdging(skia.Font.Edging.kSubpixelAntiAlias)
+    font.setHinting(skia.FontHinting.kFull)
+    return font
+
+
+def replace_unsupported_chars(text: str, font_path: str) -> str:
+    """어느 폰트로도 그릴 수 없는 특수문자만 대체합니다.
+    ⋯(U+22EF) → ・・・(U+30FB) → ...(ASCII) 순으로 폴백.
+    (지정 폰트에 없어도 폴백 폰트가 그릴 수 있으면 그대로 둔다.)"""
+    if "⋯" in text and not _any_font_has_glyph("⋯", font_path):
+        if _any_font_has_glyph("・", font_path):
+            text = text.replace("⋯", "・・・")
+        else:
+            text = text.replace("⋯", "...")
+    if "︙" in text and not _any_font_has_glyph("︙", font_path):
+        text = text.replace("︙", "⋮" if _any_font_has_glyph("⋮", font_path) else ":")
+    return text
+
+
+# 한글 음절 바로 뒤에 오는 느낌표 앞에는, 그 글꼴·장평·자간에서 기준 음절(_BANG_REFERENCE)과 느낌표의 글자 사이 빈틈이
+# 글자 크기의 _BANG_CLEARANCE배가 되도록 모자란 만큼을 자간에 더 둔다 — 어느 음절 뒤든 같은 양, 글자 크기의
+# _BANG_GAP_MAX배까지. 느낌표는 세로 막대 꼴이라 좁은 장평·자간에서는 앞 음절의 오른쪽 세로획에 붙어 그 모음의 획처럼
+# 읽힌다 ('ㅏ' 뒤에서는 'ㅐ', 'ㅓ' 뒤에서는 'ㅔ'처럼). 빈틈이 이미 넉넉한 글꼴에는 더하지 않는다. 그 느낌표부터 줄 끝까지
+# 부호만 있으면 이 간격은 줄 폭에 넣지 않는다 (_compute_line_runs_cached)
+_BANG_CLEARANCE = 0.12
+_BANG_GAP_MAX = 0.12
+_BANG_REFERENCE = "아"  # 오른쪽 곁줄기가 가장 바깥으로 나오는 흔한 음절
+_BANGS = frozenset("!！")
+
+
+def _ink_sides(font_path: str, font_size: int, style_key: Tuple, char: str) -> Optional[Tuple[float, float]]:
+    """글자 윤곽선 바깥의 (왼쪽 여백, 오른쪽 여백) px — 윤곽선이 없으면 None."""
+    font = _make_font_cached(font_path, font_size, style_key)
+    glyphs = font.textToGlyphs(char)
+    if len(glyphs) == 0 or glyphs[0] == 0:
+        return None
+    path = font.getPath(glyphs[0])
+    if path is None or path.isEmpty():
+        return None
+    bounds = path.computeTightBounds()
+    return float(bounds.left()), float(font.getWidths(glyphs)[0]) - float(bounds.right())
+
+
+@functools.lru_cache(maxsize=1024)
+def _bang_gap(primary_font_path: str, font_size: int, style_key: Tuple, bang: str) -> float:
+    """한글 음절 뒤의 느낌표(bang) 앞에 자간 말고 더 둘 간격 px — 그 글꼴·크기·모양에서 (잴 수 없으면 0)."""
+    style = _style_from_cache_key(style_key)
+    reference_font = _resolve_char_font(_BANG_REFERENCE, primary_font_path)
+    syllable = _ink_sides(reference_font, font_size, style_key, _BANG_REFERENCE)
+    mark = _ink_sides(_resolve_char_font(bang, primary_font_path), font_size, style_key, bang)
+    if syllable is None or mark is None:
+        return 0.0
+    # 덧칠하는 획(합성 굵게·획 폭 하한)은 윤곽선 양쪽으로 반씩 나온다 — 두 글자가 마주 보는 쪽을 합치면 그 폭만큼 좁아진다
+    clearance = syllable[1] + style.letter_spacing + mark[0] - _embolden_width(style, font_size)
+    return min(max(0.0, _BANG_CLEARANCE * font_size - clearance), _BANG_GAP_MAX * font_size)
+
+
+def _mark_gap(previous: str, char: str, primary_font_path: str, font_size: int, style_key: Tuple) -> float:
+    """앞 글자와 이 글자 사이에 자간 말고 더 두는 간격 px — 한글 음절 바로 뒤의 느낌표 앞에만."""
+    if char not in _BANGS or not previous or not "가" <= previous <= "힣":
+        return 0.0
+    return _bang_gap(primary_font_path, font_size, style_key, char)
+
+
+# 가로쓰기에서 한쪽으로 치우친 전각 꼴 여닫는 부호(따옴표·낫표·꺾쇠)는 빈 쪽 여백을 글자가 있는 쪽 여백만큼으로 줄여 그린다.
+# 전각 꼴은 빈 쪽이 글자 크기의 절반을 넘어, 닫는 부호 뒤의 조사나 여는 부호 앞의 말이 낱말 사이보다 멀리 떨어진다.
+# 빈 쪽 여백이 글자 크기의 _SIDE_TRIM_MIN배를 넘는 글꼴에서만 줄인다 (부호를 좁게 그린 글꼴은 그대로). 한 글자뿐인 줄은
+# 줄이지 않는다 — 세로쓰기는 부호를 한 칸씩 따로 그린다. 줄 폭을 잴 때는 줄이지 않은 폭을 쓴다 — 글자 크기와 줄바꿈은
+# 그대로 두고, 그릴 때만 줄을 좁혀 잰 폭의 자리 안에 놓는다 (_build_text_layout_cached).
+_OPENING_MARKS = frozenset("“‘「『〈《（【〔")
+_CLOSING_MARKS = frozenset("”’」』〉》）】〕")
+_SIDE_TRIM_MIN = 0.3
+
+
+@functools.lru_cache(maxsize=4096)
+def _side_trim(font_path: str, font_size: int, style_key: Tuple, char: str) -> Tuple[float, float]:
+    """한쪽으로 치우친 전각 꼴 부호의 (왼쪽, 오른쪽)에서 덜어 낼 폭 px — 그런 부호가 아니면 (0, 0)."""
+    opening = char in _OPENING_MARKS
+    if not opening and char not in _CLOSING_MARKS:
+        return 0.0, 0.0
+    sides = _ink_sides(font_path, font_size, style_key, char)
+    if sides is None:
+        return 0.0, 0.0
+    empty, inked = (sides[0], sides[1]) if opening else (sides[1], sides[0])
+    if empty <= _SIDE_TRIM_MIN * font_size:
+        return 0.0, 0.0
+    cut = empty - max(inked, 0.0)
+    return (cut, 0.0) if opening else (0.0, cut)
+
+
+@functools.lru_cache(maxsize=8192)
+def _compute_line_runs_cached(line: str, primary_font_path: str, font_size: int, style_key: Tuple, hung: bool = True,
+                              trim: bool = False):
+    """한 줄을 폰트 폴백 런(run) 단위로 분해해 글리프·x좌표·총폭을 계산합니다.
+
+    반환값: (런 목록, 전체 폭, 줄 끝 부호가 줄 폭 밖으로 한쪽에 나간 폭).
+        각 런은 (글꼴 경로, 글리프 번호 튜플, 가로 위치 튜플)이다.
+    줄 끝 부호 앞에 더 둔 간격은 전체 폭에 넣지 않는다. hung이면 그 간격만큼 부호를 줄 폭 밖으로 내밀어 놓고(그릴 때),
+    아니면 간격 없이 줄 폭 안에 놓는다 (맞출 때 잰 폭 그대로의 모양 — 안전 영역 검사용).
+    trim이면 한쪽으로 치우친 전각 꼴 부호의 빈 쪽을 줄여 놓는다 (_side_trim) — 줄 머리의 여는 부호는 글리프 원점이 0보다
+    왼쪽에 온다.
+    """
+    style = _style_from_cache_key(style_key)
+    if not line:
+        return (), 0.0, 0.0
+
+    # 문자 → 폰트 매핑 후 연속 구간으로 묶기
+    segments: List[Tuple[str, List[str]]] = []
+    for char in line:
+        resolved = _resolve_char_font(char, primary_font_path)
+        if segments and segments[-1][0] == resolved:
+            segments[-1][1].append(char)
+        else:
+            segments.append((resolved, [char]))
+
+    runs = []
+    x = 0.0
+    glyph_count = 0
+    previous = ""
+    hang, hang_from = 0.0, 0.0  # 줄 끝 부호들 앞에 더 둔 간격과 그 부호들이 시작하는 자리 — 뒤에 부호 아닌 글자가 오면 0으로
+    for font_path, chars in segments:
+        seg_text = "".join(chars)
+        font = _make_font_cached(font_path, font_size, style_key)
+        glyphs = font.textToGlyphs(seg_text)
+        if len(glyphs) == 0:
+            continue
+        widths = font.getWidths(glyphs)
+        paired = len(widths) == len(chars)  # 글자와 글리프가 하나씩 맞을 때만 글자를 보고 간격을 더 두거나 줄인다
+        x_positions = []
+        for at, w in enumerate(widths):
+            lead = trail = 0.0
+            if paired:
+                gap = _mark_gap(previous, chars[at], primary_font_path, font_size, style_key)
+                if gap:
+                    x += gap
+                    hang, hang_from = gap, x
+                elif chars[at] not in LINE_HEAD_FORBIDDEN:
+                    hang = 0.0
+                previous = chars[at]
+                if trim and len(line) > 1:
+                    lead, trail = _side_trim(font_path, font_size, style_key, chars[at])
+            x -= lead
+            x_positions.append(x)
+            x += w - trail + style.letter_spacing
+        if not paired:
+            previous, hang = "", 0.0
+        glyph_count += len(glyphs)
+        runs.append((font_path, tuple(glyphs), tuple(x_positions)))
+
+    total_width = max(0.0, x - style.letter_spacing) if glyph_count else 0.0
+    out = 0.0
+    if hang:
+        # 줄 끝 부호 앞의 간격은 줄 폭에 넣지 않는다 — 폭에 넣으면 폭이 꽉 찬 줄마다 글씨가 한 단계 줄어든다.
+        # 그릴 때는 줄을 간격의 절반만큼 왼쪽으로 옮겨 부호가 양쪽 여백으로 반씩 나가게 하고, 아니면 부호를 간격만큼 당긴다
+        if hung:
+            runs = [(font_path, glyphs, tuple(position - hang / 2 for position in positions))
+                    for font_path, glyphs, positions in runs]
+            out = hang / 2
+        else:
+            runs = [(font_path, glyphs, tuple(position - hang if position >= hang_from else position
+                                              for position in positions))
+                    for font_path, glyphs, positions in runs]
+        total_width = max(0.0, total_width - hang)
+    return tuple(runs), total_width, out
+
+
+@functools.lru_cache(maxsize=4096)
+def _measure_line_cached(text: str, font_path: str, font_size: int, style_key: Tuple) -> float:
+    _, width, _ = _compute_line_runs_cached(text, font_path, font_size, style_key)
+    return width
+
+
+@functools.lru_cache(maxsize=4096)
+def _measure_text_cached(text: str, font_path: str, font_size: int, style_key: Tuple) -> Tuple[float, float]:
+    style = _style_from_cache_key(style_key)
+    lines = text.split('\n')
+    max_width = 0.0
+    for line in lines:
+        _, w, _ = _compute_line_runs_cached(line, font_path, font_size, style_key)
+        max_width = max(max_width, w)
+
+    line_height = font_size * style.line_spacing
+    total_height = line_height * len(lines)
+    return max_width, total_height
+
+
+@functools.lru_cache(maxsize=2048)
+def _build_text_layout_cached(text: str, font_path: str, font_size: int, style_key: Tuple, hung: bool = True):
+    style = _style_from_cache_key(style_key)
+    line_height = font_size * style.line_spacing
+    lines_data = []
+    max_width = 0.0
+
+    for line in text.split('\n'):
+        # 그리는 줄은 전각 꼴 부호의 빈 쪽을 줄인 모양, 글 폭은 줄이기 전에 잰 폭 — 좁아진 줄은 그 폭 안에서 맞춘다
+        runs, line_width, _ = _compute_line_runs_cached(line, font_path, font_size, style_key, hung, True)
+        lines_data.append((runs, line_width))
+        max_width = max(max_width, _compute_line_runs_cached(line, font_path, font_size, style_key, hung)[1])
+
+    return {
+        "font_size": font_size,
+        "style_key": style_key,
+        "line_height": line_height,
+        "text_width": max_width,
+        "text_height": line_height * len(lines_data),
+        "lines_data": tuple(lines_data),
+    }
+
+
+def line_end_hang(text: str, font_path: str, font_size: int, style: TextStyle = None) -> float:
+    """가로쓰기 글의 줄 끝 부호가 잰 줄 폭 밖으로 한쪽에 나가는 폭 px (그런 줄이 없으면 0) — 줄 끝 느낌표 앞 간격의
+    절반이며, 여러 줄이면 가장 큰 값."""
+    if style is None:
+        style = DEFAULT_STYLES["standard"]
+    style_key = _style_cache_key(style)
+    hang = 0.0
+    for line in text.split('\n'):
+        hang = max(hang, _compute_line_runs_cached(line, font_path, font_size, style_key)[2])
+    return hang
+
+
+def measure_line(text: str, font_path: str, font_size: int, style: TextStyle = None) -> float:
+    """한 줄 텍스트의 너비를 측정합니다 (자간 + 평체 + 글리프 폴백 적용)."""
+    if style is None:
+        style = DEFAULT_STYLES["standard"]
+    return _measure_line_cached(text, font_path, font_size, _style_cache_key(style))
+
+
+def measure_text(text: str, font_path: str, font_size: int, style: TextStyle = None) -> Tuple[float, float]:
+    """멀티라인 텍스트의 (width, height)를 측정합니다. 기울임(style.slant)이 있으면 기울어 늘어나는 폭까지 —
+    글자마다 기울이므로 줄마다 글자 높이(크기)만큼만 늘어난다."""
+    if style is None:
+        style = DEFAULT_STYLES["standard"]
+    width, height = _measure_text_cached(text, font_path, font_size, _style_cache_key(style))
+    if style.slant:
+        width += abs(style.slant) * font_size
+    return width, height
+
+
+@functools.lru_cache(maxsize=4096)
+def _measure_character_body_cached(text: str, font_path: str, font_size: int, style_key: Tuple) -> Tuple[float, float]:
+    normalized_text = replace_unsupported_chars(text, font_path)
+    body_widths = []
+    body_heights = []
+
+    for char in normalized_text:
+        if char.isspace():
+            continue
+        resolved_path = _resolve_char_font(char, font_path)
+        font = _make_font_cached(resolved_path, font_size, style_key)
+        glyphs = font.textToGlyphs(char)
+        if len(glyphs) == 0:
+            continue
+        _, bounds = font.getWidthsBounds(glyphs, None)
+        for rect in bounds:
+            width = float(rect.width())
+            height = float(rect.height())
+            if width <= 0.0 or height <= 0.0:
+                continue
+            body_widths.append(width)
+            body_heights.append(height)
+
+    if not body_widths or not body_heights:
+        return 0.0, 0.0
+
+    return float(np.median(body_widths)), float(np.median(body_heights))
+
+
+def measure_character_body_size(text: str, font_path: str, font_size: int, style: TextStyle = None) -> Tuple[float, float]:
+    if style is None:
+        style = DEFAULT_STYLES["standard"]
+    return _measure_character_body_cached(text, font_path, font_size, _style_cache_key(style))
+
+
+def measure_character_body_height_ratio(
+    text: str,
+    font_path: str,
+    font_size: int,
+    style: TextStyle = None,
+    reference_height: float = 1.0,
+) -> float:
+    resolved_reference = max(float(reference_height), 1.0)
+    _, body_height = measure_character_body_size(text, font_path, font_size, style)
+    return body_height / resolved_reference
+
+
+def _synthetic_width(font_size: float, amount: float) -> float:
+    """합성 굵게가 획에 더하는 두께 — skia 기본 합성 굵게와 같은 비율(글자 크기 9px 이하 1/24, 36px 이상 1/32,
+    사이는 직선)에 배율을 곱한다."""
+    t = min(1.0, max(0.0, (float(font_size) - 9.0) / 27.0))
+    return float(font_size) * (1.0 / 24 + (1.0 / 32 - 1.0 / 24) * t) * max(0.0, amount)
+
+
+def _embolden_width(style: TextStyle, font_size: float) -> float:
+    """글자 윤곽에 같은 색으로 덧칠할 획 두께 — 기본이 아닌 배율의 합성 굵게 몫(기본 배율은 글꼴이 그린다)과, 그렇게
+    그린 획 폭이 하한(min_stroke_px)에 모자란 몫. 덧칠할 것이 없으면 0."""
+    synthetic = _synthetic_width(font_size, style.embolden_amount) if style.embolden else 0.0
+    painted = 0.0 if style.embolden_amount == 1.0 else synthetic
+    if style.min_stroke_px > 0 and style.stroke_per_em > 0:
+        painted += max(0.0, style.min_stroke_px - style.stroke_per_em * float(font_size) - synthetic)
+    return painted
+
+
+def _paint_line_runs(canvas: skia.Canvas, runs, x_offset: float, baseline_y: float,
+                     font_size: int, style_key: Tuple, style: TextStyle, kind: str):
+    """한 줄의 모든 런을 stroke 또는 fill 단일 패스로 그립니다."""
+    bolder = _embolden_width(style, font_size)
+    if kind == "stroke":
+        paint = skia.Paint(
+            Color=skia.Color(*style.stroke_color),
+            AntiAlias=True,
+            Style=skia.Paint.kStroke_Style,
+            StrokeWidth=style.stroke_width + bolder,  # 덧칠한 만큼 테두리도 바깥으로
+            StrokeJoin=skia.Paint.kRound_Join,
+        )
+    elif bolder > 0:
+        paint = skia.Paint(Color=skia.Color(*style.color), AntiAlias=True, Style=skia.Paint.kStrokeAndFill_Style,
+                           StrokeWidth=bolder, StrokeJoin=skia.Paint.kRound_Join)
+    else:
+        paint = skia.Paint(Color=skia.Color(*style.color), AntiAlias=True)
+
+    for font_path, glyphs, x_positions in runs:
+        if not glyphs:
+            continue
+        font = _make_font_cached(font_path, font_size, style_key)
+        builder = skia.TextBlobBuilder()
+        builder.allocRunPosH(font, list(glyphs), [x + x_offset for x in x_positions], baseline_y)
+        canvas.drawTextBlob(builder.make(), 0, 0, paint)
+
+
+def _render_text_layer(
+    text: str,
+    font_path: str,
+    font_size: int,
+    style: TextStyle,
+    align: str = "center",
+    hung: bool = True,
+    passes: Optional[Tuple[str, ...]] = None,
+):
+    """텍스트만 들어간 투명 레이어를 생성합니다.
+
+    외곽선이 있으면 모든 줄의 외곽선을 먼저 그리고 본체를 나중에 그려,
+    줄 간격이 좁을 때 다음 줄 외곽선이 앞 줄 본체를 깎는 문제를 방지한다.
+    hung이 아니면 줄 끝 부호를 줄 폭 밖으로 내밀지 않고 그린다 (_compute_line_runs_cached).
+    passes를 주면 그 패스("stroke"·"fill")만 그린다 — 레이어 크기와 글자 자리는 같다.
+    """
+    oversample = max(1, style.oversample_scale)
+    oversampled_style = TextStyle(
+        color=style.color,
+        letter_spacing=style.letter_spacing * oversample,
+        horizontal_scale=style.horizontal_scale,
+        line_spacing=style.line_spacing,
+        stroke_width=style.stroke_width * oversample,
+        stroke_color=style.stroke_color,
+        embolden=style.embolden,
+        embolden_amount=style.embolden_amount,
+        oversample_scale=1,
+        slant=style.slant,
+        min_stroke_px=style.min_stroke_px * oversample,
+        stroke_per_em=style.stroke_per_em,
+    )
+    oversampled_key = _style_cache_key(oversampled_style)
+    oversampled_size = font_size * oversample
+    layout = _build_text_layout_cached(text, font_path, oversampled_size, oversampled_key, hung)
+    # 테두리는 글자 윤곽선 양쪽으로 그려지므로 그 절반만큼 더 비워야 레이어 가장자리에서 잘리지 않는다
+    padding = max(4, int(round(font_size * 0.35)), int(np.ceil(style.stroke_width / 2)) + 2)
+    layer_width = max(1, int(np.ceil(layout["text_width"] / oversample)) + padding * 2)
+    layer_height = max(1, int(np.ceil(layout["text_height"] / oversample)) + padding * 2)
+
+    surface = skia.Surface(layer_width * oversample, layer_height * oversample)
+    canvas = surface.getCanvas()
+    canvas.clear(skia.ColorTRANSPARENT)
+
+    start_x = padding * oversample
+    start_y = padding * oversample
+    max_width = layout["text_width"]
+
+    paint_passes = passes or (("stroke", "fill") if oversampled_style.stroke_width > 0 else ("fill",))
+    for kind in paint_passes:
+        for line_index, (runs, line_width) in enumerate(layout["lines_data"]):
+            if not runs:
+                continue
+            if align == "left":
+                x_offset = start_x
+            elif align == "right":
+                x_offset = start_x + (max_width - line_width)
+            else:
+                x_offset = start_x + (max_width - line_width) / 2
+
+            baseline_y = start_y + layout["line_height"] * (line_index + 0.82)
+            _paint_line_runs(
+                canvas, runs, x_offset, baseline_y,
+                layout["font_size"], layout["style_key"], oversampled_style, kind,
+            )
+
+    # 글자 층의 기본 채널 차례는 기기마다 다르다 — 빨강·파랑이 바뀌지 않게 차례를 정해서 받는다
+    snapshot = Image.fromarray(surface.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType), mode="RGBA")
+    if oversample > 1:
+        snapshot = snapshot.resize((layer_width, layer_height), resample=Image.Resampling.LANCZOS)
+
+    return snapshot, layer_width, layer_height, padding
+
+
+def compose_text_layer(
+    text: str,
+    center_x: float,
+    center_y: float,
+    font_path: str,
+    font_size: int,
+    style: TextStyle = None,
+    align: str = 'center',
+    anchor: str = 'mm',
+    hung: bool = True,
+):
+    """가로쓰기 텍스트를 투명 레이어로 그린다. 페이지 이미지에는 합성하지 않는다.
+
+    (center_x, center_y)는 anchor가 가리키는 기준점이다. 식자 검수(typeset_qa)가
+    합성 전에 이 레이어로 실제 잉크 범위를 재고, 확정된 레이어를 그대로 합성한다.
+    hung이 아니면 줄 끝 부호를 줄 폭 밖으로 내밀지 않고 그린다 — 레이어 크기와 붙일 자리는 같다.
+
+    반환값:
+        (RGBA 레이어, 붙일 x, 붙일 y, bbox) — bbox는 측정 기준 (x1, y1, x2, y2)
+    """
+    if style is None:
+        style = DEFAULT_STYLES["standard"]
+    text_width, text_height = measure_text(text, font_path, font_size, style)
+
+    # 앵커 기준 좌표 → 좌상단 좌표 변환
+    if 'l' in anchor:
+        start_x = center_x
+    elif 'r' in anchor:
+        start_x = center_x - text_width
+    else:  # 'm' 또는 가운데 기준
+        start_x = center_x - text_width / 2
+
+    if anchor.endswith('t') or anchor[0] == 't':
+        start_y = center_y
+    elif anchor.endswith('b') or anchor[0] == 'b':
+        start_y = center_y - text_height
+    else:  # 'm'
+        start_y = center_y - text_height / 2
+    text_layer, _, _, padding = _render_text_layer(text, font_path, font_size, style, align, hung)
+    paste_x = int(round(start_x)) - padding
+    paste_y = int(round(start_y)) - padding
+    bbox = (int(start_x), int(start_y), int(start_x + text_width), int(start_y + text_height))
+    return text_layer, paste_x, paste_y, bbox
+
+
+def _tokenize_vertical_text(text: str) -> list:
+    """텍스트를 세로쓰기의 글자 칸으로 나눈다.
+
+    연속된 느낌표·물음표는 한 칸에 가로로 함께 놓고, 나머지는 글자마다 별도 칸을 만든다.
+    """
+    if not text:
+        return []
+    return re.findall(r'[!?]+|.', text, flags=re.DOTALL)
+
+
+def _vertical_forms(text: str) -> str:
+    """세로 단을 짤 꼴 — 글자 칸의 오른쪽 위에 놓을 쉼표·마침표만 전각 꼴이 되게 한다."""
+    text = text.replace("，", ",").replace("．", ".")
+    return _VERTICAL_PERIOD.sub("．", _VERTICAL_COMMA.sub("，", text))
+
+
+def has_corner_marks(text: str) -> bool:
+    """세로로 쓰면 글자 칸의 오른쪽 위에 놓일 쉼표·마침표가 든 글인지."""
+    return any(ch in VERTICAL_CORNER_MARKS for ch in _vertical_forms(text or ""))
+
+
+@contextlib.contextmanager
+def full_cell_marks():
+    """이 안에서 재는 세로 글은 쉼표·마침표가 글자 한 칸을 다 쓴다. 가로로 쓸지 세로로 쓸지를 고를 때의 잣대다 — 부호 칸을
+    줄여 얻는 크기는 세로를 고를 까닭이 아니다. 그릴 글을 맞출 때는 쓰지 않는다."""
+    token = _FULL_CELL_MARKS.set(True)
+    try:
+        yield
+    finally:
+        _FULL_CELL_MARKS.reset(token)
+
+
+def _should_rotate_token(token: str) -> bool:
+    return len(token) == 1 and token in VERTICAL_ROTATE_CHARS
+
+
+def _vertical_token_size(token: str, font_path: str, font_size: int, style: TextStyle) -> Tuple[float, float, bool]:
+    """세로 슬롯 하나의 (width, height, rotate)를 계산합니다. 공백은 갭으로 처리."""
+    if token.isspace():
+        return 0.0, font_size * _VERTICAL_SPACE_RATIO, False
+    w, h = measure_text(token, font_path, font_size, style)
+    if _should_rotate_token(token):
+        return h, w, True
+    if token in VERTICAL_CORNER_MARKS:
+        # 폭은 단 폭에 넣지 않는다 (전각 부호가 한글보다 넓은 글꼴에서도 단이 넓어지지 않게)
+        return 0.0, font_size * (_VERTICAL_ADVANCE if _FULL_CELL_MARKS.get() else _VERTICAL_MARK_ADVANCE), False
+    # 세로 글자 한 칸은 행간(line_spacing)이 아니라 글자 크기의 _VERTICAL_ADVANCE배 — 행간을 쓰면 글자 사이가 벌어진다
+    return w, min(h, font_size * _VERTICAL_ADVANCE), False
+
+
+def _layout_vertical_columns(
+    text: str,
+    font_path: str,
+    font_size: int,
+    style: TextStyle,
+    max_column_height: Optional[float] = None,
+    max_columns: Optional[int] = None,
+):
+    """세로쓰기 단(컬럼) 레이아웃을 계산합니다.
+
+    - '\n'은 강제 단 나눔 — 단 수 상한(max_columns)보다 많아도 그 수만큼은 단을 나눈다.
+    - max_column_height를 넘으면 새 단으로 넘어간다 (행두 금칙 문자는 이전 단에 붙임).
+    - 단은 오른쪽에서 왼쪽으로 읽는 순서로 배치된다 (renderer가 처리).
+
+    반환값: (단 목록, 단별 폭, 단별 높이, 단 사이 간격).
+        각 단은 (토큰, 폭, 높이, 회전 여부)의 목록이다.
+    """
+    gap = font_size * _VERTICAL_COLUMN_GAP_RATIO
+    columns: List[List[Tuple[str, float, float, bool]]] = []
+    forced = 0  # '\n'으로 나뉜 단 수
+
+    for paragraph in text.split('\n'):
+        tokens = _tokenize_vertical_text(_vertical_forms(paragraph))
+        if not tokens:
+            continue
+        forced += 1
+        current: List[Tuple[str, float, float, bool]] = []
+        current_h = 0.0
+        for token in tokens:
+            w, h, rotate = _vertical_token_size(token, font_path, font_size, style)
+            overflows = (
+                max_column_height is not None
+                and current
+                and current_h + h > max_column_height
+            )
+            if overflows and token in LINE_HEAD_FORBIDDEN:
+                # 행두 금칙: 새 단의 머리에 못 오는 문자는 현재 단 끝에 붙인다.
+                overflows = False
+            if overflows and token.isspace():
+                # 단 머리 공백은 의미가 없으므로 단을 넘기면서 버린다.
+                columns.append(current)
+                current, current_h = [], 0.0
+                continue
+            if overflows:
+                columns.append(current)
+                current, current_h = [], 0.0
+            current.append((token, w, h, rotate))
+            current_h += h
+        if current:
+            columns.append(current)
+
+    limit = max(max_columns, forced) if max_columns is not None and max_columns > 0 else None
+    if limit is not None and len(columns) > limit:
+        # 단 수 상한 초과분은 마지막 단에 이어붙인다 (fits 판정은 호출부 책임).
+        merged = columns[:limit - 1]
+        tail: List[Tuple[str, float, float, bool]] = []
+        for col in columns[limit - 1:]:
+            tail.extend(col)
+        merged.append(tail)
+        columns = merged
+
+    col_widths = [
+        max((w for _, w, _, _ in col if w > 0), default=font_size)
+        for col in columns
+    ]
+    col_heights = [sum(h for _, _, h, _ in col) for col in columns]
+    return columns, col_widths, col_heights, gap
+
+
+def measure_vertical_block(
+    text: str,
+    font_path: str,
+    font_size: int,
+    style: TextStyle = None,
+    max_column_height: Optional[float] = None,
+    max_columns: Optional[int] = None,
+) -> Tuple[float, float, int]:
+    """세로쓰기 블록의 (총너비, 최대단높이, 단 수)를 계산합니다."""
+    if style is None:
+        style = DEFAULT_STYLES["standard"]
+    columns, col_widths, col_heights, gap = _layout_vertical_columns(
+        text, font_path, font_size, style, max_column_height, max_columns
+    )
+    if not columns:
+        return 0.0, 0.0, 0
+    total_w = sum(col_widths) + gap * (len(columns) - 1)
+    total_h = max(col_heights)
+    return total_w, total_h, len(columns)
+
+
+def measure_vertical_text(
+    text: str,
+    font_path: str,
+    font_size: int,
+    style: TextStyle = None,
+    max_column_height: Optional[float] = None,
+    max_columns: Optional[int] = None,
+) -> Tuple[float, float]:
+    """세로쓰기 블록의 (width, height)를 측정합니다 (다단 포함)."""
+    w, h, _ = measure_vertical_block(text, font_path, font_size, style, max_column_height, max_columns)
+    return w, h
+
+
+def compose_vertical_text_layer(
+    text: str,
+    center_x: float,
+    center_y: float,
+    font_path: str,
+    font_size: int,
+    style: TextStyle = None,
+    max_column_height: Optional[float] = None,
+    max_columns: Optional[int] = None,
+):
+    """세로쓰기 블록 전체를 하나의 투명 레이어로 그린다. 페이지 이미지에는 합성하지 않는다.
+
+    단은 오른쪽에서 왼쪽으로, 위를 맞춰 놓고 블록 가운데를 (center_x, center_y)에 둔다. 글자 슬롯마다
+    레이어를 그려 정수 좌표에 놓고 한 장으로 합친다 (회전 대상 글자는 시계 방향 90도로 돌린다).
+    외곽선이 있으면 슬롯마다 외곽선과 본체를 따로 그려 모든 외곽선을 먼저 놓고 본체를 그 위에 놓는다 — 슬롯을
+    통째로 차례로 놓으면 다음 슬롯의 외곽선이 앞 슬롯의 본체를 깎는다.
+
+    반환값:
+        (RGBA 레이어 또는 None, 붙일 x, 붙일 y, bbox)
+    """
+    if style is None:
+        style = DEFAULT_STYLES["standard"]
+
+    columns, col_widths, col_heights, gap = _layout_vertical_columns(
+        text, font_path, font_size, style, max_column_height, max_columns
+    )
+    if not columns:
+        cx, cy = int(center_x), int(center_y)
+        return None, cx, cy, (cx, cy, cx, cy)
+
+    total_w = sum(col_widths) + gap * (len(columns) - 1)
+    total_h = max(col_heights)
+    top_y = center_y - total_h / 2.0
+    cursor_right = center_x + total_w / 2.0
+
+    kinds = (("stroke",), ("fill",)) if style.stroke_width > 0 else (("fill",),)
+    rims, bodies = [], []
+    for col, col_w in zip(columns, col_widths):
+        col_center_x = cursor_right - col_w / 2.0
+        cur_y = top_y
+        for token, slot_w, slot_h, rotate in col:
+            if token.isspace():
+                cur_y += slot_h
+                continue
+            glyphs = _CORNER_MARK_GLYPHS.get(token, token)
+            layers = [_render_text_layer(glyphs, font_path, font_size, style, align="center", passes=kind)[0]
+                      for kind in kinds]
+            if rotate:
+                layers = [layer.rotate(-90, expand=True, resample=Image.Resampling.BICUBIC) for layer in layers]
+            body = layers[-1]
+            paste_x = int(round(col_center_x - body.width / 2))
+            paste_y = int(round(cur_y + slot_h / 2 - body.height / 2))
+            painted = body.getchannel("A").getbbox() if token in VERTICAL_CORNER_MARKS else None
+            if painted:
+                # 본체가 칠해진 범위로 맞춘다 — 부호 글리프가 제 칸 어디에 그려져 있든, 외곽선이 얼마나 두껍든 같은 자리에 온다
+                paste_x = int(round(col_center_x + _VERTICAL_MARK_SHIFT * col_w - (painted[0] + painted[2]) / 2))
+                paste_y = int(round(cur_y + _VERTICAL_MARK_TOP * font_size - painted[1]))
+            bodies.append((body, paste_x, paste_y))
+            if len(layers) > 1:
+                rims.append((layers[0], paste_x, paste_y))
+            cur_y += slot_h
+        cursor_right -= col_w + gap
+    pieces = rims + bodies
+
+    x1 = int(round(center_x - total_w / 2))
+    y1 = int(round(top_y))
+    x2 = int(round(center_x + total_w / 2))
+    y2 = int(round(top_y + total_h))
+    bbox = (x1, y1, x2, y2)
+    if not pieces:
+        return None, x1, y1, bbox
+
+    origin_x = min(px for _, px, _ in pieces)
+    origin_y = min(py for _, _, py in pieces)
+    end_x = max(px + layer.width for layer, px, _ in pieces)
+    end_y = max(py + layer.height for layer, _, py in pieces)
+    canvas = Image.new("RGBA", (max(1, end_x - origin_x), max(1, end_y - origin_y)), (0, 0, 0, 0))
+    for layer, px, py in pieces:
+        canvas.alpha_composite(layer, dest=(px - origin_x, py - origin_y))
+    return canvas, origin_x, origin_y, bbox
+
+
+def compose_rotated_text_layer(
+    text: str,
+    center_x: float,
+    center_y: float,
+    angle: float,
+    font_path: str,
+    font_size: int,
+    style: TextStyle = None,
+    align: str = 'center',
+    hung: bool = True,
+):
+    """회전 텍스트를 투명 레이어로 그린다. 페이지 이미지에는 합성하지 않는다.
+    hung이 아니면 줄 끝 부호를 줄 폭 밖으로 내밀지 않고 그린다 — 레이어 크기와 붙일 자리는 같다.
+
+    반환값:
+        (RGBA 레이어, 붙일 x, 붙일 y, bbox) — bbox는 회전 레이어 전체 사각형
+    """
+    if style is None:
+        style = DEFAULT_STYLES["standard"]
+    text_layer, text_w, text_h, _ = _render_text_layer(text, font_path, font_size, style, align, hung)
+    rotated = text_layer.rotate(angle, expand=True, resample=Image.Resampling.BICUBIC)
+    paste_x = int(center_x - rotated.width / 2)
+    paste_y = int(center_y - rotated.height / 2)
+    bbox = (paste_x, paste_y, paste_x + rotated.width, paste_y + rotated.height)
+    return rotated, paste_x, paste_y, bbox
