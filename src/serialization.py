@@ -1,0 +1,125 @@
+"""대사집(translation_data.json) 저장·읽기.
+
+저장하는 값은 생성자 인자인 dataclass 필드뿐이다 — PageData·TextElement의 실행 중 값(init=False로 선언한 style_inverted·
+visible_size 등)은 쓰지 않고, 쪽 그림(image_rgb)과 실행마다 다시 재는 원문 글자 모양(look)·말풍선 안쪽 모양(room)은
+비우거나 뺀다. SpeechBubble은 들고 있는 값을 모두 쓴다. 읽을 때는 필드 목록을 기준으로 복원하고 빠진 필드는 기본값으로 둔다.
+"""
+import json
+import logging
+import os
+from dataclasses import fields
+from typing import List
+
+import numpy as np
+
+from src.data_models import PageData, SpeechBubble, TextElement
+from src.page_structure import drop_duplicate_free_texts
+from src.utils import replace_file
+
+logger = logging.getLogger(__name__)
+
+
+_TEXT_FIELDS = {f.name for f in fields(TextElement) if f.init}   # 실행 중 값(init=False)은 쓰지 않는다
+_PAGE_FIELDS = {f.name for f in fields(PageData) if f.init}
+
+
+class _PageDataEncoder(json.JSONEncoder):
+    def default(self, o):
+        if isinstance(o, PageData):
+            d = {k: v for k, v in o.__dict__.items() if k in _PAGE_FIELDS}  # 식자용 임시 값은 빼고
+            d.pop('image_rgb', None)
+            return d
+        if isinstance(o, TextElement):
+            # 식자 때 붙이는 임시 값(style_inverted 등)은 대사집에 쓰지 않는다. 원문 글자 모양(look — 테두리 두께 rim_px 포함)은
+            # 지우기 때마다 원본·지운 그림으로 다시 재는 실행 중 값이라 비워 둔다 (쓰면 다음 실행이 낡은 값을 이어받는다)
+            d = {k: v for k, v in o.__dict__.items() if k in _TEXT_FIELDS}
+            d["look"] = None
+            d.pop("room", None)  # 식자 때 잰 말풍선 안쪽 모양
+            return d
+        if isinstance(o, SpeechBubble):
+            return o.__dict__
+        if isinstance(o, np.ndarray):
+            return o.tolist()
+        return super().default(o)
+
+
+def _write_json_atomic(obj, path: str, cls=None) -> None:
+    """임시 파일에 다 쓴 뒤 바꿔치기한다 — 중간에 꺼져도 기존 파일이 깨지지 않는다."""
+    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    tmp_path = path + ".tmp"
+    with open(tmp_path, 'w', encoding='utf-8') as f:
+        json.dump(obj, f, ensure_ascii=False, indent=4, cls=cls)
+    replace_file(tmp_path, path)  # 웹 화면이 같은 파일을 읽는 순간과 겹쳐도 실패하지 않게
+
+
+def save_page_data_json(all_page_data: List[PageData], path: str) -> None:
+    """PageData 리스트를 JSON 파일로 저장합니다."""
+    _write_json_atomic(all_page_data, path, cls=_PageDataEncoder)
+
+
+def load_page_data_json(path: str) -> List[PageData]:
+    """JSON 파일에서 PageData 리스트를 복원합니다. 같은 자리를 두 번 잡아 함께 저장된 말풍선 밖 글자는 빼고 읽는다
+    (page_structure.drop_duplicate_free_texts — 대사집을 읽는 곳마다 같은 목록을 보도록 여기서 뺀다)."""
+    with open(path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+    pages = [PageData.from_dict(d) for d in data]
+    for page in pages:
+        page.freeform_texts = drop_duplicate_free_texts([b.text_element for b in page.speech_bubbles],
+                                                        page.freeform_texts)
+    return pages
+
+
+def _saved_line(saved, mine):
+    """저장된 대사들(saved) 가운데 mine과 같은 대사 — 원문이 같은 것이 하나면 그것, 여럿이면 글자 상자까지 같은 것.
+    없거나 하나로 가리지 못하면 None."""
+    found = [element for element in saved if element.original_text == mine.original_text]
+    if len(found) > 1:
+        box = [float(v) for v in mine.text_box[:4]]
+        found = [element for element in found if [float(v) for v in element.text_box[:4]] == box]
+    return found[0] if len(found) == 1 else None
+
+
+def save_translations(book_pages: List[PageData], elements, json_path: str,
+                      fields=("translated_text", "translation_status")) -> int:
+    """고친 대사의 번역과 번역할지만(fields) 대사집에 쓴다 (짧은 번역·의심 대사 확인 — 줄바꿈 다듬기는 끊어 읽기 표시만).
+    메모리의 대사에는 책 단위 글씨체·크기 보정(font_relative.apply_book_styles)이 들어가 있어 통째로 저장하면 식자만 다시
+    할 때 보정이 한 번 더 들어간다.
+
+    대사집의 대사는 같은 쪽의 말풍선 대사끼리·말풍선 밖 글끼리 원문과 글자 상자로 찾는다 (_saved_line) — 대사집을 읽을 때
+    겹친 말풍선 밖 글을 빼므로(load_page_data_json) 메모리의 목록과 개수·순서가 다를 수 있다. 대사집에서 찾지 못해 쓰지
+    못한 대사 수를 돌려주고 경고로 남긴다."""
+    wanted = {id(element) for element in elements}
+    if not wanted:
+        return 0
+    saved = load_page_data_json(json_path)
+    saved_pages = {page.source_page: page for page in saved}
+    written = 0
+    for page in book_pages:
+        target = saved_pages.get(page.source_page)
+        if target is None:
+            continue
+        for mine_list, saved_list in (
+                ([b.text_element for b in page.speech_bubbles], [b.text_element for b in target.speech_bubbles]),
+                (page.freeform_texts, target.freeform_texts)):
+            for mine in mine_list:
+                theirs = _saved_line(saved_list, mine) if id(mine) in wanted else None
+                if theirs is None:
+                    continue
+                for name in fields:
+                    setattr(theirs, name, getattr(mine, name))
+                written += 1
+    save_page_data_json(saved, json_path)
+    missing = len(wanted) - written
+    if missing:
+        logger.warning("고친 대사 %d개를 대사집에서 찾지 못해 쓰지 못했습니다: %s", missing, json_path)
+    return missing
+
+
+def append_page_data_json(new_pages: List[PageData], path: str) -> None:
+    """기존 JSON 파일에 새 PageData 항목들을 추가합니다. 파일이 없으면 새로 생성합니다."""
+    existing = []
+    if os.path.exists(path):
+        with open(path, 'r', encoding='utf-8') as f:
+            existing = json.load(f)
+
+    _write_json_atomic(existing + json.loads(json.dumps(new_pages, cls=_PageDataEncoder)), path)

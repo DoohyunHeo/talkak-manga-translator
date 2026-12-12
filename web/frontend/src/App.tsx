@@ -1,0 +1,160 @@
+import { createContext, useCallback, useContext, useEffect, useState } from 'react'
+import { api, ApiError, post, type Book, type Job, type ShelfFolder, type System } from './api'
+import { go, setTitleProgress, useJob, useRoute } from './hooks'
+import { typesetPercent } from './jobText'
+import { BookScreen } from './screens/BookScreen'
+import { FolderScreen } from './screens/FolderScreen'
+import { Home } from './screens/Home'
+import { SettingsScreen } from './screens/SettingsScreen'
+import { SetupScreen } from './screens/SetupScreen'
+import { Rail } from './Rail'
+
+type Tone = 'info' | 'error'
+type Toast = { id: number; text: string; tone: Tone }
+
+type AppContext = {
+  system: System | null
+  refreshSystem: () => Promise<void>
+  books: Book[]
+  shelfFolders: ShelfFolder[]
+  booksLoaded: boolean
+  refreshBooks: () => Promise<void>
+  job: Job | null
+  toast: (text: string, tone?: Tone) => void
+  openFolder: (path: string) => Promise<void>
+  pickAndOpen: () => Promise<void>
+}
+
+const Ctx = createContext<AppContext | null>(null)
+export const useApp = () => useContext(Ctx)!
+
+export function App() {
+  const route = useRoute()
+  const [job, connected] = useJob()
+  const [system, setSystem] = useState<System | null>(null)
+  const [books, setBooks] = useState<Book[]>([])
+  const [shelfFolders, setShelfFolders] = useState<ShelfFolder[]>([])
+  const [booksLoaded, setBooksLoaded] = useState(false) // 처음 읽기 전에 '책이 없어요'가 잠깐 뜨지 않게
+  const [toasts, setToasts] = useState<Toast[]>([])
+  const [skipSetup, setSkipSetup] = useState(false)
+
+  const toast = useCallback((text: string, tone: Tone = 'info') => {
+    const id = Date.now() + Math.random()
+    setToasts((list) => [...list, { id, text, tone }])
+    window.setTimeout(() => setToasts((list) => list.filter((t) => t.id !== id)), tone === 'error' ? 6500 : 2600)
+  }, [])
+
+  const refreshSystem = useCallback(async () => {
+    try {
+      setSystem(await api<System>('/api/system'))
+    } catch (error) {
+      toast((error as Error).message, 'error')
+    }
+  }, [toast])
+
+  const refreshBooks = useCallback(async () => {
+    try {
+      const shelf = await api<{ books: Book[]; folders?: ShelfFolder[] }>('/api/books')
+      setBooks(shelf.books)
+      setShelfFolders(shelf.folders ?? [])
+      setBooksLoaded(true)
+    } catch (error) {
+      toast((error as Error).message, 'error')
+    }
+  }, [toast])
+
+  useEffect(() => {
+    refreshSystem()
+    refreshBooks()
+  }, [refreshSystem, refreshBooks])
+
+  // 작업이 시작되거나 끝나면 책장 상태를 다시 읽는다 (쪽마다 다시 읽지는 않는다)
+  const jobKey = job ? `${job.book_id}:${job.status}` : ''
+  useEffect(() => {
+    if (jobKey) refreshBooks()
+  }, [jobKey, refreshBooks])
+
+  // 창 제목에 진행을 붙인다 — 다른 창을 보고 있어도 작업 표시줄에서 보이게
+  const [dismissed, setDismissed] = useState('')
+  const jobId = job ? `${job.book_id}:${job.started_at}` : ''
+  useEffect(() => {
+    const percent = job ? typesetPercent(job) : null
+    setTitleProgress(job?.status === 'running' ? `(${percent !== null ? `${percent}%` : '진행 중'}) ` : '')
+  }, [job])
+
+  const openFolder = useCallback(
+    async (path: string) => {
+      const book = await post<Book>('/api/books', { input_dir: path })
+      await refreshBooks()
+      go(`book/${book.id}`)
+    },
+    [refreshBooks],
+  )
+
+  const pickAndOpen = useCallback(async () => {
+    try {
+      const picked = await post<{ path: string | null }>('/api/dialog/folder', {})
+      if (picked.path) await openFolder(picked.path)
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 501) go('new')
+      toast((error as Error).message, 'error')
+    }
+  }, [openFolder, toast])
+
+  // 먹 기둥의 작업 표시는 그 책 화면 밖에서만 (책 화면에는 진행 띠가 있다)
+  const showJob = !!job && dismissed !== jobId && !(route[0] === 'book' && route[1] === job.book_id)
+  const needsSetup = system !== null && !system.translation_found && !skipSetup
+  // 처음 실행이면 설정 영역을 차례로 한 번 훑은 뒤에 책장을 연다
+  const needsReview = system !== null && !needsSetup && !system.settings_reviewed
+  const finishReview = async () => {
+    try {
+      await post('/api/system/settings-reviewed')
+      await refreshSystem()
+      go('')
+    } catch (error) {
+      toast((error as Error).message, 'error')
+    }
+  }
+  let screen
+  if (needsSetup) screen = <SetupScreen onSkip={() => setSkipSetup(true)} />
+  else if (needsReview) screen = <SettingsScreen area="" onReviewed={finishReview} />
+  else if (route[0] === 'book' && route[1])
+    screen = <BookScreen key={route[1]} id={route[1]} page={route[2] === 'page' ? Number(route[3]) || null : null} />
+  else if (route[0] === 'folder' && route[1]) screen = <FolderScreen key={route[1]} id={route[1]} />
+  else if (route[0] === 'settings') screen = <SettingsScreen area={route[1] ?? ''} />
+  // #/new(폴더 고르기 창을 못 띄울 때 가는 곳)로 오면 경로 칸이 열린 채로 새로 그린다
+  else screen = <Home key={route[0] === 'new' ? 'new' : 'home'} manual={route[0] === 'new'} />
+
+  return (
+    <Ctx.Provider value={{ system, refreshSystem, books, shelfFolders, booksLoaded, refreshBooks, job, toast, openFolder, pickAndOpen }}>
+      <a
+        className="skip-link"
+        href="#main"
+        onClick={(e) => {
+          e.preventDefault() // 주소의 #/… 경로를 바꾸지 않고 초점만 옮긴다
+          document.getElementById('main')?.focus()
+        }}
+      >
+        본문으로 바로 가기
+      </a>
+      {!connected && (
+        <div className="banner" role="alert">
+          딸깍 프로그램과 연결이 끊겼습니다. 실행한 창(python main.py)이 켜져 있는지 확인하세요. 다시 켜면 자동으로 연결됩니다.
+        </div>
+      )}
+      <div className="app">
+        <Rail route={route} job={showJob ? job : null} onDismiss={() => setDismissed(jobId)} guided={needsReview} />
+        <main className="main" id="main" tabIndex={-1}>
+          {screen}
+        </main>
+      </div>
+      <div className="toasts" aria-live="polite">
+        {toasts.map((t) => (
+          <div key={t.id} className={`toast ${t.tone}`} role={t.tone === 'error' ? 'alert' : 'status'}>
+            {t.text}
+          </div>
+        ))}
+      </div>
+    </Ctx.Provider>
+  )
+}
