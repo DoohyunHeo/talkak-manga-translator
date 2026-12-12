@@ -1,0 +1,1432 @@
+import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { Prose } from '../Prose'
+import { api, post, put, type DictionaryAdd, type DictionaryEntry, type FreeformPreview, type Settings } from '../api'
+import { useApp } from '../App'
+import { ConfirmDialog } from '../ConfirmDialog'
+import { useDocumentTitle } from '../hooks'
+import { AlertIcon, CheckIcon, FolderIcon } from '../icons'
+
+const loadedFonts = new Set<string>()
+
+// 생각 깊이 이름 — 권장 표시는 서버가 알려 주는 기본값(translation_effort_default)에 붙인다
+const EFFORT_LABELS: Record<string, string> = {
+  low: '빠르게',
+  medium: '보통',
+  high: '꼼꼼하게',
+  xhigh: '더 꼼꼼하게',
+  max: '아주 꼼꼼하게',
+  ultra: '가장 꼼꼼하게',
+}
+
+/** 목적격 조사 — 받침이 있으면 '을', 없으면 '를' (한글로 끝나지 않으면 '를'). */
+function objectParticle(word: string) {
+  const code = word.charCodeAt(word.length - 1) - 0xac00
+  return code >= 0 && code < 11172 && code % 28 !== 0 ? '을' : '를'
+}
+
+function fontFamily(file: string) {
+  let hash = 0
+  for (const ch of file) hash = (hash * 31 + ch.charCodeAt(0)) | 0
+  return `mb-font-${(hash >>> 0).toString(36)}`
+}
+
+// 브라우저가 읽기를 거부한 글꼴 파일 (옛 형식의 한글 글꼴 일부) — 미리보기를 서버가 그린 그림으로 보여 준다
+const failedFonts = new Set<string>()
+const failedListeners = new Set<() => void>()
+
+/** 글꼴 미리보기 — 서버가 내주는 글꼴 파일을 그대로 읽는다. 브라우저가 못 읽는 파일이면 true. */
+function useFontFace(file: string): boolean {
+  const [, setFailedCount] = useState(0)
+  useEffect(() => {
+    const listener = () => setFailedCount(failedFonts.size)
+    failedListeners.add(listener)
+    return () => {
+      failedListeners.delete(listener)
+    }
+  }, [])
+  useEffect(() => {
+    if (!file || loadedFonts.has(file)) return
+    loadedFonts.add(file)
+    // 한 파일이 모든 굵기를 맡는다고 알린다 — 브라우저가 굵은 파일을 한 번 더 가짜로 굵게 그리지 않고,
+    // 가변 글꼴은 굵기 축을 따른다. 합성 굵게는 미리보기가 직접 그린다(FontPreview의 embolden)
+    const face = new FontFace(fontFamily(file), `url(/api/fonts/${encodeURIComponent(file)})`, { weight: '1 1000' })
+    face
+      .load()
+      .then((loaded) => document.fonts.add(loaded))
+      .catch(() => {
+        failedFonts.add(file)
+        failedListeners.forEach((listener) => listener())
+      })
+  }, [file])
+  return failedFonts.has(file)
+}
+
+const PREVIEW_PX = 21 // 미리보기 글자 크기 (.preview)
+const SLANT = 'skewX(-10deg)' // 외침 기울이기 — 식자와 같은 10도
+
+// 글꼴 칸마다 일본 원문의 어떤 글씨를 그 글꼴로 쓰는지 (middle = 중간 굵기 대사 줄, bold = 굵은 대사 줄). 예문 그림은 그
+// 글씨체를 대표하는 OFL 일본어 글꼴로 미리 그려 둔 것(public/jp-samples, 글꼴 목록은 그 폴더의 README.txt) — 사용자가
+// 글꼴을 받을 필요는 없다
+const SOURCE_NOTES: Record<string, { text: string; note: string }> = {
+  standard: { text: '今日もよろしくね', note: '말풍선 속 보통 대사 글씨' },
+  middle: { text: '任せておいて', note: '보통 대사보다 획이 조금 굵은 대사 — 힘주어 하는 말' },
+  bold: { text: '待って!!', note: '획이 눈에 띄게 굵은 대사 — 외침·강조' },
+  narration: { text: 'その日、すべてが変わった。', note: '가는 명조체 — 해설·내레이션, 말풍선 밖 평범한 글자, 네모 해설 상자' },
+  handwriting: { text: 'こっそり食べちゃお', note: '손으로 쓴 듯한 글씨 — 혼잣말, 작게 덧붙인 말, 메모' },
+  pop: { text: 'じゃーん!', note: '속이 비거나 그림자를 넣은 장식 글씨(팝 글씨) — 신나거나 장난스러운 강조' },
+  angry: { text: 'ふざけんな!', note: '획 끝이 쐐기처럼 각진 굵은 붓·펜 글씨 — 거칠게 외치는 대사' },
+  scared: { text: '一緒に遊ぼう…永遠に', note: '녹아내리거나 삭은 듯 획에 구멍이 난 글씨 — 공포 장면의 대사' },
+  round: { text: 'わあ、すごい!', note: '획 끝이 둥글고 통통한 굵은 글씨 — 밝고 들뜬 대사' },
+  brush: { text: '覚悟しろ!', note: '굵은 붓으로 눌러 쓴 듯한 글씨 — 힘주어 내지르는 대사, 서예풍 글' },
+}
+
+function SourceNote({ style }: { style: string }) {
+  const source = SOURCE_NOTES[style]
+  if (!source) return null
+  return (
+    <p className="source-note">
+      <span className="tag">일본 원문</span>
+      <img src={`jp-samples/${style}.png`} alt={source.text} lang="ja" height={20} />
+      <span>{source.note}</span>
+    </p>
+  )
+}
+const FONT_OFF = ':off:' // 따로 글꼴을 쓰지 않아 꺼진 글꼴 칸에 보이는 자리표 (Windows 파일 이름에 ':'는 못 쓴다)
+const FROM_STANDARD = '따로 글꼴을 사용하지 않고 평범한 대사 글꼴에서 굵기만 조절하기'
+const STYLE_OFF = '따로 글꼴을 사용하지 않고 평범한 대사처럼 쓰기'
+
+/** 브라우저가 못 읽는 글꼴의 미리보기 — 서버가 식자와 같은 방법으로 그린 글자 모양을 글자색으로 칠한다.
+ *  그림을 받지 못하면 fallback(글자 미리보기)을 그대로 보인다. */
+function DrawnPreview(props: { file: string; sample: string; embolden?: number; scale?: number; slant?: boolean; fallback: ReactNode }) {
+  const { file, sample, embolden, scale, slant, fallback } = props
+  const params = new URLSearchParams({ text: sample, px: String(PREVIEW_PX * 2) })
+  if (embolden) params.set('embolden', embolden.toFixed(1))
+  if (scale && scale !== 1) params.set('scale', String(scale))
+  const src = `/api/fonts/${encodeURIComponent(file)}/preview?${params}`
+  const [size, setSize] = useState<{ src: string; w: number; h: number } | null>(null)
+  // 막대를 끄는 동안 그림을 여러 장 부른다 — 앞 요청을 버리면 손을 뗄 때까지 예시가 그대로라, 도착한 것 가운데
+  // 가장 나중에 부른 그림을 바로 보인다 (늦게 온 옛 그림이 새 그림을 덮지 않게 순번으로 거른다)
+  const requested = useRef(0)
+  const shown = useRef(0)
+  const alive = useRef(true)
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+    }
+  }, [])
+  useEffect(() => {
+    const order = ++requested.current
+    const img = new Image()
+    img.onload = () => {
+      if (!alive.current || order < shown.current) return
+      shown.current = order
+      setSize({ src, w: img.naturalWidth / 2, h: img.naturalHeight / 2 })
+    }
+    img.onerror = () => {
+      if (alive.current && order === requested.current) setSize(null)
+    }
+    img.src = src
+  }, [src])
+  if (!size) return fallback // 새 그림을 받는 동안은 앞 그림을 그대로 둔다 (막대를 끌 때 깜빡이지 않게)
+  const mask = `url("${size.src}") left center / contain no-repeat`
+  return (
+    <div className="preview drawn" role="img" aria-label={sample}>
+      <span style={{ width: size.w, height: size.h, WebkitMask: mask, mask, transform: slant ? SLANT : undefined }} />
+    </div>
+  )
+}
+
+/** 합성 굵기 값 이름 — 0은 더하지 않음, 나머지는 보통 합성 굵게(1)의 몇 배인지. */
+function emboldenText(value: number, auto: boolean) {
+  const text = value <= 0 ? '더하지 않음' : `${value.toFixed(1)}배`
+  return auto ? `자동 (${text})` : text
+}
+
+function FontPreview(props: { file: string; sample: string; weight?: number; embolden?: number; scale?: number; slant?: boolean }) {
+  const { file, sample, weight, embolden, scale, slant } = props
+  const unreadable = useFontFace(file)
+  const narrowed = !!file && !!scale && scale !== 1
+  const text = (
+    <div
+      className="preview"
+      style={{
+        fontFamily: file ? `'${fontFamily(file)}', var(--font)` : undefined,
+        fontWeight: weight || undefined,
+        // 합성 굵게를 더해 그리는 굵은 대사 — 미리보기도 배율만큼 획에 테를 둘러 그만큼 굵게 보인다 (1 = 0.04em)
+        WebkitTextStroke: embolden ? `${(0.04 * embolden).toFixed(3)}em currentColor` : undefined,
+        // 장평 — 식자처럼 글자 폭만 좁혀 그린다 (서버가 주는 그 글씨체의 값, 왼쪽 기준)
+        transform: narrowed ? `scaleX(${scale})` : undefined,
+        transformOrigin: narrowed ? 'left center' : undefined,
+      }}
+    >
+      {!file
+        ? '글꼴을 고르세요'
+        : slant
+          ? [...sample].map((ch, i) => (
+              // 식자처럼 글자마다 제자리에서 기울인다
+              <span key={i} className="slant-ch" style={{ transform: SLANT }}>
+                {ch}
+              </span>
+            ))
+          : sample}
+    </div>
+  )
+  return unreadable ? (
+    <DrawnPreview file={file} sample={sample} embolden={embolden} scale={scale} slant={slant} fallback={text} />
+  ) : (
+    text
+  )
+}
+
+type Save = (patch: Record<string, unknown>) => Promise<void>
+
+/** 막대 설정 — 끄는 동안은 값(draft)만 바꿔 미리보기가 따르고, 손을 멈추면 한 번 저장한다.
+ *  저장 전에 화면을 떠나도 고른 값은 저장한다. reset은 기다리지 않고 바로 저장한다(자동·기본값으로). */
+function useSliderSetting(key: string, save: Save) {
+  const [draft, setDraft] = useState<number | null>(null)
+  const timer = useRef<number | undefined>(undefined)
+  const pending = useRef<number | null>(null)
+  useEffect(
+    () => () => {
+      window.clearTimeout(timer.current)
+      if (pending.current !== null) put('/api/settings', { [key]: pending.current }).catch(() => {})
+    },
+    [key],
+  )
+  const change = (next: number) => {
+    setDraft(next)
+    pending.current = next
+    window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(async () => {
+      pending.current = null
+      await save({ [key]: next })
+      setDraft(null)
+    }, 500)
+  }
+  const reset = async (value: number | null) => {
+    window.clearTimeout(timer.current)
+    pending.current = null
+    await save({ [key]: value })
+    setDraft(null)
+  }
+  return { draft, change, reset }
+}
+
+/** 말풍선 밖 글자 테두리 예시 — 스크린톤 위 검은 글자의 흰 테두리, 먹칠과 톤에 걸친 흰 글자의 검은 테두리.
+ *  테두리는 글자 크기의 약 7%(식자의 기본 두께)에 배율을 곱해 그린다. */
+function RimPreview({ file, value }: { file: string; value: number }) {
+  const unreadable = useFontFace(file)
+  const fontFamilyValue = file && !unreadable ? `'${fontFamily(file)}', var(--font)` : undefined
+  const stroke = `${(0.14 * Math.max(0, value)).toFixed(3)}em` // 테는 획 양쪽으로 그려져 바깥에 보이는 건 절반
+  return (
+    <div className="rim-sample" aria-hidden="true">
+      <span style={{ fontFamily: fontFamilyValue, WebkitTextStroke: `${stroke} #fff` }}>다음 날 아침.</span>
+      <span className="ink" style={{ fontFamily: fontFamilyValue, WebkitTextStroke: `${stroke} #111` }}>
+        그때였다.
+      </span>
+    </div>
+  )
+}
+
+/** 말풍선 밖 글자 테두리 굵기 막대. */
+function RimSetting(props: { rim: { value: number; max: number; step: number }; locked: boolean; save: Save; file: string }) {
+  const { rim, locked, save, file } = props
+  const slider = useSliderSetting('freeform_rim', save)
+  const value = slider.draft ?? rim.value
+  const change = slider.change
+  const text = value <= 0 ? '없음' : Math.abs(value - 1) < 0.001 ? '기본' : `${value.toFixed(1)}배`
+  return (
+    <div className="setting-row rim">
+      <div className="text">
+        <b id="rim-label">말풍선 밖 글자 테두리 굵기</b>
+        <span><Prose>말풍선 밖 글자에 두르는 테두리(검은 글자의 흰 테두리, 먹칠 위 흰 글자의 검은 테두리)의 굵기를 조절합니다. 기본값은 원문 테두리와 바탕에 맞춰 자동으로 정한 굵기입니다.</Prose></span>
+        <RimPreview file={file} value={value} />
+        <div className="embolden-bar">
+          <span aria-hidden="true">없음</span>
+          <input
+            type="range"
+            name="freeform-rim"
+            min={0}
+            max={rim.max}
+            step={rim.step}
+            value={value}
+            list="rim-ticks"
+            disabled={locked}
+            aria-labelledby="rim-label"
+            aria-valuetext={text}
+            onChange={(e) => change(Number(e.target.value))}
+          />
+          <datalist id="rim-ticks">
+            <option value={1} />
+          </datalist>
+          <span aria-hidden="true">두 배</span>
+        </div>
+      </div>
+      <div className="rim-side">
+        <span className="num" aria-hidden="true">
+          {text}
+        </span>
+        <button className="btn small" aria-pressed={Math.abs(value - 1) < 0.001} disabled={locked} onClick={() => slider.reset(1)}>
+          기본값으로
+        </button>
+      </div>
+    </div>
+  )
+}
+
+/** 말풍선 밖 글 맞춤 예시 — 고른 값으로 서버가 식자해 그린 그림. 막대를 끄는 동안 손이 잠깐 멈출 때마다 다시 부르고,
+ *  가장 나중에 부른 그림만 보인다. 새 그림을 받는 동안은 앞 그림을 그대로 둔다. */
+function useFreeformPreview(mode: string, shrink: number, widen: number) {
+  const [preview, setPreview] = useState<FreeformPreview | null>(null)
+  const requested = useRef(0)
+  useEffect(() => {
+    const order = ++requested.current
+    const timer = window.setTimeout(() => {
+      const params = new URLSearchParams({ mode, shrink: String(shrink), widen: widen.toFixed(1) })
+      api<FreeformPreview>(`/api/settings/freeform-preview?${params}`)
+        .then((data) => {
+          if (order === requested.current) setPreview(data)
+        })
+        .catch(() => {})
+    }, 150)
+    return () => window.clearTimeout(timer)
+  }, [mode, shrink, widen])
+  return preview
+}
+
+/** 말풍선 밖 글이 원래 자리에 원문 크기로 안 들어갈 때 — 먼저 할 일(글자 줄이기·자리 넓히기), 줄이는 한도, 넓히는 한도와
+ *  그 값으로 식자한 예시 그림. */
+function FreeformFitSetting(props: {
+  mode: NonNullable<Settings['freeform_fit_mode']>
+  shrink: NonNullable<Settings['freeform_shrink_min']>
+  widen: NonNullable<Settings['freeform_widen_max']>
+  locked: boolean
+  save: Save
+}) {
+  const { mode, shrink, widen, locked, save } = props
+  const shrinkSlider = useSliderSetting('freeform_shrink_min', save)
+  const widenSlider = useSliderSetting('freeform_widen_max', save)
+  const shrinkValue = shrinkSlider.draft ?? shrink.value
+  const widenValue = widenSlider.draft ?? widen.value
+  const preview = useFreeformPreview(mode.value, shrinkValue, widenValue)
+  const shrinkFirst = mode.value === 'shrink'
+  const widenText = widenValue <= 1 ? '넓히지 않음' : `원래 폭의 ${widenValue.toFixed(1)}배`
+  const isDefault = mode.value === mode.default && shrinkValue === shrink.default && widenValue === widen.default
+  const resetAll = () => save({ freeform_fit_mode: mode.default, freeform_shrink_min: shrink.default, freeform_widen_max: widen.default })
+  const widened = !!preview && preview.width_ratio > 1
+  const outcome = !preview
+    ? '예시 그림을 그리는 중…'
+    : widened
+      ? preview.size_percent >= 100
+        ? `자리를 ${preview.width_ratio.toFixed(1)}배로 넓혀 원문 크기 그대로 썼습니다.`
+        : `자리를 ${preview.width_ratio.toFixed(1)}배로 넓히고 글자를 원문의 ${preview.size_percent}% 크기로 줄였습니다.`
+      : preview.size_percent < 100
+        ? `자리는 그대로 두고 글자를 원문의 ${preview.size_percent}% 크기로 줄였습니다.`
+        : '원문 크기 그대로 들어갔습니다.'
+  return (
+    <div className="setting-row fit">
+      <div className="text">
+        <b>말풍선 밖 글이 원문 자리보다 길 때</b>
+        <span><Prose>번역한 글이 원문 자리에 다 들어가지 않으면 글자를 줄이거나 자리를 넓혀서 넣습니다.</Prose></span>
+        <figure className="fit-sample">
+          <div className="fit-pair">
+            <div className="fit-shot">
+              <span className="fit-tag">원문</span>
+              <img src="jp-samples/fit-source.png" width={420} height={360} alt="예시 원문: 좁고 긴 자리에 세로로 쓴 일본어 해설" />
+            </div>
+            <div className="fit-shot">
+              <span className="fit-tag">지금 설정으로 쓴 번역</span>
+              {preview ? (
+                <img src={preview.image} width={420} height={360} alt={`예시 번역: ${outcome}`} />
+              ) : (
+                <div className="fit-sample-blank" aria-hidden="true" />
+              )}
+            </div>
+          </div>
+          <figcaption>
+            <span className="fit-key dashed">원문이 있던 자리</span>
+            {widened && <span className="fit-key solid">넓힌 자리</span>}
+            <span aria-live="polite">{outcome}</span>
+          </figcaption>
+        </figure>
+        <div className="fit-mode">
+          <label htmlFor="freeform-fit-mode">먼저 시도할 방법</label>
+          <select
+            id="freeform-fit-mode"
+            name="freeform-fit-mode"
+            className="select"
+            value={mode.value}
+            disabled={locked}
+            onChange={(e) => save({ freeform_fit_mode: e.target.value })}
+          >
+            {mode.choices.map((choice) => (
+              <option key={choice.id} value={choice.id}>
+                {choice.label}
+                {choice.id === mode.default ? ' (기본)' : ''}
+              </option>
+            ))}
+          </select>
+        </div>
+        {shrinkFirst && (
+          <div className="fit-limit">
+            <span id="fit-shrink-label" className="label">
+              글자는 여기까지만 줄이기 <span className="num">원문 크기의 {shrinkValue}%</span>
+            </span>
+            <div className="embolden-bar">
+              <span aria-hidden="true">{shrink.range[0]}%</span>
+              <input
+                type="range"
+                name="freeform-shrink-min"
+                min={shrink.range[0]}
+                max={shrink.range[1]}
+                step={shrink.step}
+                value={shrinkValue}
+                list="fit-shrink-ticks"
+                disabled={locked}
+                aria-labelledby="fit-shrink-label"
+                aria-valuetext={`원문 크기의 ${shrinkValue}%`}
+                onChange={(e) => shrinkSlider.change(Number(e.target.value))}
+              />
+              <datalist id="fit-shrink-ticks">
+                <option value={shrink.default} />
+              </datalist>
+              <span aria-hidden="true">줄이지 않음</span>
+            </div>
+            <p className="hint"><Prose>이보다 더 줄여야 들어가면 자리를 넓힙니다.</Prose></p>
+          </div>
+        )}
+        <div className="fit-limit">
+          <span id="fit-widen-label" className="label">
+            자리는 여기까지만 넓히기 <span className="num">{widenText}</span>
+          </span>
+          <div className="embolden-bar">
+            <span aria-hidden="true">넓히지 않음</span>
+            <input
+              type="range"
+              name="freeform-widen-max"
+              min={widen.range[0]}
+              max={widen.range[1]}
+              step={widen.step}
+              value={widenValue}
+              disabled={locked}
+              aria-labelledby="fit-widen-label"
+              aria-valuetext={widenText}
+              onChange={(e) => widenSlider.change(Number(e.target.value))}
+            />
+            <span aria-hidden="true">{widen.range[1]}배</span>
+          </div>
+          <p className="hint"><Prose>
+            {widenValue <= 1
+              ? '자리는 넓히지 않고 글자만 줄입니다.'
+              : '칸 테두리나 옆 글에 닿으면 거기서 멈춥니다. 다 넓혀도 안 들어가면 글자를 더 줄입니다.'}
+          </Prose></p>
+        </div>
+        <p className="hint"><Prose>이미 번역한 쪽은 ‘글자만 다시 쓰기’를 해야 바뀝니다.</Prose></p>
+      </div>
+      <div className="rim-side">
+        <button className="btn small" aria-pressed={isDefault} disabled={locked} onClick={resetAll}>
+          기본값으로
+        </button>
+      </div>
+    </div>
+  )
+}
+
+/** 사전 — 번역할 원문에 여기 원문이 나오면 그 표기를 그대로 쓴다(모든 책). 넣고 지우면 다음 번역부터 따른다. */
+function DictionarySetting() {
+  const { toast } = useApp()
+  const [terms, setTerms] = useState<DictionaryEntry[] | null>(null)
+  const [source, setSource] = useState('')
+  const [target, setTarget] = useState('')
+  const [saving, setSaving] = useState(false)
+  useEffect(() => {
+    api<{ terms: DictionaryEntry[] }>('/api/dictionary')
+      .then((data) => setTerms(data.terms))
+      .catch(() => setTerms([]))
+  }, [])
+  const known = terms?.find((term) => term.source === source.replace(/\s+/g, ''))
+  const add = async (e: FormEvent) => {
+    e.preventDefault()
+    if (!source.trim() || !target.trim()) return
+    setSaving(true)
+    try {
+      const data = await post<DictionaryAdd>('/api/dictionary', { source, target })
+      setTerms(data.terms)
+      setSource('')
+      setTarget('')
+      toast(`사전에 추가했습니다 (${data.source} → ${data.target}). 다음 번역부터 적용됩니다.`)
+    } catch (err) {
+      toast((err as Error).message, 'error')
+    } finally {
+      setSaving(false)
+    }
+  }
+  const remove = async (entry: DictionaryEntry) => {
+    try {
+      const data = await api<{ terms: DictionaryEntry[] }>('/api/dictionary', { method: 'DELETE', body: JSON.stringify({ source: entry.source }) })
+      setTerms(data.terms)
+      toast(`사전에서 삭제했습니다 (${entry.source}). 이미 번역한 대사는 바뀌지 않습니다.`)
+    } catch (err) {
+      toast((err as Error).message, 'error')
+    }
+  }
+  return (
+    <section className="panel" aria-labelledby="s-dictionary">
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <h2 id="s-dictionary">사전</h2>
+        <p className="lead"><Prose>
+          이름이나 용어를 어떻게 번역할지 정해 두는 곳입니다. 여기에 등록한 원문은 모든 책에서 정해 둔 표기로 번역합니다.
+          읽기 화면의 ‘고치기’에서 원문을 드래그해 바로 추가할 수도 있고, 여기서 직접 추가해도 됩니다. 삭제해도 이미 번역한 대사는
+          바뀌지 않습니다.
+        </Prose></p>
+      </div>
+      <form className="term-row term-add" onSubmit={add}>
+        <input
+          className="input"
+          name="dictionary-source"
+          lang="ja"
+          aria-label="원문"
+          placeholder="원문 (예: ボンド)"
+          value={source}
+          maxLength={40}
+          autoComplete="off"
+          onChange={(e) => setSource(e.target.value)}
+        />
+        <input
+          className="input"
+          name="dictionary-target"
+          aria-label="표기"
+          placeholder={known ? `지금 표기: ${known.target}` : '표기 (예: 본도)'}
+          value={target}
+          maxLength={30}
+          autoComplete="off"
+          onChange={(e) => setTarget(e.target.value)}
+        />
+        <button className="btn small primary" type="submit" disabled={saving || !source.trim() || !target.trim()}>
+          {known ? '변경' : '추가'}
+        </button>
+      </form>
+      {terms === null ? (
+        <p className="lead"><Prose>불러오는 중…</Prose></p>
+      ) : terms.length === 0 ? (
+        <p className="lead"><Prose>등록한 항목이 없습니다.</Prose></p>
+      ) : (
+        <div className="terms-list">
+          {terms.map((term) => (
+            <div key={term.source} className="term-row">
+              <span className="source" lang="ja">
+                {term.source}
+              </span>
+              <span>{term.target}</span>
+              <button className="btn small" aria-label={`${term.source} 삭제`} onClick={() => remove(term)}>
+                삭제
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  )
+}
+
+type Guide = NonNullable<Settings['translation_guide']>
+
+// 고쳐 쓰다 만 번역 지침 — 다른 설정 영역이나 화면에 다녀오거나 새로 고쳐도 남게 이 탭에 적어 둔다
+const GUIDE_DRAFT_KEY = 'settings.guideDraft'
+
+function keptGuideDraft(): string | null {
+  try {
+    return sessionStorage.getItem(GUIDE_DRAFT_KEY)
+  } catch {
+    return null
+  }
+}
+
+function keepGuideDraft(draft: string | null) {
+  try {
+    if (draft === null) sessionStorage.removeItem(GUIDE_DRAFT_KEY)
+    else sessionStorage.setItem(GUIDE_DRAFT_KEY, draft)
+  } catch {
+    // 적어 두지 못해도 이 영역에 머무는 동안은 그대로 보인다
+  }
+}
+
+/** 번역 지침 편집 칸 — 고친 글은 '저장'을 눌러야 저장하고, 기본 지침으로 되돌릴 때는 한 번 묻는다. */
+function GuideSetting(props: { guide: Guide; locked: boolean; save: Save }) {
+  const { guide, locked, save } = props
+  const [draft, setDraft] = useState(() => keptGuideDraft() ?? guide.value)
+  const [asking, setAsking] = useState(false)
+  // 저장된 지침이 바뀌면(저장·기본값으로 되돌리기) 칸을 그 글로 맞추고 적어 둔 것을 지운다
+  const saved = useRef(guide.value)
+  useEffect(() => {
+    if (saved.current === guide.value) return
+    saved.current = guide.value
+    setDraft(guide.value)
+    keepGuideDraft(null)
+  }, [guide.value])
+  const edit = (text: string) => {
+    setDraft(text)
+    keepGuideDraft(text.trim() === guide.value.trim() ? null : text)
+  }
+  const changed = draft.trim() !== guide.value.trim()
+  const tooLong = draft.length > guide.max
+  const state = changed ? '저장하지 않은 수정 내용이 있습니다' : guide.custom ? '수정한 지침으로 번역합니다' : '기본 지침으로 번역합니다'
+  const reset = async () => {
+    setAsking(false)
+    edit(guide.default)
+    await save({ translation_guide: '' })
+  }
+  return (
+    <section className="panel" aria-labelledby="s-guide">
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+        <h2 id="s-guide">번역 지침</h2>
+        <p className="lead"><Prose>
+          번역 AI에게 말투·호칭·이름 표기·문장 다듬는 방식을 알려 주는 글입니다. 수정하고 저장하면 다음 번역부터 적용됩니다.
+          빠짐없이 번역하기, 효과음은 원문 그대로 두기, 사전 표기 지키기 같은 기본 규칙은 자동으로 함께 전달되니 여기에 쓰지 않아도 됩니다.
+        </Prose></p>
+      </div>
+      <textarea
+        className="guide-text"
+        name="translation-guide"
+        aria-labelledby="s-guide"
+        spellCheck={false}
+        value={draft}
+        disabled={locked}
+        onChange={(e) => edit(e.target.value)}
+      />
+      <div className="guide-foot">
+        <span aria-live="polite">
+          {state} · {draft.length.toLocaleString()}자
+          {tooLong && <b className="error-text"> — {guide.max.toLocaleString()}자까지 쓸 수 있습니다</b>}
+        </span>
+        <span className="grow" />
+        {changed && (
+          <button className="btn small" disabled={locked} onClick={() => edit(guide.value)}>
+            수정 취소
+          </button>
+        )}
+        <button className="btn small" disabled={locked || !guide.custom} onClick={() => setAsking(true)}>
+          기본 지침으로
+        </button>
+        <button className="btn small primary" disabled={locked || !changed || tooLong} onClick={() => save({ translation_guide: draft })}>
+          저장
+        </button>
+      </div>
+      {asking && (
+        <ConfirmDialog
+          title="기본 지침으로 되돌릴까요?"
+          body="수정한 지침은 삭제되고, 기본 지침으로 번역합니다."
+          confirmLabel="되돌리기"
+          danger
+          onCancel={() => setAsking(false)}
+          onConfirm={reset}
+        />
+      )}
+    </section>
+  )
+}
+
+/** 설정 영역 — 주소 #/settings/영역 으로 한 영역씩 연다. */
+const AREAS = [
+  { id: 'translate', label: '번역' },
+  { id: 'guide', label: '번역 지침' },
+  { id: 'dictionary', label: '사전' },
+  { id: 'fonts', label: '글꼴' },
+  { id: 'typesetting', label: '글자 쓰기' },
+  { id: 'computer', label: '컴퓨터' },
+] as const
+
+/** onReviewed를 주면 처음 실행의 훑어보기 — 영역을 주소가 아니라 순서대로 넘기고, 마지막 영역에서 onReviewed를 부른다. */
+export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?: () => Promise<void> }) {
+  const { toast, system, refreshSystem, job } = useApp()
+  const review = !!onReviewed
+  const [step, setStep] = useState(0)
+  const [finishing, setFinishing] = useState(false)
+  const [settings, setSettings] = useState<Settings | null>(null)
+  const [login, setLogin] = useState<{ ok: boolean; message: string } | null>(null)
+  const [checking, setChecking] = useState(false)
+  const [editPath, setEditPath] = useState(false)
+  const [path, setPath] = useState('')
+  const current = review ? AREAS[step] : AREAS.find((a) => a.id === area) ?? AREAS[0]
+  useDocumentTitle(review ? `처음 설정 — ${current.label}` : `${current.label} 설정`)
+  const last = step === AREAS.length - 1
+
+  const moveTo = (next: number) => {
+    setStep(next)
+    window.scrollTo(0, 0)
+    document.getElementById('main')?.focus()
+  }
+
+  const finish = async () => {
+    if (finishing || !onReviewed) return
+    setFinishing(true)
+    await onReviewed()
+    setFinishing(false)
+  }
+
+  const load = useCallback(() => {
+    api<Settings>('/api/settings')
+      .then(setSettings)
+      .catch((e) => toast((e as Error).message, 'error'))
+  }, [toast])
+
+  useEffect(() => {
+    load()
+    // 글꼴 폴더에 파일을 넣고 돌아오면 목록을 새로 읽는다
+    const onFocus = () => document.visibilityState === 'visible' && load()
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [load])
+
+  const save = useCallback(
+    async (patch: Record<string, unknown>) => {
+      try {
+        setSettings(await put<Settings>('/api/settings', patch))
+        toast('저장했습니다. 다음 번역부터 적용됩니다.')
+      } catch (e) {
+        toast((e as Error).message, 'error')
+      }
+    },
+    [toast],
+  )
+  const emboldenSlider = useSliderSetting('bold_embolden', save)
+  const widthSlider = useSliderSetting('dialogue_width', save)
+  // 중간 굵기 대사의 체크를 풀고 아직 글꼴을 고르지 않은 동안 — 고르기 전에는 저장하지 않는다
+  const [pickingMiddle, setPickingMiddle] = useState(false)
+
+  if (!settings) return <p style={{ color: 'var(--tone)' }}>불러오는 중…</p>
+  // 번역하는 동안에는 잠근다 — 작업 알림을 따라 시작·끝과 함께 바로 잠기고 풀린다 (알림이 아직 없으면 받아 온 값)
+  const locked = job ? job.status === 'running' : settings.locked
+
+  const openFontFolder = async () => {
+    try {
+      await post('/api/fonts/open')
+    } catch (e) {
+      toast((e as Error).message, 'error')
+    }
+  }
+
+  const check = async () => {
+    setChecking(true)
+    try {
+      await refreshSystem()
+      const backend = settings && settings.translation_backend !== 'auto' ? { backend: settings.translation_backend } : {}
+      setLogin(await post<{ ok: boolean; message: string }>('/api/system/login-check', backend))
+    } catch (e) {
+      toast((e as Error).message, 'error')
+    } finally {
+      setChecking(false)
+    }
+  }
+
+  const savePath = async (event: FormEvent) => {
+    event.preventDefault()
+    await save({ agy_path: path })
+    setEditPath(false)
+    refreshSystem()
+  }
+
+  const fonts = settings.fonts
+  // 글꼴 폴더의 파일은 파일 이름으로, 윈도우에 설치된 글꼴은 글꼴 이름으로 보인다
+  const fontName = (file: string) => {
+    const label = settings.font_labels?.[file]
+    return label ? `${label} (윈도우 글꼴)` : file.replace(/\.(ttf|otf|ttc)$/i, '')
+  }
+  const fontOf = (style: string) => fonts.find((f) => f.style === style)?.file ?? ''
+  const bold = settings.bold_font
+  const embolden = settings.bold_embolden
+  const emboldenAuto = embolden.auto && emboldenSlider.draft === null
+  const emboldenValue = emboldenSlider.draft ?? embolden.value
+  const fromStandard = settings.bold_from_standard // 서버가 이 값을 주지 않으면 체크 칸을 숨긴다
+  const middle = settings.middle_font // 서버가 이 값을 주지 않으면 중간 굵기 대사 줄을 숨긴다
+  // 중간 굵기 대사를 따로 글꼴 없이 평범한 대사 글꼴로 쓰는지 — 고른 글꼴이 없고, 고르려고 체크를 푼 것도 아닐 때
+  const middlePlain = !!middle && !middle.choice && !pickingMiddle
+  // 평범한 대사 글꼴에 굵기를 더해 그리는 중간 굵기 대사는 굵은 대사 두께를 서버가 준 몫(share)만큼 따라간다 — 막대를 끄는 동안은 미리보기도 그만큼
+  const middleEmbolden = !middle
+    ? 0
+    : middle.synthetic
+      ? Math.min(embolden.max, Math.max(0, middle.embolden + (emboldenValue - embolden.value) * (middle.share ?? 0.5)))
+      : middle.embolden
+  const width = settings.dialogue_width
+  // 장평 막대를 끄는 동안은 대사 미리보기도 그 폭으로 (놓으면 서버가 주는 값)
+  const widthScale = (saved?: number) => (widthSlider.draft !== null ? widthSlider.draft / 100 : saved)
+  // 해설 글꼴로 쓰는 글자(말풍선 밖 평문 포함) — 스위치를 켜면 평범한 대사 글꼴
+  const narrationFile = fontOf(settings.narration_as_standard ? 'standard' : 'narration')
+  const narrationSample = fonts.find((f) => f.style === 'narration')?.sample ?? '그날, 모든 것이 바뀌었다.'
+  const found = !!system?.translation_found
+  // 모델·생각 깊이를 보여 줄 CLI — 자동이면 지금 실제로 쓰는 것
+  const targetId = settings.translation_backend === 'auto' ? settings.translation_active : settings.translation_backend
+  const target = settings.translation_backends.find((b) => b.id === targetId) ?? null
+  const modelId = target ? settings.translation_models[target.id] ?? '' : ''
+  const model = target?.models.find((m) => m.id === modelId) ?? target?.models[0]
+  const efforts = model?.efforts ?? target?.efforts ?? []
+  const effortDefault = settings.translation_effort_default
+  const effortId = target ? settings.translation_efforts[target.id] ?? effortDefault : effortDefault
+  const effortName = (id: string) => EFFORT_LABELS[id] ?? efforts.find((e) => e.id === id)?.label ?? id
+  const showAgyPath = settings.translation_backend === 'antigravity' || targetId === 'antigravity'
+
+  return (
+    <div className="settings">
+      <header>
+        <h1>{review ? '처음 설정' : '설정'}</h1>
+        <p><Prose>
+          {review
+            ? '번역을 시작하기 전에 설정을 한 번씩 확인합니다. 그대로 두고 넘어가도 되고, 나중에 언제든 바꿀 수 있습니다. 바꾸면 바로 저장됩니다.'
+            : '바꾸면 바로 저장되고 다음 번역부터 적용됩니다. 여기에 없는 값은 여러 작품으로 시험해서 정해 두었습니다.'}
+        </Prose></p>
+      </header>
+      {review ? (
+        <ol className="settings-nav" aria-label="설정 순서">
+          {AREAS.map((a, index) => (
+            <li key={a.id}>
+              <button
+                type="button"
+                className={index < step ? 'seen' : undefined}
+                aria-current={index === step ? 'step' : undefined}
+                disabled={index > step}
+                onClick={() => moveTo(index)}
+              >
+                <span className="num" aria-hidden="true">
+                  {index < step ? <CheckIcon size={14} /> : index + 1}
+                </span>
+                {a.label}
+              </button>
+            </li>
+          ))}
+        </ol>
+      ) : (
+        <nav className="settings-nav" aria-label="설정 영역">
+          {AREAS.map((a) => (
+            <a key={a.id} href={`#/settings/${a.id}`} aria-current={a.id === current.id ? 'page' : undefined}>
+              {a.label}
+            </a>
+          ))}
+        </nav>
+      )}
+      <div className="settings-body">
+        {locked && (
+          <div className="notice info">
+            <AlertIcon />
+            <span className="grow">번역하는 동안에는 설정을 바꿀 수 없습니다. 끝나거나 멈춘 뒤에 바꾸세요.</span>
+          </div>
+        )}
+
+        {current.id === 'translate' && (
+          <section className="panel" aria-labelledby="s-translate">
+            <h2 id="s-translate">번역</h2>
+            <div className="setting-row">
+              <span className={`status-icon ${found && login?.ok !== false ? 'ok' : 'bad'}`}>
+                {found && login?.ok !== false ? <CheckIcon /> : <AlertIcon />}
+              </span>
+              <div className="text">
+                <b>{found ? `${system?.translation_label}로 번역합니다` : '번역에 쓸 AI를 찾지 못했습니다'}</b>
+                <span><Prose>
+                  {login
+                    ? login.message
+                    : found
+                      ? '로그인 상태는 ‘연결 확인’으로 확인할 수 있습니다.'
+                      : 'Antigravity CLI, Claude Code, Codex CLI 가운데 하나를 설치하고 터미널에서 한 번 실행해 로그인하세요.'}
+                </Prose></span>
+              </div>
+              <button className="btn small" onClick={check} aria-disabled={checking}>
+                {checking && <span className="spinner" aria-hidden="true" />}
+                연결 확인
+              </button>
+            </div>
+            <div className="divider" />
+            <div className="choice">
+              <label htmlFor="translation-backend">
+                번역에 쓸 AI
+              </label>
+              <select
+                id="translation-backend"
+                name="translation-backend"
+                className="select"
+                style={{ alignSelf: 'flex-start', minWidth: 240 }}
+                value={settings.translation_backend}
+                disabled={locked}
+                onChange={(e) => {
+                  setLogin(null)
+                  save({ translation_backend: e.target.value }).then(refreshSystem)
+                }}
+              >
+                {settings.translation_choices.map((choice) => {
+                  const backend = settings.translation_backends.find((b) => b.id === choice.id)
+                  return (
+                    <option key={choice.id} value={choice.id}>
+                      {choice.label}
+                      {backend && !backend.found ? ' (설치 안 됨)' : ''}
+                    </option>
+                  )
+                })}
+              </select>
+              {target && (
+                <>
+                  <label htmlFor="translation-model">
+                    모델
+                  </label>
+                  <select
+                    id="translation-model"
+                    name="translation-model"
+                    className="select"
+                    style={{ alignSelf: 'flex-start', minWidth: 240 }}
+                    value={modelId}
+                    disabled={locked}
+                    onChange={(e) => save({ translation_models: { [target.id]: e.target.value } })}
+                  >
+                    {target.models.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.id === '' ? '기본 모델' : m.label}
+                      </option>
+                    ))}
+                  </select>
+                </>
+              )}
+              {target && efforts.length > 0 && (
+                <>
+                  <label htmlFor="translation-effort">
+                    생각 깊이
+                  </label>
+                  <select
+                    id="translation-effort"
+                    name="translation-effort"
+                    className="select"
+                    style={{ alignSelf: 'flex-start', minWidth: 240 }}
+                    value={effortId}
+                    disabled={locked}
+                    onChange={(e) => save({ translation_efforts: { [target.id]: e.target.value } })}
+                  >
+                    {efforts.map((effort) => (
+                      <option key={effort.id} value={effort.id}>
+                        {effortName(effort.id)}
+                        {effort.id === effortDefault ? ' (권장)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="help"><Prose>
+                    깊을수록 번역에 시간을 더 들입니다. ‘{effortName(effortDefault)}’{objectParticle(effortName(effortDefault))} 권장합니다.
+                    {!['low', 'medium'].includes(effortDefault) && efforts.some((e) => e.id === 'medium') ? ' 빨리 끝내려면 ‘보통’으로 낮추세요.' : ''}
+                  </Prose></span>
+                </>
+              )}
+              {!target && settings.translation_backend === 'auto' && (
+                <span className="help"><Prose>설치된 AI를 찾으면 여기서 모델과 생각 깊이를 고를 수 있습니다.</Prose></span>
+              )}
+            </div>
+            {showAgyPath && (
+            <div className="setting-row" style={{ alignItems: 'flex-start' }}>
+              <div className="text">
+                <b>Antigravity CLI 위치</b>
+                <span style={{ overflowWrap: 'anywhere' }}>
+                  {settings.agy_path ? settings.agy_path : system?.agy_path ? `${system.agy_path} (자동으로 찾음)` : '자동으로 찾습니다'}
+                </span>
+              </div>
+              {!editPath && (
+                <button className="link" onClick={() => { setPath(settings.agy_path); setEditPath(true) }} disabled={locked}>
+                  위치 직접 입력
+                </button>
+              )}
+            </div>
+            )}
+            {showAgyPath && editPath && (
+              <form className="field" onSubmit={savePath}>
+                <label htmlFor="agy-path">agy.exe 전체 경로 (비우면 자동으로 찾습니다)</label>
+                <div className="row">
+                  <input id="agy-path" name="agy-path" className="input" value={path} onChange={(e) => setPath(e.target.value)} placeholder="C:\Users\…\AppData\Local\agy\bin\agy.exe" spellCheck={false} autoComplete="off" />
+                  <button className="btn" type="submit">저장</button>
+                  <button className="btn ghost" type="button" onClick={() => setEditPath(false)}>취소</button>
+                </div>
+              </form>
+            )}
+            <div className="divider" />
+            <div className="choice">
+              <label htmlFor="sessions">
+                번역 동시 진행
+              </label>
+              <select
+                id="sessions"
+                name="sessions"
+                className="select"
+                style={{ alignSelf: 'flex-start', minWidth: 180 }}
+                value={settings.sessions}
+                disabled={locked}
+                onChange={(e) => save({ sessions: Number(e.target.value) })}
+              >
+                {Array.from({ length: settings.sessions_range[1] - settings.sessions_range[0] + 1 }, (_, i) => settings.sessions_range[0] + i).map((n) => (
+                  <option key={n} value={n}>
+                    {n}묶음{n === settings.sessions_default ? ' (권장)' : ''}
+                  </option>
+                ))}
+              </select>
+              <span className="help"><Prose>
+                쪽을 읽는 동안 번역도 함께 진행합니다. 번역이 밀리면 여러 묶음을 동시에 요청합니다. 많을수록 빠르지만 사용량 한도에 더 빨리 도달할 수 있습니다.
+              </Prose></span>
+            </div>
+            <div className="divider" />
+            <div className="setting-row">
+              <div className="text">
+                <b id="fit-label">좁은 말풍선은 한 번 더 짧게 번역하기</b>
+                <span><Prose>글자가 너무 작아지거나 단어가 두 줄로 나뉘는 말풍선만 번역 AI에 더 짧은 번역을 한 번 더 요청합니다. 그런 말풍선이 조금 줄어들지만, 20쪽짜리 한 화에 15초쯤 더 걸립니다.</Prose></span>
+              </div>
+              <button className="switch" role="switch" aria-checked={settings.fit_translation} aria-labelledby="fit-label" disabled={locked} onClick={() => save({ fit_translation: !settings.fit_translation })}>
+                <span />
+              </button>
+            </div>
+            {settings.polish_translation !== undefined && (
+              <>
+                <div className="divider" />
+                <div className="setting-row">
+                  <div className="text">
+                    <b id="polish-label">번역을 한 번 더 다듬기</b>
+                    <span><Prose>
+                      번역이 끝난 뒤 번역 AI가 한 번 더 읽고, 일본어를 그대로 옮긴 듯 어색한 대사만 골라 자연스러운 한국어로 고칩니다.
+                      100줄 중 4줄쯤 바뀌고, 번역 사용량이 절반가량 더 들며 한 화에 10~15초쯤 더 걸립니다. 다음 번역부터 적용됩니다.
+                    </Prose></span>
+                  </div>
+                  <button className="switch" role="switch" aria-checked={settings.polish_translation} aria-labelledby="polish-label" disabled={locked} onClick={() => save({ polish_translation: !settings.polish_translation })}>
+                    <span />
+                  </button>
+                </div>
+              </>
+            )}
+            {settings.translate_sfx !== undefined && (
+              <>
+                <div className="divider" />
+                <div className="setting-row">
+                  <div className="text">
+                    <b id="sfx-label">효과음도 번역하기</b>
+                    <span><Prose>
+                      효과음·의태어(두근두근, 꽉 같은 글자)도 한국어로 바꿉니다. 다만 효과음을 전부 찾아내지는 못해서, 큰 효과음은
+                      원문 그대로 남고 작은 효과음도 일부는 빠질 수 있습니다. 이미 번역한 책은 ‘처음부터 다시 번역’해야 바뀝니다.
+                    </Prose></span>
+                  </div>
+                  <button className="switch" role="switch" aria-checked={settings.translate_sfx} aria-labelledby="sfx-label" disabled={locked} onClick={() => save({ translate_sfx: !settings.translate_sfx })}>
+                    <span />
+                  </button>
+                </div>
+              </>
+            )}
+            {settings.artwork_filter && (
+              <>
+                <div className="divider" />
+                <div className="choice">
+                  <label htmlFor="artwork-filter">
+                    글자로 잘못 인식한 그림 거르기
+                  </label>
+                  <select
+                    id="artwork-filter"
+                    name="artwork-filter"
+                    className="select"
+                    style={{ alignSelf: 'flex-start', minWidth: 180 }}
+                    value={settings.artwork_filter.value}
+                    disabled={locked}
+                    onChange={(e) => save({ artwork_filter: e.target.value })}
+                  >
+                    {settings.artwork_filter.choices.map((choice) => (
+                      <option key={choice.id} value={choice.id}>
+                        {choice.label}
+                        {choice.id === settings.artwork_filter?.default ? ' (권장)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <span className="help"><Prose>
+                    그림의 선이나 낙서, 효과음 표시를 글자로 잘못 인식하면 그 자리를 지우고 엉뚱한 번역을 넣게 됩니다. 강할수록 많이
+                    걸러 내지만 작은 글자도 가끔 함께 빠집니다. 이미 번역한 책은 처음부터 다시 번역해야 바뀝니다.
+                  </Prose></span>
+                </div>
+              </>
+            )}
+          </section>
+        )}
+
+        {current.id === 'guide' && settings.translation_guide && (
+          <GuideSetting guide={settings.translation_guide} locked={locked} save={save} />
+        )}
+
+        {current.id === 'dictionary' && <DictionarySetting />}
+
+        {current.id === 'fonts' && (
+          <section className="panel fonts" aria-labelledby="s-fonts">
+            <div className="panel-head">
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+                <h2 id="s-fonts">글꼴</h2>
+                <p className="lead"><Prose>원문 글씨의 종류에 따라 아래에서 고른 글꼴로 씁니다. 글꼴 파일(.ttf, .otf)을 글꼴 폴더에 넣으면 목록에 표시됩니다. 윈도우에 설치된 한글 글꼴도 함께 표시됩니다.</Prose></p>
+              </div>
+              <button className="btn small" onClick={openFontFolder}>
+                <FolderIcon />
+                글꼴 폴더 열기
+              </button>
+            </div>
+            {fonts.map((font) => (
+              <Fragment key={font.style}>
+              <div className="font-row">
+                <label htmlFor={`font-${font.style}`}>{font.label}</label>
+                <select
+                  id={`font-${font.style}`}
+                  name={`font-${font.style}`}
+                  value={font.off ? FONT_OFF : font.file}
+                  disabled={locked || font.off}
+                  onChange={(e) => save({ fonts: { [font.style]: e.target.value } })}
+                >
+                  {font.off && <option value={FONT_OFF}>비활성화</option>}
+                  {!settings.font_files.includes(font.file) && <option value={font.file}>{font.file || '선택 안 함'}</option>}
+                  {settings.font_files.map((file) => (
+                    <option key={file} value={file}>
+                      {fontName(file)}
+                    </option>
+                  ))}
+                </select>
+                <FontPreview
+                  file={font.off ? fontOf('standard') : font.file}
+                  sample={font.sample}
+                  scale={
+                    font.off
+                      ? widthScale(fonts.find((f) => f.style === 'standard')?.horizontal_scale)
+                      : font.style === 'standard'
+                        ? widthScale(font.horizontal_scale)
+                        : font.horizontal_scale
+                  }
+                />
+                <SourceNote style={font.style} />
+                {font.can_turn_off && (
+                  // 끄면 이 글씨로 판정된 글도 따로 글꼴 없이 평범한 대사처럼 쓴다 (글꼴 칸은 꺼짐)
+                  <label className="check embolden">
+                    <input
+                      type="checkbox"
+                      name={`font-off-${font.style}`}
+                      checked={!!font.off}
+                      disabled={locked}
+                      onChange={(e) => save({ plain_styles: { [font.style]: e.target.checked } })}
+                    />
+                    {STYLE_OFF}
+                  </label>
+                )}
+              </div>
+              {font.style === 'standard' && middle && (
+                // 중간 굵기 대사 — 체크하면 따로 글꼴 없이 평범한 대사 글꼴에 굵기만 더하고(글꼴 칸은 꺼짐), 풀면 글꼴을 고른다
+                <div className="font-row">
+                  <label htmlFor="font-middle">중간 굵기 대사</label>
+                  <select
+                    id="font-middle"
+                    name="font-middle"
+                    value={middlePlain ? FONT_OFF : middle.choice}
+                    disabled={locked || middlePlain}
+                    onChange={(e) => {
+                      setPickingMiddle(false)
+                      save({ middle_font: e.target.value })
+                    }}
+                  >
+                    {middlePlain && <option value={FONT_OFF}>비활성화</option>}
+                    {!middlePlain && !middle.choice && (
+                      <option value="" disabled>
+                        글꼴을 고르세요
+                      </option>
+                    )}
+                    {middle.choice && !settings.font_files.includes(middle.choice) && <option value={middle.choice}>{middle.choice}</option>}
+                    {settings.font_files.map((file) => (
+                      <option key={file} value={file}>
+                        {fontName(file)}
+                      </option>
+                    ))}
+                  </select>
+                  <FontPreview
+                    file={middle.synthetic || !middle.file ? font.file : middle.file}
+                    sample="나한테 맡겨 둬"
+                    weight={middle.synthetic ? undefined : middle.weight || undefined}
+                    embolden={middleEmbolden}
+                    scale={widthScale(middle.synthetic ? font.horizontal_scale : middle.horizontal_scale)}
+                  />
+                  <SourceNote style="middle" />
+                  <label className="check embolden">
+                    <input
+                      type="checkbox"
+                      name="middle-from-standard"
+                      checked={middlePlain}
+                      disabled={locked}
+                      onChange={(e) => {
+                        setPickingMiddle(!e.target.checked)
+                        if (e.target.checked && middle.choice) save({ middle_font: '' })
+                      }}
+                    />
+                    {FROM_STANDARD}
+                  </label>
+                </div>
+              )}
+              {font.style === 'standard' && (
+                // 굵은 대사 — '자동'이면 평범한 대사 글꼴과 같은 가족의 굵은 파일로 저절로 정해진다
+                <div className="font-row">
+                  <label htmlFor="font-bold">굵은 대사</label>
+                  <select
+                    id="font-bold"
+                    name="font-bold"
+                    value={fromStandard ? FONT_OFF : bold.choice}
+                    disabled={locked || fromStandard}
+                    onChange={(e) => save({ bold_font: e.target.value })}
+                  >
+                    {fromStandard && <option value={FONT_OFF}>비활성화</option>}
+                    <option value="">
+                      {bold.choice
+                        ? '자동 (평범한 대사 글꼴의 굵은 글꼴)'
+                        : bold.synthetic || !bold.file
+                          ? `자동: ${fontName(font.file)} (합성 굵게)`
+                          : `자동: ${fontName(bold.file)}${bold.emboldened ? ' + 합성 굵게' : ''}`}
+                    </option>
+                    {bold.choice && !settings.font_files.includes(bold.choice) && <option value={bold.choice}>{bold.choice}</option>}
+                    {settings.font_files.map((file) => (
+                      <option key={file} value={file}>
+                        {fontName(file)}
+                        {file === bold.choice && bold.emboldened ? ' + 합성 굵게' : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <FontPreview
+                    file={fromStandard || bold.synthetic || !bold.file ? font.file : bold.file}
+                    sample="잠깐만!!"
+                    weight={fromStandard ? undefined : bold.weight || 700}
+                    embolden={emboldenValue}
+                    scale={widthScale(fromStandard ? font.horizontal_scale : bold.horizontal_scale)}
+                  />
+                  <SourceNote style="bold" />
+                  {fromStandard !== undefined && (
+                    <label className="check embolden">
+                      <input
+                        type="checkbox"
+                        name="bold-from-standard"
+                        checked={fromStandard}
+                        disabled={locked}
+                        onChange={(e) => save({ bold_from_standard: e.target.checked })}
+                      />
+                      {FROM_STANDARD}
+                    </label>
+                  )}
+                </div>
+              )}
+              {font.style === 'standard' && (
+                // 굵은 대사에 더하는 합성 굵기 — 0이면 더하지 않음, 1이 보통 합성 굵게. 굵은 대사 줄과 한 묶음(구분선 없음)
+                <div className="font-row joined">
+                  <label htmlFor="bold-embolden">굵은 대사 두께</label>
+                  <div className="embolden">
+                    <div className="embolden-bar">
+                      <span aria-hidden="true">더하지 않음</span>
+                      <input
+                        id="bold-embolden"
+                        name="bold-embolden"
+                        type="range"
+                        min={0}
+                        max={embolden.max}
+                        step={embolden.step}
+                        value={emboldenValue}
+                        disabled={locked}
+                        aria-valuetext={emboldenText(emboldenValue, emboldenAuto)}
+                        onChange={(e) => emboldenSlider.change(Number(e.target.value))}
+                      />
+                      <span aria-hidden="true">아주 굵게</span>
+                    </div>
+                    <div className="embolden-foot">
+                      <span className="num" aria-hidden="true">
+                        {emboldenText(emboldenValue, emboldenAuto)}
+                      </span>
+                      <button
+                        className="btn small"
+                        aria-pressed={emboldenAuto}
+                        disabled={locked}
+                        onClick={() => emboldenSlider.reset(null)}
+                      >
+                        자동
+                      </button>
+                    </div>
+                    <p className="hint"><Prose>
+                      {fromStandard
+                        ? '평범한 대사 글꼴을 이만큼 굵게 해서 굵은 대사를 씁니다. 1이 일반적인 굵기이고 2는 그 두 배입니다. 자동은 1입니다.'
+                        : '고른 굵은 대사 글꼴을 이만큼 더 굵게 합니다. 1이 일반적인 굵기이고 2는 그 두 배입니다. 자동일 때는 글꼴이 충분히 굵으면 그대로 쓰고, 아니면 1만큼 굵게 합니다.'}
+                      {middle?.synthetic && ' 따로 글꼴을 사용하지 않는 중간 굵기 대사는 평범한 대사와 굵은 대사 사이 굵기가 되도록 함께 따라갑니다.'}
+                    </Prose></p>
+                  </div>
+                </div>
+              )}
+              {font.style === 'standard' && width && (
+                // 대사 장평 — 말풍선 안 평범한 대사·중간 굵기 대사·굵은 대사의 글자 가로 폭
+                <div className="font-row">
+                  <label htmlFor="dialogue-width">
+                    대사 장평
+                    <span className="sub">(평범·중간·굵은 대사)</span>
+                  </label>
+                  <div className="embolden">
+                    <div className="embolden-bar">
+                      <span aria-hidden="true">좁게 ({width.range[0]}%)</span>
+                      <input
+                        id="dialogue-width"
+                        name="dialogue-width"
+                        type="range"
+                        min={width.range[0]}
+                        max={width.range[1]}
+                        step={width.step}
+                        value={widthSlider.draft ?? width.value}
+                        list="width-ticks"
+                        disabled={locked}
+                        aria-valuetext={`${widthSlider.draft ?? width.value}%`}
+                        onChange={(e) => widthSlider.change(Number(e.target.value))}
+                      />
+                      <datalist id="width-ticks">
+                        <option value={width.default} />
+                      </datalist>
+                      <span aria-hidden="true">글꼴 그대로 ({width.range[1]}%)</span>
+                    </div>
+                    <div className="embolden-foot">
+                      <span className="num" aria-hidden="true">
+                        {widthSlider.draft ?? width.value}%{(widthSlider.draft ?? width.value) === width.default ? ' (기본)' : ''}
+                      </span>
+                      <button
+                        className="btn small"
+                        aria-pressed={(widthSlider.draft ?? width.value) === width.default}
+                        disabled={locked}
+                        onClick={() => widthSlider.reset(width.default)}
+                      >
+                        기본값으로
+                      </button>
+                    </div>
+                    <div className="row-sample">
+                      <FontPreview file={font.file} sample={font.sample} scale={(widthSlider.draft ?? width.value) / 100} />
+                    </div>
+                    <p className="hint"><Prose>
+                      장평은 글자의 가로 폭입니다(자간은 글자 사이 간격). 말풍선 안 평범한 대사·중간 굵기 대사·굵은 대사에 적용되며,
+                      낮출수록 글자가 홀쭉해집니다.
+                    </Prose></p>
+                  </div>
+                </div>
+              )}
+              </Fragment>
+            ))}
+          </section>
+        )}
+
+        {current.id === 'typesetting' && (
+          <section className="panel" aria-labelledby="s-typesetting">
+            <h2 id="s-typesetting">글자 쓰기</h2>
+            <div className="setting-row">
+              <div className="text">
+                <b id="narration-label">해설도 평범한 대사 글꼴로 쓰기</b>
+                <span><Prose>켜면 해설 글꼴로 쓰던 글자를 모두 평범한 대사 글꼴로 씁니다. 원문에서 가는 명조체로 쓴 글자, 말풍선 밖의 평범한 글자, 꼬리 없는 네모 해설 상자가 여기에 해당합니다.</Prose></span>
+                <div className="row-sample">
+                  <FontPreview file={narrationFile} sample={narrationSample} />
+                </div>
+              </div>
+              <button className="switch" role="switch" aria-checked={settings.narration_as_standard} aria-labelledby="narration-label" disabled={locked} onClick={() => save({ narration_as_standard: !settings.narration_as_standard })}>
+                <span />
+              </button>
+            </div>
+            <div className="divider" />
+            <div className="setting-row">
+              <div className="text">
+                <b id="vertical-label">좁고 긴 말풍선은 세로로 쓰기</b>
+                <span><Prose>세로쓰기는 항상 한 줄로만 씁니다. 끄면 모두 가로로 씁니다.</Prose></span>
+              </div>
+              <button className="switch" role="switch" aria-checked={settings.vertical_text} aria-labelledby="vertical-label" disabled={locked} onClick={() => save({ vertical_text: !settings.vertical_text })}>
+                <span />
+              </button>
+            </div>
+            <div className="divider" />
+            <div className="setting-row">
+              <div className="text">
+                <b id="slant-label">뾰족한 말풍선의 외침은 기울여 쓰기</b>
+                <span><Prose>가시나 폭발처럼 뾰족한 말풍선에서 굵게 쓰는 느낌표 대사를 오른쪽으로 조금 기울여 씁니다. 굵은 대사와 중간 굵기 대사가 해당하고, 맞닿은 말풍선의 굵은 대사도 함께 기울입니다. 평범한 대사처럼 가는 글씨, 둥근 말풍선, 세로로 쓴 대사는 기울이지 않습니다. 정식 발매본도 출판사마다 달라서 기본값은 꺼짐입니다.</Prose></span>
+                <div className="row-sample">
+                  <FontPreview
+                    file={fromStandard || bold.synthetic || !bold.file ? fontOf('standard') : bold.file}
+                    sample="거기 서!!"
+                    weight={fromStandard ? undefined : bold.weight || 700}
+                    embolden={emboldenValue}
+                    scale={widthScale(fromStandard ? fonts.find((f) => f.style === 'standard')?.horizontal_scale : bold.horizontal_scale)}
+                    slant={settings.slant_exclamations}
+                  />
+                </div>
+              </div>
+              <button className="switch" role="switch" aria-checked={settings.slant_exclamations} aria-labelledby="slant-label" disabled={locked} onClick={() => save({ slant_exclamations: !settings.slant_exclamations })}>
+                <span />
+              </button>
+            </div>
+            {settings.freeform_rim && (
+              <>
+                <div className="divider" />
+                <RimSetting rim={settings.freeform_rim} locked={locked} save={save} file={narrationFile} />
+              </>
+            )}
+            {settings.freeform_fit_mode && settings.freeform_shrink_min && settings.freeform_widen_max && (
+              <>
+                <div className="divider" />
+                <FreeformFitSetting
+                  mode={settings.freeform_fit_mode}
+                  shrink={settings.freeform_shrink_min}
+                  widen={settings.freeform_widen_max}
+                  locked={locked}
+                  save={save}
+                />
+              </>
+            )}
+          </section>
+        )}
+
+        {current.id === 'computer' && (
+          <section className="panel" aria-labelledby="s-computer">
+            <h2 id="s-computer">컴퓨터</h2>
+            {settings.batch_scale && (
+              <div className="choice">
+                <label htmlFor="batch-scale">배치 크기</label>
+                <select
+                  id="batch-scale"
+                  name="batch-scale"
+                  className="select"
+                  style={{ alignSelf: 'flex-start', minWidth: 180 }}
+                  value={settings.batch_scale.value}
+                  disabled={locked}
+                  onChange={(e) => save({ batch_scale: Number(e.target.value) })}
+                >
+                  {settings.batch_scale.choices.map((choice) => (
+                    <option key={choice.id} value={choice.id}>
+                      {choice.label}
+                    </option>
+                  ))}
+                </select>
+                <span className="help"><Prose>
+                  글자를 읽고 지울 때 한 번에 처리하는 양입니다. 그래픽카드 메모리(VRAM)가 8GB 이상이면 ‘기본’을 권장합니다. 6GB면
+                  ‘기본의 1/4’을 권장합니다. 6GB보다 작으면 메모리가 모자라 번역할 수 없습니다. 가장 낮게 잡으면 메모리를 0.4GB쯤
+                  덜 쓰고 8%쯤 느려집니다.
+                </Prose></span>
+                <span className="help"><Prose>
+                  모든 모델은 RTX 5070 Ti(16GB)에서 시험했습니다. 6~14GB는 그 카드에서 쓸 수 있는 메모리를 그만큼으로 제한해서
+                  확인한 값입니다.
+                  {system?.gpu ? ` 지금 그래픽카드: ${system.gpu}` : ''}
+                </Prose></span>
+              </div>
+            )}
+          </section>
+        )}
+
+        {review && (
+          <div className="review-bar">
+            <span className="num">
+              {step + 1} / {AREAS.length}
+            </span>
+            <span className="grow" />
+            {step > 0 && (
+              <button className="btn" onClick={() => moveTo(step - 1)}>
+                이전
+              </button>
+            )}
+            {last ? (
+              <button className="btn primary" onClick={finish} aria-disabled={finishing}>
+                {finishing && <span className="spinner" aria-hidden="true" />}
+                설정 마치고 시작하기
+              </button>
+            ) : (
+              <button className="btn primary" onClick={() => moveTo(step + 1)}>
+                다음: {AREAS[step + 1].label}
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

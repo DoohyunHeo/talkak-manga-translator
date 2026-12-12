@@ -1,0 +1,628 @@
+"""한 쪽 안에서 글자 크기와 방향을 맞춘다 — 대사 키우기, 강조 키우기, 맞닿은 말풍선, 화면 글줄, 같은 칸의 말풍선 밖 글."""
+import math
+from dataclasses import replace
+from typing import List
+import numpy as np
+from src import config, page_consistency, typeset_qa
+from src.text_layout import (
+    plan_freeform_text, is_light_text, rewrap_horizontal_at_size, seam_wrap_at_size, short_word_split,
+    horizontal_candidate,
+)
+from src.text_renderer import measure_text, measure_vertical_text
+from src.text_fitting import SEAM_WORD_GAIN, count_determiner_breaks, count_glued_breaks, worsens_phrasing
+from src.text_wrapping import (
+    count_inside_breaks, count_lone_middle_lines, count_midword_breaks, count_name_breaks, worsens_line_breaks,
+)
+from src.speech_groups import (
+    WEIGHT_STYLES, attached_boxes, box_area, bubble_panels, joined_bubble_groups, linked_groups, same_size_px,
+    same_size_source, size_clusters, source_px, speech_px,
+)
+from src.freeform_groups import freeform_panels
+from src.bubble_jobs import (
+    OUTLINE_MARGIN_RATIO, TextJob, ref_cap, rewrap_allowed, text_extent, is_emphasis, logger,
+    page_dialogue_px,
+)
+from src.freeform_jobs import freeform_neighbors, freeform_setup, multi_column_caption
+from src.job_finalize import finalize_job
+
+# 방향을 맞추느라 지금 크기의 이 배보다 작아지면 제 방향 그대로 둔다 (가로→세로·세로→가로 모두)
+_JOINED_SWITCH_MIN = 0.9
+
+
+def unify_joined_directions(page_data, jobs, page_gray=None, joined=None):
+    """붙은 말풍선 무리 안에서 가로와 세로가 갈렸고 글자 상자가 가장 큰 조각이 가로면, 세로로 잡힌 조각의 계획을 가로로
+    바꾼다 (일감을 고친다). joined는 이 쪽에서 이미 잰 붙은 말풍선 무리 — 주지 않으면 여기서 잰다."""
+    by_index = {job.index: job for job in jobs}
+    for group in (joined_bubble_groups(page_data.speech_bubbles, page_gray) if joined is None else joined):
+        members = [by_index[i] for i in group if i in by_index]
+        if len(members) < 2 or len({job.plan.vertical for job in members}) < 2:
+            continue
+        leader = max(members, key=lambda job: box_area(job.element.text_box))
+        if leader.plan.vertical:
+            continue  # 가로 조각을 세로 조각 따라 세로로 바꾸지 않는다 — 조각마다 혼자서 구제 시험을 치렀다
+        for job in members:
+            if not job.plan.vertical or job.fixed_size:
+                continue
+            text, size = horizontal_candidate(job.element, job.target_width, job.target_height,
+                                              job.font_path, job.style)
+            # 짧은 말을 글자 하나씩 끊는 가로는 쓰지 않는다 — 세로 구제가 이 끊김을 피하려고 세로를 고른 조각이다
+            upright_size = job.choice_size or job.plan.font_size
+            if size < _JOINED_SWITCH_MIN * upright_size or short_word_split(job.element, text) is not None:
+                continue
+            # 자리는 세로 계획이 놓인 기준점 그대로
+            job.plan = replace(job.plan, text=text, font_size=size, vertical=False, vertical_column_height=None,
+                               align="center", anchor="mm")
+
+
+# 말풍선 보통 대사는 지금 크기보다 최대 12% 큰 크기를 먼저 해 본다 — 안쪽 영역(여백 포함)에 들어가고 어절 끊김·붙일 짝
+# 끊김이 늘지 않을 때만 (보통 대사는 말풍선 여백에 비해 작게 들어가기 쉽다). 쪽 안 크기 맞추기는 그 뒤 크기로 한다.
+# 굵은 대사도 같은 만큼 키워 본다 — 강조 대사로 뽑히지 않은 굵은 대사가, 같은 글이 보통·중간 굵기일 때보다 작게 나오지 않게.
+# 강조 대사로 키울 굵은 대사(is_emphasis)는 건너뛴다: 여기서 먼저 키우면 강조 키우기의 조건(쪽 대사 중앙의 EMPHASIS_MIN배
+# 미만)을 넘겨 더 큰 강조 크기를 못 받는다
+_DIALOGUE_GROW = 1.12
+_GROW_STYLES = ("standard", "semibold", "shouting", "narration", "handwriting", "scared")
+# 말풍선 글자가 쪽 대사 중앙 크기(1단계 측정)의 이 배보다 작으면 들어가는 데까지 키운다 — 세로·손글씨 대사는 쪽 안 크기
+# 맞추기 대상이 아니라 작게 남는다
+_MIN_SIZE_OF_PAGE = 0.7
+
+
+def grow_dialogue(jobs, dialogue_px):
+    for job in jobs:
+        if job.emphasis or job.fixed_size:
+            continue
+        if job.element.font_style == "shouting" and is_emphasis(job.element, dialogue_px, job.ref_size):
+            continue
+        current = int(job.plan.font_size)
+        small = dialogue_px and current < _MIN_SIZE_OF_PAGE * dialogue_px
+        if job.element.font_style not in _GROW_STYLES and not small:
+            continue
+        top = int(current * _DIALOGUE_GROW)
+        if small:
+            top = max(top, int(round(_MIN_SIZE_OF_PAGE * dialogue_px)))
+        cap = ref_cap(job.ref_size)
+        if cap:
+            top = min(top, cap)
+        for size in range(top, current, -1):
+            candidate = _resized(job, size)
+            if candidate is not None:
+                job.plan = candidate
+                break
+
+
+EMPHASIS_MIN = 1.25
+_EMPHASIS_MAX = 1.5
+_EMPHASIS_MAX_FILL = 0.6  # 글자 덩어리가 목표 영역의 이 비율을 넘게 키우지 않는다 — 말풍선이 답답해졌다
+
+
+def grow_emphasis(jobs, dialogue_px, skip=()):
+    for job in jobs:
+        if job.index in skip or job.fixed_size or not is_emphasis(job.element, dialogue_px, job.ref_size):
+            continue
+        current = int(job.plan.font_size)
+        top = int(_EMPHASIS_MAX * dialogue_px)
+        cap = ref_cap(job.ref_size)
+        if cap:
+            top = min(top, cap)
+        if current < EMPHASIS_MIN * dialogue_px:
+            for size in range(top, current, -1):
+                candidate = _resized(job, size)
+                if candidate is None:
+                    continue
+                width, height = text_extent(candidate)
+                if width * height <= _EMPHASIS_MAX_FILL * job.target_width * job.target_height:
+                    job.plan = candidate
+                    break
+        job.emphasis = True  # 쪽 안 크기 맞추기가 보통 대사 크기로 되돌리지 않게
+
+
+# 강조 대사 가운데 낱말을 통째로 둔 줄바꿈으로는 더 키우지 못한 것(좁고 긴 말풍선의 한두 낱말)은, 낱말을 형태소 경계에서
+# 갈라 줄을 더 쌓고 키운다 — 원문은 세로쓰기로 말풍선을 채우는데 한국어는 한 줄로 작게 남아, 같은 칸의 같은 글씨보다 눈에
+# 띄게 작았다. 처음 맞출 때와 같이(text_fitting.SEAM_WORD_GAIN) 지금 크기보다 그 배 이상 커질 때만 가른다. 같은 칸에
+# 글씨체가 같고 원문 글자 크기가 비슷한 다른 가로 대사가 있으면 그 크기의 _SEAM_SIBLING_RATIO배까지만 키운다 — 짝은 못 크는데
+# 혼자 크면 한 칸 안의 크기가 갈린다 (함께 가를 수 있는 짝은 가른 뒤의 크기로 본다). 가른 계획은 표시해 두어(seam_wrapped)
+# 뒤 단계가 크기를 바꿀 때 줄바꿈을 다른 방식으로 다시 고르지 않게 한다
+_SEAM_SIBLING_RATIO = 1.15
+
+
+def _seam_growth(job, low, high):
+    """low 이상 high 이하에서 낱말을 형태소 경계에서 가른 가장 큰 계획 — 글 덩어리가 목표 영역의 _EMPHASIS_MAX_FILL을 넘지
+    않는 것. 없으면 None."""
+    for size in range(int(high), int(low) - 1, -1):
+        candidate = _seam_resized(job, size)
+        if candidate is None:
+            continue
+        width, height = text_extent(candidate)
+        if width * height <= _EMPHASIS_MAX_FILL * job.target_width * job.target_height:
+            return candidate
+    return None
+
+
+def grow_emphasis_at_seams(page_data, page_gray, jobs, dialogue_px, skip=()):
+    """강조 키우기(grow_emphasis)가 낱말을 통째로 둔 채로는 목표 크기에 못 미친 가로 대사를, 낱말을 형태소 경계에서 갈라
+    키운다. 같은 칸의 같은 글씨 짝보다 _SEAM_SIBLING_RATIO배 넘게 커지지는 않는다."""
+    reach, floors = {}, {}
+    for job in jobs:
+        if (job.index in skip or job.fixed_size or job.plan.vertical
+                or not is_emphasis(job.element, dialogue_px, job.ref_size)):
+            continue
+        current = int(job.plan.font_size)
+        if current >= EMPHASIS_MIN * dialogue_px:
+            continue
+        top = int(_EMPHASIS_MAX * dialogue_px)
+        cap = ref_cap(job.ref_size)
+        if cap:
+            top = min(top, cap)
+        floors[job.index] = math.ceil(SEAM_WORD_GAIN * current)
+        candidate = _seam_growth(job, floors[job.index], top)
+        if candidate is not None:
+            reach[job.index] = candidate
+    if not reach:
+        return
+    by_index = {job.index: job for job in jobs}
+    where = bubble_panels(page_data, page_gray, list(by_index))
+    for index, candidate in reach.items():
+        job = by_index[index]
+        mates = [other for other in jobs
+                 if other.index != index and not other.plan.vertical and where and where[other.index] == where[index]
+                 and other.element.font_style == job.element.font_style
+                 and same_size_px(other.element, job.element, source=speech_px)]
+        if mates:
+            limit = int(_SEAM_SIBLING_RATIO * min(int((reach.get(other.index) or other.plan).font_size) for other in mates))
+            if candidate.font_size > limit:
+                candidate = _seam_growth(job, floors[index], limit)
+        if candidate is not None:
+            job.plan, job.rendered, job.seam_wrapped = candidate, None, True
+
+
+# 화면 글줄 묶음 — 채팅 목록·LINE 창처럼 가로 글자 상자들이 세로로 가지런히 쌓였거나 한 줄에 나란하면 한 화면으로 보고
+# 글자 크기(가장 작은 것)·글씨체(가장 많은 것)를 맞춘다 — 줄마다 따로 맞추면 크기와 굵기가 들쭉날쭉하다
+_SCREEN_MIN_ASPECT = 1.8    # 가로 ÷ 세로 이 값 이상인 상자만 글줄로 본다
+_SCREEN_SIZE_RATIO = 1.5    # 묶음 안 원문 글자 크기가 이 배 안으로 고르다
+_SCREEN_MIN_LINES = 3
+_SCREEN_GAP = 1.2           # 위아래 틈이 상자 높이의 이 배 이하
+_SCREEN_ALIGN = 1.0         # 왼쪽·가운데·오른쪽 끝 가운데 하나가 상자 높이의 이 배 안으로 맞아야 쌓인 것
+_SCREEN_ROW_GAP = 1.0       # 한 줄에 나란한 두 상자의 옆 틈 (상자 높이 배)
+
+
+def screen_line_groups(page_data):
+    """[(("bubble"|"freeform", 번호), ...), ...] — 둘 이상 묶인 화면 글줄 무리."""
+    items = [(("bubble", i), b.text_element) for i, b in enumerate(page_data.speech_bubbles)]
+    items += [(("freeform", i), t) for i, t in enumerate(page_data.freeform_texts)]
+    lines = []
+    for key, element in items:
+        x1, y1, x2, y2 = element.text_box[:4]
+        if element.translated_text and element.font_size and (x2 - x1) >= _SCREEN_MIN_ASPECT * (y2 - y1):
+            lines.append((key, element))
+    elements = dict(lines)
+
+    def same_screen(key_a, key_b):
+        a, b = elements[key_a], elements[key_b]
+        if max(a.font_size, b.font_size) > _SCREEN_SIZE_RATIO * min(a.font_size, b.font_size):
+            return False
+        ax1, ay1, ax2, ay2 = a.text_box[:4]
+        bx1, by1, bx2, by2 = b.text_box[:4]
+        h = max(ay2 - ay1, by2 - by1)
+        v_gap = max(ay1, by1) - min(ay2, by2)
+        h_gap = max(ax1, bx1) - min(ax2, bx2)
+        stacked = (0 <= v_gap <= _SCREEN_GAP * h and h_gap < 0
+                   and min(abs(ax1 - bx1), abs(ax2 - bx2), abs((ax1 + ax2 - bx1 - bx2) / 2)) <= _SCREEN_ALIGN * h)
+        row = -v_gap >= 0.5 * min(ay2 - ay1, by2 - by1) and 0 <= h_gap <= _SCREEN_ROW_GAP * h
+        return stacked or row
+
+    groups = linked_groups([key for key, _ in lines], same_screen)
+    sizes = {key: element.font_size for key, element in lines}
+    # 셋 이상 쌓이고 크기가 고른 것만 — 표지·예고의 제목·부제·안내(크기 1.5배 넘게 차이)를 묶어 줄이지 않게.
+    # 둘뿐인 묶음은 둘 다 어두운 바탕의 흰 글자(채팅 화면 줄)일 때만
+    light = {key for key, element in lines if is_light_text(element)}
+    return [tuple(g) for g in groups
+            if (len(g) >= _SCREEN_MIN_LINES or (len(g) == 2 and all(k in light for k in g)))
+            and max(sizes[k] for k in g) <= _SCREEN_SIZE_RATIO * min(sizes[k] for k in g)]
+
+
+def unify_screen_styles(page_data, groups):
+    """묶음마다 가장 많은 글씨체로 맞춘다 (같으면 보통체)."""
+    for group in groups:
+        elements = [page_data.speech_bubbles[i].text_element if kind == "bubble" else page_data.freeform_texts[i]
+                    for kind, i in group]
+        elements = [element for element in elements if not element.style_choice]
+        if not elements:
+            continue
+        counts = {}
+        for element in elements:
+            counts[element.font_style] = counts.get(element.font_style, 0) + 1
+        top = max(counts.values())
+        style = "standard" if counts.get("standard") == top else max(counts, key=counts.get)
+        for element in elements:
+            if element.font_style != style:
+                element.font_style, element.font_style_reason = style, "screen_group"
+
+
+def screen_group_sizes(img_pil, page_data, groups, bubble_jobs):
+    """묶음마다 가장 작은 식자 크기로 맞춘다 — 말풍선 계획은 바로 줄이고, 말풍선 밖 글자는 {번호: 크기}로 돌려준다."""
+    by_index = {job.index: job for job in bubble_jobs}
+    page_gray = np.asarray(img_pil.convert("L"))
+    dialogue_px = page_dialogue_px(page_data)
+    img_size = (img_pil.width, img_pil.height)
+    sizes = {}
+    for group in groups:
+        planned = {}
+        for kind, i in group:
+            if kind == "bubble":
+                if i in by_index and not by_index[i].plan.vertical and not by_index[i].fixed_size:
+                    planned[(kind, i)] = int(by_index[i].plan.font_size)
+            elif page_data.freeform_texts[i].translated_text and not page_data.freeform_texts[i].size_choice:
+                element, font_path, style = freeform_setup(img_pil, page_data.freeform_texts[i], dialogue_px)
+                plan, _ = plan_freeform_text(element, [], img_size, font_path, style, page_gray=page_gray,
+                                             **freeform_neighbors(page_data, i))
+                if not plan.vertical:
+                    planned[(kind, i)] = int(plan.font_size)
+        if len(planned) < 2:
+            continue
+        size = min(planned.values())
+        for (kind, i), current in planned.items():
+            if current <= size:
+                continue
+            if kind == "freeform":
+                sizes[i] = size
+                continue
+            job = by_index[i]
+            job.plan = _resized(job, size) or replace(job.plan, font_size=size)
+    return sizes
+
+
+_ATTACHED_SHRINK_FLOOR = 0.75  # 맞닿은 무리를 한 크기로 맞출 때 그 크기는 가장 큰 말풍선의 이 배 밑으로 내리지 않는다
+# 한 크기로 못 맞춘 무리(그 크기로는 못 키우는 작은 조각이 낀 무리)도 조각마다 크기가 따로 놀지 않게, 큰 쪽을 가장 작은 조각 쪽으로
+# 제 크기의 이 배까지 줄여 차이를 좁힌다 — 이어지는 말의 한 조각만 크면 다른 사람 말처럼 읽힌다
+_SPEECH_SHRINK_FLOOR = 0.7
+# 서로 다른 말풍선(한 붙은 무리가 아닌 맞닿은 말풍선)을 한 크기로 맞출 때는 이 배 밑으로 줄이지 않는다 — 좁은 말풍선 하나에
+# 끌려 넉넉한 말풍선의 글까지 작아지면 말풍선이 휑하다. 따로 떨어진 말풍선끼리의 작은 크기 차이는 한 사람의 말로 읽힌다
+_APART_SHRINK_FLOOR = 0.85
+
+
+def _fits_plan(job, plan):
+    if plan.vertical:
+        width, height = measure_vertical_text(plan.text, plan.font_path, int(plan.font_size), plan.style,
+                                              max_column_height=plan.vertical_column_height,
+                                              max_columns=plan.vertical_columns)
+    else:
+        width, height = measure_text(plan.text, plan.font_path, int(plan.font_size), plan.style)
+    return width <= job.target_width and height <= job.target_height
+
+
+def _resized(job, size):
+    """그 크기로 다시 줄바꿈한 계획 (들어가지 않거나 끊김·가운데 한 글자 줄이 늘거나 붙여 읽는 말을 더 가르면 None)."""
+    plan = job.plan
+    if plan.vertical:
+        candidate = replace(plan, font_size=size)
+        return candidate if _fits_plan(job, candidate) else None
+    # 형태소 경계에서 가른 글 — 줄일 때는 줄바꿈 그대로 두되, 그 크기에서 낱말을 덜 가르는 배치가 들어가면 그것을 쓴다 (가른
+    # 까닭이던 크기 이득이 사라졌다). 키울 때는 다시 나눈 줄이 낱말을 형태소 안쪽에서 끊으면 쓰지 않고, 형태소 경계로만 나눈
+    # 배치를 본다 (낱말을 더 가르지는 않는다)
+    if not rewrap_allowed(job.element):
+        return replace(plan, font_size=size) if job.seam_wrapped and size <= plan.font_size else None
+    wrapped, fits = rewrap_horizontal_at_size(job.element, job.target_width, job.target_height,
+                                              job.font_path, job.style, size)
+    source = job.element.translated_text
+    if job.seam_wrapped and size <= plan.font_size:
+        fewer = fits and (count_midword_breaks(source, wrapped) < count_midword_breaks(source, plan.text)
+                          and count_name_breaks(source, wrapped) <= count_name_breaks(source, plan.text)
+                          and not count_inside_breaks(source, wrapped))
+        return replace(plan, text=wrapped, font_size=size) if fewer else replace(plan, font_size=size)
+    if fits and not (count_midword_breaks(source, wrapped) > count_midword_breaks(source, plan.text)
+                     or count_name_breaks(source, wrapped) > count_name_breaks(source, plan.text)
+                     or count_glued_breaks(source, wrapped) > count_glued_breaks(source, plan.text)
+                     or count_determiner_breaks(source, wrapped) > count_determiner_breaks(source, plan.text)
+                     or count_lone_middle_lines(wrapped) > count_lone_middle_lines(plan.text)
+                     or worsens_phrasing(source, plan.text, wrapped)
+                     or (job.seam_wrapped and count_inside_breaks(source, wrapped))):
+        return replace(plan, text=wrapped, font_size=size)
+    return _seam_resized(job, size, more=False) if job.seam_wrapped else None
+
+
+def _seam_resized(job, size, more=True):
+    """그 크기에서 낱말을 형태소 경계에서만 가른 가로 계획 (seam_wrap_at_size) — 들어가지 않거나, 붙여 읽는 말·관형사와
+    꾸미는 말·세게 묶인 말을 더 가르거나 가운데 한 글자 줄이 늘면 None. more가 False면 지금 계획보다 낱말을 더 가르는
+    배치도 쓰지 않는다."""
+    plan = job.plan
+    if plan.vertical or not rewrap_allowed(job.element):
+        return None
+    wrapped = seam_wrap_at_size(job.element, job.target_width, job.target_height, job.font_path, job.style, size)
+    if wrapped is None:
+        return None
+    source = job.element.translated_text
+    if not more and count_midword_breaks(source, wrapped) > count_midword_breaks(source, plan.text):
+        return None
+    if (count_glued_breaks(source, wrapped) > count_glued_breaks(source, plan.text)
+            or count_determiner_breaks(source, wrapped) > count_determiner_breaks(source, plan.text)
+            or count_lone_middle_lines(wrapped) > count_lone_middle_lines(plan.text)
+            or worsens_phrasing(source, plan.text, wrapped)):
+        return None
+    return replace(plan, text=wrapped, font_size=size)
+
+
+def _grown(job, size):
+    """키운 계획 — 낱말을 통째로 둔 줄바꿈(_resized)으로 안 되면, 그렇게 닿을 수 있는 가장 큰 크기보다 SEAM_WORD_GAIN배
+    이상 클 때만 낱말을 형태소 경계에서 가른 계획(_seam_resized). 없으면 None."""
+    plan = _resized(job, size)
+    if plan is not None or job.plan.vertical or job.seam_wrapped:
+        return plan
+    current = int(job.plan.font_size)
+    whole = next((s for s in range(int(size) - 1, current, -1) if _resized(job, s) is not None), current)
+    return _seam_resized(job, size) if size >= math.ceil(SEAM_WORD_GAIN * whole) else None
+
+
+def _adds_seam(job, plan):
+    """plan이 지금 계획보다 낱말을 더 가르는가 — 키우는 계획에서 그런 것은 형태소 경계에서 가른 계획뿐이다 (_grown)."""
+    source = job.element.translated_text or ""
+    return (not plan.vertical and plan.font_size > job.plan.font_size
+            and count_midword_breaks(source, plan.text) > count_midword_breaks(source, job.plan.text))
+
+
+def _plan_at(job, size):
+    """그 크기의 계획 — 줄이기는 늘 되고(다시 줄바꿈이 끊김을 늘리면 줄바꿈 그대로), 키우기는 들어가고 키우기 상한 안일 때만
+    (낱말을 통째로 두고는 안 들어가면 형태소 경계에서 가른 계획 — _grown)."""
+    current = int(job.plan.font_size)
+    if size == current:
+        return job.plan
+    if size > current:
+        cap = ref_cap(job.ref_size)
+        return None if cap and size > cap else _grown(job, size)
+    return _resized(job, size) or replace(job.plan, font_size=size)
+
+
+def unify_attached_sizes(page_data, jobs, img_size, joined=()):
+    """맞닿은 말풍선 무리마다 크기 하나로 — 쪽 보통 대사 크기 쪽으로, 모두 들어가는 가장 큰 크기. 무리(말풍선 번호들)를 돌려준다.
+
+    joined(붙은 말풍선 무리들 — joined_bubble_groups) 가운데 하나에 다 드는 무리는 한 말풍선 안의 글 덩어리들이라 줄이는
+    한도가 깊고(_ATTACHED_SHRINK_FLOOR · _SPEECH_SHRINK_FLOOR), 서로 다른 말풍선의 무리는 얕다(_APART_SHRINK_FLOOR)."""
+    by_index = {job.index: job for job in jobs}
+
+    def linked(i, j):
+        a, b = by_index[i], by_index[j]
+        first, second = page_data.speech_bubbles[i].text_element, page_data.speech_bubbles[j].text_element
+        # 굵기 칸만 다른 대사(보통·중간 굵기·굵게)도 원문 글자 크기가 비슷하면 한 무리 — 굵은 조각만 크게 나오지 않게
+        alike = same_size_source(first, second, source=speech_px) or (
+            first.font_style in WEIGHT_STYLES and second.font_style in WEIGHT_STYLES
+            and same_size_px(first, second, source=speech_px))
+        return not a.fixed_size and not b.fixed_size and attached_boxes(a.bubble_box, b.bubble_box) and alike
+
+    groups = size_clusters(linked_groups(sorted(by_index), linked),
+                            lambda i: speech_px(page_data.speech_bubbles[i].text_element))
+    if not groups:
+        return groups
+    usual = [int(job.plan.font_size) for job in jobs
+             if not job.emphasis and not job.plan.vertical
+             and job.element.font_style in ("standard", "semibold", "narration")]
+    renders = {job.index: job.rendered if job.rendered is not None and job.rendered.plan == job.plan
+               else typeset_qa.render_plan(job.plan) for job in jobs}
+    for group in groups:
+        members = [by_index[i] for i in group]
+        sizes = [int(job.plan.font_size) for job in members]
+        for job, size in zip(members, sizes):
+            job.natural_size = size  # 맞추기 전 크기 — 검수 뒤 다시 맞출 때(match_attached_finals) 줄이는 한도의 기준
+            job.natural_plan = job.plan  # 맞추기 전 계획 — 짝이 세로로 바뀌면 여기서 다시 맞춘다 (regrow_after_upright)
+        # 한 붙은 무리(한 말풍선 안의 글 덩어리들)면 크기를 꼭 맞추고, 서로 다른 말풍선이면 덜 줄인다
+        together = any(set(group) <= set(found) for found in joined)
+        attached_floor, speech_floor = ((_ATTACHED_SHRINK_FLOOR, _SPEECH_SHRINK_FLOOR) if together
+                                        else (_APART_SHRINK_FLOOR, _APART_SHRINK_FLOOR))
+        for job in members:
+            job.shrink_floor = speech_floor  # 검수 뒤 다시 맞출 때(match_attached_finals)도 같은 한도를 쓴다
+        low, high = min(sizes), max(sizes)
+        if low == high:
+            continue
+        anchor = float(np.median(usual)) if len(usual) >= 3 else float(np.median(sizes))
+        floor = max(low, int(math.ceil(attached_floor * high)))
+        for size in range(int(round(min(high, max(floor, anchor)))), floor - 1, -1):
+            plans = [_plan_at(job, size) for job in members]
+            if any(plan is None for plan in plans):
+                continue
+            fresh = {}
+            for job, plan in zip(members, plans):
+                if plan.font_size <= job.plan.font_size:
+                    continue  # 줄이면 잘림·벗어남·겹침이 늘지 않는다
+                ctx = typeset_qa.QAContext(img_size=img_size, safe_rect=job.safe_rect,
+                                           occupied=tuple(r for i, r in renders.items() if i != job.index),
+                                           interior=job.interior, interior_margin_ratio=OUTLINE_MARGIN_RATIO)
+                before, candidate = typeset_qa.evaluate(renders[job.index], ctx), typeset_qa.render_plan(plan)
+                after = typeset_qa.evaluate(candidate, ctx)
+                if (after.clipped_px > before.clipped_px or after.outside_px > before.outside_px
+                        or after.collision_px > before.collision_px):
+                    break
+                fresh[job.index] = candidate
+            else:
+                for job, plan in zip(members, plans):
+                    if plan is not job.plan:
+                        job.seam_wrapped = job.seam_wrapped or _adds_seam(job, plan)
+                        job.plan = plan
+                        renders[job.index] = job.rendered = fresh.get(job.index) or typeset_qa.render_plan(plan)
+                logger.debug("[attached] 말풍선 %s 크기 %s -> %d", group, sizes, size)
+                break
+        else:
+            # 모두 들어가는 한 크기가 없다 — 큰 쪽을 가장 작은 조각 쪽으로, 제 크기의 _SPEECH_SHRINK_FLOOR배까지 줄여 차이를 좁힌다
+            for job, size in zip(members, sizes):
+                target = max(low, int(math.ceil(speech_floor * size)))
+                plan = _plan_at(job, target) if size > target else None
+                if plan is not None:
+                    job.plan = plan
+                    renders[job.index] = job.rendered = typeset_qa.render_plan(plan)
+    return groups
+
+
+def tilt_bubble_plans(jobs):
+    """원문 글이 기울어 있던 말풍선은 가로 계획을 그 각도로 돌려 그린다 (세로로 쓰는 계획은 그대로).
+
+    각도는 번역 고치기에서 정한 값, 없으면 원문에서 잰 기울기. 돌린 글은 글 덩어리 가운데를 축으로 그리므로
+    (compose_rotated_text_layer) 벽 쪽으로 정렬한 계획의 기준점을 덩어리 가운데로 옮긴다. 테두리를 넘는지는 식자 검수가
+    돌린 그림으로 본다. 이름을 가르는 예비 계획(name_cut_plan·halved_name_plan)도 같은 각도로 돌려 내게 한다 — 검수가
+    예비 계획을 고른 말풍선만 똑바로 서지 않게.
+    """
+    for job in jobs:
+        element = job.element
+        angle = element.angle_choice if element.angle_choice is not None else element.angle
+        if job.plan.vertical or not angle or abs(angle) <= config.MIN_ROTATION_ANGLE:
+            continue
+
+        def tilted(plan, angle=float(angle)):
+            if plan.vertical:
+                return plan
+            center_x = plan.center_x
+            if plan.anchor != "mm":
+                width, _ = text_extent(plan)
+                center_x += width / 2 if plan.anchor == "lm" else -width / 2
+            return replace(plan, angle=angle, anchor="mm", center_x=center_x)
+
+        job.plan = tilted(job.plan)
+        job.rendered = None
+        for name in ("name_cut_plan", "halved_name_plan"):
+            make = getattr(job, name)
+            if make is not None:
+                setattr(job, name, lambda make=make, tilted=tilted: tilted(make()))
+
+
+def regrow_after_upright(jobs, finalized, groups, turned, img_size, report):
+    """검수 뒤 한 단 세로로 바뀐 조각(turned: 말풍선 번호들)이 든 맞닿은 무리에서, 나머지 조각을 맞추기 전 계획으로 되돌려
+    다시 검수한다. 나머지 조각은 그 조각의 가로 크기에 맞춰 줄여 둔 것인데, 세로로 바뀐 조각은 대개 그보다 크게 들어간다 —
+    그대로 두면 세로 조각까지 줄어든 크기를 따라가 무리 전체가 까닭 없이 작아진다. 한 크기로 다시 맞추는 일은
+    match_attached_finals가 한다."""
+    position = {job.index: k for k, job in enumerate(jobs)}
+    for group in groups:
+        if not any(i in turned for i in group):
+            continue
+        for i in group:
+            k = position[i]
+            job = jobs[k]
+            natural = job.natural_plan
+            if i in turned or natural is None or int(natural.font_size) <= int(finalized[k].plan.font_size):
+                continue
+            job.plan, job.rendered = natural, None
+            tilt_bubble_plans([job])
+            report.elements = [e for e in report.elements if not (e.kind == "bubble" and e.index == i)]
+            finalized[k] = finalize_job(job, img_size, [r for n, r in enumerate(finalized) if n != k], report)
+
+
+# 검수가 무리 가운데 하나만 더 줄였으면(테두리·겹침을 고치느라) 나머지도 그 크기로 다시 검수한다 (최대 _MATCH_ROUNDS번)
+_MATCH_ROUNDS = 2
+
+
+def match_attached_finals(jobs, finalized, groups, img_size, report):
+    position = {job.index: k for k, job in enumerate(jobs)}
+    for group in groups:
+        for _ in range(_MATCH_ROUNDS):
+            sizes = {i: int(finalized[position[i]].plan.font_size) for i in group}
+            size = min(sizes.values())
+            changed = False
+            for i, current in sizes.items():
+                k = position[i]
+                job = jobs[k]
+                # 가장 작은 조각 쪽으로 — 맞추기 전 제 크기의 _SPEECH_SHRINK_FLOOR배 밑으로는 줄이지 않는다
+                natural = job.natural_size or current
+                floor = job.shrink_floor if job.shrink_floor is not None else _SPEECH_SHRINK_FLOOR
+                target = max(size, int(math.ceil(floor * natural)))
+                plan = _plan_at(job, target) if current > target else None
+                if plan is None:
+                    continue
+                job.plan, job.rendered = plan, None
+                report.elements = [e for e in report.elements if not (e.kind == "bubble" and e.index == i)]
+                finalized[k] = finalize_job(job, img_size, [r for n, r in enumerate(finalized) if n != k], report)
+                changed = True
+            if not changed:
+                break
+
+
+def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=()):
+    """같은 칸 말풍선 밖 평문 무리와 한 글씨로 쓴 큰 글씨 무리(lettering — unify_panel_lettering)마다 가장 작은 식자 크기로 —
+    {번호: 크기}. 가로 글은 가로 글끼리, 세로 글은 세로 글끼리."""
+    texts = page_data.freeform_texts
+    groups = [members for members in ([i for i in group if not texts[i].size_choice] for group in lettering)
+              if len(members) > 1]
+    keys = [i for i, text in enumerate(texts)
+            if text.translated_text and text.font_style in ("standard", "narration") and not text.size_choice]
+    if len(keys) > 1:
+        panel = freeform_panels(img_pil, page_data, keys)
+        groups += size_clusters(
+            linked_groups(keys, lambda i, j: panel[i] == panel[j] and same_size_source(texts[i], texts[j])),
+            lambda i: source_px(texts[i]))
+    if not groups:
+        return {}
+    page_gray = np.asarray(img_pil.convert("L"))
+    img_size = (img_pil.width, img_pil.height)
+    sizes = {}
+    for group in groups:
+        planned = {False: {}, True: {}}
+        for i in group:
+            element, font_path, style = freeform_setup(img_pil, texts[i], dialogue_px)
+            plan, _ = plan_freeform_text(element, [], img_size, font_path, style, page_gray=page_gray,
+                                         **freeform_neighbors(page_data, i))
+            # 여러 단으로 살릴 긴 세로 캡션은 살린 뒤의 크기로 견준다 — 한 단일 때의 작은 크기에 같은 칸 글이 끌려 내려가지 않게
+            rescued = multi_column_caption(element, plan, font_path, style, dialogue_px)
+            planned[bool(plan.vertical)][i] = int(rescued[1] if rescued is not None else plan.font_size)
+        for same_direction in planned.values():
+            if len(same_direction) < 2:
+                continue
+            size = min(same_direction.values())
+            sizes.update({i: size for i, current in same_direction.items() if current > size})
+    return sizes
+
+
+def apply_dialogue_consistency(jobs: List[TextJob], img_size, report):
+    """비교 가능한 대사 말풍선 크기를 글자 몸통 기준으로 맞춘다 (제한된 폭, 알파 재검증 포함).
+
+    제안된 크기는 실제 렌더 알파로 다시 검사한다: 페이지 밖 잘림·사각 안전 영역
+    이탈·다른 말풍선 글자와의 겹침 중 하나라도 조정 전보다 늘면 그 제안은 버린다.
+    렌더 결과는 job.rendered에 캐시해 검수 단계가 재사용한다.
+    """
+    pool = [job for job in jobs if not job.fixed_size]  # 크기를 정한 줄은 맞추지 않는다 (겹침 검사에는 그대로 든다)
+    if len(pool) < page_consistency.MIN_SAMPLES:
+        return
+    by_index = {job.index: job for job in jobs}  # 빈 말풍선이 걸러져도 원래 말풍선 번호로 보고
+    members = [
+        page_consistency.ConsistencyMember(
+            key=job.index, plan=job.plan,
+            style_name="emphasis" if job.emphasis else job.element.font_style,
+            predicted_size=float(job.entry_size or job.element.font_size),
+        )
+        for job in pool
+    ]
+
+    def rewrap(member, size):
+        job = by_index[member.key]
+        if job.seam_wrapped:
+            return _resized(job, size)
+        if rewrap_allowed(job.element):
+            wrapped, fits = rewrap_horizontal_at_size(
+                job.element, job.target_width, job.target_height, job.font_path, job.style, size
+            )
+        else:
+            wrapped, fits = job.plan.text, size <= job.plan.font_size
+        source = job.element.translated_text
+        if fits and (worsens_line_breaks(source, job.plan.text, wrapped)
+                     or count_determiner_breaks(source, wrapped) > count_determiner_breaks(source, job.plan.text)
+                     or worsens_phrasing(source, job.plan.text, wrapped)):
+            return None  # 크기를 맞추려고 단어를 쪼개거나 한 글자 줄을 만들거나 붙여 읽는 말을 가르지 않는다
+        return replace(job.plan, text=wrapped, font_size=size) if fits else None
+
+    proposals = page_consistency.plan_dialogue_consistency(members, rewrap)
+    if not proposals:
+        return
+    renders = {job.index: typeset_qa.render_plan(job.plan) for job in jobs}
+    for key, (plan, adjustment) in proposals.items():
+        job = by_index[key]
+        cap = ref_cap(job.ref_size)
+        if cap and plan.font_size > max(cap, job.plan.font_size):
+            continue  # 크기 맞추기도 원문 기준 크기의 _GROW_REF_CAP배를 넘겨 키우지 않는다
+        others = tuple(r for i, r in renders.items() if i != key)
+        ctx = typeset_qa.QAContext(img_size=img_size, safe_rect=job.safe_rect, occupied=others,
+                                   interior=job.interior, interior_margin_ratio=OUTLINE_MARGIN_RATIO)
+        before = typeset_qa.evaluate(renders[key], ctx)
+        candidate = typeset_qa.render_plan(plan)
+        after = typeset_qa.evaluate(candidate, ctx)
+        if (after.clipped_px > before.clipped_px or after.outside_px > before.outside_px
+                or after.collision_px > before.collision_px):
+            logger.debug("[page-consistency] bubble#%d 크기 %d->%d 는 잘림/경계/겹침이 늘어 포기",
+                         key, adjustment.size_before, adjustment.size_after)
+            continue
+        job.plan = plan
+        renders[key] = candidate
+        report.consistency.append(adjustment)
+    for job in jobs:
+        job.rendered = renders[job.index]

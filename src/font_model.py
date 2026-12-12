@@ -1,0 +1,217 @@
+"""글씨 모양 모델 — 구조, 체크포인트 읽기, 분류 번호를 글씨 모양 이름으로 바꾸기."""
+import logging
+import os
+from contextlib import nullcontext
+from typing import Tuple
+
+import torch
+import torch.nn as nn
+import timm
+
+from src import config
+
+logger = logging.getLogger(__name__)
+
+
+class TimmSpatialBackbone(nn.Module):
+    """CNN의 features_only 출력과 토큰 모델의 forward_features 출력을 공간 특징 맵으로 맞춘다.
+
+    체크포인트의 backbone.model.* 키를 읽도록 학습 때와 같은 모듈 구조를 유지한다.
+    """
+
+    def __init__(self, backbone_name: str):
+        super().__init__()
+        self.backbone_name = backbone_name
+        self.uses_features_only = False
+
+        if self._prefer_token_adapter(backbone_name):
+            self.model = self._create_token_backbone(backbone_name)
+            self.out_channels = int(getattr(self.model, 'num_features'))
+        else:
+            try:
+                self.model = timm.create_model(backbone_name, pretrained=False, features_only=True)
+                self.out_channels = int(self.model.feature_info.channels()[-1])
+                self.uses_features_only = True
+            except RuntimeError:
+                raise  # RuntimeError는 그대로 전달하고, 다른 예외일 때만 토큰 모델로 다시 만든다.
+            except Exception:
+                self.model = self._create_token_backbone(backbone_name)
+                self.out_channels = int(getattr(self.model, 'num_features'))
+
+    @staticmethod
+    def _prefer_token_adapter(backbone_name: str) -> bool:
+        lowered = backbone_name.lower()
+        token_markers = ('dinov2', 'eva02', 'siglip', 'beit', 'deit', 'vit_', 'naflexvit')
+        return any(marker in lowered for marker in token_markers)
+
+    @staticmethod
+    def _create_token_backbone(backbone_name: str):
+        return timm.create_model(
+            backbone_name,
+            pretrained=False,
+            num_classes=0,
+            global_pool='',
+            dynamic_img_size=True,
+        )
+
+    def _infer_token_grid(self, token_count: int, input_hw: Tuple[int, int]) -> Tuple[int, int] | None:
+        patch_embed = getattr(self.model, 'patch_embed', None)
+        if patch_embed is not None:
+            grid_size = getattr(patch_embed, 'grid_size', None)
+            if isinstance(grid_size, tuple) and len(grid_size) == 2 and grid_size[0] * grid_size[1] == token_count:
+                return int(grid_size[0]), int(grid_size[1])
+
+            patch_size = getattr(patch_embed, 'patch_size', None)
+            if isinstance(patch_size, tuple) and len(patch_size) == 2:
+                grid_h = max(1, input_hw[0] // patch_size[0])
+                grid_w = max(1, input_hw[1] // patch_size[1])
+                if grid_h * grid_w == token_count:
+                    return grid_h, grid_w
+            elif isinstance(patch_size, int) and patch_size > 0:
+                grid_h = max(1, input_hw[0] // patch_size)
+                grid_w = max(1, input_hw[1] // patch_size)
+                if grid_h * grid_w == token_count:
+                    return grid_h, grid_w
+
+        side = int(round(token_count ** 0.5))
+        if side * side == token_count:
+            return side, side
+        return None
+
+    def _to_spatial_map(self, feats, input_hw: Tuple[int, int]) -> torch.Tensor:
+        if isinstance(feats, (list, tuple)):
+            feats = feats[-1]
+
+        if feats.dim() == 4:
+            if feats.shape[1] == self.out_channels:
+                return feats
+            if feats.shape[-1] == self.out_channels:
+                return feats.permute(0, 3, 1, 2).contiguous()
+
+        if feats.dim() == 3:
+            num_prefix_tokens = int(getattr(self.model, 'num_prefix_tokens', 0) or 0)
+            if num_prefix_tokens > 0 and feats.shape[1] > num_prefix_tokens:
+                feats = feats[:, num_prefix_tokens:, :]
+
+            batch_size, token_count, channels = feats.shape
+            if channels != self.out_channels:
+                raise ValueError(
+                    f"Unexpected token feature shape for {self.backbone_name}: {tuple(feats.shape)} "
+                    f"(expected channel dim {self.out_channels})"
+                )
+
+            grid = self._infer_token_grid(token_count, input_hw)
+            if grid is None:
+                pooled = feats.mean(dim=1)
+                return pooled.unsqueeze(-1).unsqueeze(-1)
+
+            grid_h, grid_w = grid
+            return feats.transpose(1, 2).reshape(batch_size, channels, grid_h, grid_w).contiguous()
+
+        if feats.dim() == 2:
+            return feats.unsqueeze(-1).unsqueeze(-1)
+
+        raise ValueError(f"Unsupported feature shape from {self.backbone_name}: {tuple(feats.shape)}")
+
+    def forward(self, x):
+        if self.uses_features_only:
+            feats = self.model(x)
+        else:
+            feats = self.model.forward_features(x)
+        return self._to_spatial_map(feats, x.shape[-2:])
+
+
+class FontClassifierModel(nn.Module):
+    def __init__(
+        self,
+        num_classes,
+        style_mapping=None,
+        backbone_name='convnextv2_tiny.fcmae_ft_in1k',
+        dropout=0.4,
+    ):
+        super(FontClassifierModel, self).__init__()
+        self.backbone = TimmSpatialBackbone(backbone_name)
+        last_ch = self.backbone.out_channels
+        self.pool_avg = nn.AdaptiveAvgPool2d((1, 1))
+        self.neck = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(last_ch, 512),
+            nn.ReLU(inplace=True),
+        )
+        self.head_style = nn.Linear(512, num_classes)
+        self.style_mapping = style_mapping
+
+    def forward(self, x):
+        feats = self.backbone(x)
+        pooled_avg = torch.flatten(self.pool_avg(feats), 1)
+        x = self.neck(pooled_avg)
+        return {"style": self.head_style(x)}
+
+
+def _infer_num_style_classes(checkpoint):
+    style_mapping = checkpoint.get("style_mapping")
+    if style_mapping:
+        return len(style_mapping)
+
+    state_dict = checkpoint.get("model_state_dict", {})
+    style_weight = state_dict.get("head_style.weight")
+    if style_weight is not None:
+        return int(style_weight.shape[0])
+
+    raise KeyError("Unable to infer style class count from checkpoint.")
+
+
+def load_font_checkpoint(model_path, role):
+    """글씨 모양 모델 체크포인트를 읽어 장치에 올린다. 경로가 비었거나 파일이 없으면 None."""
+    if not model_path:
+        logger.info(f"Skipping font {role} checkpoint load: empty path.")
+        return None
+    if not os.path.exists(model_path):
+        logger.info(f"Skipping font {role} checkpoint load: '{model_path}' does not exist.")
+        return None
+
+    checkpoint = torch.load(model_path, map_location=config.DEVICE)
+    style_mapping = checkpoint.get("style_mapping", {})
+    num_classes = _infer_num_style_classes(checkpoint)
+    backbone = checkpoint.get("backbone", "convnextv2_tiny.fcmae_ft_in1k")
+
+    font_model = FontClassifierModel(
+        num_classes,
+        style_mapping,
+        backbone_name=backbone,
+    )
+    font_model.load_state_dict(checkpoint["model_state_dict"], strict=False)
+    font_model.to(config.DEVICE)
+    font_model.eval()
+
+    state_dict = checkpoint.get("model_state_dict", {})
+    logger.info(
+        "Font model loaded. "
+        f"role={role}, path={model_path}, backbone={backbone}, "
+        f"style_head={'O' if 'head_style.weight' in state_dict else 'X'}"
+    )
+    return font_model
+
+
+def resolve_style_name(font_model, predicted_index):
+    """분류 번호를 글씨 모양 이름으로 — 모델에 이름표가 없거나 번호가 없으면 standard."""
+    style_mapping = getattr(font_model, "style_mapping", {}) or {}
+    if not style_mapping:
+        return "standard"
+
+    index_int = int(predicted_index)
+    if index_int in style_mapping:
+        return style_mapping[index_int]
+
+    index_str = str(index_int)
+    if index_str in style_mapping:
+        return style_mapping[index_str]
+
+    return "standard"
+
+
+def cuda_autocast_context():
+    """CUDA에서는 반정밀도 자동 변환, 그 밖에는 아무것도 하지 않는 문맥."""
+    if config.DEVICE != "cuda":
+        return nullcontext()
+    return torch.autocast(device_type="cuda", dtype=torch.float16)

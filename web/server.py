@@ -1,0 +1,974 @@
+"""웹 화면 서버 — FastAPI. 빌드한 화면(web/dist)과 화면이 쓰는 API(/api)를 내준다.
+
+이 컴퓨터(127.0.0.1)에서만 열고, 다른 사이트가 이 서버를 부르지 못하게 Host·Origin 머리글을 확인한다.
+그림은 책장에 등록된 책의 원고·결과 폴더 안 쪽 그림만 내준다.
+"""
+import asyncio
+import copy
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from urllib.parse import urlparse
+
+import cv2
+from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
+from src import config, translation_cli
+from src.font_family import MIDDLE_SHARE
+from src.utils import list_page_images, read_image_bgr
+from web import editor, library
+from web.jobs import jobs
+from web.state import app_state
+
+DIST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
+THUMB_DIR = os.path.join(tempfile.gettempdir(), "talkak_thumbs")
+# 처음 실행 때 설정 영역을 끝까지 훑어봤다는 표시 — 설정이 아니라 기록이라 config.json 밖의 빈 파일로 둔다
+REVIEWED_PATH = os.path.join(os.path.dirname(config.CONFIG_PATH), "settings_reviewed")
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+# 화면의 설정 이름 → config 필드. 저장되는 설정(config.USER_SETTINGS)은 빠짐없이 여기 있어야 한다
+SETTING_FIELDS = {
+    "translation_backend": "TRANSLATION_BACKEND",
+    "translation_models": "TRANSLATION_MODELS",
+    "translation_efforts": "TRANSLATION_EFFORTS",
+    "sessions": "AGY_SESSIONS",
+    "agy_path": "AGY_PATH",
+    "fonts": "FONT_MAP",
+    "plain_styles": "PLAIN_STYLES",
+    "bold_font": "BOLD_FONT_CHOICE",
+    "middle_font": "MIDDLE_FONT_CHOICE",
+    "bold_from_standard": "BOLD_FROM_STANDARD",
+    "bold_embolden": "BOLD_EMBOLDEN",
+    "freeform_rim": "FREEFORM_RIM_SCALE",
+    "freeform_fit_mode": "FREEFORM_FIT_MODE",
+    "freeform_shrink_min": "FREEFORM_SHRINK_MIN",
+    "freeform_widen_max": "FREEFORM_WIDEN_MAX",
+    "dialogue_width": "DIALOGUE_WIDTH",
+    "vertical_text": "ENABLE_VERTICAL_TEXT",
+    "batch_scale": "BATCH_SCALE",
+    "narration_as_standard": "NARRATION_AS_STANDARD",
+    "fit_translation": "ENABLE_FIT_TRANSLATION",
+    "polish_translation": "POLISH_TRANSLATION",
+    "translate_sfx": "TRANSLATE_SFX",
+    "slant_exclamations": "SLANT_EXCLAMATIONS",
+    "artwork_filter": "ARTWORK_FILTER",
+    "translation_guide": "TRANSLATION_GUIDE",
+}
+if set(SETTING_FIELDS.values()) != config.USER_SETTINGS:
+    raise RuntimeError(f"화면에 없는 저장 설정이 있습니다: {sorted(config.USER_SETTINGS - set(SETTING_FIELDS.values()))}")
+
+# 글꼴 칸(FONT_MAP 키)과 화면에 보일 이름·미리보기 문구 — 칸은 원문 글씨의 생김새(모양 판정, src/font_relative.py)를
+# 따른다. 굵은 대사(shouting)와 중간 굵기 대사(semibold)는 이 칸이 아니라 bold_font·middle_font로 고른다 — 고르지 않으면
+# 평범한 대사 글꼴의 같은 가족 글꼴로 정해진다 (config의 normalize_settings)
+FONT_STYLES = [(style, editor.STYLE_LABELS[style], sample) for style, sample in (
+    ("standard", "오늘도 잘 부탁해"), ("narration", "그날, 모든 것이 바뀌었다."), ("handwriting", "몰래 먹어야지"),
+    ("pop", "짜잔!"), ("angry", "웃기지 마!"), ("scared", "같이 놀자… 영원히"),
+    ("round", "우와, 대단해!"), ("brush", "각오해라!"),
+)]
+
+# 번역에 쓸 AI(번역 CLI)와 생각 깊이의 화면 이름
+TRANSLATION_CHOICE_LABELS = {"auto": "자동 (설치된 것 중에서)", **translation_cli.BACKEND_LABELS}
+EFFORT_LABELS = {"low": "빠르게", "medium": "보통", "high": "꼼꼼하게", "xhigh": "더 꼼꼼하게",
+                 "max": "아주 꼼꼼하게", "ultra": "가장 꼼꼼하게"}
+# 그림을 글자로 잡은 상자 거르기 세기의 화면 이름 (config.ARTWORK_FILTER_LEVELS의 키)
+ARTWORK_FILTER_LABELS = {"off": "끔", "weak": "약하게", "normal": "보통", "strong": "강하게"}
+# 배치 크기의 화면 이름 (config.BATCH_SCALES)
+BATCH_SCALE_LABELS = {100: "기본", 75: "기본의 3/4", 50: "기본의 절반", 25: "기본의 1/4"}
+# 말풍선 밖 글이 자리보다 길 때 먼저 할 일의 화면 이름 (config.FREEFORM_FIT_MODES)
+FREEFORM_FIT_LABELS = {"shrink": "글자 줄이기", "widen": "자리 넓히기"}
+
+def _warm_translation_options():
+    for backend, path in translation_cli.detect_backends().items():
+        if path:
+            translation_cli.backend_options(backend, path)
+
+
+@asynccontextmanager
+async def _lifespan(_app):
+    app_state.initialize_pipeline()  # 모델은 번역할 책을 넣거나 열 때 뒤에서, 늦어도 번역을 시작할 때 읽는다
+    # 설정 화면이 바로 뜨도록 번역 CLI마다 고를 수 있는 모델 목록을 뒤에서 미리 읽어 둔다 (CLI마다 몇 초)
+    threading.Thread(target=_warm_translation_options, daemon=True).start()
+    yield
+
+
+app = FastAPI(title="TALKAK", docs_url=None, redoc_url=None, openapi_url=None, lifespan=_lifespan)
+
+
+@app.middleware("http")
+async def only_this_computer(request: Request, call_next):
+    host = urlparse("//" + (request.headers.get("host") or "")).hostname or ""
+    origin = request.headers.get("origin")
+    if host not in _LOCAL_HOSTS or (origin and urlparse(origin).hostname not in _LOCAL_HOSTS):
+        return PlainTextResponse("이 컴퓨터에서만 열 수 있습니다.", status_code=403)
+    return await call_next(request)
+
+
+def _error(status: int, message: str):
+    raise HTTPException(status_code=status, detail=message)
+
+
+def _book_or_404(book_id: str) -> dict:
+    book = library.get_book(book_id)
+    if not book:
+        _error(404, "책장에 없는 책입니다.")
+    return book
+
+
+# ── 시스템 ──
+
+@app.get("/api/system")
+def system():
+    gpu = None
+    try:
+        import torch
+        if torch.cuda.is_available():
+            gpu = torch.cuda.get_device_name(0)
+    except Exception:  # noqa: BLE001 — 그래픽카드 이름은 곁들이는 정보
+        pass
+    path = translation_cli.find_agy_executable()
+    active = translation_cli.resolve_backend()
+    return {"agy_found": path is not None, "agy_path": path,
+            # 설정에서 고른(자동이면 설치된 것 중 고른) 번역 CLI — 번역 연결 여부는 이것으로 본다
+            "translation_found": active is not None,
+            "translation_backend": active[0] if active else None,
+            "translation_label": translation_cli.BACKEND_LABELS[active[0]] if active else None,
+            "translation_path": active[1] if active else None,
+            "settings_reviewed": os.path.exists(REVIEWED_PATH),
+            "gpu": gpu, "busy": jobs.is_running()}
+
+
+@app.post("/api/system/settings-reviewed")
+def settings_reviewed():
+    """처음 실행 때 설정 영역을 끝까지 훑어봤다고 적어 둔다 — 다음부터는 책장부터 연다."""
+    with open(REVIEWED_PATH, "w", encoding="utf-8"):
+        pass
+    return {"settings_reviewed": True}
+
+
+def _missing_backend_message() -> str:
+    choice = config._config.TRANSLATION_BACKEND
+    if choice in translation_cli.BACKEND_LABELS:
+        return f"설정에서 고른 {translation_cli.BACKEND_LABELS[choice]}를 찾지 못했습니다. 설정에서 연결을 확인하세요."
+    return "번역에 쓸 AI(Antigravity CLI·Claude Code·Codex CLI)를 찾지 못했습니다. 설정에서 연결을 확인하세요."
+
+
+@app.post("/api/system/login-check")
+def login_check(body: dict = Body(default={})):
+    """번역 CLI 로그인 확인 — backend를 주면 그 CLI, 없으면 지금 쓰는 CLI (번역 요청은 보내지 않는다)."""
+    backend = (body or {}).get("backend")
+    if backend is not None and backend not in config.TRANSLATION_BACKENDS:
+        _error(400, "번역에 쓸 AI 값이 올바르지 않습니다.")
+    if backend is None:
+        active = translation_cli.resolve_backend()
+        if not active:
+            return {"ok": False, "message": _missing_backend_message(), "backend": None}
+        backend = active[0]
+    ok, message = translation_cli.check_login(backend)
+    return {"ok": ok, "message": message if not ok else "로그인되어 있습니다.", "backend": backend}
+
+
+@app.post("/api/dialog/folder")
+def pick_folder(body: dict = Body(default={})):
+    """이 컴퓨터의 폴더 고르기 창 — 고른 경로(취소하면 null). title은 창 제목, preload를 끄면 읽기 모델을 미리 읽지 않는다."""
+    if body.get("preload", True):
+        app_state.preload_models()  # 새 책을 고르는 동안 읽기 모델을 미리 읽어 둔다
+    initial = str(body.get("initial") or "")
+    title = str(body.get("title") or "원고 폴더 고르기")[:60]
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+    except Exception:  # noqa: BLE001 — 화면이 없는 환경
+        _error(501, "폴더 고르기 창을 열 수 없습니다. 경로를 직접 입력하세요.")
+    try:
+        root.withdraw()
+        root.attributes("-topmost", True)
+        folder = filedialog.askdirectory(title=title,
+                                         initialdir=initial if os.path.isdir(initial) else os.path.expanduser("~"))
+    finally:
+        root.destroy()
+    return {"path": os.path.normpath(folder) if folder else None}
+
+
+# ── 설정 ──
+
+def _bold_embolden_amount():
+    """굵은 대사에 더하는 합성 굵기 배율 (그릴 때와 같은 판단, 자동이면 글꼴로 정한 값). 글꼴을 못 읽으면 0."""
+    try:
+        from src.font_strokes import bold_embolden_amount
+        return float(bold_embolden_amount())
+    except Exception:  # noqa: BLE001 — 설정 화면은 글꼴 판단 실패로 막지 않는다
+        return 0.0
+
+
+def _middle_embolden_amount():
+    """중간 굵기 대사에 더하는 합성 굵기 배율 (그릴 때와 같은 판단). 글꼴을 못 읽으면 0."""
+    try:
+        from src.font_strokes import middle_embolden_amount
+        return float(middle_embolden_amount())
+    except Exception:  # noqa: BLE001 — 설정 화면은 글꼴 판단 실패로 막지 않는다
+        return 0.0
+
+
+def _horizontal_scale(style):
+    """말풍선 안 보통 크기 대사를 그 글씨체로 그릴 때의 장평 (미리보기가 따른다). 못 읽으면 1.0."""
+    try:
+        from src.text_layout import base_bubble_style
+        return float(base_bubble_style(style).horizontal_scale)
+    except Exception:  # noqa: BLE001 — 설정 화면은 미리보기 값 때문에 막지 않는다
+        return 1.0
+
+
+def _active_backend(found: dict) -> "str | None":
+    """지금 쓰는 번역 CLI — 고른 CLI, 자동이면 설치된 것 중 첫째 (못 찾으면 None)."""
+    choice = config._config.TRANSLATION_BACKEND
+    return next((b for b in (config.TRANSLATION_BACKENDS if choice == "auto" else (choice,)) if found.get(b)), None)
+
+
+def _allowed_efforts(backend: str, model: str) -> list:
+    """그 모델에서 고를 수 있는 생각 깊이 (이름에 수준이 붙은 모델은 CLI 전체 값 — 저장만 하고 쓰지 않는다)."""
+    options = translation_cli.backend_options(backend)
+    entry = next((m for m in options["models"] if m["id"] == model), None)
+    return (entry or {}).get("efforts") or options["efforts"]
+
+
+def _translation_backends(found: dict) -> list:
+    """번역 CLI마다 설치 여부·위치와 고를 수 있는 모델·생각 깊이 (읽기 전용, 자동이 고르는 순서)."""
+    with ThreadPoolExecutor(max_workers=len(found)) as pool:  # 모델 목록 명령이 CLI마다 몇 초씩 걸린다
+        options = dict(zip(found, pool.map(lambda b: translation_cli.backend_options(b, found[b]), found)))
+    return [{"id": backend, "label": translation_cli.BACKEND_LABELS[backend], "found": path is not None, "path": path,
+             "models": options[backend]["models"],
+             "efforts": [{"id": e, "label": EFFORT_LABELS.get(e, e)} for e in options[backend]["efforts"]]}
+            for backend, path in found.items()]
+
+
+def _per_backend(value, what: str):
+    if not isinstance(value, dict) or not set(value) <= set(config.TRANSLATION_BACKENDS):
+        _error(400, f"{what} 값의 형식이 올바르지 않습니다.")
+    return value.items()
+
+
+def _settings():
+    c = config._config
+    found = translation_cli.detect_backends()
+    active = _active_backend(found)
+    return {
+        # 번역에 쓸 AI: 고른 값(auto·antigravity·claude·codex), 지금 쓰는 CLI, CLI마다 고른 모델·생각 깊이
+        "translation_backend": c.TRANSLATION_BACKEND,
+        "translation_choices": [{"id": k, "label": v} for k, v in TRANSLATION_CHOICE_LABELS.items()],
+        "translation_active": active,
+        "translation_models": dict(c.TRANSLATION_MODELS),
+        "translation_efforts": dict(c.TRANSLATION_EFFORTS),
+        "translation_effort_default": config.DEFAULT_TRANSLATION_EFFORT,  # 읽기 전용 — 화면의 권장 표시가 따른다
+        "translation_backends": _translation_backends(found),
+        "sessions": int(c.AGY_SESSIONS),
+        "sessions_range": list(config.AGY_SESSIONS_RANGE),
+        "sessions_default": config.PipelineConfig.AGY_SESSIONS,
+        "agy_path": c.AGY_PATH,
+        "vertical_text": bool(c.ENABLE_VERTICAL_TEXT),
+        # 배치 크기(기본 크기의 %) — 기본 크기는 그래픽카드 메모리 16GB에 맞춘 값이다
+        "batch_scale": {"value": int(c.BATCH_SCALE), "default": config.PipelineConfig.BATCH_SCALE,
+                        "choices": [{"id": k, "label": BATCH_SCALE_LABELS[k]} for k in config.BATCH_SCALES]},
+        "narration_as_standard": bool(c.NARRATION_AS_STANDARD),
+        "fit_translation": bool(c.ENABLE_FIT_TRANSLATION),
+        # 묶음마다 번역을 한 번 더 읽혀 번역한 티가 나는 대사를 다듬는지 — 다음 번역부터 따른다
+        "polish_translation": bool(c.POLISH_TRANSLATION),
+        # 효과음·의태어도 번역하는지 — 다음 번역부터 따른다 (이미 번역한 책은 처음부터 다시 번역해야 바뀐다)
+        "translate_sfx": bool(c.TRANSLATE_SFX),
+        "slant_exclamations": bool(c.SLANT_EXCLAMATIONS),
+        # 그림을 글자로 잡은 상자 거르기 세기 (id는 config.ARTWORK_FILTER_LEVELS의 키) — 다음 번역부터 따른다
+        "artwork_filter": {"value": c.ARTWORK_FILTER, "default": config.PipelineConfig.ARTWORK_FILTER,
+                           "choices": [{"id": k, "label": v} for k, v in ARTWORK_FILTER_LABELS.items()]},
+        # 번역 지침(문체): 지금 쓰는 지침, 기본 지침(prompt.txt), 고친 지침을 쓰는지, 최대 글자 수 — 다음 번역부터 따른다.
+        # 빠짐없이 번역·번역하지 않을 글자·사전 표기 같은 고정 규칙은 여기에 없고 번역할 때 따로 붙는다 (translator.SYSTEM_RULES)
+        "translation_guide": {"value": config.translation_guide(), "default": c.DEFAULT_TRANSLATION_GUIDE,
+                              "custom": bool(c.TRANSLATION_GUIDE), "max": config.TRANSLATION_GUIDE_MAX},
+        # 굵은 대사를 따로 글꼴 없이 평범한 대사 글꼴로 그리고 굵기만 합성 굵게로 키우는지 (켜면 bold_font.choice는 쓰지
+        # 않는다)
+        "bold_from_standard": bool(c.BOLD_FROM_STANDARD),
+        # horizontal_scale(읽기 전용)은 그 글씨체의 장평 — 미리보기가 따른다. can_turn_off(읽기 전용)는 따로 글꼴을 쓰지 않게
+        # 끌 수 있는 칸인지, off는 지금 꺼 두었는지 — 끈 칸의 글은 평범한 대사처럼 굵기에 따라 대사 글꼴로 쓴다 (저장할 때는
+        # plain_styles에 {칸: 끌지})
+        "fonts": [{"style": style, "label": label, "sample": sample,
+                   "file": os.path.basename(c.FONT_MAP.get(style, "")),
+                   "horizontal_scale": _horizontal_scale(style),
+                   "can_turn_off": style in config.PLAIN_STYLE_CHOICES,
+                   "off": style in c.PLAIN_STYLES} for style, label, sample in FONT_STYLES],
+        # 굵은 대사 글꼴: 고른 파일 이름(choice, 빈 값 = 자동), 실제로 그릴 글꼴 폴더의 파일 이름·굵기(읽기 전용), 같은
+        # 가족 굵은 파일이 없어 합성 굵게로 그리는지, 굵은 파일에 합성 굵게를 더하는지(파일이 보통 글꼴보다 획이 1.25배
+        # 굵지 않을 때 — font_strokes.needs_synthetic_bold), 굵은 대사의 장평
+        "bold_font": {"choice": os.path.basename(c.BOLD_FONT_CHOICE) if c.BOLD_FONT_CHOICE else "",
+                      "file": os.path.basename(c.BOLD_FONT.source) if c.BOLD_FONT else "",
+                      "weight": c.BOLD_FONT.weight if c.BOLD_FONT else 0,
+                      "synthetic": bool(c.BOLD_FONT.synthetic) if c.BOLD_FONT else True,
+                      "emboldened": _bold_embolden_amount() > 0,
+                      "horizontal_scale": _horizontal_scale("shouting")},
+        # 중간 굵기 대사 글꼴: 고른 파일 이름(choice, 빈 값 = 따로 글꼴을 쓰지 않음), 실제로 그릴 글꼴 폴더의 파일
+        # 이름·굵기(읽기 전용), 평범한 대사 글꼴에 합성 굵게를 더해 그리는지와 그 배율(embolden, 0이면 글꼴 파일 그대로),
+        # 그 배율이 굵은 대사 합성 굵기를 얼마만큼 따라가는지(share — 굵은 대사 두께 막대를 끄는 동안의 미리보기가 쓴다),
+        # 중간 굵기 대사의 장평
+        "middle_font": {"choice": os.path.basename(c.MIDDLE_FONT_CHOICE) if c.MIDDLE_FONT_CHOICE else "",
+                        "file": os.path.basename(c.MIDDLE_FONT.source) if c.MIDDLE_FONT else "",
+                        "weight": c.MIDDLE_FONT.weight if c.MIDDLE_FONT else 0,
+                        "synthetic": bool(c.MIDDLE_FONT.synthetic) if c.MIDDLE_FONT else True,
+                        "embolden": _middle_embolden_amount(),
+                        "share": MIDDLE_SHARE,
+                        "horizontal_scale": _horizontal_scale("semibold")},
+        # 굵은 대사 합성 굵기: 지금 그릴 배율(value — 자동이면 글꼴로 정한 값), 자동인지, 고를 수 있는 최대값
+        "bold_embolden": {"value": _bold_embolden_amount(), "auto": c.BOLD_EMBOLDEN < 0,
+                          "max": config.BOLD_EMBOLDEN_MAX, "step": 0.1},
+        # 말풍선 밖 글자 테두리 굵기 배율 (1 = 자동으로 정한 두께 그대로, 0 = 테두리 없음)
+        "freeform_rim": {"value": float(c.FREEFORM_RIM_SCALE), "max": config.FREEFORM_RIM_SCALE_MAX, "step": 0.1},
+        # 말풍선 밖 가로 글이 원래 자리에 원문 크기로 안 들어갈 때: 먼저 할 일(글자 줄이기·자리 넓히기), 먼저 줄일 때 줄일 수
+        # 있는 한도(원문 크기의 %), 자리를 넓힐 수 있는 한도(원래 상자 폭의 배, 1 = 넓히지 않음) — 예시 그림은
+        # /api/settings/freeform-preview. 다시 식자해야 이미 만든 쪽에 반영된다
+        "freeform_fit_mode": {"value": c.FREEFORM_FIT_MODE, "default": config.PipelineConfig.FREEFORM_FIT_MODE,
+                              "choices": [{"id": k, "label": v} for k, v in FREEFORM_FIT_LABELS.items()]},
+        "freeform_shrink_min": {"value": int(c.FREEFORM_SHRINK_MIN), "range": list(config.FREEFORM_SHRINK_RANGE),
+                                "default": config.PipelineConfig.FREEFORM_SHRINK_MIN, "step": 5},
+        "freeform_widen_max": {"value": float(c.FREEFORM_WIDEN_MAX), "range": list(config.FREEFORM_WIDEN_RANGE),
+                               "default": config.PipelineConfig.FREEFORM_WIDEN_MAX, "step": 0.1},
+        # 평범한·굵은 대사의 장평 (글자 가로 폭 %, 100 = 글꼴 그대로) — fonts[].horizontal_scale·bold_font도 이 값을 따른다
+        "dialogue_width": {"value": int(c.DIALOGUE_WIDTH), "range": list(config.DIALOGUE_WIDTH_RANGE),
+                           "default": config.PipelineConfig.DIALOGUE_WIDTH, "step": 1},
+        # 고를 수 있는 글꼴 파일 이름(글꼴 폴더 + Windows에 설치된 한글 글꼴)과, 설치된 글꼴의 화면 이름
+        "font_files": editor.font_files(),
+        "font_labels": editor.font_labels(),
+        "locked": jobs.is_running(),
+    }
+
+
+@app.get("/api/settings")
+def get_settings():
+    return _settings()
+
+
+_SWITCHES = {  # 화면의 켜고 끄는 설정 → config 필드
+    "vertical_text": "ENABLE_VERTICAL_TEXT", "narration_as_standard": "NARRATION_AS_STANDARD",
+    "fit_translation": "ENABLE_FIT_TRANSLATION", "slant_exclamations": "SLANT_EXCLAMATIONS",
+    "bold_from_standard": "BOLD_FROM_STANDARD", "translate_sfx": "TRANSLATE_SFX",
+    "polish_translation": "POLISH_TRANSLATION",
+}
+
+
+@app.put("/api/settings")
+def put_settings(body: dict = Body(...)):
+    if jobs.is_running():
+        _error(409, "번역하는 동안에는 설정을 바꿀 수 없습니다. 끝나거나 멈춘 뒤에 바꾸세요.")
+    c = config._config
+    before = copy.deepcopy(c.to_dict())  # 하나라도 틀리면 전부 되돌린다 — 일부만 바뀐 채 거절되지 않게
+    try:
+        _apply_settings(c, body)
+    except Exception:
+        c.update_from_dict(before)
+        c.normalize_settings()
+        raise
+    c.normalize_settings()
+    config.save()
+    return _settings()
+
+
+def _apply_settings(c, body: dict):
+    if "translation_backend" in body:
+        if body["translation_backend"] not in config.TRANSLATION_BACKEND_CHOICES:
+            _error(400, "번역에 쓸 AI 값이 올바르지 않습니다.")
+        c.TRANSLATION_BACKEND = body["translation_backend"]
+    if "translation_models" in body:
+        for backend, model in _per_backend(body["translation_models"], "모델"):
+            model = str(model or "").strip()
+            known = {m["id"] for m in translation_cli.backend_options(backend)["models"]}
+            if model != c.TRANSLATION_MODELS.get(backend) and model not in known:
+                _error(400, f"{translation_cli.BACKEND_LABELS[backend]}에서 고를 수 있는 모델이 아닙니다.")
+            c.TRANSLATION_MODELS[backend] = model
+            allowed = _allowed_efforts(backend, model)
+            if c.TRANSLATION_EFFORTS.get(backend) not in allowed:  # 새 모델이 받지 않는 생각 깊이는 기본으로
+                default = config.DEFAULT_TRANSLATION_EFFORT
+                c.TRANSLATION_EFFORTS[backend] = default if default in allowed else allowed[0]
+    if "translation_efforts" in body:
+        for backend, effort in _per_backend(body["translation_efforts"], "생각 깊이"):
+            if effort not in _allowed_efforts(backend, c.TRANSLATION_MODELS.get(backend, "")):
+                _error(400, "이 모델에서 고를 수 없는 생각 깊이입니다.")
+            c.TRANSLATION_EFFORTS[backend] = effort
+    if "sessions" in body:
+        low, high = config.AGY_SESSIONS_RANGE
+        value = body["sessions"]
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            _error(400, f"번역 동시 진행은 {low}~{high}묶음 가운데서 고르세요.")
+        c.AGY_SESSIONS = value
+    if "agy_path" in body:
+        c.AGY_PATH = str(body["agy_path"] or "").strip().strip('"')
+    for key, field_name in _SWITCHES.items():
+        if key in body:
+            if not isinstance(body[key], bool):
+                _error(400, "켜고 끄는 설정 값이 올바르지 않습니다.")
+            setattr(c, field_name, body[key])
+    if "batch_scale" in body:
+        value = body["batch_scale"]
+        if isinstance(value, bool) or value not in config.BATCH_SCALES:
+            _error(400, "배치 크기 값이 올바르지 않습니다.")
+        c.BATCH_SCALE = value
+    if "artwork_filter" in body:
+        if body["artwork_filter"] not in config.ARTWORK_FILTER_LEVELS:
+            _error(400, "그림 거르기 세기 값이 올바르지 않습니다.")
+        c.ARTWORK_FILTER = body["artwork_filter"]
+    if "translation_guide" in body:  # 비우거나 기본 지침과 같으면 기본 지침을 쓴다 (기본 지침이 바뀌어도 따라간다)
+        if not isinstance(body["translation_guide"], str):
+            _error(400, "번역 지침 값이 올바르지 않습니다.")
+        guide = body["translation_guide"].replace("\r\n", "\n").strip()
+        if len(guide) > config.TRANSLATION_GUIDE_MAX:
+            _error(400, f"번역 지침은 {config.TRANSLATION_GUIDE_MAX:,}자까지 쓸 수 있습니다.")
+        c.TRANSLATION_GUIDE = "" if guide == c.DEFAULT_TRANSLATION_GUIDE else guide
+    if "fonts" in body:
+        files = set(editor.font_files())
+        styles = {style for style, _, _ in FONT_STYLES}
+        for style, filename in (body["fonts"] or {}).items():
+            if style in ("shouting", "semibold"):
+                continue  # 굵은 대사·중간 굵기 대사 글꼴은 bold_font·middle_font로 고른다
+            if style not in styles or filename not in files:
+                _error(400, f"글꼴 파일을 찾지 못했습니다: {filename}")
+            c.FONT_MAP[style] = editor.font_path(filename)
+    if "plain_styles" in body:  # {글씨체 칸: 따로 글꼴을 쓰지 않을지} — 적은 칸만 바꾼다
+        chosen = set(c.PLAIN_STYLES)
+        if not isinstance(body["plain_styles"], dict):
+            _error(400, "글씨체를 끄는 설정 값이 올바르지 않습니다.")
+        for style, off in body["plain_styles"].items():
+            if style not in config.PLAIN_STYLE_CHOICES or not isinstance(off, bool):
+                _error(400, "글씨체를 끄는 설정 값이 올바르지 않습니다.")
+            (chosen.add if off else chosen.discard)(style)
+        c.PLAIN_STYLES = sorted(chosen)
+    if "bold_font" in body:  # 파일 이름, 빈 값 = 평범한 대사 글꼴의 같은 가족 굵은 글꼴
+        filename = str(body["bold_font"] or "")
+        if filename and filename not in set(editor.font_files()):
+            _error(400, f"글꼴 파일을 찾지 못했습니다: {filename}")
+        c.BOLD_FONT_CHOICE = editor.font_path(filename) if filename else ""
+    if "middle_font" in body:  # 파일 이름, 빈 값 = 따로 글꼴을 쓰지 않고 평범한 대사 글꼴에서 굵기만 키우기
+        filename = str(body["middle_font"] or "")
+        if filename and filename not in set(editor.font_files()):
+            _error(400, f"글꼴 파일을 찾지 못했습니다: {filename}")
+        c.MIDDLE_FONT_CHOICE = editor.font_path(filename) if filename else ""
+    if "bold_embolden" in body:  # 배율 0~최대, null = 자동
+        value = body["bold_embolden"]
+        if value is None:
+            c.BOLD_EMBOLDEN = -1.0
+        elif isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= config.BOLD_EMBOLDEN_MAX:
+            _error(400, f"합성 굵기는 0~{config.BOLD_EMBOLDEN_MAX:g} 사이로 고르세요.")
+        else:
+            c.BOLD_EMBOLDEN = round(float(value), 2)
+    if "dialogue_width" in body:  # 장평 %
+        low, high = config.DIALOGUE_WIDTH_RANGE
+        value = body["dialogue_width"]
+        if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+            _error(400, f"장평은 {low}~{high}% 사이로 고르세요.")
+        c.DIALOGUE_WIDTH = value
+    if "freeform_rim" in body:  # 배율 0~최대
+        value = body["freeform_rim"]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= config.FREEFORM_RIM_SCALE_MAX:
+            _error(400, f"테두리 굵기는 0~{config.FREEFORM_RIM_SCALE_MAX:g}배 사이로 고르세요.")
+        c.FREEFORM_RIM_SCALE = round(float(value), 2)
+    if any(key in body for key in ("freeform_fit_mode", "freeform_shrink_min", "freeform_widen_max")):
+        fit = _freeform_fit(body.get("freeform_fit_mode"), body.get("freeform_shrink_min"),
+                            body.get("freeform_widen_max"))
+        c.FREEFORM_FIT_MODE, c.FREEFORM_SHRINK_MIN, c.FREEFORM_WIDEN_MAX = fit.mode, fit.shrink_min, fit.widen_max
+
+
+def _freeform_fit(mode=None, shrink_min=None, widen_max=None):
+    """말풍선 밖 글 맞춤 설정 (text_layout.FreeformFit) — 빠진 값은 지금 설정, 고를 수 없는 값이면 400."""
+    from src.text_layout import FreeformFit
+    c = config._config
+    mode = c.FREEFORM_FIT_MODE if mode is None else mode
+    shrink_min = c.FREEFORM_SHRINK_MIN if shrink_min is None else shrink_min
+    widen_max = c.FREEFORM_WIDEN_MAX if widen_max is None else widen_max
+    if mode not in config.FREEFORM_FIT_MODES:
+        _error(400, "말풍선 밖 글이 길 때 먼저 시도할 방법 값이 올바르지 않습니다.")
+    low, high = config.FREEFORM_SHRINK_RANGE
+    if isinstance(shrink_min, bool) or not isinstance(shrink_min, int) or not low <= shrink_min <= high:
+        _error(400, f"글자를 줄일 수 있는 한도는 원문 크기의 {low}~{high}% 사이로 고르세요.")
+    low, high = config.FREEFORM_WIDEN_RANGE
+    if isinstance(widen_max, bool) or not isinstance(widen_max, (int, float)) or not low <= widen_max <= high:
+        _error(400, f"자리를 넓힐 수 있는 한도는 원래 폭의 {low:g}~{high:g}배 사이로 고르세요.")
+    return FreeformFit(mode, shrink_min, round(float(widen_max), 2))
+
+
+_FONT_TYPES = {".ttf": "font/ttf", ".otf": "font/otf", ".ttc": "font/collection"}
+_PREVIEW_MAX_CHARS = 40
+_PREVIEW_PX = (8, 96)
+
+
+@app.post("/api/fonts/open")
+def open_font_folder():
+    """글꼴 폴더를 탐색기로 연다 (없으면 만든다) — 글꼴 파일을 넣고 돌아오면 화면이 목록을 다시 읽는다."""
+    folder = os.path.abspath(config._config.FONT_DIR)
+    os.makedirs(folder, exist_ok=True)
+    _open_in_file_manager(folder)
+    return {"ok": True}
+
+
+@app.get("/api/fonts/{filename}")
+def font_file(filename: str):
+    if filename not in editor.font_files():
+        _error(404, "글꼴 파일이 없습니다.")
+    return FileResponse(editor.font_path(filename),
+                        media_type=_FONT_TYPES.get(os.path.splitext(filename)[1].lower(), "application/octet-stream"),
+                        headers={"Cache-Control": "max-age=86400"})
+
+
+@app.get("/api/fonts/{filename}/preview")
+def font_preview(filename: str, text: str = "", px: int = 32, embolden: float = 0.0, scale: float = 1.0):
+    """그 글꼴로 글 한 줄을 식자와 같은 그리기로 그린 PNG — 글자 모양이 알파(색은 검정), 바탕은 투명, 여백 없이 자른다.
+    브라우저가 글꼴 파일을 읽지 못해 미리보기를 그릴 수 없을 때 쓴다. embolden = 합성 굵기 배율(0이면 없음),
+    scale = 장평."""
+    if filename not in editor.font_files():
+        _error(404, "글꼴 파일이 없습니다.")
+    text = " ".join(str(text or "").split())[:_PREVIEW_MAX_CHARS]
+    if not text:
+        _error(400, "미리 볼 글을 입력하세요.")
+    px = min(max(int(px), _PREVIEW_PX[0]), _PREVIEW_PX[1])
+    embolden = min(max(float(embolden), 0.0), config.BOLD_EMBOLDEN_MAX)
+    scale = min(max(float(scale), 0.5), 1.5)
+    from dataclasses import replace as replace_style
+    from io import BytesIO
+    from src.text_renderer import DEFAULT_STYLES, compose_text_layer
+    style = replace_style(DEFAULT_STYLES["standard"], color=(0, 0, 0), stroke_width=0.0, horizontal_scale=scale,
+                          embolden=embolden > 0, embolden_amount=embolden if embolden > 0 else 1.0)
+    layer, _, _, _ = compose_text_layer(text, 0, 0, editor.font_path(filename), px, style)
+    box = layer.getchannel("A").getbbox()
+    if box:
+        layer = layer.crop(box)
+    buffer = BytesIO()
+    layer.save(buffer, format="PNG")
+    return Response(content=buffer.getvalue(), media_type="image/png", headers={"Cache-Control": "max-age=86400"})
+
+
+@app.get("/api/settings/freeform-preview")
+def freeform_preview(mode: str = None, shrink: int = None, widen: float = None):
+    """말풍선 밖 글 맞춤 설정의 예시 — 칸 하나에 원문 세로 글이 있던 좁은 자리(점선 상자)를 두고 예시 문장을 그 설정으로
+    식자한 그림(PNG data URL, 넓힌 자리는 실선 상자)과, 그린 글자 크기(원문 크기의 %)·글 폭(원래 자리의 배). 값을 비우면
+    지금 설정. 화면은 같은 칸·자리에 원문을 그려 둔 그림(jp-samples/fit-source.png)을 옆에 놓는다."""
+    import base64
+    from io import BytesIO
+    from src import page_drawer
+    image, size_percent, width_ratio = page_drawer.draw_freeform_fit_example(_freeform_fit(mode, shrink, widen))
+    buffer = BytesIO()
+    image.save(buffer, format="PNG")
+    return {"image": "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode("ascii"),
+            "size_percent": size_percent, "width_ratio": width_ratio}
+
+
+# ── 책장 ──
+
+@app.get("/api/books")
+def books():
+    running = jobs.snapshot()
+    return {"books": [library.summary(book) for book in library.list_books()],
+            # 책장 폴더 (책이 없는 빈 폴더도 든다) — 책마다 든 폴더는 folder_id
+            "folders": library.list_folders(),
+            "running_book": running["book_id"] if running and running["status"] == "running" else None,
+            "queued_books": [item["book_id"] for item in jobs.queue_view()]}
+
+
+@app.post("/api/books")
+def add_book(body: dict = Body(...)):
+    folder = str(body.get("input_dir") or "").strip().strip('"')
+    if not folder or not os.path.isdir(folder):
+        _error(400, "폴더를 찾지 못했습니다. 경로를 다시 확인하세요.")
+    if not list_page_images(folder):
+        _error(400, "이 폴더에는 만화 그림 파일(jpg, png, webp 등)이 없습니다.")
+    app_state.preload_models()
+    return library.book_state(library.add_book(folder))
+
+
+@app.post("/api/books/batch")
+def add_books(body: dict = Body(...)):
+    """상위 폴더 하나로 책 여러 권 — 그림이 든 하위 폴더마다 한 권 (결과는 하위 폴더마다 옆의 '_번역' 폴더).
+    하위 폴더에 그림이 없고 고른 폴더에 바로 그림이 있으면 그 폴더 한 권. 파일은 제자리에 둔다."""
+    folder = str(body.get("parent_dir") or "").strip().strip('"')
+    if not folder or not os.path.isdir(folder):
+        _error(400, "폴더를 찾지 못했습니다. 경로를 다시 확인하세요.")
+    folders = library.child_book_dirs(folder)
+    if not folders:
+        if not list_page_images(folder):
+            _error(400, "이 폴더 안에는 만화 그림이 든 폴더가 없습니다.")
+        folders = [folder]
+    app_state.preload_models()
+    return {"books": [library.book_state(library.add_book(path)) for path in folders]}
+
+
+@app.get("/api/books/{book_id}")
+def book(book_id: str):
+    state = library.book_state(_book_or_404(book_id))
+    if state["status"] == "new":  # 아직 번역하지 않은 책을 열었다 — 곧 번역을 누를 테니 읽기 모델을 미리 읽어 둔다
+        app_state.preload_models()
+    return state
+
+
+@app.delete("/api/books/{book_id}")
+def remove_book(book_id: str):
+    _book_or_404(book_id)
+    running = jobs.snapshot()
+    if running and running["book_id"] == book_id and running["status"] == "running":
+        _error(409, "번역 중인 책은 책장에서 뺄 수 없습니다.")
+    library.remove_book(book_id)
+    return {"ok": True}
+
+
+def _folder_or_404(folder_id: str) -> dict:
+    folder = library.get_folder(folder_id)
+    if not folder:
+        _error(404, "책장에 없는 폴더입니다.")
+    return folder
+
+
+def _busy_book_ids() -> set:
+    """번역 중이거나 대기 중인 책 — 이 책들의 폴더는 옮기지 않는다."""
+    running = jobs.snapshot()
+    ids = {item["book_id"] for item in jobs.queue_view()}
+    if running and running["status"] == "running":
+        ids.add(running["book_id"])
+    return ids
+
+
+def _bring(folder_id: str, sources: list) -> dict:
+    """원고 폴더들을 책장 폴더 안으로 옮겨 넣은 결과 — 넣은 책들의 상태와 못 넣은 책들."""
+    try:
+        result = library.bring_books(folder_id, sources)
+    except library.LibraryError as error:
+        _error(400, str(error))
+    return {"books": [library.book_state(book) for book in result["books"]], "failed": result["failed"]}
+
+
+@app.post("/api/folders")
+def create_folder(body: dict = Body(...)):
+    """parent_dir 안에 name이라는 실제 폴더를 만들어 책장 폴더로 둔다. 이미 책이 든 폴더면 그 책들도 책장에 넣는다."""
+    try:
+        folder = library.create_folder(str(body.get("parent_dir") or ""), str(body.get("name") or ""))
+    except library.LibraryError as error:
+        _error(400, str(error))
+    for path in library.child_book_dirs(folder["dir"]):
+        library.add_book(path)
+    return folder
+
+
+@app.post("/api/folders/{folder_id}/import")
+def import_books(folder_id: str, body: dict = Body(...)):
+    """고른 폴더의 책을 이 책장 폴더 안으로 옮겨 넣는다 — 고른 폴더에 그림이 바로 있으면 그 한 권,
+    책 폴더가 여러 개 든 폴더면 그 안의 책 모두. 번역 결과 폴더가 있으면 함께 옮긴다."""
+    _folder_or_404(folder_id)
+    picked = str(body.get("path") or "").strip().strip('"')
+    if not picked or not os.path.isdir(picked):
+        _error(400, "폴더를 찾지 못했습니다. 경로를 다시 확인하세요.")
+    sources = library.book_dirs_in(picked)
+    if not sources:
+        _error(400, "이 폴더에는 만화 그림 파일도, 만화 그림이 든 폴더도 없습니다.")
+    busy = _busy_book_ids()
+    if any(library.book_id_for(library.output_dir_for(path)) in busy for path in sources):
+        _error(409, "번역 중이거나 대기 중인 책은 옮길 수 없습니다. 끝난 뒤에 가져오세요.")
+    app_state.preload_models()
+    return _bring(folder_id, sources)
+
+
+@app.post("/api/folders/{folder_id}/books")
+def move_books(folder_id: str, body: dict = Body(...)):
+    """책장에 있는 책들을 이 책장 폴더로 옮긴다 — 원고 폴더와 번역 결과 폴더를 이 폴더 안으로 옮긴다."""
+    _folder_or_404(folder_id)
+    ids = body.get("book_ids")
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+        _error(400, "옮길 책을 고르세요.")
+    if _busy_book_ids() & set(ids):
+        _error(409, "번역 중이거나 대기 중인 책은 옮길 수 없습니다. 끝난 뒤에 옮기세요.")
+    books = [book for book in library.list_books() if book["id"] in set(ids)]
+    return _bring(folder_id, [book["input_dir"] for book in books])
+
+
+@app.delete("/api/folders/{folder_id}")
+def remove_folder(folder_id: str):
+    """책장 폴더와 그 안의 책을 모두 책장에서 뺀다 (디스크의 폴더와 파일은 그대로)."""
+    _folder_or_404(folder_id)
+    ids = {book["id"] for book in library.folder_books(folder_id)}
+    running = jobs.snapshot()
+    if running and running["book_id"] in ids and running["status"] == "running":
+        _error(409, "번역 중인 책이 있는 폴더는 책장에서 뺄 수 없습니다.")
+    library.remove_folder(folder_id)
+    return {"ok": True}
+
+
+@app.post("/api/folders/{folder_id}/open")
+def open_shelf_folder(folder_id: str):
+    """책장 폴더를 탐색기로 연다."""
+    folder = _folder_or_404(folder_id)
+    if not os.path.isdir(folder["dir"]):
+        _error(404, "폴더를 찾지 못했습니다. 폴더를 옮기거나 지웠는지 확인하세요.")
+    _open_in_file_manager(folder["dir"])
+    return {"ok": True}
+
+
+@app.post("/api/books/{book_id}/open")
+def open_folder(book_id: str, body: dict = Body(default={})):
+    book = _book_or_404(book_id)
+    folder = book["input_dir"] if body.get("which") == "input" else book["output_dir"]
+    if not os.path.isdir(folder):
+        _error(404, "아직 결과 폴더가 없습니다. 번역을 시작하면 만들어집니다.")
+    _open_in_file_manager(folder)
+    return {"ok": True}
+
+
+def _open_in_file_manager(folder: str):
+    """이 컴퓨터의 파일 탐색기로 폴더를 연다."""
+    if sys.platform == "win32":
+        os.startfile(folder)  # noqa: S606 — 이 컴퓨터의 탐색기로 연다
+    else:
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", folder])
+
+
+@app.get("/api/books/{book_id}/pages/{name}/{kind}")
+def page_image(request: Request, book_id: str, name: str, kind: str, w: int = 0, v: str = ""):
+    book = _book_or_404(book_id)
+    if kind not in ("original", "translated"):
+        _error(404, "그림을 찾을 수 없습니다.")
+    if name not in {os.path.basename(p) for p in list_page_images(book["input_dir"])}:
+        _error(404, "쪽을 찾을 수 없습니다.")
+    path = os.path.join(book["input_dir"] if kind == "original" else book["output_dir"], name)
+    if not os.path.exists(path):
+        _error(404, "아직 만들지 않은 쪽입니다.")
+    # 버전이 붙은 주소만 오래 둔다 — 같은 이름으로 원고를 바꿔도 화면이 옛 그림을 보여 주지 않게 나머지는 매번 묻는다
+    cache = {"Cache-Control": "max-age=31536000, immutable" if v else "no-cache"}
+    served = path if w <= 0 else _thumbnail(path, min(w, 1600))
+    response = FileResponse(served, media_type=None if w <= 0 else "image/jpeg", headers=cache,
+                            stat_result=os.stat(served))
+    # 화면에 있는 그림과 같으면 그림 없이 '바뀌지 않음'(304)만 돌려준다
+    if response.headers["etag"] in [tag.strip(" W/") for tag in request.headers.get("if-none-match", "").split(",")]:
+        return Response(status_code=304, headers={"ETag": response.headers["etag"], **cache})
+    return response
+
+
+def _thumbnail(path: str, width: int) -> str:
+    os.makedirs(THUMB_DIR, exist_ok=True)
+    key = hashlib.sha1(f"{path}|{os.path.getmtime(path)}|{width}".encode("utf-8")).hexdigest()
+    target = os.path.join(THUMB_DIR, key + ".jpg")
+    if not os.path.exists(target):
+        image = read_image_bgr(path)
+        if image is None:
+            _error(404, "그림을 읽지 못했습니다.")
+        h, w = image.shape[:2]
+        if w > width:
+            image = cv2.resize(image, (width, round(h * width / w)), interpolation=cv2.INTER_AREA)
+        ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        if not ok:
+            _error(500, "그림을 줄이지 못했습니다.")
+        encoded.tofile(target)
+    return target
+
+
+# ── 번역 고치기 ──
+
+def _page_or_404(book: dict, name: str):
+    if name not in {os.path.basename(p) for p in list_page_images(book["input_dir"])}:
+        _error(404, "쪽을 찾을 수 없습니다.")
+
+
+def _busy_with(book_id: str) -> bool:
+    running = jobs.snapshot()
+    return bool(running and running["status"] == "running" and running["book_id"] == book_id)
+
+
+@app.get("/api/books/{book_id}/lines/{name}")
+def page_lines(book_id: str, name: str):
+    book = _book_or_404(book_id)
+    _page_or_404(book, name)
+    data = editor.page_lines(book, name)
+    if data is None:
+        _error(404, "이 책은 아직 번역하지 않았습니다.")
+    return data
+
+
+@app.put("/api/books/{book_id}/lines/{name}")
+def save_page_lines(book_id: str, name: str, body: dict = Body(...)):
+    book = _book_or_404(book_id)
+    _page_or_404(book, name)
+    if _busy_with(book_id):
+        _error(409, "이 책을 번역하거나 다시 쓰는 동안에는 고칠 수 없습니다. 끝난 뒤에 고치세요.")
+    edits = body.get("edits") or {}
+    if not isinstance(edits, dict):
+        _error(400, "수정 내용의 형식이 올바르지 않습니다.")
+    try:
+        changed = editor.save_page_lines(book, name, edits, body.get("version"))
+    except editor.Conflict:
+        _error(409, "그사이 번역 내용이 바뀌었습니다. 쪽을 다시 열어 주세요.")
+    except KeyError as e:
+        _error(404, str(e.args[0]) if e.args else "대사를 찾을 수 없습니다.")
+    except ValueError as e:  # 글꼴 파일이 없거나 글자 크기가 범위 밖
+        _error(400, str(e))
+    return {"changed": changed, **editor.page_lines(book, name)}
+
+
+@app.post("/api/books/{book_id}/retypeset/{name}")
+def retypeset_page(book_id: str, name: str):
+    """이 쪽만 저장된 번역으로 다시 쓴다 (번역 요청 없음)."""
+    book = _book_or_404(book_id)
+    _page_or_404(book, name)
+    try:
+        jobs.start(book, "retypeset", pages=[name])
+    except RuntimeError as e:
+        _error(409, str(e))
+    return jobs.snapshot()
+
+
+# ── 사전 ──
+
+@app.get("/api/dictionary")
+def dictionary():
+    """사람이 넣은 사전 — 번역 요청의 원문에 나오는 항목이 그 요청에 붙는다 (모든 책)."""
+    return {"terms": editor.dictionary_entries()}
+
+
+@app.post("/api/books/{book_id}/dictionary/guess")
+def guess_dictionary_rendering(book_id: str, body: dict = Body(...)):
+    """이 책이 원문을 어떻게 옮겼는지 짐작한다 — 사전에 넣을 때 함께 바꿀 표기를 미리 보여 주려고."""
+    book = _book_or_404(book_id)
+    source, target = body.get("source"), body.get("target") or ""
+    if not isinstance(source, str) or not isinstance(target, str):
+        _error(400, "원문을 선택하세요.")
+    return editor.guess_book_rendering(book, source, target)
+
+
+@app.post("/api/dictionary")
+def add_dictionary_entry(body: dict = Body(...)):
+    """사전에 '원문 → 표기'를 넣는다. book_id와 old(그 책에서 쓴 표기)를 주면 그 책 대사의 old를 새 표기로 바꾸고
+    대사가 바뀐 쪽과 pages(함께 다시 쓸 쪽 — 번역 고치기에서 막 저장한 쪽)를 다시 쓴다 (번역 요청 없음).
+    다른 작업이 돌고 있어 다시 쓰지 못했으면 retypeset_error에 까닭을 싣는다."""
+    source, target, old = body.get("source"), body.get("target"), body.get("old") or ""
+    extra = body.get("pages") or []
+    if (not isinstance(source, str) or not isinstance(target, str) or not isinstance(old, str)
+            or not isinstance(extra, list) or not all(isinstance(name, str) for name in extra)):
+        _error(400, "원문과 표기를 입력하세요.")
+    book = _book_or_404(str(body["book_id"])) if body.get("book_id") else None
+    if book is not None:
+        for name in extra:
+            _page_or_404(book, name)
+        if (old or extra) and _busy_with(book["id"]):
+            _error(409, "이 책을 번역하거나 다시 쓰는 동안에는 대사를 바꿀 수 없습니다. 끝난 뒤에 추가하세요.")
+    try:
+        result = editor.add_dictionary_entry(source, target, book, old, body.get("version"))
+    except editor.Conflict:
+        _error(409, "그사이 번역 내용이 바뀌었습니다. 쪽을 다시 열어 주세요.")
+    except ValueError as e:
+        _error(400, str(e))
+    job = None
+    pages = sorted(set(result["pages"]) | set(extra)) if book is not None else []
+    if pages:
+        try:
+            jobs.start(book, "retypeset", pages=pages)
+            job = jobs.snapshot()
+        except RuntimeError as e:
+            result["retypeset_error"] = str(e)
+    return {**result, "terms": editor.dictionary_entries(), "job": job}
+
+
+@app.delete("/api/dictionary")
+def remove_dictionary_entry(body: dict = Body(...)):
+    """사전 항목 하나를 지운다 — 이미 번역한 대사는 그대로 둔다."""
+    source = body.get("source")
+    if not isinstance(source, str) or not editor.remove_dictionary_entry(source):
+        _error(404, "사전에 없는 원문입니다.")
+    return {"terms": editor.dictionary_entries()}
+
+
+# ── 번역 작업 ──
+
+# 실행 방식 — 이어서 번역, 처음부터 다시 번역, 글자만 다시 쓰기, 줄바꿈 다듬기 (pipeline.RunMode)
+_RUN_MODES = ("resume", "fresh", "retypeset", "rebreak")
+
+@app.post("/api/books/{book_id}/run")
+def run_book(book_id: str, body: dict = Body(default={})):
+    book = _book_or_404(book_id)
+    mode = body.get("mode") or "resume"
+    if mode not in _RUN_MODES:
+        _error(400, "실행 방식이 올바르지 않습니다.")
+    if not os.path.isdir(book["input_dir"]):
+        _error(400, "원고 폴더를 찾지 못했습니다. 폴더를 옮기거나 지웠는지 확인하세요.")
+    if mode != "retypeset" and not translation_cli.resolve_backend():
+        _error(400, _missing_backend_message())
+    try:
+        jobs.start(book, mode)
+    except RuntimeError as e:
+        _error(409, str(e))
+    library.touch(book_id)
+    return jobs.snapshot()
+
+
+@app.get("/api/queue")
+def queue():
+    return {"queue": jobs.queue_view()}
+
+
+@app.post("/api/queue")
+def enqueue_books(body: dict = Body(...)):
+    """책 여러 권을 차례로 작업하게 줄 세운다 — 돌고 있는 작업이 없으면 맨 앞 책부터 바로 시작한다."""
+    book_ids = body.get("book_ids") or []
+    mode = body.get("mode") or "resume"
+    if not isinstance(book_ids, list) or not book_ids:
+        _error(400, "작업할 책을 선택하세요.")
+    if mode not in _RUN_MODES:
+        _error(400, "실행 방식이 올바르지 않습니다.")
+    books = [_book_or_404(str(book_id)) for book_id in book_ids]
+    missing = [book["title"] for book in books if not os.path.isdir(book["input_dir"])]
+    if missing:
+        _error(400, f"원고 폴더를 찾지 못한 책이 있습니다: {', '.join(missing)}")
+    if mode != "retypeset" and not translation_cli.resolve_backend():
+        _error(400, _missing_backend_message())
+    added = jobs.enqueue(books, mode)
+    return {"added": added, "queue": jobs.queue_view(), "job": jobs.snapshot()}
+
+
+@app.delete("/api/queue")
+def clear_queue():
+    jobs.clear_queue()
+    return {"queue": []}
+
+
+@app.delete("/api/queue/{book_id}")
+def dequeue_book(book_id: str):
+    jobs.dequeue(book_id)
+    return {"queue": jobs.queue_view()}
+
+
+@app.post("/api/job/stop")
+def stop_job():
+    """지금 작업을 멈춘다 — 대기열에 기다리던 책도 시작하지 않게 비운다."""
+    return {"ok": jobs.stop()}
+
+
+@app.get("/api/job/events")
+async def job_events(request: Request):
+    """지금 작업 상태가 바뀔 때마다 한 번씩 보낸다 (SSE)."""
+    async def stream():
+        last, idle = None, 0
+        while not await request.is_disconnected():
+            version = jobs.version()
+            if version != last:
+                last, idle = version, 0
+                yield f"data: {json.dumps(jobs.snapshot() or {}, ensure_ascii=False)}\n\n"
+            else:
+                idle += 1
+                if idle % 40 == 0:
+                    yield ": keep-alive\n\n"
+            await asyncio.sleep(0.4)
+
+    return StreamingResponse(stream(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.exception_handler(HTTPException)
+async def _http_error(request: Request, exc: HTTPException):
+    return JSONResponse({"message": exc.detail}, status_code=exc.status_code)
+
+
+if os.path.isdir(DIST_DIR):
+    app.mount("/", StaticFiles(directory=DIST_DIR, html=True), name="ui")
