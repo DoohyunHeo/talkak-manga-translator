@@ -30,7 +30,10 @@ from src.text_fitting import (
 from src.text_renderer import (
     DEFAULT_STYLES, FREEFORM_STYLE, TextStyle, full_cell_marks, measure_text, measure_vertical_text,
 )
-from src.text_wrapping import TALL_BUBBLE_MIN_CHARS, TALL_BUBBLE_RATIO, count_midword_breaks, text_density, visible_len
+from src.text_wrapping import (
+    TALL_BUBBLE_MIN_CHARS, TALL_BUBBLE_RATIO, count_midword_breaks, subject_down_rewraps, text_density, visible_len,
+    whole_word_rewraps,
+)
 from src.utils import rects_intersect
 from src.font_strokes import with_font_stroke_floor, synthetic_bold_amount
 
@@ -52,6 +55,8 @@ _COLUMN_MIN_BREAKS = 2
 _COLUMN_FAIL_RATIO = 0.6
 # 가로가 세로의 이 배 미만이면 세로로 쓴다 — 칸 벽·옆 글에 막혀 가로로는 글씨가 눈에 띄게 작아지는 자리다
 _COLUMN_SIZE_RATIO = 0.8
+# 짧은 말이 가로로는 한 줄에 안 들어가 갈렸을 때(short_word_split)는 세로가 가로 크기의 이 배 이상이면 세로로 쓴다
+_COLUMN_SHORT_WORD_RATIO = 0.85
 # 가로가 이 줄 수 이상으로 쌓이는데 세로 한 단이 가로 크기 이상으로 들어가면 세로로 쓴다 — 한 줄로 쓰게 만든 긴 띠다
 _COLUMN_STACK_LINES = 5
 # 가로 덩어리와 옆 글 사이에 남길 틈 (글자 크기의 배) — 옆의 말풍선 밖 글도 가로로 퍼질 수 있어 사이 빈틈을 반씩 쓴다
@@ -382,6 +387,33 @@ def orphan_free_wrap_alternatives(element, target_width, target_height, font_pat
     return out
 
 
+# 다른 낱말과 줄을 같이 쓰다가 갈린 낱말을 통째로 한 줄에 두려고 줄여도 되는 크기의 하한 (지금 크기에 대한 비율)
+_WHOLE_WORD_SHRINK_RATIO = 0.9
+
+
+def kinder_wrap_alternatives(element, target_width, target_height, font_path, style, font_size, current_text, limit,
+                             in_bubble=True):
+    """읽기 편하게 고친 줄바꿈 대안 (줄바꿈, 크기) — 목표 영역 안에 들어가는 것만, 큰 크기부터. 다른 낱말과 줄을 같이
+    쓰다가 줄 끝에서 갈린 낱말을 통째로 한 줄에 둔 배치(크기를 _WHOLE_WORD_SHRINK_RATIO배까지 줄여서도 본다)와, 꾸밈절과
+    갈린 주어를 다음 줄로 내린 배치(같은 크기에서만)다."""
+    if limit <= 0 or "\n" not in (current_text or ""):
+        return []
+    source = element.translated_text or ""
+    broken = count_midword_breaks(source, current_text)
+    whole = [text for text in whole_word_rewraps(source, current_text)
+             if count_midword_breaks(source, text) < broken] if broken else []
+    down = subject_down_rewraps(source, current_text)
+    if not whole and not down:
+        return []
+    req = _horizontal_fit_request(element, target_width, target_height, font_path, style, in_bubble)
+    size = int(font_size)
+    out = [(text, size) for text in whole + down if fits_target(req, text, size)]
+    low = max(math.ceil(size * _WHOLE_WORD_SHRINK_RATIO), config.MIN_FONT_SIZE)
+    for smaller in range(size - 1, low - 1, -1):
+        out += [(text, smaller) for text in whole if fits_target(req, text, smaller)]
+    return out[:limit]
+
+
 # 화면 속 채팅·슈퍼챗 한 줄 — 원문이 가로 한 줄(상자 폭이 높이의 3배 이상, 높이가 글자 크기의 1.8배 미만)이고 흰 글자면
 # 한국어도 한 줄로, 왼쪽 정렬로 쓴다 (여러 줄로 흩으면 띠 밖으로 나간다). 줄여서 한 줄에 들어갈 때만(원문 크기의 0.6배 이상)
 _CHAT_MIN_ASPECT = 3.0
@@ -430,6 +462,9 @@ _FLOOR_RESCUE_OF_SOURCE = 0.65
 # 긴 말은 가로이고, 한 줄에 들어가는 말이 배치 점수 때문에 나뉜 경우는 강제 끊김으로 보지 않는다.
 _SHORT_WORD_MAX_LETTERS = 6
 _SHORT_WORD_RESCUE_RATIO = 0.9
+# 글 전체가 이만큼 이하의 한글 낱말 하나면, 글자를 하나만 떼어 놓지 않았어도 낱말 가운데의 줄바꿈을 같은 끊김으로 본다
+# (반으로 갈라 쓰는 네 글자 이름은 빼고)
+_LONE_WORD_MAX_LETTERS = 5
 # 가로가 이름·지명 안에서 줄을 바꾼 말풍선은 한 단 세로가 가로 크기의 이 배 이상이면 세로로 쓴다 — 이름을 끊지 않으려고
 # 글씨를 이만큼까지는 내준다 (더 내주면 곁 말풍선의 크기까지 따라 줄어든다)
 _NAME_RESCUE_RATIO = 0.9
@@ -473,7 +508,16 @@ def short_word_split(element, horizontal_text):
         return None
     if count_midword_breaks(word, horizontal_text or "") and _splits_off_a_letter(word, horizontal_text):
         return word
+    if _lone_word(word) and count_midword_breaks(word, horizontal_text or "", halved_names=True):
+        return word
     return word if _lone_letter_inside_word(word, horizontal_text) else None
+
+
+def _lone_word(word):
+    """글 전체가 띄어쓰기 없는 짧은 한글 낱말 하나인지 — 이런 말은 가운데를 갈라 두 줄로 쓰면 다른 두 낱말처럼 읽힌다."""
+    letters = [ch for ch in word if ch.isalnum()]
+    return (" " not in word and 2 <= len(letters) <= _LONE_WORD_MAX_LETTERS
+            and all("가" <= ch <= "힣" for ch in letters))
 
 
 def short_word_forced_break(element, horizontal_text, target_width, target_height, font_path, style, font_size,
@@ -1233,7 +1277,7 @@ def _upright_column(element, geometry, plan, font_path, style, yield_ratio):
     word = short_word_split(element, plan.text)
     if not ((count_midword_breaks(element.translated_text, plan.text) >= _COLUMN_MIN_BREAKS
              and size >= _COLUMN_FAIL_RATIO * flat)
-            or (word is not None and not fits_target(across, word, flat) and size >= _SHORT_WORD_RESCUE_RATIO * flat)
+            or (word is not None and not fits_target(across, word, flat) and size >= _COLUMN_SHORT_WORD_RATIO * flat)
             or flat < _COLUMN_SIZE_RATIO * size
             or bubble_vertical_rescue(element, flat, size)
             or (plan.text.count("\n") + 1 >= _COLUMN_STACK_LINES and size >= flat)
@@ -1355,9 +1399,9 @@ def place_freeform_plan(element, geometry, wrapped_text, font_size, vertical, co
         anchor_x = x2 + _attached_margin(geometry, 1, font_size)
         initial_bbox = (anchor_x - text_w, center_y - text_h / 2, anchor_x, center_y + text_h / 2)
 
-    if not vertical and abs(element.angle) > config.MIN_ROTATION_ANGLE:
-        # 기울어진 글은 렌더러가 글 덩어리 가운데를 중심으로 돌려 그린다(compose_rotated_text_layer) — 붙는 쪽 끝을
-        # 유지하도록 회전 뒤 덩어리의 가운데 기준점으로 옮긴다.
+    if abs(element.angle) > config.MIN_ROTATION_ANGLE:
+        # 기울어진 글은 렌더러가 글 덩어리 가운데를 중심으로 돌려 그린다(compose_rotated_text_layer, 세로는
+        # compose_vertical_text_layer) — 붙는 쪽 끝을 유지하도록 회전 뒤 덩어리의 가운데 기준점으로 옮긴다.
         # 겹침 회피와 페이지 경계 제한에도 회전 뒤 덩어리 크기를 사용한다.
         rad = math.radians(abs(element.angle))
         block_w = text_w * math.cos(rad) + text_h * math.sin(rad)
@@ -1381,7 +1425,7 @@ def place_freeform_plan(element, geometry, wrapped_text, font_size, vertical, co
         style=style,
         center_x=adj_x,
         center_y=adj_y,
-        angle=element.angle if not vertical else 0,
+        angle=element.angle,
         align=align,
         anchor=anchor,
         vertical=vertical,

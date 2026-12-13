@@ -296,6 +296,8 @@ _PAPER_DOT_AREA = 12          # 글자 곁이 아닌 먹 덩어리 가운데 이
 _PAPER_DOT_COUNT = 5          # 13×13 안에 그런 점이 이만큼 모여 있으면 점 톤
 _PAPER_TONE_MIN = 40          # 종이가 아닌 곳의 넓이가 이보다 작으면 종이의 얼룩으로 보고 함께 칠한다
 _PAPER_TONE_REACH = 4         # 종이가 아닌 곳의 둘레 이 거리까지도 칠하지 않는다 (톤과 글자 사이의 좁은 종이)
+_PAPER_WIDE_MIN = 12        # 글자 상자가 말풍선 상자 밖으로 이만큼 넘게 나가면 글자 상자까지 넓혀 흰 바탕을 다시 찾는다
+_PAPER_TEXT_OUT = 0.1         # 넓혀 찾은 흰 바탕에서, 글자 가운데 윤곽 밖에 있는 비율이 이보다 크면 윤곽 밖 글자도 지운다
 
 
 # 말풍선에서 글자 상자 밑의 흰 바탕 — 크롭 상자(쪽 좌표)와 그 크롭 크기의 배열들: 글자 상자 자리(bool), 흰 화소(bool),
@@ -303,14 +305,23 @@ _PAPER_TONE_REACH = 4         # 종이가 아닌 곳의 둘레 이 거리까지�
 _BubblePaper = namedtuple("_BubblePaper", "crop_box own light interior hull text")
 
 
-def _bubble_paper(image_rgb, text_box, bubble_box, glyph=None):
+def _box_overhang(text_box, bubble_box):
+    """글자 상자가 말풍선 상자의 네 변을 넘어 나간 길이 가운데 가장 큰 값 (px)."""
+    return max(bubble_box[0] - text_box[0], bubble_box[1] - text_box[1],
+               text_box[2] - bubble_box[2], text_box[3] - bubble_box[3])
+
+
+def _bubble_paper(image_rgb, text_box, bubble_box, glyph=None, wide=False):
     """말풍선에서 글자 상자 밑의 흰 바탕을 찾는다. 흰 바탕이 없거나 스크린톤 바탕이면 None.
 
-    glyph는 쪽 안으로 자른 글자 상자 크기의 글자 모양 마스크.
+    glyph는 쪽 안으로 자른 글자 상자 크기의 글자 모양 마스크. wide=True면 말풍선 상자와 글자 상자를 합친 곳에서 찾는다.
     """
     # 말풍선 상자를 조금 넓혀 본다 — 네모 상자(줄거리 칸)는 탐지 상자가 테두리 안쪽에 딱 붙어 흰 바탕이 상자 끝에
     # 닿으면 닫힌 말풍선이 아닌 것으로 보인다
     pad = _PAPER_CROP_PAD
+    if wide:
+        bubble_box = (min(bubble_box[0], text_box[0]), min(bubble_box[1], text_box[1]),
+                      max(bubble_box[2], text_box[2]), max(bubble_box[3], text_box[3]))
     crop_box = _bubble_crop_box(image_rgb, (bubble_box[0] - pad, bubble_box[1] - pad,
                                             bubble_box[2] + pad, bubble_box[3] + pad))
     if crop_box is None:
@@ -351,11 +362,31 @@ def _holds_text(paper):
     return paper.text is None or (paper.text & paper.hull).sum() >= _PAPER_MIN_TEXT_INSIDE * paper.text.sum()
 
 
-def _bubble_paper_fill(image_rgb, full_page_mask, paper, spill=False, absorbed=None):
+def _paper_closed(interior):
+    return not (interior[0].any() or interior[-1].any() or interior[:, 0].any() or interior[:, -1].any())
+
+
+def _box_covers_paper(paper, box):
+    """Test the non-spill fill without a page-sized trial mask or a color measurement."""
+    if paper is None or not _holds_text(paper) or not _paper_closed(paper.interior):
+        return False
+    bx1, by1, bx2, by2 = paper.crop_box
+    x1, y1, x2, y2 = box
+    # create_mask_from_coords uses cv2.rectangle: the lower-right pixel is included.
+    left, top = max(x1, bx1), max(y1, by1)
+    right, bottom = min(x2 + 1, bx2), min(y2 + 1, by2)
+    if right <= left or bottom <= top:
+        return False
+    overlap = paper.hull[top - by1:bottom - by1, left - bx1:right - bx1]
+    return np.count_nonzero(overlap) >= _PAPER_COVERED * np.count_nonzero(paper.hull)
+
+
+def _bubble_paper_fill(image_rgb, full_page_mask, paper, spill=False, absorbed=None, keep_text_outside=False):
     """흰 바탕 말풍선(paper)의 지울 곳을 흰 바탕 안으로 줄이고 (칠할 픽셀 bool, 색)을 돌려준다. 해당하지 않으면 None.
 
     spill=True면 흰 바탕을 거의 다 덮지 않는 말풍선도 다룬다 (글자 모양을 알아야 한다). absorbed는 글자 상자 곁에서 주워
-    지울 곳에 더한 조각 (_absorb_residual_ink가 돌려준 값).
+    지울 곳에 더한 조각 (_absorb_residual_ink가 돌려준 값). keep_text_outside=True면 글자의 _PAPER_TEXT_OUT 넘게가
+    흰 바탕 윤곽 밖에 있을 때 닫힌 말풍선이어도 윤곽 밖 글자를 지울 곳에 남긴다.
     """
     if paper is None or not _holds_text(paper):
         return None
@@ -368,7 +399,10 @@ def _bubble_paper_fill(image_rgb, full_page_mask, paper, spill=False, absorbed=N
     interior, hull = paper.interior, paper.hull
     color = np.median(crop[interior > 0], axis=0).astype(np.uint8)
     # 흰 바탕이 말풍선 상자 밖으로 이어지면 닫힌 말풍선이 아니다
-    closed = not (interior[0].any() or interior[-1].any() or interior[:, 0].any() or interior[:, -1].any())
+    closed = _paper_closed(interior)
+    if closed and keep_text_outside and paper.text is not None \
+            and (paper.text & ~hull).sum() > _PAPER_TEXT_OUT * paper.text.sum():
+        closed = False
     if closed and (hull & mask).sum() >= _PAPER_COVERED * int(hull.sum()):
         mask_crop[~hull] = 0  # 테두리와 그 밖은 지우지 않는다
         fill = hull & mask
@@ -554,18 +588,32 @@ _FLAT_DARK = 40          # 이 밝기 이하 = 먹칠
 _FLAT_SHARE = 0.985      # 둘레 화소 가운데 이 비율 이상이 한쪽이어야 한다
 
 
+def _flat_changes(image_rgb, inpainted_rgb, mask):
+    """Only join changed pixels inside the erase mask; keep the output binary."""
+    active = (mask > 0).astype(np.uint8)
+    # inRange is inclusive. Inverting keeps pixels with any absolute RGB delta > threshold.
+    within = cv2.inRange(cv2.absdiff(image_rgb, inpainted_rgb), (0, 0, 0), (_FLAT_CHANGED,) * 3)
+    return cv2.morphologyEx(~within & active, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) & active
+
+
 def _flatten_plain_spots(image_rgb, inpainted_rgb, full_page_mask):
     """한 가지 색 바탕에 둘러싸인 지운 자리를 그 색으로 고르게 칠한다 (inpainted_rgb를 고친다). 칠한 덩어리 수를 돌려준다."""
-    gap = cv2.absdiff(image_rgb, inpainted_rgb).max(axis=2)
-    changed = ((gap > _FLAT_CHANGED) & (full_page_mask > 0)).astype(np.uint8)
-    changed = cv2.morphologyEx(changed, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) & (full_page_mask > 0).astype(np.uint8)
+    # The final mask bounds every component. Keep the full ring and closing halo.
+    pad = _FLAT_RING_PX + 1
+    if full_page_mask.dtype != np.uint8:
+        full_page_mask = (full_page_mask > 0).astype(np.uint8)
+    x, y, w, h = cv2.boundingRect(full_page_mask)
+    if not w or not h:
+        return 0
+    roi = np.s_[max(0, y - pad):y + h + pad, max(0, x - pad):x + w + pad]
+    image_rgb, inpainted_rgb = image_rgb[roi], inpainted_rgb[roi]
+    changed = _flat_changes(image_rgb, inpainted_rgb, full_page_mask[roi])
     count, labels, stats, _ = cv2.connectedComponentsWithStats(changed, connectivity=8)
     if count <= 1:
         return 0
     gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
     height, width = changed.shape
     kernel = np.ones((2 * _FLAT_RING_PX + 1, 2 * _FLAT_RING_PX + 1), np.uint8)
-    pad = _FLAT_RING_PX + 1
     filled = 0
     for k in range(1, count):
         x, y, w, h, area = (int(v) for v in stats[k])
@@ -640,6 +688,8 @@ def _off_paper_erase_masks(image_rgb, erase_entries, boxes, glyphs, papers):
     masks = [None] * len(boxes)
     inside = [index for index, box in enumerate(boxes) if box is not None]
     shaped = _freeform_erase_masks(image_rgb, [boxes[index] for index in inside], glyphs)
+    if all(mask is None for mask in shaped):
+        return masks
     gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
     size = 2 * _OFF_PAPER_RING_PX + 1
     kernel = np.ones((size, size), np.uint8)
@@ -653,8 +703,7 @@ def _off_paper_erase_masks(image_rgb, erase_entries, boxes, glyphs, papers):
             if (paper is None or not _holds_text(paper)) and _glyph_explains_ink(gray[y1:y2, x1:x2], glyph):
                 masks[index] = mask
             continue
-        trial = create_mask_from_coords(image_rgb, [erase_entries[index][0]])
-        if _bubble_paper_fill(image_rgb, trial, paper) is None:
+        if not _box_covers_paper(paper, boxes[index]):
             masks[index] = mask
     return masks
 
@@ -773,8 +822,8 @@ def inpaint_pages_in_batch(models, all_page_data: List[PageData]) -> List[np.nda
         plan = _page_erase_plan(page_data, text_mask_model, bubble_pad, freeform_pad)
         if plan is None:
             continue
-        coords_to_erase, own_regions, full_page_mask, fills, freeform_entries, freeform_glyphs = plan
-        if _is_grayscale(page_data.image_rgb):
+        coords_to_erase, own_regions, full_page_mask, fills, freeform_entries, freeform_glyphs, grayscale = plan
+        if grayscale:
             gray_pages.add(page_idx)
         rim_jobs.append((page_idx, freeform_entries, freeform_glyphs))
         # 말풍선 흰 바탕은 먼저 칠한다 — 지우기 모델은 칠한 그림을 보고 남은 곳만 지운다
@@ -816,7 +865,7 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
     """한 쪽에서 지울 곳을 정하고 원문 글자 모양을 잰다. 지울 글자가 없으면 None.
 
     (지울 박스, 합성 소유 영역, 쪽 마스크, 말풍선 흰 바탕 칠하기 [(칠할 픽셀, 색)], 말풍선 밖 (대사, 박스),
-    말풍선 밖 글자 모양 마스크). 소유 영역 밖 픽셀은 그 패치가 절대 덮어쓰지 않는다 — 공유 마스크 때문에 큰 패치
+    말풍선 밖 글자 모양 마스크, 흑백 여부). 소유 영역 밖 픽셀은 그 패치가 절대 덮어쓰지 않는다 — 공유 마스크 때문에 큰 패치
     (축소→복원으로 화질이 떨어진 것)가 이웃 말풍선 영역을 흐릿한 버전으로 덮어쓰는 사고를 막는다.
     """
     all_coords_to_erase = []
@@ -855,7 +904,8 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
     bubble_glyphs = _glyph_masks(text_mask_model, page_data.image_rgb, [box for _, box in bubble_entries])
     _measure_looks(page_data.image_rgb, freeform_entries, freeform_glyphs, freeform=True)
     _measure_looks(page_data.image_rgb, bubble_entries, bubble_glyphs)
-    if not _is_grayscale(page_data.image_rgb):
+    grayscale = _is_grayscale(page_data.image_rgb)
+    if not grayscale:
         _measure_tints(text_mask_model, page_data.image_rgb,
                        [element for element, _ in bubble_entries + freeform_entries])
 
@@ -904,8 +954,17 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
         absorbed_pieces.append(_absorb_residual_ink(page_data.image_rgb, full_page_mask, expanded_box, bubble_box, glyph))
     # 흰 바탕 말풍선은 지울 곳을 흰 바탕 안으로 줄인다 — 글자 모양으로 지우는 말풍선은 삐져나온 곳을 따로 다루지 않는다
     fills = []
-    for paper, bubble_mask, absorbed in zip(papers, bubble_masks, absorbed_pieces):
-        fill = _bubble_paper_fill(page_data.image_rgb, full_page_mask, paper, spill=bubble_mask is None, absorbed=absorbed)
+    for index, (paper, bubble_mask, absorbed) in enumerate(zip(papers, bubble_masks, absorbed_pieces)):
+        fill = None
+        expanded_box, bubble_box = bubble_erase_entries[index]
+        if bubble_mask is None and index not in rim_fills and _box_overhang(expanded_box, bubble_box) >= _PAPER_WIDE_MIN:
+            # 말풍선 일부만 탐지돼 글자 상자가 말풍선 상자 밖으로 나간 글 — 밖으로 나간 자리도 같은 흰 바탕이면 칠해서 지운다.
+            # 넓혀 찾은 흰 바탕으로 칠할 수 없으면 말풍선 상자 안만 보는 원래 방식으로 돌아간다
+            wide_paper = _bubble_paper(page_data.image_rgb, expanded_box, bubble_box, glyph_of.get(index), wide=True)
+            fill = _bubble_paper_fill(page_data.image_rgb, full_page_mask, wide_paper, spill=True, absorbed=absorbed,
+                                      keep_text_outside=True)
+        if fill is None:
+            fill = _bubble_paper_fill(page_data.image_rgb, full_page_mask, paper, spill=bubble_mask is None, absorbed=absorbed)
         if fill is not None:
             fills.append(fill)
     for index, rim_fill in rim_fills.items():
@@ -913,7 +972,7 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
             x1, y1, x2, y2 = bubble_boxes[index]
             full_page_mask[y1:y2, x1:x2] = 0
         fills.append(rim_fill)
-    return all_coords_to_erase, own_regions, full_page_mask, fills, freeform_entries, freeform_glyphs
+    return all_coords_to_erase, own_regions, full_page_mask, fills, freeform_entries, freeform_glyphs, grayscale
 
 
 def _context_patches(image_rgb, full_page_mask, coords_to_erase, own_regions):

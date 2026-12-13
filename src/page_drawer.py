@@ -85,6 +85,8 @@ def _draw_freeform_texts(img_pil, page_data, bubble_text_rects, finalized, repor
     컷(효과음 연타 등)에서 프리텍스트끼리 포개지는 것 방지. screen_rows는 화면 글줄 묶음에 든 말풍선 밖 글자 번호.
     그린 글은 finalized(이미 그린 글 목록)에, 검수 결과는 report에 덧붙인다.
     """
+    if not any(text.translated_text for text in page_data.freeform_texts):
+        return
     img_size = (img_pil.width, img_pil.height)
     occupied_rects = list(bubble_text_rects)
     # 컷 경계 스캔용 그레이스케일 (가로 확장이 옆 칸/이미지 끝을 넘지 않게)
@@ -226,8 +228,9 @@ def render_page_text(inpainted_image, page_data: PageData, skip_steps=(), trace=
     grow_emphasis_at_seams(page_data, page_gray, bubble_jobs, dialogue_px, skip=screen_bubbles)
     apply_dialogue_consistency(bubble_jobs, img_size, report)
     attached_groups = unify_attached_sizes(page_data, bubble_jobs, img_size, joined)
-    screen_sizes = screen_group_sizes(img_pil, page_data, screen_groups, bubble_jobs)
-    for index, size in panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering).items():
+    # 말풍선을 합성하기 전까지만 같은 회색조 그림을 쓴다. 합성 뒤의 _draw_freeform_texts는 다시 변환한다.
+    screen_sizes = screen_group_sizes(img_pil, page_data, screen_groups, bubble_jobs, page_gray=page_gray)
+    for index, size in panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering, page_gray=page_gray).items():
         screen_sizes[index] = min(size, screen_sizes.get(index, size))
     tilt_bubble_plans(bubble_jobs)
 

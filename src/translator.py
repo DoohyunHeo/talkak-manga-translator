@@ -347,16 +347,25 @@ def clean_translation(original: str, text: str, readings: Sequence[str] = ()) ->
     return text
 
 
+class _TranslationStopped(Exception):
+    """아직 묻지 않은 항목은 실패가 아니라 원래의 대기 상태로 남긴다."""
+
+
 def _request_with_retry(session: TranslationSession, prompt_builder: Callable[[], str],
-                        callback: Optional[Callable] = None) -> dict:
+                        callback: Optional[Callable] = None, should_stop=None) -> dict:
     """일시 오류는 점증 대기 후 다시 요청한다. 로그인 필요 등은 바로 올려보낸다.
 
     프롬프트는 시도마다 다시 만든다.
     """
     for attempt in range(MAX_ATTEMPTS):
+        if should_stop and should_stop():
+            raise _TranslationStopped
         try:
-            return session.request(prompt_builder())
-        except TranslationUnavailable:
+            prompt = prompt_builder()
+            if should_stop and should_stop():
+                raise _TranslationStopped
+            return session.request(prompt)
+        except (TranslationUnavailable, _TranslationStopped):
             raise
         except Exception as e:
             if attempt == MAX_ATTEMPTS - 1:
@@ -368,7 +377,13 @@ def _request_with_retry(session: TranslationSession, prompt_builder: Callable[[]
                     PipelinePhase.TRANSLATION, 0, 0,
                     f"번역 요청 오류, {delay}초 후 재시도 ({attempt + 1}/{MAX_ATTEMPTS})...",
                 ))
-            time.sleep(delay)
+            # 이미 보낸 요청은 끝까지 받되, 대기 중 중단되면 새 요청은 보내지 않는다.
+            while delay > 0:
+                if should_stop and should_stop():
+                    raise _TranslationStopped
+                step = min(delay, 0.25) if should_stop else delay
+                time.sleep(step)
+                delay -= step
 
 
 class KeyedItems(dict):
@@ -525,7 +540,7 @@ def prepare_items(pages: List[PageData], page_numbers: Optional[Sequence[int]] =
 
 
 def translate_items(session: TranslationSession, keyed_items: Dict[str, TextElement], label: str = "",
-                    dictionary=None, callback: Optional[Callable] = None):
+                    dictionary=None, callback: Optional[Callable] = None, should_stop=None):
     """대사 묶음 하나를 번역해 채운다. 빠진 대사는 한 번 더 요청하고, 끝내 못 받은 대사는 '실패'로 둔다.
 
     실패가 남은 페이지는 식자하지 않고 다음 실행에서 그 대사만 다시 요청한다. dictionary(원문 → 표기)는 요청 원문에
@@ -540,7 +555,8 @@ def translate_items(session: TranslationSession, keyed_items: Dict[str, TextElem
         return f"{heading}\n책을 여러 번에 나눠 보냅니다. 사전이 붙어 있으면 그 표기를 그대로 따르세요."
 
     def ask(items, note):
-        structured = _request_with_retry(session, lambda: _build_prompt(session, items, note(), dictionary), callback)
+        structured = _request_with_retry(session, lambda: _build_prompt(session, items, note(), dictionary),
+                                         callback, should_stop)
         got = set(_apply_translations(structured, items))
         if items and not got:
             # 원인 확인용 — 이벤트 종류와 응답 본문 앞부분만 (대화 ID·오류 출력은 적지 않는다)
@@ -556,6 +572,8 @@ def translate_items(session: TranslationSession, keyed_items: Dict[str, TextElem
         answered |= ask(keyed_items, batch_note)
         missing = keyed_items.subset(key for key in keyed_items if key not in answered)
         if missing:
+            if should_stop and should_stop():
+                return
             logger.info(f"누락된 번역 {len(missing)}개를 새 대화로 재요청: {list(missing)[:10]}")
             if callback:
                 callback(ProgressEvent(
@@ -565,6 +583,8 @@ def translate_items(session: TranslationSession, keyed_items: Dict[str, TextElem
                 ))
             # 빠진 대사는 새 대화로 다시 보낸다 (지침·사전·빠진 대사만)
             answered |= ask(missing, batch_note)
+    except _TranslationStopped:
+        return  # 받은 대사는 이미 반영됨. 남은 것만 다음 실행에서 요청한다.
     except TranslationUnavailable:
         raise
     except Exception as e:
@@ -1180,7 +1200,8 @@ class TranslationPool:
         try:
             session = self._factory()
             session.key = key
-            translate_items(session, keyed_items, label=label, dictionary=self.dictionary, callback=self._notify)
+            translate_items(session, keyed_items, label=label, dictionary=self.dictionary,
+                            callback=self._notify, should_stop=self._should_stop)
             if config.POLISH_TRANSLATION and not self._should_stop():
                 self._polish(keyed_items, label, key)
         finally:

@@ -113,6 +113,14 @@ def list_books() -> List[dict]:
     return sorted(books, key=lambda b: b.get("opened_at", 0), reverse=True)
 
 
+def books_by_id() -> Dict[str, dict]:
+    """여러 권을 한꺼번에 찾을 때 쓸 이번 조회의 책장. get_book처럼 최근에 연 항목이 우선이다."""
+    indexed = {}
+    for book in list_books():
+        indexed.setdefault(book["id"], book)
+    return indexed
+
+
 def get_book(book_id: str) -> Optional[dict]:
     return next((b for b in list_books() if b["id"] == book_id), None)
 

@@ -104,6 +104,72 @@ def count_inside_breaks(source_text, wrapped_text):
     return breaks
 
 
+def _line_tokens(wrapped_text):
+    return [line.split() for line in (wrapped_text or "").split("\n") if line.strip()]
+
+
+def _join_lines(rows):
+    return "\n".join(" ".join(row) for row in rows if row)
+
+
+def whole_word_rewraps(source_text, wrapped_text):
+    """낱말 가운데에서 바뀐 줄마다, 갈린 낱말을 통째로 한 줄에 둔 배치들 — 그 낱말이 앞줄이나 뒷줄을 다른 낱말과 같이 쓸
+    때만이다. 앞 토막을 다음 줄로 내린 배치를 먼저, 뒤 토막을 앞줄로 올린 배치를 그다음에 낸다. 두 줄 넘게 걸친 낱말과
+    줄바꿈을 정해 둔 글은 건드리지 않는다."""
+    source = source_text or ""
+    if "\n" in source.strip():
+        return []
+    rows = _line_tokens(wrapped_text)
+    natural = _natural_break_offsets(source)
+    out, at = [], 0
+    for i in range(len(rows) - 1):
+        at += sum(len(token) for token in rows[i])
+        if at in natural:
+            continue
+        head, tail = rows[i][-1], rows[i + 1][0]
+        before = at - len(head)
+        after = at + len(tail)
+        if not (before in natural or before == 0) or not (after in natural or i + 1 == len(rows) - 1 and len(rows[i + 1]) == 1):
+            continue
+        if len(rows[i]) > 1:
+            moved = [list(row) for row in rows]
+            moved[i] = moved[i][:-1]
+            moved[i + 1] = [head + tail] + moved[i + 1][1:]
+            out.append(_join_lines(moved))
+        if len(rows[i]) > 1 or len(rows[i + 1]) > 1:
+            moved = [list(row) for row in rows]
+            moved[i] = moved[i][:-1] + [head + tail]
+            moved[i + 1] = moved[i + 1][1:]
+            out.append(_join_lines(moved))
+    return [text for text in dict.fromkeys(out) if text != wrapped_text]
+
+
+def subject_down_rewraps(source_text, wrapped_text):
+    """주어가 줄 끝에 남고 그 주어를 받는 꾸밈절이 다음 줄로 넘어간 곳마다(phrase_rules.clause_subject_spots), 주어를 다음
+    줄로 내린 배치들 — 주어가 앞줄을 다른 낱말과 같이 쓰고, 그 앞 낱말과 붙여 읽는 사이가 아닐 때만이다."""
+    source = source_text or ""
+    if "\n" in source.strip():
+        return []
+    spots = set(phrase_rules.clause_subject_spots(source.strip()))
+    if not spots:
+        return []
+    rows = _line_tokens(wrapped_text)
+    natural = _word_break_offsets(source)
+    tight = phrase_rules.tight_spots(source)
+    out, at = [], 0
+    for i in range(len(rows) - 1):
+        at += sum(len(token) for token in rows[i])
+        subject = rows[i][-1]
+        before = at - len(subject)
+        if at not in spots or len(rows[i]) < 2 or before not in natural or tight.get(before, 0.0) > 0.0:
+            continue
+        moved = [list(row) for row in rows]
+        moved[i] = moved[i][:-1]
+        moved[i + 1] = [subject] + moved[i + 1]
+        out.append(_join_lines(moved))
+    return out
+
+
 def word_break_offsets(source_text):
     """어절 경계 자리들 — 공백·줄바꿈 자리, 띄어쓰기 없이 문장 부호 뒤에 말이 이어진 자리('아⋯/그래'), 짧은 본용언에
     붙여 쓴 보조용언 앞('해/줘'). 공백을 뺀 누적 글자 수로 센다. 같은 글을 줄바꿈 후보마다 다시 묻기 때문에 글마다 한
@@ -1011,17 +1077,32 @@ _TRAILING_PARTICLES = frozenset((
     "라고", "이라고", "고", "지", "죠", "다", "냐", "니", "네", "게", "군", "구나",
 ))
 _SILENT_INITIAL = 11  # 초성 ㅇ의 번호
+# 낱말 가운데를 늘여 적는 부호 — 앞뒤 글자가 한 낱말이면('전—부'·'진~짜') 그 뒤는 낱말 안이다. 박자마다 늘인 말('하~나~')은
+# 뒷말 끝에도 이 부호가 붙어 있어 가리지 않는다
+_STRETCH_MARKS = frozenset("—~〜")
+
+
+def _stretched_word(text, match, following):
+    """부호(match)가 한 낱말의 가운데를 늘여 적은 것인지 — 부호를 뺀 앞뒤 한글이 한 형태소로 읽힐 때다."""
+    if not set(match.group()) <= _STRETCH_MARKS:
+        return False
+    if text[match.end() + len(following):match.end() + len(following) + 1] in _STRETCH_MARKS:
+        return False
+    before = re.search(r"[가-힣]+$", text[:match.start()])
+    return bool(before) and phrase_rules.spans_one_morph(before.group() + following, len(before.group()))
 
 
 def _mark_break_ends(text):
     """문장 부호 뒤 어절 경계가 시작하는 자리들 — 부호 뒤가 앞말에 딸린 조사·어미이거나, 앞 글자 소리를 끄는 한 글자('저⋯어'·
-    '으~음')면 뺀다."""
+    '으~음')이거나, 부호가 한 낱말의 가운데를 늘여 적은 것이면 뺀다."""
     ends = []
     for match in _JOINED_AFTER_MARK.finditer(text):
         following = re.match(r"[가-힣]+", text[match.end():]).group()
         if following in _TRAILING_PARTICLES and set(match.group()) <= _HESITATION_MARKS:
             continue
         if len(following) == 1 and _prolongs(text[match.start() - 1], following):
+            continue
+        if _stretched_word(text, match, following):
             continue
         ends.append(match.end())
     return ends

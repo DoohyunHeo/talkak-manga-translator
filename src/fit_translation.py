@@ -42,9 +42,9 @@ _ADOPT_MARGIN = 0.1       # 대안 점수가 원래 점수보다 이 값 이상 
 _ADOPT_GROWTH = 1.1       # 끊김을 줄이지 않는 대안은 글자가 이만큼 커져야 바꾼다 (작아지는 대안은 받지 않는다)
 
 
-def _erased_look(page: PageData, input_dir: str) -> np.ndarray:
-    """지운 뒤 모습 흉내 — 말풍선 글자 상자를 흰색으로 칠한 원본 (배치만 맞춰 볼 때 쓴다)."""
-    image = cv2.cvtColor(read_image_bgr(os.path.join(input_dir, page.source_page)), cv2.COLOR_BGR2RGB)
+def _erased_look(page: PageData, original: np.ndarray) -> np.ndarray:
+    """배치 시험용 사본만 지운다. 읽는 순서는 다시 읽지 않고 같은 원본에서 구한다."""
+    image = original.copy()
     for bubble in page.speech_bubbles:
         x1, y1, x2, y2 = (int(v) for v in bubble.text_element.text_box[:4])
         image[max(0, y1):y2, max(0, x1):x2] = 255
@@ -168,7 +168,12 @@ def shorten_hard_bubbles(book_pages: List[PageData], typeset_pages: List[PageDat
     for page_number, page in enumerate(typeset_pages, start=1):
         if not bubble_jobs.page_dialogue_px(page) or not page.speech_bubbles:
             continue
-        image = _erased_look(page, input_dir)
+        # 식자 중 안팎이 바뀔 수 있어 전체 대사의 원래 번호가 모두 확인될 때만 건너뛴다.
+        if seen and all(id(e) in page.line_keys and f"{page.source_page}:{page.line_keys[id(e)]}" in seen
+                        for e in page.text_elements()):
+            continue
+        original = cv2.cvtColor(read_image_bgr(os.path.join(input_dir, page.source_page)), cv2.COLOR_BGR2RGB)
+        image = _erased_look(page, original)
         plans, typeset = _layouts(page, image)
         # 기준 크기·줄 용량·앞뒤 대사는 식자한 쪽 자료에서 잰다 — 말풍선 번호가 계획의 번호와 같고 글씨체도 그린 그대로다.
         # 줄 용량을 잴 일감은 글씨체를 다시 맞추지 않고 만든다
@@ -178,9 +183,7 @@ def shorten_hard_bubbles(book_pages: List[PageData], typeset_pages: List[PageDat
         gray = np.asarray(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY))
         jobs = {job.index: job
                 for job in bubble_jobs.plan_speech_bubbles(typeset, gray, skip_steps=SPEECH_STYLE_STEPS)}
-        typeset.image_rgb = cv2.cvtColor(read_image_bgr(os.path.join(input_dir, page.source_page)), cv2.COLOR_BGR2RGB)
-        context = _context(typeset)
-        typeset.image_rgb = None
+        context = None
         for index, plan in plans.items():
             drawn = typeset.speech_bubbles[index].text_element  # 맞춘 글씨체를 가진 사본 — 어려운 까닭은 이것으로 본다
             element = typeset.copied_from[id(drawn)]            # 번역을 바꿔 넣을 대사
@@ -191,6 +194,11 @@ def shorten_hard_bubbles(book_pages: List[PageData], typeset_pages: List[PageDat
             reasons = _hard_reasons(drawn, plan, dialogue_px)
             if not reasons:
                 continue
+            if context is None:
+                typeset.image_rgb = original
+                context = _context(typeset)
+                typeset.image_rgb = None
+                images[page_number] = image  # 대안을 다시 배치할 쪽만 유지
             desired = _desired_size(drawn, plan, dialogue_px)
             before, after = context.get(index, ([], []))
             candidates.append(dict(page=page_number, index=index, key=key, line=line, id=f"{page_number}.{index}",
@@ -198,7 +206,6 @@ def shorten_hard_bubbles(book_pages: List[PageData], typeset_pages: List[PageDat
                                    score=_score(drawn, plan, desired), size=int(plan.font_size),
                                    breaks=_breaks(drawn, plan),
                                    before=before, after=after, room=_room(jobs[index], desired)))
-        images[page_number] = image
     if not candidates:
         if not os.path.exists(record_path):
             _write_record(record, record_path)

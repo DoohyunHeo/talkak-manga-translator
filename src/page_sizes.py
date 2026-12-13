@@ -237,10 +237,13 @@ def unify_screen_styles(page_data, groups):
                 element.font_style, element.font_style_reason = style, "screen_group"
 
 
-def screen_group_sizes(img_pil, page_data, groups, bubble_jobs):
+def screen_group_sizes(img_pil, page_data, groups, bubble_jobs, *, page_gray=None):
     """묶음마다 가장 작은 식자 크기로 맞춘다 — 말풍선 계획은 바로 줄이고, 말풍선 밖 글자는 {번호: 크기}로 돌려준다."""
+    if not groups:
+        return {}
     by_index = {job.index: job for job in bubble_jobs}
-    page_gray = np.asarray(img_pil.convert("L"))
+    if page_gray is None:
+        page_gray = np.asarray(img_pil.convert("L"))
     dialogue_px = page_dialogue_px(page_data)
     img_size = (img_pil.width, img_pil.height)
     sizes = {}
@@ -393,8 +396,13 @@ def unify_attached_sizes(page_data, jobs, img_size, joined=()):
     usual = [int(job.plan.font_size) for job in jobs
              if not job.emphasis and not job.plan.vertical
              and job.element.font_style in ("standard", "semibold", "narration")]
-    renders = {job.index: job.rendered if job.rendered is not None and job.rendered.plan == job.plan
-               else typeset_qa.render_plan(job.plan) for job in jobs}
+
+    def current_render(job):
+        # 크기를 키워 겹침을 검사할 때만 그린다. 바뀌지 않은 계획은 뒤 검수에서도 그대로 쓴다.
+        if job.rendered is None or job.rendered.plan != job.plan:
+            job.rendered = typeset_qa.render_plan(job.plan)
+        return job.rendered
+
     for group in groups:
         members = [by_index[i] for i in group]
         sizes = [int(job.plan.font_size) for job in members]
@@ -421,9 +429,10 @@ def unify_attached_sizes(page_data, jobs, img_size, joined=()):
                 if plan.font_size <= job.plan.font_size:
                     continue  # 줄이면 잘림·벗어남·겹침이 늘지 않는다
                 ctx = typeset_qa.QAContext(img_size=img_size, safe_rect=job.safe_rect,
-                                           occupied=tuple(r for i, r in renders.items() if i != job.index),
+                                           occupied=tuple(current_render(other) for other in jobs
+                                                          if other.index != job.index),
                                            interior=job.interior, interior_margin_ratio=OUTLINE_MARGIN_RATIO)
-                before, candidate = typeset_qa.evaluate(renders[job.index], ctx), typeset_qa.render_plan(plan)
+                before, candidate = typeset_qa.evaluate(current_render(job), ctx), typeset_qa.render_plan(plan)
                 after = typeset_qa.evaluate(candidate, ctx)
                 if (after.clipped_px > before.clipped_px or after.outside_px > before.outside_px
                         or after.collision_px > before.collision_px):
@@ -434,7 +443,7 @@ def unify_attached_sizes(page_data, jobs, img_size, joined=()):
                     if plan is not job.plan:
                         job.seam_wrapped = job.seam_wrapped or _adds_seam(job, plan)
                         job.plan = plan
-                        renders[job.index] = job.rendered = fresh.get(job.index) or typeset_qa.render_plan(plan)
+                        job.rendered = fresh.get(job.index)  # 줄인 계획은 다음 겹침 검사나 최종 검수에서 그린다
                 logger.debug("[attached] 말풍선 %s 크기 %s -> %d", group, sizes, size)
                 break
         else:
@@ -444,26 +453,46 @@ def unify_attached_sizes(page_data, jobs, img_size, joined=()):
                 plan = _plan_at(job, target) if size > target else None
                 if plan is not None:
                     job.plan = plan
-                    renders[job.index] = job.rendered = typeset_qa.render_plan(plan)
+                    job.rendered = None
     return groups
 
 
-def tilt_bubble_plans(jobs):
-    """원문 글이 기울어 있던 말풍선은 가로 계획을 그 각도로 돌려 그린다 (세로로 쓰는 계획은 그대로).
+# 원문이 짧은 세로 줄이고 조금만(_COLUMN_LEAN_MIN 미만) 기울었으면 가로 계획은 돌리지 않는다 — 짧은 세로 줄의 작은 기울기는
+# 거의 똑바로 읽히는데, 가로 한 줄을 같은 각도로 돌리면 오르막·내리막 글로 눈에 띈다. 긴 줄은 작은 기울기도 뚜렷이 보이므로
+# 따라 돌린다. 세로 계획은 원문과 같은 꼴이라 그대로 따른다.
+# 세로 줄 = 글 상자의 높이가 폭의 _COLUMN_BOX_RATIO배를 넘는 것, 짧은 줄 = 원문이 _COLUMN_SHORT_CHARS자 미만
+_COLUMN_LEAN_MIN = 10.0
+_COLUMN_BOX_RATIO = 1.15
+_COLUMN_SHORT_CHARS = 8
 
-    각도는 번역 고치기에서 정한 값, 없으면 원문에서 잰 기울기. 돌린 글은 글 덩어리 가운데를 축으로 그리므로
-    (compose_rotated_text_layer) 벽 쪽으로 정렬한 계획의 기준점을 덩어리 가운데로 옮긴다. 테두리를 넘는지는 식자 검수가
-    돌린 그림으로 본다. 이름을 가르는 예비 계획(name_cut_plan·halved_name_plan)도 같은 각도로 돌려 내게 한다 — 검수가
-    예비 계획을 고른 말풍선만 똑바로 서지 않게.
+
+def _leaning_column(element, angle):
+    x1, y1, x2, y2 = element.text_box[:4]
+    return (abs(angle) < _COLUMN_LEAN_MIN and (y2 - y1) > _COLUMN_BOX_RATIO * (x2 - x1)
+            and len(element.original_text or "") < _COLUMN_SHORT_CHARS)
+
+
+def tilt_bubble_plans(jobs):
+    """원문 글이 기울어 있던 말풍선은 계획을 그 각도로 돌려 그린다 — 세로로 쓰는 계획과 세로 예비 일감(upright)도.
+
+    각도는 번역 고치기에서 정한 값, 없으면 원문에서 잰 기울기. 잰 기울기가 살짝 기운 짧은 세로 줄의 것이면(_leaning_column)
+    가로 계획은 똑바로 둔다. 돌린 글은 글 덩어리 가운데를 축으로 그리므로 (compose_rotated_text_layer) 벽 쪽으로 정렬한
+    계획의 기준점을 덩어리 가운데로 옮긴다. 테두리를 넘는지는 식자 검수가 돌린 그림으로 본다. 이름을 가르는 예비 계획
+    (name_cut_plan·halved_name_plan)도 같은 각도로 돌려 내게 한다 — 검수가 예비 계획을 고른 말풍선만 똑바로 서지 않게.
     """
     for job in jobs:
         element = job.element
         angle = element.angle_choice if element.angle_choice is not None else element.angle
-        if job.plan.vertical or not angle or abs(angle) <= config.MIN_ROTATION_ANGLE:
+        if not angle or abs(angle) <= config.MIN_ROTATION_ANGLE:
+            continue
+        flat_across = element.angle_choice is None and _leaning_column(element, angle)
+        if flat_across and not job.plan.vertical and getattr(job, "upright", None) is None:
             continue
 
-        def tilted(plan, angle=float(angle)):
+        def tilted(plan, angle=float(angle), flat_across=flat_across):
             if plan.vertical:
+                return replace(plan, angle=angle)
+            if flat_across:
                 return plan
             center_x = plan.center_x
             if plan.anchor != "mm":
@@ -473,6 +502,9 @@ def tilt_bubble_plans(jobs):
 
         job.plan = tilted(job.plan)
         job.rendered = None
+        spare = getattr(job, "upright", None)
+        if spare is not None:
+            spare.plan, spare.rendered = tilted(spare.plan), None
         for name in ("name_cut_plan", "halved_name_plan"):
             make = getattr(job, name)
             if make is not None:
@@ -529,7 +561,7 @@ def match_attached_finals(jobs, finalized, groups, img_size, report):
                 break
 
 
-def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=()):
+def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=(), *, page_gray=None):
     """같은 칸 말풍선 밖 평문 무리와 한 글씨로 쓴 큰 글씨 무리(lettering — unify_panel_lettering)마다 가장 작은 식자 크기로 —
     {번호: 크기}. 가로 글은 가로 글끼리, 세로 글은 세로 글끼리."""
     texts = page_data.freeform_texts
@@ -544,7 +576,8 @@ def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=()):
             lambda i: source_px(texts[i]))
     if not groups:
         return {}
-    page_gray = np.asarray(img_pil.convert("L"))
+    if page_gray is None:
+        page_gray = np.asarray(img_pil.convert("L"))
     img_size = (img_pil.width, img_pil.height)
     sizes = {}
     for group in groups:

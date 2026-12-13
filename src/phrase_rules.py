@@ -387,6 +387,37 @@ def _morphs(paragraph):
 
 
 @lru_cache(maxsize=4096)
+def clause_subject_spots(paragraph):
+    """줄바꿈 없는 글에서 주어(…이/가)와 바로 뒤 꾸밈절 서술어(관형형) 사이의 띄어쓰기 자리들 — 공백을 뺀 누적 글자 수.
+    '내가 만든 집'의 '내가'와 '만든' 사이다. 분석기를 쓸 수 없으면 빈 튜플."""
+    words = paragraph.split(" ")
+    if len(words) < 3:
+        return ()
+    with _lock:
+        kiwi = _kiwi()
+        if kiwi is None:
+            return ()
+        try:
+            per_word, _ = _word_morphs(kiwi, words)
+        except Exception as e:  # noqa: BLE001 — 분석 실패는 그 글만 규칙 없이
+            logger.debug(f"형태소 분석 실패: {e}")
+            return ()
+    spots, count = [], 0
+    for i in range(len(words) - 1):
+        count += len(words[i])
+        left, right = per_word[i], per_word[i + 1]
+        if left and right and left[-1][1] == "JKS" and right[-1][1] == "ETM" and _is_predicate(right):
+            spots.append(count)
+    return tuple(spots)
+
+
+def spans_one_morph(letters, at):
+    """띄어쓰기 없는 글 letters에서 글자 번호 at을 가로지르는 형태소가 있는지 — 그 앞뒤 글자가 한 낱말로 읽힌다는 뜻이다.
+    분석기를 쓸 수 없으면 False."""
+    return any(token.start < at < token.start + token.len for token in _morphs(letters))
+
+
+@lru_cache(maxsize=4096)
 def name_spans(paragraph):
     """줄바꿈 없는 글에서 이름·지명으로 볼 구간들 ((시작, 끝) 글자 번호, 오름차순).
 

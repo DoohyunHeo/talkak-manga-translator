@@ -90,7 +90,17 @@ class JobManager:
         with self._lock:
             if self.current is None:
                 return None
-            return {**self.current.snapshot(), "queue": self._queue_view()}
+            state = self.current.snapshot()
+            queue = self.queue.copy()
+        # 상태와 대기 순서만 함께 복사하고, 책장 파일은 작업 잠금을 풀고 읽는다.
+        state["queue"] = self._queue_view(queue)
+        return state
+
+    def active_book_ids(self) -> Tuple[Optional[str], List[str]]:
+        """상태 검사에는 제목이나 작업 기록이 필요 없다."""
+        with self._lock:
+            running = self.current.book_id if self.current and self.current.status == "running" else None
+            return running, [book_id for book_id, _ in self.queue]
 
     def version(self) -> Tuple[int, int]:
         job = self.current
@@ -101,16 +111,21 @@ class JobManager:
 
     # ── 대기열 ──
 
-    def _queue_view(self) -> List[dict]:
+    @staticmethod
+    def _queue_view(queue: List[Tuple[str, str]]) -> List[dict]:
+        if not queue:
+            return []
+        books = library.books_by_id()
         out = []
-        for book_id, mode in self.queue:
-            book = library.get_book(book_id)
+        for book_id, mode in queue:
+            book = books.get(book_id)
             out.append({"book_id": book_id, "title": book["title"] if book else book_id, "mode": mode})
         return out
 
     def queue_view(self) -> List[dict]:
         with self._lock:
-            return self._queue_view()
+            queue = self.queue.copy()
+        return self._queue_view(queue)
 
     def enqueue(self, books: List[dict], mode: str) -> int:
         """책들을 대기열 뒤에 세운다 (돌고 있거나 이미 기다리는 책은 빼고). 지금 작업이 없으면 맨 앞부터 바로 시작한다."""

@@ -384,6 +384,9 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
   }
 
   // 저장하고 이 쪽 다시 쓰기 — 열어 둔 대사에 적던 것도 함께 저장한다
+  const saveLines = (edits: Record<string, LineEdit>, version: string) =>
+    put<Pick<PageLines, 'version'>>(`/api/books/${book.id}/lines/${encodeURIComponent(name)}`, { edits, version, compact: true })
+
   const saveAndRender = async () => {
     if (!pageLines) return
     if (typeof all === 'string') {
@@ -397,7 +400,7 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
     setApplying(all)
     try {
       if (Object.keys(all).length) {
-        await put(`/api/books/${book.id}/lines/${encodeURIComponent(name)}`, { edits: all, version: pageLines.version })
+        await saveLines(all, pageLines.version)
         setEdits({})
         setNeedsRender(true)
       }
@@ -426,7 +429,7 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
     try {
       let current = pageLines.version
       if (saving) {
-        current = (await put<PageLines>(`/api/books/${book.id}/lines/${encodeURIComponent(name)}`, { edits: next, version: current })).version
+        current = (await saveLines(next, current)).version
         setEdits({})
         setNeedsRender(true)
       }

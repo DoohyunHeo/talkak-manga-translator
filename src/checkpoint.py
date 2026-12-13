@@ -7,7 +7,7 @@ import time
 from typing import List, Optional
 
 from src.data_models import PageData
-from src.serialization import load_page_data_json, append_page_data_json, save_page_data_json
+from src.serialization import load_page_data_json, append_page_data_json, save_page_data_json, save_translations
 from src.utils import replace_file
 
 logger = logging.getLogger(__name__)
@@ -113,6 +113,11 @@ class CheckpointManager:
         self._save_meta()
         return changed
 
+    @property
+    def page_fingerprints(self):
+        """이번 실행 시작 때 확인한 입력 지문 사본. 판정에서 같은 원고를 두 번 읽지 않는다."""
+        return dict(self._meta.get("page_fingerprints") or {})
+
     # --- Pass 1 ---
 
     def mark_pass1_batch_complete(self, page_data_list: List[PageData]):
@@ -122,6 +127,12 @@ class CheckpointManager:
         append_page_data_json(page_data_list, self.json_path)
         self._save_meta()
         logger.info(f"체크포인트 업데이트: Pass 1 {len(self._meta['pass1_completed_pages'])}페이지 완료")
+
+    def save_pass1_retries(self, pages: List[PageData], targets):
+        """재개 중 이미 받은 답만 기존 대사집에 병합한다. 쪽 목록과 미응답 항목은 그대로 둔다."""
+        received = [element for element in targets if not element.needs_translation]
+        if received:
+            save_translations(pages, received, self.json_path)
 
     def load_pass1_data(self) -> List[PageData]:
         """저장된 Pass 1 결과를 JSON에서 로드합니다. 읽을 수 없으면 옆으로 옮기고 빈 목록."""
@@ -141,9 +152,10 @@ class CheckpointManager:
         source_pages = [pd.source_page for pd in page_data_list]
         self._meta["pass1_completed_pages"] = source_pages
         self._meta["pass1_complete"] = complete
+        source_names = set(source_pages)
         self._meta["pass2_completed_pages"] = [
             page for page in self._meta.get("pass2_completed_pages", [])
-            if page in set(source_pages)
+            if page in source_names
         ]
         self._meta["pass2_complete"] = complete and (
             len(self._meta["pass2_completed_pages"]) == len(source_pages)

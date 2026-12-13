@@ -139,7 +139,13 @@ class BubbleRoom:
             if a < 0 or b > len(left) or b <= a:
                 out.append(0.0)
                 continue
-            out.append(2.0 * float(np.percentile(np.minimum(left[a:b], right[a:b]), _SHAPE_ROW_PERCENTILE)))
+            # 보간할 두 행의 폭이 같으면 백분위가 바로 그 폭이다. 다를 때는 기존 보간과 반올림을 그대로 쓴다.
+            widths = np.minimum(left[a:b], right[a:b])
+            rank = (len(widths) - 1) * (_SHAPE_ROW_PERCENTILE / 100.0)
+            low, high = math.floor(rank), math.ceil(rank)
+            widths.partition((low, high))
+            width = widths[low] if widths[low] == widths[high] else np.percentile(widths, _SHAPE_ROW_PERCENTILE)
+            out.append(2.0 * float(width))
         self._widths[key] = tuple(out)
         return self._widths[key]
 
@@ -243,7 +249,7 @@ def _get_model_font_upper_bound(initial_font_size):
     )
 
 
-def _find_best_font_size(req: FitRequest, start_size, candidate_width, wrap_fn, min_size=None):
+def _find_best_font_size(req: FitRequest, start_size, candidate_width, wrap_fn, min_size=None, *, overflows=None):
     """가장 큰 '들어가는' 크기를 이분 탐색으로 찾습니다.
 
     크기가 작아질수록 줄당 단어가 늘어 줄 수·폭·높이가 같이 줄어들므로
@@ -253,10 +259,18 @@ def _find_best_font_size(req: FitRequest, start_size, candidate_width, wrap_fn, 
     minimum_size = max(config.MIN_FONT_SIZE, min_size or config.MIN_FONT_SIZE)
     start_size = max(int(start_size), minimum_size)
 
+    if overflows is None:
+        overflows = {}
+    # 모양이 있으면 줄마다 실제 폭을 쓰므로 후보 폭은 줄바꿈만 바꾼다. 사각 영역은 넘침도 후보 폭에 따라 달라진다.
+    width_key = candidate_width if req.room is None else None
+
     def _attempt(size):
         wrapped = wrap_fn(req.text, req.font_path, size, req.style, candidate_width)
-        text_w, text_h = measure_text(wrapped, req.font_path, size, req.style)
-        return wrapped, fit_overflow_px(req, wrapped, size, text_w, text_h, width=candidate_width)
+        key = (wrapped, size, width_key)
+        if key not in overflows:
+            text_w, text_h = measure_text(wrapped, req.font_path, size, req.style)
+            overflows[key] = fit_overflow_px(req, wrapped, size, text_w, text_h, width=candidate_width)
+        return wrapped, overflows[key]
 
     wrapped_hi, overflow_hi = _attempt(start_size)
     if overflow_hi <= 0.0:
@@ -649,6 +663,7 @@ def _evaluate_fit_candidates(
 ):
     best_fit_candidate = None
     best_relaxed_candidate = None
+    overflows = {}  # 이 요청 안에서만 전략·폭 사이의 중복 측정을 피한다
     scores = {}  # (줄바꿈, 크기) → 점수 — 전략·폭이 달라도 같은 배치가 자주 나온다
 
     for ratio_index, width_ratio in enumerate(width_ratios):
@@ -662,6 +677,7 @@ def _evaluate_fit_candidates(
                 candidate_width,
                 wrap_fn,
                 min_size=minimum_size,
+                overflows=overflows,
             )
             if (wrapped_text, found_size) not in scores:
                 scores[wrapped_text, found_size] = _score_wrapped_candidate(
@@ -1007,7 +1023,13 @@ def find_best_fit_font_vertical(req: FitRequest, max_columns=None):
         min(max_allowed_size, max(int(round(req.initial_font_size)), config.MIN_READABLE_TEXT_SIZE + 2)),
     )
 
+    reference_size = max(1, int(round(req.initial_font_size)))
     for current_size in range(vertical_start_size, config.MIN_FONT_SIZE - 1, -1):
+        # 채움·단 수·글자 비율은 감점만 한다. 더 작은 크기는 이 상한을 넘지 못하고 동점도 앞선 크기가 이긴다.
+        score = min(current_size, reference_size) * 4.0
+        floor_penalty = max(0, min_allowed_size - current_size) * 12.0
+        if best_score is not None and score - floor_penalty <= best_score:
+            break
         text_w, text_h, n_columns = measure_vertical_block(
             req.text, req.font_path, current_size, req.style,
             max_column_height=req.target_height,
@@ -1018,13 +1040,10 @@ def find_best_fit_font_vertical(req: FitRequest, max_columns=None):
         if text_h > req.target_height or text_w > req.target_width:
             continue
 
-        # 가로 피팅과 같이 원문 기준 크기까지만 크기 보상에 반영한다.
-        score = min(current_size, max(1, int(round(req.initial_font_size)))) * 4.0
         fill_ratio = (text_w * text_h) / max(req.target_width * req.target_height, 1.0)
         if fill_ratio < config.FONT_AREA_FILL_RATIO:
             score -= (config.FONT_AREA_FILL_RATIO - fill_ratio) * 18.0
-        if current_size < min_allowed_size:
-            score -= (min_allowed_size - current_size) * 12.0
+        score -= floor_penalty
         # 같은 값이면 단 수가 적은 쪽(읽기 쉬운 쪽)을 선호
         score -= (n_columns - 1) * 2.0
 

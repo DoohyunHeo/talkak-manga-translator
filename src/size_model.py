@@ -49,14 +49,28 @@ def _letterbox(crop):
     return np.asarray(canvas, dtype=np.float32) / 255.0, scale
 
 
+def _checkpoint_key(path):
+    stat = os.stat(path)
+    return os.path.abspath(path), stat.st_mtime_ns, stat.st_size
+
+
 class SizeModel:
     def __init__(self, path, device):
+        self._checkpoint = _checkpoint_key(path)
         self.device = device
         self.half = str(device).startswith("cuda")
         net = _SizeNet()
         net.load_state_dict({k: v.float() for k, v in torch.load(path, map_location="cpu").items()})
         net = net.to(device).eval()
         self.net = net.half() if self.half else net
+
+    def matches(self, path, device):
+        """같은 장치·정밀도와 같은 체크포인트를 사용하는 경우에만 재사용한다."""
+        try:
+            return (str(self.device) == str(device) and self.half == str(device).startswith("cuda")
+                    and self._checkpoint == _checkpoint_key(path))
+        except (OSError, TypeError):
+            return False
 
     def measure(self, crops):
         """조각마다 (원문 글자 칸 크기 px, 획 두께 ÷ 글자 칸). 너무 작은 조각은 (None, None)."""

@@ -46,8 +46,7 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
   }, [id])
 
   useEffect(() => {
-    load()
-    // 탐색기에서 파일을 바꾸고 돌아왔을 때도 지금 상태를 보여 준다
+    // 처음 열 때는 아래 mineKey 효과에서 읽고, 여기서는 탐색기에서 돌아올 때만 다시 읽는다
     const onFocus = () => document.visibilityState === 'visible' && load()
     window.addEventListener('focus', onFocus)
     document.addEventListener('visibilitychange', onFocus)

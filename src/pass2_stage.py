@@ -3,6 +3,7 @@ import logging
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Callable, List, Optional, Sequence, Tuple
 
 import cv2
@@ -17,6 +18,13 @@ logger = logging.getLogger(__name__)
 SIZES_FILE = "typeset_sizes.json"  # 쪽마다 실제로 그린 글자 크기 — 번역 고치기 화면이 지금 크기로 보여 준다
 
 
+def _read_image_rgb(path, *, fingerprints=None):
+    """Decode and convert in one worker, so the batch retains only RGB images."""
+    expected = fingerprints.get(os.path.basename(path)) if fingerprints else None
+    bgr = read_image_bgr(path, expected_sha1=expected) if expected else read_image_bgr(path)
+    return None if bgr is None else cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
 class Pass2Stage:
     """페이지를 작은 묶음으로 나눠 원문 지우기·식자·저장을 실행한다."""
 
@@ -28,6 +36,7 @@ class Pass2Stage:
         ensure_inpainting_model: Optional[Callable[[], None]] = None,
         should_stop: Optional[Callable[[], bool]] = None,
         clock: Optional[StageClock] = None,
+        fingerprints=None,
     ):
         self.models = models
         self.output_dir = output_dir
@@ -35,6 +44,7 @@ class Pass2Stage:
         self.ensure_inpainting_model = ensure_inpainting_model
         self.should_stop = should_stop or (lambda: False)
         self.clock = clock or StageClock()
+        self.fingerprints = fingerprints
 
     def run(self, pages_to_process: Sequence[PageData], image_paths: Sequence[str], ckpt=None,
             done_before: int = 0, total: Optional[int] = None) -> List[str]:
@@ -54,9 +64,8 @@ class Pass2Stage:
             logger.warning("Pass 2에서 처리 가능한 페이지가 없습니다.")
             return failed
 
-        if self.ensure_inpainting_model:
-            with self.clock.measure("모델 준비"):
-                self.ensure_inpainting_model()
+        # Wait for the first successful load: stopped and unreadable batches need no model.
+        ensure_model = self.ensure_inpainting_model
 
         microbatch_size = max(1, int(config.PASS2_MICROBATCH_SIZE))
         batch_pages_total = len(processable_pages)
@@ -86,6 +95,11 @@ class Pass2Stage:
             failed += load_failed
             if not loaded_pages:
                 continue
+
+            if ensure_model:
+                with self.clock.measure("모델 준비"):
+                    ensure_model()
+                ensure_model = None
 
             inpaint_started_at = time.perf_counter()
             inpainted_images = inpainter.inpaint_pages_in_batch(self.models, loaded_pages)
@@ -181,17 +195,22 @@ class Pass2Stage:
             return [], missing
 
         worker_count = min(max(1, int(config.PASS2_IMAGE_LOAD_WORKERS)), len(batch_entries))
-        with ThreadPoolExecutor(max_workers=worker_count) as executor:
-            images_bgr = list(executor.map(read_image_bgr, [path for _, path in batch_entries]))
+        paths = [path for _, path in batch_entries]
+        read = partial(_read_image_rgb, fingerprints=self.fingerprints)
+        if worker_count == 1:
+            images_rgb = [read(path) for path in paths]
+        else:
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                images_rgb = list(executor.map(read, paths))
 
         loaded_pages = []
         failed_names = []
-        for (page_data, original_path), image_bgr in zip(batch_entries, images_bgr):
-            if image_bgr is None:
+        for (page_data, original_path), image_rgb in zip(batch_entries, images_rgb):
+            if image_rgb is None:
                 failed_names.append(page_data.source_page)
                 logger.warning("'%s' 로딩 실패", original_path)
                 continue
-            page_data.image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+            page_data.image_rgb = image_rgb
             loaded_pages.append(page_data)
 
         if failed_names:

@@ -9,7 +9,7 @@ import torch
 
 from src import break_request, config, detection, fit_translation, model_files, model_loader, phrase_rules, serialization
 from src.checkpoint import CheckpointManager
-from src.font_relative import apply_book_styles, load_or_measure
+from src.font_relative import apply_book_styles, prepare_book_styles
 from src.glossary import load_dictionary
 from src.pass1_stage import Pass1Stage
 from src.pass2_stage import Pass2Stage
@@ -83,6 +83,8 @@ class MangaTranslationPipeline:
         self._early_tried = set()
         self._early_paths = None
         self._early_book = None
+        self._early_styles = None
+        self._style_fingerprints = None
 
     def _stop_requested(self) -> bool:
         return bool(self.should_stop and self.should_stop())
@@ -109,6 +111,15 @@ class MangaTranslationPipeline:
 
         mode: RunMode (비우면 self.run_mode).
         """
+        try:
+            return self._run(mode)
+        finally:
+            # 다음 책이나 새 실행에 이전 판정·원고를 남기지 않는다.
+            self._early_styles = None
+            self._early_book = None
+            self._style_fingerprints = None
+
+    def _run(self, mode):
         mode = RunMode(mode or self.run_mode)
         logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(name)s] %(message)s', datefmt='%H:%M:%S')
         logger.info(f"Using device: {config.DEVICE} / 실행 방식: {mode.value}")
@@ -130,6 +141,7 @@ class MangaTranslationPipeline:
             return  # 받는 중에 멈춰 달라고 했다
 
         ckpt = self._open_checkpoint(image_paths, mode)
+        self._style_fingerprints = ckpt.page_fingerprints
         self._early, self._early_tried, self._early_paths, self._early_book = {}, set(), (image_paths, ckpt), None
         only_pages = set(self.only_pages or ()) if mode == RunMode.RETYPESET else set()
         loaded = self._load_pages(mode, image_paths, ckpt, only_pages)
@@ -161,10 +173,11 @@ class MangaTranslationPipeline:
 
         # 지우기·식자는 번역된 대사만 다룬다 — 번역 제외로 답한 대사는 원문을 그대로 둔다
         all_page_data = [_typeset_view_keeping_logos(page) for page in all_page_data]
-        styles = {id(e): tuple(getattr(e, name) for name in _STYLE_FIELDS)
-                  for page in book_pages for e in page.text_elements()}
+        if translating:
+            styles = {id(e): tuple(getattr(e, name) for name in _STYLE_FIELDS)
+                      for page in book_pages for e in page.text_elements()}
         # 글씨체는 책 단위로 정한다 — 모양 6분류 + 책 기준 굵기 (출력 폴더 font_style.json, 대사집에는 안 씀)
-        apply_book_styles(book_pages, all_page_data, self.output_dir, config.INPUT_DIR, self.callback)
+        self._apply_styles(book_pages, all_page_data)
         early_names = set(self._early)  # 번역 답을 기다리는 동안 먼저 쓴 쪽
         if translating:
             # 의심 대사 확인은 Pass 1 끝에서 뒤로 보내 두었다 — 짧은 번역(켰을 때)과 함께 돌고, 답을 기다리는 동안 확인할
@@ -423,7 +436,7 @@ class MangaTranslationPipeline:
             rebuilt.append(typeset_pages[i])
         if rebuilt:
             logger.info("의심 대사 확인이 번역할지를 바꾼 %d쪽의 식자할 대사를 다시 골랐습니다", len(rebuilt))
-            apply_book_styles(book_pages, rebuilt, self.output_dir, config.INPUT_DIR, self.callback)
+            self._apply_styles(book_pages, rebuilt)
         return typeset_pages, changed_pages
 
     def _emit_stage_times(self, pages):
@@ -459,6 +472,25 @@ class MangaTranslationPipeline:
                 extras={"restored_from_disk": True},
             ))
 
+    def _style_basis(self, book_pages):
+        return prepare_book_styles(book_pages, self.output_dir, config.INPUT_DIR, self.callback,
+                                   size_model=self.models.get("size"), fingerprints=self._style_fingerprints)
+
+    def _apply_styles(self, book_pages, targets):
+        # 식자용 사본은 원래 객체의 크기도 바꾼다. 재판정 때 보정된 크기를 입력으로 재측정하지 않는다.
+        if self._early_book is not book_pages or self._early_styles is None:
+            # 선행 준비가 없는 경로도 일시적인 원고 판독 실패만 한 번 더 시도한다.
+            first_attempt = self._early_styles is None
+            self._early_styles = self._style_basis(book_pages)
+            if first_attempt and self._early_styles and self._early_styles.unreadable and not self._stop_requested():
+                self._early_styles = self._style_basis(book_pages)
+            self._early_book = book_pages
+        if self._early_styles is None:
+            logger.warning("글씨체 판정 모델이 없어 1단계 판정을 그대로 씁니다")
+            return
+        apply_book_styles(book_pages, targets, self.output_dir, config.INPUT_DIR, self.callback,
+                          prepared=self._early_styles)
+
     def _prepare_typesetting(self, book_pages):
         """쪽을 다 읽고 번역 답만 기다리는 동안 식자 준비 — 책의 글씨체를 판정하고 지우기 모델을 읽는다.
 
@@ -466,7 +498,10 @@ class MangaTranslationPipeline:
         지우기 모델과 줄 나누기에 쓰는 형태소 분석기는 알림 없이 읽는다. 쓰기 단계는 이 결과(font_style.json, 모델)를
         그대로 쓴다.
         """
-        load_or_measure(book_pages, self.output_dir, config.INPUT_DIR, self.callback)
+        basis = self._style_basis(book_pages)
+        self._early_styles = basis
+        if basis is None or basis.unreadable:
+            return  # 판독을 못 한 쪽이 있다. 먼저 그리지 말고 본 식자에서 누락분만 다시 시도한다.
         if "inpainting" not in self.models:
             self.models.update(model_loader.load_inpainting_model())
         phrase_rules.preload()
@@ -488,7 +523,7 @@ class MangaTranslationPipeline:
         self._early_tried |= {page.source_page for page in ready}
         total = len(self._early) + sum(not ckpt.is_pass2_done([page.source_page]) for page in self._early_book)
         views = [_typeset_view_keeping_logos(copy.deepcopy(page)) for page in ready]
-        apply_book_styles(self._early_book, views, self.output_dir, config.INPUT_DIR, self.callback)
+        self._apply_styles(self._early_book, views)
         logger.info("번역 답을 기다리는 동안 번역을 받은 %d쪽을 먼저 씁니다", len(ready))
         self._inpaint_and_draw_streaming(views, image_paths, ckpt, done_before=len(self._early), total=total)
         self._early.update({page.source_page: _translation_print(page) for page in ready
@@ -521,6 +556,7 @@ class MangaTranslationPipeline:
             output_dir=self.output_dir,
             progress_callback=self.callback,
             ensure_inpainting_model=self._ensure_inpainting_model,
+            fingerprints=self._style_fingerprints,
             should_stop=self._stop_requested,
             clock=self.clock,
         )
@@ -530,7 +566,20 @@ class MangaTranslationPipeline:
 
         두 번에 나눠 쓸 때는 앞서 끝낸 쪽 수(done_before)와 전체 쪽 수(total)로 진행 번호를 이어 센다."""
         total = max(int(total or 0), done_before + len(pages_to_process))
+        # 판정 때 끝내 못 읽은 쪽이 뒤늦게 열려도 미완성 결과를 완료로 남기지 않는다.
+        withheld = []
+        if self._early_styles and self._early_styles.unreadable:
+            blocked = self._early_styles.unreadable
+            withheld = [p.source_page for p in pages_to_process if p.source_page in blocked]
+            if withheld:
+                pages_to_process = [p for p in pages_to_process if p.source_page not in blocked]
+                self.callback(ProgressEvent(PipelinePhase.PASS2_PAGE, done_before, total,
+                                            f"글씨체 판독 실패 {len(withheld)}쪽은 재개 시 다시 처리합니다",
+                                            level=EventLevel.WARNING, extras={"failed_count": len(withheld)}))
+                if not pages_to_process:
+                    return withheld
         # 첫 쪽이 끝나기까지(모델 준비 + 첫 묶음 지우기) 시간이 걸리므로 시작을 먼저 알린다
         self.callback(ProgressEvent(PipelinePhase.PASS2_PAGE, done_before, total,
                                     f"{len(pages_to_process)}쪽 지우고 쓰기를 시작합니다"))
-        return self._build_pass2_service().run(pages_to_process, image_paths, ckpt, done_before=done_before, total=total)
+        failed = self._build_pass2_service().run(pages_to_process, image_paths, ckpt, done_before=done_before, total=total)
+        return withheld + failed

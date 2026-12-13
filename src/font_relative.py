@@ -27,6 +27,7 @@
 - 조각마다 확률·굵기·기울기를 출력 폴더의 font_style.json에 저장하고, 캐시 표식과 필요한 조각 목록이 맞으면 재사용한다.
   책 단위 글씨체·크기 보정과 기울기는 메모리의 요소에 적용하며 대사집(translation_data.json)에는 쓰지 않는다.
 """
+import hashlib
 import json
 import logging
 import math
@@ -51,7 +52,7 @@ from src.utils import Letterbox, read_image_bgr, replace_file
 logger = logging.getLogger(__name__)
 
 STYLE_FILE = "font_style.json"
-_MEASURE_VERSION = 20
+_MEASURE_VERSION = 21
 _MEASURE_PAD_PX = 8          # 글자 폭은 상자를 이만큼 넓힌 조각에서 잰다 (가장자리에 닿는 바탕 덩어리를 가려내려고)
 _INNER_INK_MIN_SHARE = 0.3   # 가장자리에 닿지 않는 잉크가 이 비율 이상 남을 때만 바탕 덩어리를 뺀다
 _GLYPH_HINT_RATIO = 1.5
@@ -162,10 +163,96 @@ def _key(page_name, element):
     return f"{page_name}|{','.join(str(int(round(v))) for v in element.text_box[:4])}"
 
 
+def _model_stamp(path):
+    if not path:
+        return None
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return [os.path.abspath(path), None]
+    return [os.path.abspath(path), stat.st_mtime_ns, stat.st_size, stat.st_ino]
+
+
 def _stamp():
-    path = config.FONT_STYLE6_MODEL_PATH
-    return {"model": os.path.basename(path), "model_mtime": int(os.path.getmtime(path)) if os.path.exists(path) else 0,
-            "measure": _MEASURE_VERSION}
+    return {"measure": _MEASURE_VERSION, "device": str(config.DEVICE),
+            "batch": int(config.FONT_MODEL_BATCH_SIZE),
+            "models": [_model_stamp(path) for path in (config.FONT_STYLE6_MODEL_PATH,
+                        config.FONT_SIZE_MODEL_PATH, config.FONT_WEIGHT_MODEL_PATH)]}
+
+
+def _source_digest(page, input_dir, fingerprints):
+    """메모리 쪽은 파일과 분리한다. 단독 호출은 원고 지문을 직접 확인한다."""
+    if page.image_rgb is not None:
+        image = np.ascontiguousarray(page.image_rgb)
+        return f"{image.dtype}:{image.shape}:{hashlib.sha256(image).hexdigest()}"
+    if fingerprints is not None and fingerprints.get(page.source_page):
+        return fingerprints[page.source_page]
+    from src.checkpoint import _file_fingerprint
+    try:
+        return _file_fingerprint(os.path.join(input_dir, page.source_page))
+    except OSError:
+        return None
+
+
+def _box_values(box):
+    return tuple(float(v) for v in box[:4])
+
+
+def _caption_key(bubble):
+    # 글자 상자의 int 절삭과 말풍선 면적 계산은 반올림 전 좌표에도 의존한다.
+    return repr((_box_values(bubble.bubble_box), _box_values(bubble.text_element.text_box)))
+
+
+def _measurement_inputs(pages, input_dir, fingerprints):
+    """편집기용 기존 키는 유지하되, 측정 입력이 같은 조각만 재사용한다. 원문은 해시로만 남긴다."""
+    inputs, sources = {}, {}
+    for page in pages:
+        if not page.speech_bubbles and not page.freeform_texts:
+            continue
+        source = sources[page.source_page] = _source_digest(page, input_dir, fingerprints)
+        bubbles = {id(b.text_element): _box_values(b.bubble_box) for b in page.speech_bubbles}
+        for e in page.text_elements():
+            key = _key(page.source_page, e)
+            if not source or key in inputs:
+                # 원고를 확인할 수 없거나 반올림 좌표가 겹치면 해당 키의 모든 조각을 재측정한다.
+                inputs[key] = None
+                continue
+            values = (source, _box_values(e.text_box), bubbles.get(id(e)), e.original_text,
+                      float(e.font_size) if e.font_size is not None else None,
+                      float(e.stroke_per_em) if e.stroke_per_em is not None else None)
+            inputs[key] = hashlib.sha256(repr(values).encode("utf-8")).hexdigest()
+    return inputs, sources
+
+
+def _usable_measurement(r, classes):
+    """신뢰할 수 없는 조각은 굵기 기준·기울기 계산에 넘기지 않고 그 조각만 다시 잰다."""
+    if not isinstance(r, dict) or not {"w", "g", "size", "v"} <= r.keys() or type(r.get("tilt")) is not int:
+        return False
+    if not all(isinstance(r.get(k), bool) for k in ("plain", "short", "dots", "inv")):
+        return False
+    if any(k in r and not isinstance(r[k], bool) for k in ("hollow", "wv", "sv")):
+        return False
+    scores, extra = r.get("p"), r.get("x", {})
+    if not isinstance(scores, list) or len(scores) != len(classes):
+        return False
+    if not isinstance(extra, dict) or not extra.keys() <= _EXTRA_SHAPE_TO_FONT_KEY.keys():
+        return False
+
+    def finite(v):
+        try:
+            return type(v) in (int, float) and math.isfinite(v)
+        except OverflowError:
+            return False
+
+    # 개별 확률은 소수 네 자리 반올림 후 장식체를 합치므로 1을 조금 넘을 수 있다.
+    if not all(finite(v) and 0 <= v <= 1 + len(extra) * .0001 for v in (*scores, *extra.values())):
+        return False
+    if abs(sum(scores) - 1.) > (len(scores) + len(extra)) * .0001:
+        return False
+    return all(r.get(k) is None or (finite(r[k]) and r[k] > 0)
+               for k in ("w", "g", "size", "v", "wg", "ws"))
+
+
 
 
 # ── 글자 폭·바탕 측정 ──
@@ -347,7 +434,7 @@ def _view_glyph(view, font_size):
     return measure_glyph(view, None, font_size / _SIZE_PER_GLYPH if font_size else None)[1]
 
 
-def _use_model_strokes(records, strokes, unmeasured, views, glyph_views):
+def _use_model_strokes(records, strokes, unmeasured, views, glyph_views, size_model=None):
     """조각 굵기(w)에 크기·굵기 모델 값(획 두께 ÷ 글자 칸)을 넣는다 — 대사집에 값이 없는 조각(unmeasured)은 여기서 잰다.
 
     어두운 바탕 조각을 바꾼 그림(views: {열쇠: (그림, 외곽선 글자였는가)})은 그 그림으로 다시 재서 굵기를 바꾸고(wv 표시),
@@ -356,7 +443,8 @@ def _use_model_strokes(records, strokes, unmeasured, views, glyph_views):
     굵기(w)는 그대로 둔다."""
     if unmeasured or views or glyph_views:
         from src.size_model import EM_PER_FONT_SIZE, load_size_model
-        size_model = load_size_model()
+        if size_model is None or not size_model.matches(config.FONT_SIZE_MODEL_PATH, config.DEVICE):
+            size_model = load_size_model()
         for key, (_, stroke) in zip(glyph_views, size_model.measure(list(glyph_views.values()))):
             if stroke:
                 records[key]["wg"] = round(stroke, 5)
@@ -379,7 +467,7 @@ def _use_model_strokes(records, strokes, unmeasured, views, glyph_views):
         records[key]["w"] = round(stroke, 5) if stroke else None
 
 
-def _measure(book_pages, input_dir):
+def _measure(book_pages, input_dir, size_model=None, *, only=None, captions=None, sources=None, skipped=None):
     """책 전체 글자 조각의 {열쇠: {p: 분류 확률, w: 굵기, v: 세로획 두께 px, plain: 흰 바탕, short: 3자 이하, tilt: 기울기 °,
     wv·sv: 어두운 바탕 조각을 바꾼 그림으로 굵기·크기를 다시 쟀는가, wg: 밝은 바탕의 말풍선 밖 글을 글자 잉크만 남긴
     그림(glyph_view)으로 잰 굵기, ws: 밝은 바탕의 말풍선 대사를 대사 굵기 모델로 잰 굵기, hollow: 말풍선 대사가 검은
@@ -387,7 +475,8 @@ def _measure(book_pages, input_dir):
     from src.font_model import cuda_autocast_context, load_font_checkpoint, resolve_style_name
 
     # 번역 제외된 글자도 잰다 — 책 기준(굵기·글자 폭)이 그 실행의 번역 결과('번역 불가' 답)에 따라 흔들리지 않게
-    wanted = [(page, element) for page in book_pages for element in page.text_elements()]
+    wanted = [(page, element) for page in book_pages for element in page.text_elements()
+              if only is None or _key(page.source_page, element) in only]
     if not wanted:
         return {}, []
     model = load_font_checkpoint(config.FONT_STYLE6_MODEL_PATH, "style6")
@@ -395,22 +484,57 @@ def _measure(book_pages, input_dir):
         return {}, []
     names = [resolve_style_name(model, i) for i in range(len(model.style_mapping))]
     device = next(model.parameters()).device
-    keys, tensors, records, image_cache = [], [], {}, {}
+    # 책 전체의 224×224 실수 텐서를 쌓아 두지 않고 같은 순서·묶음 크기로 판정한다.
+    batch_size = max(1, int(config.FONT_MODEL_BATCH_SIZE))
+    keys, tensors, records = [], [], {}
+    cached_page, cached_rgb = None, None
+
+    @torch.inference_mode()
+    def classify_batch():
+        if not tensors:
+            return
+        batch = torch.stack(tensors).to(device)
+        with cuda_autocast_context():
+            probs = torch.softmax(model(batch)["style"].float(), dim=1).cpu().numpy()
+        for key, row in zip(keys, probs):
+            records[key]["p"] = [round(float(v), 4) for v in row]
+        keys.clear()
+        tensors.clear()
+
     strokes, unmeasured, views, glyph_views = {}, {}, {}, {}
     loose = {id(text) for page in book_pages for text in page.freeform_texts}
     speech = {}
     for page, element in wanted:
         image = page.image_rgb
         if image is None:
-            if page.source_page not in image_cache:
-                image_cache = {page.source_page: read_image_bgr(os.path.join(input_dir, page.source_page))}
-            bgr = image_cache[page.source_page]
-            image = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB) if bgr is not None else None
+            if page.source_page != cached_page:
+                # 실행 도중 다른 원고로 교체되었다면 이전 지문으로 판정값을 저장하지 않는다.
+                path = os.path.join(input_dir, page.source_page)
+                expected = (sources or {}).get(page.source_page)
+                bgr = read_image_bgr(path, expected_sha1=expected) if expected else read_image_bgr(path)
+                cached_rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB) if bgr is not None else None
+                cached_page = page.source_page
+                if bgr is not None and captions is not None and not config.NARRATION_AS_STANDARD:
+                    # 원본이 이미 열려 있을 때 모양만 기억한다. 최종 사용 여부는 글씨체 확정 뒤에 결정한다.
+                    gray = None
+                    for bubble in page.speech_bubbles:
+                        key = _key(cached_page, bubble.text_element)
+                        if only is not None and key not in only:
+                            continue
+                        if gray is None:
+                            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                        caption = is_caption_box(gray, bubble.bubble_box, bubble.text_element.text_box)
+                        captions[key] = [_caption_key(bubble), bool(caption), (sources or {}).get(cached_page)]
+                    del gray
+                del bgr
+            image = cached_rgb
         if image is None:
             continue
         x1, y1, x2, y2 = (int(v) for v in element.text_box[:4])
         crop = image[max(0, y1):y2, max(0, x1):x2]
         if crop.size == 0 or min(crop.shape[:2]) < 4:
+            if skipped is not None:
+                skipped.add(_key(page.source_page, element))
             continue
         crop_pil = Image.fromarray(crop)
         key = _key(page.source_page, element)
@@ -431,6 +555,8 @@ def _measure(book_pages, input_dir):
         # 학습 때처럼 원래 조각 그대로 (후리가나 열을 떼지 않는다) — 검은·회색 바탕 흰 글자만 뒤집는다
         model_input, records[key]["inv"] = to_dark_on_light(crop_pil)
         tensors.append(_TRANSFORM(model_input.convert("RGB")))
+        if len(tensors) == batch_size:
+            classify_batch()
         if records[key]["inv"]:
             view, outlined = _dark_view(crop, model_input, element.font_size)
             # 뒤집기만 한 짧은 글은 다시 재지 않는다 (긴 줄표 하나에 굵기가 흔들린다) — 외곽선 글자는 짧아도 채움으로 굵기를 다시 잰다
@@ -445,7 +571,9 @@ def _measure(book_pages, input_dir):
             hollow_size = element.font_size or _VIEW_FALLBACK_SIZE
             if is_hollow_lettering(crop, hollow_size) or is_hollow_lettering_wide(image, element.text_box, hollow_size):
                 records[key]["hollow"] = True
-    _use_model_strokes(records, strokes, unmeasured, views, glyph_views)
+    classify_batch()
+    del model
+    _use_model_strokes(records, strokes, unmeasured, views, glyph_views, size_model)
     if speech:
         # 밝은 바탕의 말풍선 대사는 대사 굵기 모델로도 잰다 (ws) — 크기·굵기 모델은 같은 글꼴도 든 글자에 따라 굵기를 달리 잰다
         from src.size_model import load_weight_model
@@ -454,15 +582,6 @@ def _measure(book_pages, input_dir):
             if stroke:
                 records[key]["ws"] = round(stroke, 5)
         del weight_model
-    batch_size = max(1, int(config.FONT_MODEL_BATCH_SIZE))  # 설정의 배치 크기(BATCH_SCALE)를 따른다
-    with torch.inference_mode():
-        for i in range(0, len(tensors), batch_size):
-            batch = torch.stack(tensors[i:i + batch_size]).to(device)
-            with cuda_autocast_context():
-                probs = torch.softmax(model(batch)["style"].float(), dim=1).cpu().numpy()
-            for key, row in zip(keys[i:i + batch_size], probs):
-                records[key]["p"] = [round(float(v), 4) for v in row]
-    del model
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     return _fold_extra_shapes({k: r for k, r in records.items() if "p" in r}, names)
@@ -485,33 +604,67 @@ def _fold_extra_shapes(records, names):
     return records, [names[i] for i in keep]
 
 
-def load_or_measure(book_pages, output_dir, input_dir, callback=None):
-    """출력 폴더의 font_style.json을 읽는다. 없거나 책·모델이 바뀌었으면 책 전체로 다시 재서 저장한다."""
+def load_or_measure(book_pages, output_dir, input_dir, callback=None, *, size_model=None, fingerprints=None):
+    """원고와 측정 입력이 그대로인 조각만 재사용한다. 편집기에서 읽는 elements 키 형식은 유지한다."""
     path = os.path.join(output_dir, STYLE_FILE)
-    wanted = {_key(page.source_page, element) for page in book_pages for element in page.text_elements()}
+    inputs, sources = _measurement_inputs(book_pages, input_dir, fingerprints)
+    stamp = _stamp()
     try:
         with open(path, encoding="utf-8") as f:
             saved = json.load(f)
-        if saved.get("stamp") == _stamp() and wanted <= set(saved.get("elements", {})) | set(saved.get("skipped", [])):
-            return saved
     except (OSError, ValueError):
-        pass
-    if callback:
-        callback(ProgressEvent(PipelinePhase.LOADING_MODELS, 0, len(book_pages), "책의 글씨체를 판정하는 중",
-                               extras={"base_font": True}))
-    elements, names = _measure(book_pages, input_dir)
-    record = {"stamp": _stamp(), "classes": names, "elements": elements, "skipped": sorted(wanted - set(elements))}
-    if elements:
+        saved = None
+    if (not isinstance(saved, dict) or saved.get("stamp") != stamp
+            or not isinstance(saved.get("inputs"), dict) or not isinstance(saved.get("elements"), dict)
+            or not isinstance(saved.get("classes"), list) or not saved["classes"]
+            or not all(isinstance(name, str) for name in saved["classes"])
+            or saved.get("class_digest") != hashlib.sha256(repr(saved["classes"]).encode()).hexdigest()):
+        saved = {"classes": [], "elements": {}, "inputs": {}}
+    names = saved["classes"]
+    old = saved["elements"]
+    valid = {k for k, digest in inputs.items() if digest and saved["inputs"].get(k) == digest
+             and _usable_measurement(old.get(k), names)}
+    # 정상 판독된 쪽에서 4px 미만인 조각만 영구 제외한다. 파일 오류는 다음 호출에 다시 시도한다.
+    tiny = saved.get("too_small")
+    skipped = {k for k in (tiny if isinstance(tiny, list) else []) if isinstance(k, str) and inputs.get(k)
+               and saved["inputs"].get(k) == inputs[k] and k not in valid}
+    missing = inputs.keys() - valid - skipped
+    captions = saved.get("captions")
+    captions = {k: v for k, v in captions.items() if k in valid} if isinstance(captions, dict) else {}
+    if names and not missing and valid == old.keys() and saved["inputs"] == inputs and isinstance(tiny, list):
+        return {**saved, "captions": captions, "too_small": sorted(skipped)}
+    fresh = {}
+    if missing:
+        if callback:
+            callback(ProgressEvent(PipelinePhase.LOADING_MODELS, 0, len(book_pages), "책의 글씨체를 판정하는 중",
+                                   extras={"base_font": True}))
+        fresh, new_names = _measure(book_pages, input_dir, size_model, only=missing, captions=captions,
+                                    sources=sources, skipped=skipped)
+        if valid and new_names and new_names != names:
+            # 서로 다른 클래스 순서의 확률을 합치지 않는다.
+            valid.clear()
+            captions.clear()
+            skipped.clear()
+            fresh, new_names = _measure(book_pages, input_dir, size_model, captions=captions,
+                                        sources=sources, skipped=skipped)
+        if new_names:
+            names = new_names
+    # 원래 순서로 합치고 지운 쪽은 버린다. 누락된 조각(읽기 실패 등)은 다음 실행에 다시 시도한다.
+    elements = {k: old[k] if k in valid else fresh[k] for k in inputs if k in valid or k in fresh}
+    record = {"stamp": stamp, "classes": names, "elements": elements, "inputs": inputs, "captions": captions,
+              "class_digest": hashlib.sha256(repr(names).encode()).hexdigest(),
+              "skipped": sorted(inputs.keys() - elements.keys()), "too_small": sorted(skipped - elements.keys())}
+    if elements or skipped or os.path.isfile(path):
         try:
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(record, f, ensure_ascii=False)
-            replace_file(tmp, path)  # Windows에서 누가 잠깐 열어 두었으면 기다렸다 다시
+            replace_file(tmp, path)
         except OSError as exc:
             logger.warning(f"글씨체 판정 기록을 저장하지 못했습니다: {exc}")
-    if callback:
+    if missing and callback:
         callback(ProgressEvent(PipelinePhase.LOADING_MODELS, len(book_pages), len(book_pages),
-                               f"책의 글씨체를 판정했습니다 — 조각 {len(elements)}곳", extras={"base_font": True}))
+                               f"글씨체 판정: 새로 {len(fresh)}곳, 재사용 {len(valid)}곳", extras={"base_font": True}))
     return record
 
 
@@ -519,10 +672,13 @@ def read_tilts(output_dir):
     """출력 폴더 판정 기록의 {조각 열쇠: 원문 기울기 °} — 기록이 없거나 읽지 못하면 빈 dict (재지 않고 읽기만 한다)."""
     try:
         with open(os.path.join(output_dir, STYLE_FILE), encoding="utf-8") as f:
-            elements = json.load(f).get("elements") or {}
+            data = json.load(f)
+            elements = data.get("elements") if isinstance(data, dict) else None
     except (OSError, ValueError):
         return {}
-    return {key: r["tilt"] for key, r in elements.items() if isinstance(r, dict) and "tilt" in r}
+    if not isinstance(elements, dict):
+        return {}
+    return {k: r["tilt"] for k, r in elements.items() if isinstance(r, dict) and type(r.get("tilt")) is int}
 
 
 def tilt_of(tilts, page_name, element):
@@ -830,21 +986,44 @@ def _choose(r, names, bold_rule, narration_as_standard, chars=0, in_bubble=False
     return _SHAPE_TO_FONT_KEY.get(shape, "standard"), reason
 
 
-def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=None) -> None:
-    """식자할 쪽(target_pages)의 글씨체를 책 단위 판정으로 정한다. 판정 모델이 없으면 1단계 판정을 그대로 둔다.
+class _BookStyleBasis(NamedTuple):
+    names: list
+    elements: dict
+    bold_rule: Optional[_BoldRule]
+    captions: dict
+    unreadable: frozenset
 
-    대사 객체만 메모리에서 고치고 대사집 파일에는 쓰지 않는다.
-    """
-    from src.data_models import TranslationStatus
-    record = load_or_measure(book_pages, output_dir, input_dir, callback)
+
+def prepare_book_styles(book_pages, output_dir, input_dir, callback=None, *, size_model=None, fingerprints=None):
+    """같은 실행에서 바뀌지 않는 원고 측정값과 굵기 기준만 보관한다."""
+    record = load_or_measure(book_pages, output_dir, input_dir, callback, size_model=size_model,
+                             fingerprints=fingerprints)
     names = record.get("classes") or []
     elements = record.get("elements") or {}
-    if not elements or not names:
-        logger.warning("글씨체 판정 모델이 없어 1단계 판정을 그대로 씁니다")
-        return
-    # 굵기 기준은 지금 책의 조각으로만 — 기록에 남은 지운 쪽·옛 좌표 조각이 기준을 흔들지 않게
+    if not names:
+        return None
+    # 기록에 남은 지운 쪽·옛 좌표 조각이 굵기 기준을 흔들지 않게 한다.
     current = {_key(page.source_page, element) for page in book_pages for element in page.text_elements()}
     bold_rule = _bold_rule({"elements": {k: r for k, r in elements.items() if k in current}}, names)
+    captions = record.get("captions")
+    missing = current - elements.keys() - set(record.get("too_small", ()))
+    unreadable = frozenset(key.rsplit("|", 1)[0] for key in missing)
+    return _BookStyleBasis(names, elements, bold_rule, captions if isinstance(captions, dict) else {}, unreadable)
+
+
+def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=None, *,
+                      prepared=None, size_model=None) -> None:
+    """책 단위 판정을 메모리의 대사 객체에만 적용한다. 모델이 없으면 1단계 판정을 유지한다."""
+    from src.data_models import TranslationStatus
+    if prepared is None:
+        prepared = prepare_book_styles(book_pages, output_dir, input_dir, callback, size_model=size_model)
+    if prepared is None:
+        logger.warning("글씨체 판정 모델이 없어 1단계 판정을 그대로 씁니다")
+        return
+    names, elements, bold_rule, captions, _ = prepared
+    if not elements:
+        return
+    # 번역 답이 도착하면 둥근 글꼴 후보와 그에 따른 책 기준 크기는 달라질 수 있다.
     narration_as_standard = bool(config.NARRATION_AS_STANDARD)
     changed = 0
     round_keys = _round_lines(book_pages, elements)
@@ -915,23 +1094,44 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
                 "없음" if bold_rule is None
                 else f"가장 흔한 굵기 {bold_rule.common:.4f}, 기준 글자 크기 {bold_rule.size:.0f}")
     if not narration_as_standard:
-        _caption_boxes_in_narration(target_pages, input_dir)
+        _caption_boxes_in_narration(target_pages, input_dir, captions)
     _match_visible_size(target_pages, elements)
     _soften_sizes(target_pages, book_size)
 
 
-def _caption_boxes_in_narration(pages, input_dir):
+def _caption_boxes_in_narration(pages, input_dir, captions=None):
     """꼬리 없는 네모 해설 상자에 든 보통체 대사를 해설 글꼴로 쓴다. 바꾼 수를 돌려준다."""
     changed = 0
     for page in pages:
         candidates = [b for b in page.speech_bubbles
                       if b.text_element.font_style == "standard" and (b.text_element.translated_text or "").strip()]
-        image = read_image_bgr(os.path.join(input_dir, page.source_page)) if candidates else None
-        if image is None:
-            continue
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        gray = None
+        tried = False
+        # 시작 뒤 원고가 바뀌었을 수 있다. 유효한 캡션이 있는 쪽만 압축 데이터 지문으로 재확인한다.
+        checked, digest = False, None
         for bubble in candidates:
-            if is_caption_box(gray, bubble.bubble_box, bubble.text_element.text_box):
+            item = (captions or {}).get(_key(page.source_page, bubble.text_element))
+            cached = (isinstance(item, list) and len(item) == 3 and item[0] == _caption_key(bubble)
+                      and isinstance(item[1], bool) and item[2])
+            if cached and not checked:
+                checked = True
+                from src.checkpoint import _file_fingerprint
+                try:
+                    digest = _file_fingerprint(os.path.join(input_dir, page.source_page))
+                except OSError:
+                    digest = None
+            if cached and digest == item[2]:
+                caption = item[1]
+            else:
+                if not tried:
+                    tried = True
+                    image = read_image_bgr(os.path.join(input_dir, page.source_page))
+                    if image is not None:
+                        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+                if gray is None:
+                    continue
+                caption = is_caption_box(gray, bubble.bubble_box, bubble.text_element.text_box)
+            if caption:
                 bubble.text_element.font_style = "narration"
                 changed += 1
     if changed:
