@@ -179,10 +179,11 @@ class MangaTranslationPipeline:
         # 글씨체는 책 단위로 정한다 — 모양 6분류 + 책 기준 굵기 (출력 폴더 font_style.json, 대사집에는 안 씀)
         self._apply_styles(book_pages, all_page_data)
         early_names = set(self._early)  # 번역 답을 기다리는 동안 먼저 쓴 쪽
+        incomplete = bool(self._early_styles and self._early_styles.unreadable)
         if translating:
             # 의심 대사 확인은 Pass 1 끝에서 뒤로 보내 두었다 — 짧은 번역(켰을 때)과 함께 돌고, 답을 기다리는 동안 확인할
             # 대사가 없는 쪽을 먼저 지우고 쓴 뒤 여기서 답을 채운다
-            if config.ENABLE_FIT_TRANSLATION:
+            if config.ENABLE_FIT_TRANSLATION and not incomplete:
                 prints = {page.source_page: _translation_print(page) for page in book_pages}
                 self._fit_translations(book_pages, all_page_data, ckpt)
                 self._drop_changed_early(book_pages, ckpt)  # 짧은 번역으로 바뀐 쪽 — 이번 실행에서 먼저 쓴 쪽
@@ -190,8 +191,9 @@ class MangaTranslationPipeline:
                 self._redo_written({page.source_page for page in book_pages
                                     if _translation_print(page) != prints[page.source_page]}, ckpt)
                 early_names = set(self._early)
-            early_names |= self._typeset_while_checking(book_pages, all_page_data, image_paths, ckpt,
-                                                        done_before=len(early_names))
+            if not incomplete:
+                early_names |= self._typeset_while_checking(book_pages, all_page_data, image_paths, ckpt,
+                                                            done_before=len(early_names))
             all_page_data, changed_pages = self._finish_check(book_pages, ckpt, all_page_data, styles)
             # 확인·인명 표기 맞추기로 대사가 바뀐 쪽은 다시 쓴다 — 이번에 먼저 쓴 쪽이든 지난 실행에서 쓴 쪽이든
             early_names -= self._redo_written(changed_pages, ckpt)
@@ -570,6 +572,11 @@ class MangaTranslationPipeline:
         withheld = []
         if self._early_styles and self._early_styles.unreadable:
             blocked = self._early_styles.unreadable
+            if self.only_pages:
+                self.callback(ProgressEvent(PipelinePhase.PASS2_PAGE, done_before, total,
+                                            "책 기준을 읽을 수 없어 선택한 쪽의 기존 결과를 유지합니다.",
+                                            level=EventLevel.WARNING))
+                return [p.source_page for p in pages_to_process]
             withheld = [p.source_page for p in pages_to_process if p.source_page in blocked]
             if withheld:
                 pages_to_process = [p for p in pages_to_process if p.source_page not in blocked]
@@ -578,6 +585,12 @@ class MangaTranslationPipeline:
                                             level=EventLevel.WARNING, extras={"failed_count": len(withheld)}))
                 if not pages_to_process:
                     return withheld
+            if ckpt is not None:
+                # 쪽마다 측정값이 같아도 책 전체의 상대 굵기·크기가 달라질 수 있다.
+                ckpt.defer_style_pages(p.source_page for p in pages_to_process)
+                self.callback(ProgressEvent(PipelinePhase.PASS2_PAGE, done_before, total,
+                                            "책 기준이 불완전해 이번 식자는 임시 결과입니다. 이어하기에서 다시 판정합니다.",
+                                            level=EventLevel.WARNING))
         # 첫 쪽이 끝나기까지(모델 준비 + 첫 묶음 지우기) 시간이 걸리므로 시작을 먼저 알린다
         self.callback(ProgressEvent(PipelinePhase.PASS2_PAGE, done_before, total,
                                     f"{len(pages_to_process)}쪽 지우고 쓰기를 시작합니다"))

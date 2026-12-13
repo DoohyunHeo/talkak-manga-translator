@@ -108,6 +108,14 @@ class CheckpointManager:
             self._meta["pass1_complete"] = False
             self._meta["pass2_complete"] = False
             logger.warning("내용이 바뀐 입력 %d페이지는 처음부터 다시 처리합니다: %s", len(changed), changed[:5])
+        # 앞서 책 기준 일부를 읽지 못한 채 그린 쪽은 다시 판정한다. 번역 기록은 그대로 둔다.
+        provisional = self._meta.pop("provisional_style_pages", None)
+        if isinstance(provisional, list) and provisional:
+            pending = {p for p in provisional if isinstance(p, str)}
+            self._meta["pass2_completed_pages"] = [
+                p for p in self._meta.get("pass2_completed_pages", []) if p not in pending
+            ]
+            self._meta["pass2_complete"] = False
         self._meta["page_fingerprints"] = current
         self._meta["input_dir"] = self.input_dir
         self._save_meta()
@@ -219,12 +227,23 @@ class CheckpointManager:
             logger.info(f"Pass 2: {skipped}페이지 스킵 (체크포인트), {len(remaining)}페이지 처리 예정")
         return remaining
 
+    def defer_style_pages(self, pages):
+        """부분 판정으로 그린 결과는 이번 실행에서만 쓴다. 완료 기록보다 먼저 남겨 중단에도 보존한다."""
+        pending = set(self._meta.get("provisional_style_pages", []))
+        pending.update(pages)
+        if pending:
+            self._meta["provisional_style_pages"] = sorted(pending)
+            self._meta["pass2_complete"] = False
+            self._save_meta()
+
     def mark_pass2_page_complete(self, source_page: str):
         if source_page not in self._meta["pass2_completed_pages"]:  # 결과를 지워 다시 만든 쪽은 이미 적혀 있다
             self._meta["pass2_completed_pages"].append(source_page)
         self._save_meta()
 
     def mark_complete(self):
+        if self._meta.get("provisional_style_pages"):
+            return
         self._meta["pass2_complete"] = True
         self._save_meta()
         logger.info("체크포인트: 전체 파이프라인 완료")
