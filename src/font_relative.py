@@ -174,10 +174,38 @@ def _model_stamp(path):
 
 
 def _stamp():
-    return {"measure": _MEASURE_VERSION, "device": str(config.DEVICE),
-            "batch": int(config.FONT_MODEL_BATCH_SIZE),
+    return {"measure": _MEASURE_VERSION,
             "models": [_model_stamp(path) for path in (config.FONT_STYLE6_MODEL_PATH,
                         config.FONT_SIZE_MODEL_PATH, config.FONT_WEIGHT_MODEL_PATH)]}
+
+
+def _compatible_cache(saved, stamp, inputs):
+    """v20은 기존 모양 모델 표식과 조각 열쇠로 한 번만 이전한다. 이후에는 입력 지문을 검증한다."""
+    empty = {"classes": [], "elements": {}, "inputs": {}}
+    if (not isinstance(saved, dict) or not isinstance(saved.get("stamp"), dict)
+            or not isinstance(saved.get("elements"), dict)
+            or not isinstance(saved.get("classes"), list) or not saved["classes"]
+            or not all(isinstance(name, str) for name in saved["classes"])):
+        return empty
+    previous = saved["stamp"]
+    if previous.get("measure") == 20 and "inputs" not in saved and "class_digest" not in saved:
+        path = config.FONT_STYLE6_MODEL_PATH
+        try:
+            mtime = int(os.path.getmtime(path))
+        except OSError:
+            mtime = 0
+        if previous != {"model": os.path.basename(path), "model_mtime": mtime, "measure": 20}:
+            return empty
+        # v20에는 입력 지문이 없다. 사용자 확인을 거친 옛 조각만 현재 입력에 연결한다.
+        # 옛 제외 기록은 너무 작은 조각과 판독 실패를 구분하지 못하므로 별도로 보존한다.
+        return {"stamp": previous, "elements": saved["elements"], "classes": saved["classes"],
+                "inputs": inputs, "legacy_skipped": saved.get("skipped", [])}
+    # 장치와 묶음 크기는 실행 설정이다. 이전 v21의 두 필드만 무시한다.
+    comparable = {k: v for k, v in previous.items() if k not in ("device", "batch")}
+    if (comparable != stamp or not isinstance(saved.get("inputs"), dict)
+            or saved.get("class_digest") != hashlib.sha256(repr(saved["classes"]).encode()).hexdigest()):
+        return empty
+    return saved
 
 
 def _source_digest(page, input_dir, fingerprints):
@@ -614,25 +642,26 @@ def load_or_measure(book_pages, output_dir, input_dir, callback=None, *, size_mo
             saved = json.load(f)
     except (OSError, ValueError):
         saved = None
-    if (not isinstance(saved, dict) or saved.get("stamp") != stamp
-            or not isinstance(saved.get("inputs"), dict) or not isinstance(saved.get("elements"), dict)
-            or not isinstance(saved.get("classes"), list) or not saved["classes"]
-            or not all(isinstance(name, str) for name in saved["classes"])
-            or saved.get("class_digest") != hashlib.sha256(repr(saved["classes"]).encode()).hexdigest()):
-        saved = {"classes": [], "elements": {}, "inputs": {}}
+    saved = _compatible_cache(saved, stamp, inputs)
     names = saved["classes"]
     old = saved["elements"]
     valid = {k for k, digest in inputs.items() if digest and saved["inputs"].get(k) == digest
              and _usable_measurement(old.get(k), names)}
     # 정상 판독된 쪽에서 4px 미만인 조각만 영구 제외한다. 파일 오류는 다음 호출에 다시 시도한다.
-    tiny = saved.get("too_small")
-    skipped = {k for k in (tiny if isinstance(tiny, list) else []) if isinstance(k, str) and inputs.get(k)
-               and saved["inputs"].get(k) == inputs[k] and k not in valid}
-    missing = inputs.keys() - valid - skipped
+    def exclusions(field):
+        keys = saved.get(field)
+        return {k for k in (keys if isinstance(keys, list) else []) if isinstance(k, str) and inputs.get(k)
+                and saved["inputs"].get(k) == inputs[k] and k not in old}
+
+    skipped = exclusions("too_small")
+    legacy_skipped = exclusions("legacy_skipped") - skipped
+    missing = inputs.keys() - valid - skipped - legacy_skipped
     captions = saved.get("captions")
     captions = {k: v for k, v in captions.items() if k in valid} if isinstance(captions, dict) else {}
-    if names and not missing and valid == old.keys() and saved["inputs"] == inputs and isinstance(tiny, list):
-        return {**saved, "captions": captions, "too_small": sorted(skipped)}
+    if (names and not missing and valid == old.keys() and saved["inputs"] == inputs
+            and saved.get("stamp") == stamp and isinstance(saved.get("too_small"), list)):
+        return {**saved, "captions": captions, "too_small": sorted(skipped),
+                "legacy_skipped": sorted(legacy_skipped)}
     fresh = {}
     if missing:
         if callback:
@@ -645,6 +674,7 @@ def load_or_measure(book_pages, output_dir, input_dir, callback=None, *, size_mo
             valid.clear()
             captions.clear()
             skipped.clear()
+            legacy_skipped.clear()
             fresh, new_names = _measure(book_pages, input_dir, size_model, captions=captions,
                                         sources=sources, skipped=skipped)
         if new_names:
@@ -653,7 +683,8 @@ def load_or_measure(book_pages, output_dir, input_dir, callback=None, *, size_mo
     elements = {k: old[k] if k in valid else fresh[k] for k in inputs if k in valid or k in fresh}
     record = {"stamp": stamp, "classes": names, "elements": elements, "inputs": inputs, "captions": captions,
               "class_digest": hashlib.sha256(repr(names).encode()).hexdigest(),
-              "skipped": sorted(inputs.keys() - elements.keys()), "too_small": sorted(skipped - elements.keys())}
+              "skipped": sorted(inputs.keys() - elements.keys()), "too_small": sorted(skipped - elements.keys()),
+              "legacy_skipped": sorted(legacy_skipped)}
     if elements or skipped or os.path.isfile(path):
         try:
             tmp = path + ".tmp"
@@ -1006,7 +1037,7 @@ def prepare_book_styles(book_pages, output_dir, input_dir, callback=None, *, siz
     current = {_key(page.source_page, element) for page in book_pages for element in page.text_elements()}
     bold_rule = _bold_rule({"elements": {k: r for k, r in elements.items() if k in current}}, names)
     captions = record.get("captions")
-    missing = current - elements.keys() - set(record.get("too_small", ()))
+    missing = current - elements.keys() - set(record.get("too_small", ())) - set(record.get("legacy_skipped", ()))
     unreadable = frozenset(key.rsplit("|", 1)[0] for key in missing)
     return _BookStyleBasis(names, elements, bold_rule, captions if isinstance(captions, dict) else {}, unreadable)
 
