@@ -16,6 +16,7 @@ import zlib
 import torch
 
 from src.batch_manga_ocr import BatchMangaOcr
+from src.hayai_steps import HayaiSteps
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +85,7 @@ class HayaiOcr:
         if str(device).startswith("cuda"):
             # CUDA에서는 가중치를 fp16으로 두어 generate의 혼합 정밀도 연산에 맞춘다.
             self.model = self.model.half()
+        self._steps = HayaiSteps()
         self.tokenizer = _from_pretrained(PreTrainedTokenizerFast.from_pretrained, *HAYAI_MODEL)
         self.processor = _from_pretrained(AutoProcessor.from_pretrained, *HAYAI_PROCESSOR)
 
@@ -93,7 +95,8 @@ class HayaiOcr:
             inputs = self.processor(images=images[start:start + self.BATCH], max_num_patches=self.MAX_PATCHES,
                                     return_tensors="pt").to(self.device)
             with torch.inference_mode():
-                texts += self.model.generate(
+                texts += self._steps.generate(
+                    self.model,
                     pixel_values=inputs["pixel_values"], pixel_attention_mask=inputs["pixel_attention_mask"],
                     spatial_shapes=inputs["spatial_shapes"], tokenizer=self.tokenizer,
                     max_new_tokens=128, repetition_penalty=1.0,
