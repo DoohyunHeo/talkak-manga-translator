@@ -16,6 +16,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from src import typeset_qa
+from src.reading_order import panel_frame
 from src.data_models import PageData, TextElement
 from src.text_layout import (
     place_freeform_plan, plan_freeform_text, is_column_box, resolve_freeform_geometry, rewrap_horizontal_at_size,
@@ -192,6 +193,7 @@ def draw_freeform_fit_example(fit):
     return image, round(100 * plan.font_size / _EXAMPLE_PX), round(width / (x2 - x1), 1)
 
 
+@panel_frame()
 def render_page_text(inpainted_image, page_data: PageData, skip_steps=(), trace=None):
     """번역 글자를 그리고 (이미지 배열, PageTypesetReport)를 돌려준다.
 
