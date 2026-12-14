@@ -100,8 +100,10 @@ class _TokenLayer(torch.nn.Module):
         keys[:, :, cache_seqlens:end] = k
         values[:, :, cache_seqlens:end] = v
         # 남은 캐시를 마스크로 가리지 말고, 원래처럼 지금까지 쓴 부분만 넘긴다.
+        # The occupied prefixes still have unit stride along the head dimension.
+        # Pass their actual length without copying the entire history each step.
         ctx = F.scaled_dot_product_attention(
-            q, keys[:, :, :end].contiguous(), values[:, :, :end].contiguous(),
+            q, keys[:, :, :end], values[:, :, :end],
             attn_mask=None, dropout_p=0.0, is_causal=False, enable_gqa=True,
         )
         if ctx.dtype != self.context.dtype or ctx.shape != self.context.shape:
