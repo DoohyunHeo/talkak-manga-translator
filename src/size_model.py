@@ -79,7 +79,7 @@ class SizeModel:
         for start in range(0, len(todo), BATCH):
             chunk = todo[start:start + BATCH]
             arrays, scales = zip(*(_letterbox(crops[i]) for i in chunk))
-            x = torch.from_numpy((np.stack(arrays) - 0.5) / 0.25)[:, None].repeat(1, 3, 1, 1).to(self.device)
+            x = torch.from_numpy((np.stack(arrays) - 0.5) / 0.25)[:, None].to(self.device).repeat(1, 3, 1, 1)
             with torch.inference_mode():
                 size_logs, weight_logs = self.net(x.half() if self.half else x)
             for i, value, weight, scale in zip(chunk, size_logs.float().cpu().numpy(), weight_logs.float().cpu().numpy(), scales):
