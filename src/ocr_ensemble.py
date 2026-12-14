@@ -11,6 +11,7 @@ from pathlib import Path
 
 import torch
 
+from src import config
 from src.batch_manga_ocr import BatchMangaOcr, CPT_MODEL
 
 logger = logging.getLogger(__name__)
@@ -141,7 +142,9 @@ class VlMangaOcr:
         dtype = torch.bfloat16 if self.device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
         self.model = _from_pretrained(AutoModelForImageTextToText.from_pretrained, *VL_MODEL,
                                       subfolder=VL_SUBFOLDER, dtype=dtype, attn_implementation="sdpa")
-        self.model = self.model.to(self.device).eval()
+        self.model.eval()
+        if not self._save_memory():
+            self.model.to(self.device)
         self.processor = _from_pretrained(AutoProcessor.from_pretrained, *VL_MODEL, subfolder=VL_SUBFOLDER)
         messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "OCR:"}]}]
         self.prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
@@ -151,9 +154,25 @@ class VlMangaOcr:
     def __call__(self, images):
         return [text for text, _ in self.read(images)]
 
-    @torch.inference_mode()
+    def _save_memory(self):
+        return self.device.type == "cuda" and config.BATCH_SCALE == 25
+
     def read(self, images):
         """조각마다 (판독, 선택한 토큰의 평균 로그 확률)."""
+        if not images:
+            return []
+        # 가장 작은 배치에서는 다시 읽을 때만 그래픽 메모리를 쓴다.
+        offload = self._save_memory()
+        if next(self.model.parameters()).device.type != self.device.type:
+            self.model.to(self.device)
+        try:
+            return self._read_ordered(images)
+        finally:
+            if offload:
+                self.model.cpu()
+
+    @torch.inference_mode()
+    def _read_ordered(self, images):
         order = sorted(range(len(images)), key=lambda i: images[i].width * images[i].height)
         readings = [None] * len(images)
         for start in range(0, len(order), self.BATCH):
