@@ -78,7 +78,7 @@ class HayaiOcr:
     MAX_PATCHES = 512
 
     def __init__(self, device):
-        from transformers import AutoModel, AutoProcessor, PreTrainedTokenizerFast
+        from transformers import AutoImageProcessor, AutoModel, PreTrainedTokenizerFast
         self.device = device
         self.model = _from_pretrained(AutoModel.from_pretrained, *HAYAI_MODEL, trust_remote_code=True)
         self.model = self.model.to(device).eval()
@@ -87,12 +87,13 @@ class HayaiOcr:
             self.model = self.model.half()
         self._steps = HayaiSteps()
         self.tokenizer = _from_pretrained(PreTrainedTokenizerFast.from_pretrained, *HAYAI_MODEL)
-        self.processor = _from_pretrained(AutoProcessor.from_pretrained, *HAYAI_PROCESSOR)
+        # Hayai already supplies its own tokenizer. Only the image side of SigLIP2 is used.
+        self.processor = _from_pretrained(AutoImageProcessor.from_pretrained, *HAYAI_PROCESSOR)
 
     def __call__(self, images):
         texts = []
         for start in range(0, len(images), self.BATCH):
-            inputs = self.processor(images=images[start:start + self.BATCH], max_num_patches=self.MAX_PATCHES,
+            inputs = self.processor(images=images[start:start + self.BATCH], patch_size=16, max_num_patches=self.MAX_PATCHES,
                                     return_tensors="pt").to(self.device)
             with torch.inference_mode():
                 texts += self._steps.generate(
