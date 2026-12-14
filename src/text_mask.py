@@ -70,9 +70,14 @@ class TextMaskModel:
                 places.append((oy, ox, nh, nw, h, w))
             batch = torch.from_numpy(np.stack(squares)).permute(0, 3, 1, 2).to(self.device)
             with torch.inference_mode():
-                prob = self.model(batch)[:, 0].float().cpu().numpy()
-            for p, (oy, ox, nh, nw, h, w) in zip(prob, places):
-                local = (p[oy:oy + nh, ox:ox + nw] > self.threshold).astype(np.uint8)
+                prob = self.model(batch)[:, 0].float()
+                # The decision, not the full probability map, is used on the host.
+                if prob.is_cuda and float(np.float32(self.threshold)) == self.threshold:
+                    mask = (prob > self.threshold).byte().cpu().numpy()
+                else:
+                    mask = (prob.cpu().numpy() > self.threshold).astype(np.uint8)
+            for p, (oy, ox, nh, nw, h, w) in zip(mask, places):
+                local = p[oy:oy + nh, ox:ox + nw]
                 masks.append(cv2.resize(local, (w, h), interpolation=cv2.INTER_NEAREST) > 0)
         return masks
 
