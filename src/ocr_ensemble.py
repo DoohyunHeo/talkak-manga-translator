@@ -1,30 +1,26 @@
-"""겹쳐 읽기 OCR — 원조 manga-ocr와 Hayai가 같게 읽으면 그대로 쓰고, 다르게 읽은 조각만 VL-For-Manga로 다시 읽는다.
+"""Supernova의 판독을 CPT와 대조하고 닮음 구간에 따라 VL로 다시 읽는다."""
 
-두 판독은 전각·반각, 공백, 말줄임표·줄표·물결표를 정규화한 값으로 비교한다.
-같으면 manga-ocr 판독을 유지하고, 다르면 VL-For-Manga 판독으로 바꾼다. 재판독이 비어 있으면 원래 판독을 유지한다.
-재판독이 같은 글자를 끝없이 되풀이한 것이면(is_runaway) 되풀이하지 않은 앞선 판독 가운데 긴 쪽을 쓴다.
-세 판독이 모두 엇갈린 조각과 다시 읽은 판독의 확신은 따로 알린다 — 글자 속성 추출(extractor)이 탐지 점수와 함께 그림 판정에 쓴다.
-Hayai와 VL-For-Manga의 원격 코드 및 처리기는 지정한 모델 이름과 revision으로 불러온다.
-"""
 import difflib
 import itertools
 import logging
+import os
 import re
 import unicodedata
 import zlib
+from pathlib import Path
 
 import torch
 
-from src.batch_manga_ocr import BatchMangaOcr
-from src.hayai_steps import HayaiSteps
+from src.batch_manga_ocr import BatchMangaOcr, CPT_MODEL
 
 logger = logging.getLogger(__name__)
 
-MANGA_OCR_MODEL = "kha-white/manga-ocr-base"
-HAYAI_MODEL = ("JustANormalTinkerer/hayai-ocr-v2.5-nova", "e34d7755ed11e626c5ba39544af5d66f20ee57cc")
-HAYAI_PROCESSOR = ("google/siglip2-base-patch16-naflex", "b53b807d3a2d5e2b3911292f2d69e5341cdc064c")
-VL_MODEL = ("jzhang533/PaddleOCR-VL-For-Manga", "1e8aa5f1dd90cc86fe9137c9c0b26ebde613cfe8")
+HAYAI_MODEL = ("JustANormalTinkerer/hayai-ocr-v2.7-supernova", "90fc61482c33858ee9ea227cd797f6fdff33345c")
+HAYAI_VISION = ("google/siglip2-base-patch16-naflex", "b53b807d3a2d5e2b3911292f2d69e5341cdc064c")
+VL_MODEL = ("sorryhyun/paddleocr-vl-1.8-manga-ft", "f5dd948d65cc616b2f19ceb039a4b7a0c7bfa049")
+VL_SUBFOLDER = "v1.1"
 
+_RUBY = re.compile(r"<rt>.*?</rt>", re.DOTALL)
 _SPACE = re.compile(r"\s+")
 _DOTS = re.compile(r"[.・･‥…︙︰⋯]+")
 _DASH = re.compile(r"[ー―—─‐‑–－━-]+")
@@ -63,204 +59,155 @@ def is_runaway(text):
 
 
 def _from_pretrained(loader, repo, revision, **kwargs):
-    """받아 둔 파일을 먼저 쓰고, 없으면 내려받는다."""
+    """받아 둔 파일을 먼저 쓰고, 빠진 파일은 같은 판에서 받는다."""
     try:
         return loader(repo, revision=revision, local_files_only=True, **kwargs)
-    except Exception:  # noqa: BLE001 — 받아 둔 파일이 없으면 아래에서 내려받는다
-        pass
-    return loader(repo, revision=revision, **kwargs)
+    except OSError:
+        return loader(repo, revision=revision, **kwargs)
+
+
+def _hayai_files():
+    """처리기 안쪽의 토크나이저도 같은 판의 로컬 파일을 사용한다."""
+    from huggingface_hub import hf_hub_download
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    repo, revision = HAYAI_MODEL
+    files = ("config.json", "configuration_hayai.py", "modeling_hayai.py", "processing_hayai.py",
+             "preprocessor_config.json", "processor_config.json", "tokenizer.json", "tokenizer_config.json",
+             "model.safetensors")
+    for filename in files:
+        try:
+            path = hf_hub_download(repo, filename, revision=revision, local_files_only=True)
+        except LocalEntryNotFoundError:
+            path = hf_hub_download(repo, filename, revision=revision)
+    return Path(path).parent
 
 
 class HayaiOcr:
-    """Hayai OCR v2.5 — BATCH개씩 묶어 읽고 판독의 공백을 제거한다."""
-
-    BATCH = 16
-    MAX_PATCHES = 512
+    """Supernova가 그림 크기에 맞춰 패치 수와 묶음을 정한다."""
 
     def __init__(self, device):
-        from transformers import AutoImageProcessor, AutoModel, PreTrainedTokenizerFast
-        self.device = device
-        self.model = _from_pretrained(AutoModel.from_pretrained, *HAYAI_MODEL, trust_remote_code=True)
-        self.model = self.model.to(device).eval()
-        if str(device).startswith("cuda"):
-            # CUDA에서는 가중치를 fp16으로 두어 generate의 혼합 정밀도 연산에 맞춘다.
-            self.model = self.model.half()
-        self._steps = HayaiSteps()
-        self.tokenizer = _from_pretrained(PreTrainedTokenizerFast.from_pretrained, *HAYAI_MODEL)
-        # Hayai already supplies its own tokenizer. Only the image side of SigLIP2 is used.
-        self.processor = _from_pretrained(AutoImageProcessor.from_pretrained, *HAYAI_PROCESSOR)
+        os.environ["HAYAI_DISABLE_COMPILE"] = "1"
+        from transformers import AutoConfig, AutoModel, AutoProcessor, Siglip2VisionConfig
+
+        folder = _hayai_files()
+        local = dict(trust_remote_code=True, local_files_only=True)
+        config = AutoConfig.from_pretrained(folder, **local)
+        # 설정을 생략하면 모델 코드가 고정되지 않은 최신 설정을 다시 요청한다.
+        config.vision_config = _from_pretrained(Siglip2VisionConfig.from_pretrained, *HAYAI_VISION)
+        self.processor = AutoProcessor.from_pretrained(folder, **local)
+        self.model = AutoModel.from_pretrained(folder, config=config, use_safetensors=True, **local).to(device).eval()
 
     def __call__(self, images):
-        texts = []
-        for start in range(0, len(images), self.BATCH):
-            inputs = self.processor(images=images[start:start + self.BATCH], patch_size=16, max_num_patches=self.MAX_PATCHES,
-                                    return_tensors="pt").to(self.device)
-            with torch.inference_mode():
-                texts += self._steps.generate(
-                    self.model,
-                    pixel_values=inputs["pixel_values"], pixel_attention_mask=inputs["pixel_attention_mask"],
-                    spatial_shapes=inputs["spatial_shapes"], tokenizer=self.tokenizer,
-                    max_new_tokens=128, repetition_penalty=1.0,
-                )
+        if not images:
+            return []
+        texts = self.model.ocr(images, self.processor, max_patches="auto", batch_size=64,
+                               escalate=False, max_new_tokens=128)
         return [_SPACE.sub("", text) for text in texts]
 
 
-def _token_confidence(logits, token):
-    """한 걸음의 점수(어휘 크기 벡터)에서 고른 토큰의 로그 확률 (텐서 — 다음 걸음이 점수를 덮어써도 남는다)."""
-    return torch.log_softmax(logits.reshape(-1).float(), dim=-1)[token]
+class _GreedyConfidence:
+    """탐욕 선택의 최고 로그 확률만 남겨 전체 어휘 점수를 보관하지 않는다."""
 
+    def __init__(self):
+        self.chosen = []
 
-def _mean_confidence(chosen):
-    """고른 토큰들의 로그 확률 평균 (없으면 None)."""
-    return float(torch.stack(chosen).mean()) if chosen else None
+    def __call__(self, input_ids, scores):
+        self.chosen.append(scores.float().log_softmax(-1).amax(-1))
+        return scores
+
+    def means(self, tokens, eos):
+        # 첫 종료 기호부터 뒤의 패딩까지 제외한다.
+        length = tokens.shape[1]
+        if not length:
+            return [None] * len(tokens)
+        chosen = torch.stack(self.chosen[:length], dim=1)
+        valid = tokens.eq(eos).cumsum(dim=1) == 0
+        counts = valid.sum(dim=1)
+        means = chosen.masked_fill(~valid, 0).sum(dim=1) / counts.clamp_min(1)
+        return [v if n else None for v, n in zip(means.tolist(), counts.tolist())]
 
 
 class VlMangaOcr:
-    """PaddleOCR-VL-For-Manga로 글자 조각을 하나씩 읽는다.
+    """PaddleOCR-VL 1.8 만화판으로 넓이순으로 묶어 읽은 뒤 원래 순서를 복원한다."""
 
-    CUDA에서는 그림과 질문을 먼저 계산한 뒤, 후속 토큰의 언어 모델·출력층 계산을 CUDA 그래프로 재생한다.
-    토큰마다 가장 높은 점수를 고르고 종료 토큰 또는 생성 길이 상한에서 멈춘다.
-    캐시를 쓸 수 없거나 입력이 캐시 길이를 넘거나 그래프 실행이 실패하면 generate로 읽는다.
-    """
-
+    BATCH = 64
     MAX_NEW_TOKENS = 256
-    CACHE_LEN = 2048  # 질문(그림 포함)과 판독을 합친 최대 길이 — 넘는 큰 조각은 generate로 읽는다
 
     def __init__(self, device):
-        from transformers import AutoModelForCausalLM, AutoProcessor
-        self.device = device
-        dtype = torch.bfloat16 if str(device).startswith("cuda") else torch.float32
-        self.model = _from_pretrained(AutoModelForCausalLM.from_pretrained, *VL_MODEL, trust_remote_code=True,
-                                      torch_dtype=dtype)
-        self.model = self.model.to(device).eval()
-        self.processor = _from_pretrained(AutoProcessor.from_pretrained, *VL_MODEL, trust_remote_code=True)
-        self._eos = self.processor.tokenizer.eos_token_id
-        self._graph = None
-        self._cache = None
-        if str(device).startswith("cuda"):
-            from transformers.cache_utils import StaticCache
-            self._cache = StaticCache(config=self.model.config, max_cache_len=self.CACHE_LEN)
-            self._step_ids = torch.zeros((1, 1), dtype=torch.long, device=device)
-            self._step_cache_position = torch.zeros((1,), dtype=torch.long, device=device)
-            self._step_position_ids = torch.zeros((3, 1, 1), dtype=torch.long, device=device)
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+
+        self.device = torch.device(device)
+        dtype = torch.bfloat16 if self.device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
+        self.model = _from_pretrained(AutoModelForImageTextToText.from_pretrained, *VL_MODEL,
+                                      subfolder=VL_SUBFOLDER, dtype=dtype, attn_implementation="sdpa")
+        self.model = self.model.to(self.device).eval()
+        self.processor = _from_pretrained(AutoProcessor.from_pretrained, *VL_MODEL, subfolder=VL_SUBFOLDER)
+        messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "OCR:"}]}]
+        self.prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+        self.size = {"shortest_edge": self.processor.image_processor.size["shortest_edge"],
+                     "longest_edge": 1280 * 28 * 28}
 
     def __call__(self, images):
         return [text for text, _ in self.read(images)]
 
+    @torch.inference_mode()
     def read(self, images):
-        """조각마다 (판독, 확신) — 확신은 고른 토큰들의 로그 확률 평균이고(0에 가까울수록 확신), 토큰을 하나도 내지 않았으면 None."""
-        readings = []
-        for image in images:
-            messages = [{"role": "user", "content": [{"type": "image", "image": image}, {"type": "text", "text": "OCR:"}]}]
-            inputs = self.processor.apply_chat_template(messages, tokenize=True, add_generation_prompt=True,
-                                                        return_dict=True, return_tensors="pt").to(self.device)
-            reading = self._read_with_graph(inputs) if self._cache is not None else None
-            if reading is None:
-                reading = self._read_with_generate(inputs)
-            readings.append((_SPACE.sub("", reading[0]), reading[1]))
+        """조각마다 (판독, 선택한 토큰의 평균 로그 확률)."""
+        order = sorted(range(len(images)), key=lambda i: images[i].width * images[i].height)
+        readings = [None] * len(images)
+        for start in range(0, len(order), self.BATCH):
+            indices = order[start:start + self.BATCH]
+            batch = [images[i] for i in indices]
+            for i, result in zip(indices, self._read_batch(batch), strict=True):
+                readings[i] = result
         return readings
 
-    def _read_with_generate(self, inputs):
-        """generate로 읽은 (판독, 확신)."""
-        with torch.inference_mode():
-            # 후속 토큰을 생성할 때 앞선 계산의 캐시를 재사용한다.
-            out = self.model.generate(**inputs, max_new_tokens=self.MAX_NEW_TOKENS, do_sample=False, use_cache=True,
-                                      output_scores=True, return_dict_in_generate=True)
-            tokens = out.sequences[0, inputs["input_ids"].shape[1]:]
-            chosen = []
-            for token, logits in zip(tokens, out.scores):
-                if int(token) == self._eos:
-                    break
-                chosen.append(_token_confidence(logits, int(token)))
-        return self.processor.decode(tokens, skip_special_tokens=True), _mean_confidence(chosen)
-
-    def _decode_step(self):
-        """이미 읽은 글자 뒤에 한 글자 — 언어 모델과 출력층만 (그림은 첫 계산에서 캐시에 들어가 있다)."""
-        out = self.model.model(input_ids=self._step_ids, position_ids=self._step_position_ids,
-                               past_key_values=self._cache, cache_position=self._step_cache_position, use_cache=True)
-        return self.model.lm_head(out.last_hidden_state[:, -1])
-
-    def _capture(self):
-        """한 글자 걸음을 CUDA 그래프로 녹화한다 — 캐시 자리가 잡힌 뒤 한 번만 (녹화 중 쓴 캐시는 곧 덮어쓴다)."""
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
-            for _ in range(3):
-                self._decode_step()
-        torch.cuda.current_stream().wait_stream(stream)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            self._step_logits = self._decode_step()
-        self._graph = graph
-
-    def _read_with_graph(self, inputs):
-        """generate(do_sample=False)와 같은 욕심 디코딩을 CUDA 그래프로 읽은 (판독, 확신). 쓸 수 없으면 None (generate로 읽는다)."""
-        length = inputs["input_ids"].shape[1]
-        if length + self.MAX_NEW_TOKENS > self.CACHE_LEN:
-            return None
-        try:
-            with torch.inference_mode():
-                self._cache.reset()
-                self.model.rope_deltas = None
-                out = self.model(**inputs, past_key_values=self._cache, use_cache=True,
-                                 cache_position=torch.arange(length, device=self.device))
-                deltas = self.model.rope_deltas.view(-1)[:1]  # 그림 뒤 글자 위치 = 캐시 위치 + 이 값
-                logits = out.logits[:, -1]
-                token = logits.argmax(-1)
-                if self._graph is None:
-                    self._capture()
-                tokens, chosen = [], []
-                for step in range(self.MAX_NEW_TOKENS):
-                    value = int(token)
-                    if value == self._eos:
-                        break
-                    tokens.append(value)
-                    chosen.append(_token_confidence(logits[0], value))
-                    if step == self.MAX_NEW_TOKENS - 1:
-                        break
-                    position = length + step
-                    self._step_ids.copy_(token.view(1, 1))
-                    self._step_cache_position.fill_(position)
-                    self._step_position_ids.copy_((deltas + position).view(1, 1, 1).expand(3, 1, 1))
-                    self._graph.replay()
-                    logits = self._step_logits
-                    token = logits.argmax(-1)
-                confidence = _mean_confidence(chosen)
-        except Exception as exc:  # noqa: BLE001 — 그래프를 쓸 수 없으면 generate로 계속 읽는다
-            logger.warning(f"VL-For-Manga 빠른 읽기를 쓰지 못해 예전 방식으로 읽습니다: {exc}")
-            self._cache = self._graph = None
-            return None
-        return self.processor.decode(tokens, skip_special_tokens=True), confidence
+    def _read_batch(self, images):
+        inputs = self.processor(text=[self.prompt] * len(images), images=images, padding=True,
+                                padding_side="left", return_tensors="pt", images_kwargs={"size": self.size})
+        inputs = inputs.to(self.device)
+        confidence = _GreedyConfidence()
+        generated = self.model.generate(**inputs, max_new_tokens=self.MAX_NEW_TOKENS, do_sample=False,
+                                        num_beams=1, use_cache=True, logits_processor=[confidence])
+        tokens = generated[:, inputs["input_ids"].shape[1]:]
+        means = confidence.means(tokens, self.model.generation_config.eos_token_id)
+        texts = self.processor.tokenizer.batch_decode(tokens, skip_special_tokens=True)
+        return [(_SPACE.sub("", _RUBY.sub("", text)), mean) for text, mean in zip(texts, means, strict=True)]
 
 
 class CascadeOcr:
-    """겹쳐 읽기 — BatchMangaOcr와 같은 방식으로 부른다: ocr(PIL 목록) → 판독 목록."""
+    """원문 판독, 세 판독의 엇갈림 여부, 채택한 재판독의 확신을 함께 돌려준다."""
 
     def __init__(self, device, batch_size):
-        self.manga = BatchMangaOcr(model_name=MANGA_OCR_MODEL, batch_size=batch_size)
         self.hayai = HayaiOcr(device)
+        self.manga = BatchMangaOcr(model_name=CPT_MODEL[0], revision=CPT_MODEL[1], device=device, batch_size=batch_size)
         self.vl = VlMangaOcr(device)
 
     def __call__(self, images):
         return self.read(images)[0]
 
     def read(self, images):
-        """(판독 목록, 세 판독이 모두 엇갈렸는지 목록, 다시 읽은 판독의 확신 목록) — manga-ocr·Hayai가 다르게 읽은 조각을
-        VL-For-Manga로 다시 읽어, 세 판독 가운데 어느 둘도 닮지 않았으면 True (readings_split). 확신은 다시 읽은 판독을 쓴
-        조각에만 있고(VlMangaOcr.read), 다시 읽지 않았거나 앞선 판독을 쓴 조각은 None이다."""
         images = [image.convert("RGB") for image in images]
-        results = list(self.manga(images))
-        second = self.hayai(images)
+        results = list(self.hayai(images))
+        checks = self.manga(images)
         split = [False] * len(images)
         confidence = [None] * len(images)
-        disputed = [i for i, (a, b) in enumerate(zip(results, second)) if agreement_key(a) != agreement_key(b)]
+        disputed = []
+        if len(results) != len(images):
+            raise ValueError("주 판독 결과 수가 그림 수와 다릅니다.")
+        for i, (check, primary) in enumerate(zip(checks, results, strict=True)):
+            x, s = agreement_key(check), agreement_key(primary)
+            if x == s:
+                continue
+            similarity = difflib.SequenceMatcher(None, x, s).ratio()
+            if similarity < 0.4 or 0.8 <= similarity < 1.0:
+                disputed.append(i)
         if disputed:
-            for i, (text, sure) in zip(disputed, self.vl.read([images[i] for i in disputed])):
-                split[i] = readings_split(results[i], second[i], text)
-                if is_runaway(text):  # 끝없이 되풀이한 재판독은 버리고, 되풀이하지 않은 앞선 판독 가운데 긴 쪽을 쓴다
-                    kept = [read for read in (results[i], second[i]) if read and not is_runaway(read)]
-                    text, sure = (max(kept, key=len), None) if kept else (text, sure)
-                if text:
+            reread = self.vl.read([images[i] for i in disputed])
+            for i, (text, sure) in zip(disputed, reread, strict=True):
+                split[i] = readings_split(checks[i], results[i], text)
+                if text and not is_runaway(text):
                     results[i], confidence[i] = text, sure
-        logger.info(f"겹쳐 읽기: {len(images)}조각 중 서로 다르게 읽은 {len(disputed)}조각을 한 번 더 읽었습니다.")
+        logger.info("겹쳐 읽기: %d조각 중 %d조각을 한 번 더 읽었습니다.", len(images), len(disputed))
         return results, split, confidence

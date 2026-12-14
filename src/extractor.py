@@ -77,7 +77,7 @@ def extract_text_properties(models, batch_images_rgb, text_items, stats=None, cl
             logger.info(f"Filtered high-saturation (artwork-like) text box: '{ocr_text[:12]}'")
             dropped["artwork"] += 1
             continue
-        # 탐지 점수가 설정의 문턱(ARTWORK_FILTER)보다 낮고 세 판독(manga-ocr·Hayai·VL-For-Manga)이 모두 엇갈린 상자는 그림
+        # 탐지 점수가 설정의 문턱(ARTWORK_FILTER)보다 낮고 세 판독(CPT·Supernova·VL)이 모두 엇갈린 상자는 그림
         # 선·낙서·효과음을 글자로 잡은 것으로 본다 — 번역하면 그림을 지우고 엉뚱한 글을 얹는다. 점수가 낮아도 둘 이상이
         # 같거나 닮게 읽은 상자(작은 대사·이름표·손글씨)는 둔다 (ocr_ensemble.readings_split)
         if split[i] and item.get("score", 1.0) < config.ARTWORK_FILTER_LEVELS[config.ARTWORK_FILTER]:
