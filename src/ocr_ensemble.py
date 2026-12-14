@@ -1,4 +1,4 @@
-"""Supernova의 판독을 CPT와 대조하고 닮음 구간에 따라 VL로 다시 읽는다."""
+"""Supernova의 판독을 CPT와 대조하고 일치하지 않는 조각을 VL로 다시 읽는다."""
 
 import difflib
 import itertools
@@ -217,10 +217,7 @@ class CascadeOcr:
             raise ValueError("주 판독 결과 수가 그림 수와 다릅니다.")
         for i, (check, primary) in enumerate(zip(checks, results, strict=True)):
             x, s = agreement_key(check), agreement_key(primary)
-            if x == s:
-                continue
-            similarity = difflib.SequenceMatcher(None, x, s).ratio()
-            if similarity < 0.4 or 0.8 <= similarity < 1.0:
+            if x != s:
                 disputed.append(i)
         if disputed:
             reread = self.vl.read([images[i] for i in disputed])
