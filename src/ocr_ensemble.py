@@ -1,4 +1,4 @@
-"""Supernova의 판독을 CPT와 대조하고 일치하지 않는 조각을 VL로 다시 읽는다."""
+"""Supernova의 판독을 CPT와 대조하고 불일치하거나 짧은 조각을 VL로 다시 읽는다."""
 
 import difflib
 import itertools
@@ -207,6 +207,8 @@ class CascadeOcr:
         return self.read(images)[0]
 
     def read(self, images):
+        from src.page_structure import short_reading
+
         images = [image.convert("RGB") for image in images]
         results = list(self.hayai(images))
         checks = self.manga(images)
@@ -217,7 +219,7 @@ class CascadeOcr:
             raise ValueError("주 판독 결과 수가 그림 수와 다릅니다.")
         for i, (check, primary) in enumerate(zip(checks, results, strict=True)):
             x, s = agreement_key(check), agreement_key(primary)
-            if x != s:
+            if x != s or short_reading(check) or short_reading(primary):
                 disputed.append(i)
         if disputed:
             reread = self.vl.read([images[i] for i in disputed])
