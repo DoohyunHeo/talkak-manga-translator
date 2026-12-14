@@ -193,10 +193,10 @@ def _glyph_ink(gray):
             if area > 0.1 * h * w and area > 0.8 * comp_w * comp_h:
                 continue  # 꽉 찬 큰 덩어리 = 검은 띠·상자 (글자는 이만큼 꽉 차지 않는다)
             keep.append(i)
-        if keep:
-            glyphs = np.isin(labels, keep)
-            if glyphs.sum() >= max(40, 0.01 * h * w):
-                return (glyphs * 255).astype(np.uint8), len(keep)
+        if keep and stats[keep, cv2.CC_STAT_AREA].sum(dtype=np.int64) >= max(40, 0.01 * h * w):
+            selected = np.zeros(num, np.uint8)
+            selected[keep] = 255
+            return selected[labels], len(keep)
     return None, 0
 
 
@@ -216,34 +216,29 @@ def _projection_tilt(ink):
         )
     ph, pw = padded.shape
 
-    # 미세 탐색과 앞 탐색에서 겹치는 각도는 한 번만 잰다. 0도는 회전할 필요가 없다.
+    # 한 각도당 정수 합은 320×255 이하. 각 축별로 연속된 행을 만들어 기존 float64 분산을 일괄 계산한다.
+    # 거친 탐색과 세부 탐색에서 겹친 각도는 재측정하지 않는다. 동률은 원래 순서의 첫 값이다.
     sharpness = {}
 
-    def _sharpness(angle):
-        if angle not in sharpness:
+    def measure(angles):
+        todo = [a for a in angles if a not in sharpness]
+        rows = np.empty((len(todo), ph), np.int32)
+        cols = np.empty((len(todo), pw), np.int32)
+        for i, angle in enumerate(todo):
             rotated = padded
             if angle:
                 matrix = cv2.getRotationMatrix2D((pw / 2, ph / 2), angle, 1.0)
                 rotated = cv2.warpAffine(padded, matrix, (pw, ph))
-            # 축 길이는 최대 320, 합은 최대 320×255. 정수 합과 기존 float64 분산을 유지한다.
-            rows = cv2.reduce(rotated, 1, cv2.REDUCE_SUM, dtype=cv2.CV_32S)
-            cols = cv2.reduce(rotated, 0, cv2.REDUCE_SUM, dtype=cv2.CV_32S)
-            sharpness[angle] = float(np.var(rows) + np.var(cols))
-        return sharpness[angle]
+            cv2.reduce(rotated, 1, cv2.REDUCE_SUM, dst=rows[i, :, None], dtype=cv2.CV_32S)
+            cv2.reduce(rotated, 0, cv2.REDUCE_SUM, dst=cols[i, None, :], dtype=cv2.CV_32S)
+        values = np.var(rows, axis=1) + np.var(cols, axis=1)
+        sharpness.update(zip(todo, map(float, values)))
 
-    base = _sharpness(0.0)
-    best_angle, best_value = 0.0, base
-    for angle in range(-_TILT_SEARCH_LIMIT, _TILT_SEARCH_LIMIT + 1, 2):
-        if angle == 0:
-            continue
-        value = _sharpness(float(angle))
-        if value > best_value:
-            best_angle, best_value = float(angle), value
-    for angle in np.arange(best_angle - 2, best_angle + 2.01, 0.5):
-        value = _sharpness(float(angle))
-        if value > best_value:
-            best_angle, best_value = float(angle), value
-    return -best_angle, best_value / max(base, 1e-6)
+    measure([0.0] + [float(a) for a in range(-_TILT_SEARCH_LIMIT, _TILT_SEARCH_LIMIT + 1, 2) if a])
+    best_angle = max(sharpness, key=sharpness.get)
+    measure([best_angle + step * 0.5 for step in range(-4, 5)])
+    best_angle = max(sharpness, key=sharpness.get)
+    return -best_angle, sharpness[best_angle] / max(sharpness[0.0], 1e-6)
 
 
 def _stroke_tilt(gray, glyphs):
@@ -379,24 +374,30 @@ def estimate_text_angle(crop_pil) -> float:
     tilt, gain = _projection_tilt(ink if by_ink else glyphs)
     if not by_ink and gain < _TILT_GLYPH_MIN_GAIN:
         return 0.0
-    stroke, concentration = _stroke_tilt(gray, glyphs)
-    if (by_ink and gain < _TILT_MIN_GAIN and pieces >= _TILT_GLYPH_MIN_PIECES
-            and concentration >= _STROKE_MIN_CONCENTRATION and abs(stroke) >= _GLYPH_RETRY_MIN_STROKE_TILT
-            and _overlap(ink, glyphs) < _GLYPH_RETRY_MAX_OVERLAP):
-        by_ink = False
-        tilt, gain = _projection_tilt(glyphs)
-    ratio = stroke / tilt if abs(tilt) > 1e-6 else 0.0
-    strokes_agree = (_STROKE_AGREE[0] <= ratio <= _STROKE_AGREE[1]
-                     and concentration >= _STROKE_MIN_CONCENTRATION)
-    if by_ink:
-        if gain < _TILT_MIN_GAIN:
+    if by_ink and gain >= _TILT_MIN_GAIN:
+        # 정상 투영은 2~5도 사이 세로쓰기에서만 획 검사가 필요하다.
+        if abs(tilt) > _TILT_MAX:
             return 0.0
-    elif pieces < _TILT_GLYPH_MIN_PIECES or gain < _TILT_GLYPH_MIN_GAIN or not strokes_agree:
-        return 0.0
-    if abs(tilt) > _TILT_MAX:
-        return 0.0
-    if 2 < abs(tilt) < _COLUMN_MIN_TILT and not strokes_agree and _is_column(glyphs, tilt):
-        return 0.0
+        if 2 < abs(tilt) < _COLUMN_MIN_TILT and _is_column(glyphs, tilt):
+            stroke, concentration = _stroke_tilt(gray, glyphs)
+            if not (_STROKE_AGREE[0] <= stroke / tilt <= _STROKE_AGREE[1]
+                    and concentration >= _STROKE_MIN_CONCENTRATION):
+                return 0.0
+    else:
+        if by_ink and (pieces < _TILT_GLYPH_MIN_PIECES
+                       or _overlap(ink, glyphs) >= _GLYPH_RETRY_MAX_OVERLAP):
+            return 0.0
+        stroke, concentration = _stroke_tilt(gray, glyphs)
+        if by_ink:
+            if concentration < _STROKE_MIN_CONCENTRATION or abs(stroke) < _GLYPH_RETRY_MIN_STROKE_TILT:
+                return 0.0
+            tilt, gain = _projection_tilt(glyphs)
+        if abs(tilt) > _TILT_MAX or gain < _TILT_GLYPH_MIN_GAIN or abs(tilt) <= 1e-6:
+            return 0.0
+        if not (_STROKE_AGREE[0] <= stroke / tilt <= _STROKE_AGREE[1]
+                and concentration >= _STROKE_MIN_CONCENTRATION):
+            return 0.0
+    # 남은 예외는 말줄임표의 방향이다.
     if tilt:
         lean = _ellipsis_lean(ink)
         if lean is not None and lean <= _DOTS_UPRIGHT_MAX and lean < _DOTS_UPRIGHT_SHARE * abs(tilt):

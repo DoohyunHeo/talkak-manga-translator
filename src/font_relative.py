@@ -28,6 +28,8 @@
   책 단위 글씨체·크기 보정과 기울기는 메모리의 요소에 적용하며 대사집(translation_data.json)에는 쓰지 않는다.
 """
 import hashlib
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import math
@@ -298,7 +300,10 @@ def _runs(profile):
 
 def _darkness_gray(pil):
     """RGB 세 값 가운데 가장 작은 값 — 보라·빨강 같은 색 잉크도 검정처럼 어둡게 잡힌다 (흑백 그림은 밝기와 같다)."""
-    return np.asarray(pil.convert("RGB")).min(axis=2)
+    # RGB 사본과 축 축소 임시 배열 없이 채널별 최솟값을 그대로 계산한다.
+    rgb = np.asarray(pil if pil.mode == "RGB" else pil.convert("RGB"))
+    gray = np.minimum(rgb[..., 0], rgb[..., 1])
+    return np.minimum(gray, rgb[..., 2], out=gray)
 
 
 def _ink(gray):
@@ -326,10 +331,9 @@ def measure_glyph(crop_pil, padded_pil=None, glyph_hint=None):
         ink, flipped = _ink(gray)
         count, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
         h, w = ink.shape
-        inner = np.zeros(count, bool)
-        for i in range(1, count):
-            x, y, bw, bh, _ = stats[i]
-            inner[i] = x > 0 and y > 0 and x + bw < w and y + bh < h
+        x, y, bw, bh = stats[:, :4].T
+        inner = (x > 0) & (y > 0) & (x + bw < w) & (y + bh < h)
+        inner[0] = False
         kept = inner[labels]
         if kept.sum() >= _INNER_INK_MIN_SHARE * ink.sum():
             ink = kept
@@ -379,11 +383,15 @@ def glyph_view(padded_pil, font_size):
 
 def _run_lengths(ink):
     """잉크 화소마다 그 줄에서 가로로 이어진 잉크의 길이 — 잉크가 아닌 곳은 0."""
-    width = ink.shape[1]
-    index = np.arange(width)[None, :]
-    left = np.maximum.accumulate(np.where(ink, -1, index), axis=1)
-    right = np.minimum.accumulate(np.where(ink, width, index)[:, ::-1], axis=1)[:, ::-1]
-    return np.where(ink, right - left - 1, 0)
+    # 양끝에 빈 화소를 두면 행마다 연속 구간의 시작과 끝이 차례대로 짝을 이룬다.
+    padded = np.empty((ink.shape[0], ink.shape[1] + 2), dtype=bool)
+    padded[:, 0] = padded[:, -1] = False
+    padded[:, 1:-1] = ink
+    edges = np.flatnonzero(padded[:, 1:] != padded[:, :-1])
+    lengths = edges[1::2] - edges[::2]
+    result = np.zeros(ink.shape, dtype=np.intp)
+    result[ink] = np.repeat(lengths, lengths)
+    return result
 
 
 def measure_stem(crop_pil):
@@ -397,11 +405,15 @@ def measure_stem(crop_pil):
         return None
     threshold, _ = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     ink = cv2.resize(gray, None, fx=_STEM_ZOOM, fy=_STEM_ZOOM, interpolation=cv2.INTER_CUBIC) <= threshold
-    if ink.mean() > 0.5:
+    count = np.count_nonzero(ink)
+    if 2 * count > ink.size:
         ink = ~ink
+        count = ink.size - count
+    if count < 2 * _STEM_MIN_PX:  # 가로·세로 판정이 동시에 성립하는 잉크 화소는 없다.
+        return None
     across, down = _run_lengths(ink), _run_lengths(ink.T).T
     upright, level = ink & (down >= 2 * across), ink & (across >= 2 * down)
-    if upright.sum() < _STEM_MIN_PX or level.sum() < _STEM_MIN_PX:
+    if np.count_nonzero(upright) < _STEM_MIN_PX or np.count_nonzero(level) < _STEM_MIN_PX:
         return None
     return float(np.median(across[upright])) / _STEM_ZOOM
 
@@ -515,7 +527,6 @@ def _measure(book_pages, input_dir, size_model=None, *, only=None, captions=None
     # 책 전체의 224×224 실수 텐서를 쌓아 두지 않고 같은 순서·묶음 크기로 판정한다.
     batch_size = max(1, int(config.FONT_MODEL_BATCH_SIZE))
     keys, tensors, records = [], [], {}
-    cached_page, cached_rgb = None, None
 
     @torch.inference_mode()
     def classify_batch():
@@ -532,50 +543,86 @@ def _measure(book_pages, input_dir, size_model=None, *, only=None, captions=None
     strokes, unmeasured, views, glyph_views = {}, {}, {}, {}
     loose = {id(text) for page in book_pages for text in page.freeform_texts}
     speech = {}
-    for page, element in wanted:
-        image = page.image_rgb
-        if image is None:
-            if page.source_page != cached_page:
-                # 실행 도중 다른 원고로 교체되었다면 이전 지문으로 판정값을 저장하지 않는다.
-                path = os.path.join(input_dir, page.source_page)
-                expected = (sources or {}).get(page.source_page)
-                bgr = read_image_bgr(path, expected_sha1=expected) if expected else read_image_bgr(path)
-                cached_rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB) if bgr is not None else None
-                cached_page = page.source_page
-                if bgr is not None and captions is not None and not config.NARRATION_AS_STANDARD:
-                    # 원본이 이미 열려 있을 때 모양만 기억한다. 최종 사용 여부는 글씨체 확정 뒤에 결정한다.
-                    gray = None
-                    for bubble in page.speech_bubbles:
-                        key = _key(cached_page, bubble.text_element)
-                        if only is not None and key not in only:
-                            continue
-                        if gray is None:
-                            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-                        caption = is_caption_box(gray, bubble.bubble_box, bubble.text_element.text_box)
-                        captions[key] = [_caption_key(bubble), bool(caption), (sources or {}).get(cached_page)]
-                    del gray
-                del bgr
-            image = cached_rgb
-        if image is None:
-            continue
-        x1, y1, x2, y2 = (int(v) for v in element.text_box[:4])
-        crop = image[max(0, y1):y2, max(0, x1):x2]
-        if crop.size == 0 or min(crop.shape[:2]) < 4:
-            if skipped is not None:
-                skipped.add(_key(page.source_page, element))
-            continue
-        crop_pil = Image.fromarray(crop)
-        key = _key(page.source_page, element)
-        pad = _MEASURE_PAD_PX
-        padded = Image.fromarray(image[max(0, y1 - pad):y2 + pad, max(0, x1 - pad):x2 + pad])
-        hint = element.font_size / _SIZE_PER_GLYPH if element.font_size else None
+    def crops():
+        cached_page, cached_rgb = None, None
+        for page, element in wanted:
+            image = page.image_rgb
+            if image is None:
+                if page.source_page != cached_page:
+                    # 실행 도중 다른 원고로 교체되었다면 이전 지문으로 판정값을 저장하지 않는다.
+                    path = os.path.join(input_dir, page.source_page)
+                    expected = (sources or {}).get(page.source_page)
+                    bgr = read_image_bgr(path, expected_sha1=expected) if expected else read_image_bgr(path)
+                    cached_rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB) if bgr is not None else None
+                    cached_page = page.source_page
+                    if bgr is not None and captions is not None and not config.NARRATION_AS_STANDARD:
+                        # 원본이 이미 열려 있을 때 모양만 기억한다. 최종 사용 여부는 글씨체 확정 뒤에 결정한다.
+                        gray = None
+                        for bubble in page.speech_bubbles:
+                            key = _key(cached_page, bubble.text_element)
+                            if only is not None and key not in only:
+                                continue
+                            if gray is None:
+                                gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                            caption = is_caption_box(gray, bubble.bubble_box, bubble.text_element.text_box)
+                            captions[key] = [_caption_key(bubble), bool(caption), (sources or {}).get(cached_page)]
+                        del gray
+                    del bgr
+                image = cached_rgb
+            if image is None:
+                continue
+            x1, y1, x2, y2 = (int(v) for v in element.text_box[:4])
+            crop = image[max(0, y1):y2, max(0, x1):x2]
+            if crop.size == 0 or min(crop.shape[:2]) < 4:
+                if skipped is not None:
+                    skipped.add(_key(page.source_page, element))
+                continue
+            crop_pil = Image.fromarray(crop)
+            key = _key(page.source_page, element)
+            pad = _MEASURE_PAD_PX
+            padded = Image.fromarray(image[max(0, y1 - pad):y2 + pad, max(0, x1 - pad):x2 + pad])
+            hint = element.font_size / _SIZE_PER_GLYPH if element.font_size else None
+            yield key, element, crop_pil, padded, hint, image, crop
+
+    # Workers compute independent CPU measurements only. Keep the queue bounded
+    # and consume it in source order so model batches and records stay unchanged.
+    def measure_cpu(item):
+        _, _, crop_pil, padded, hint, _, _ = item
         plain, glyph = measure_glyph(crop_pil, padded, hint)
         stem = measure_stem(crop_pil)
+        return plain, glyph, stem, int(round(estimate_text_angle(crop_pil)))
+
+    def measured():
+        workers = min(int(getattr(config, "PASS1_IMAGE_LOAD_WORKERS", 1)), len(wanted), os.cpu_count() or 1)
+        if workers <= 1:
+            for item in crops():
+                yield item, measure_cpu(item)
+            return
+        pending = deque()
+        queued_area = 0
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="font-cpu") as executor:
+            for item in crops():
+                # Flush at page boundaries and before the 3x stem masks of large
+                # crops could compound. One large crop still runs on its own.
+                area = item[2].width * item[2].height
+                while pending and (pending[0][0][5] is not item[5] or len(pending) >= workers
+                                   or queued_area + area > 1024 * 1024):
+                    ready, pixels, future = pending.popleft()
+                    queued_area -= pixels
+                    yield ready, future.result()
+                pending.append((item, area, executor.submit(measure_cpu, item)))
+                queued_area += area
+            while pending:
+                ready, _, future = pending.popleft()
+                yield ready, future.result()
+
+    for item, (plain, glyph, stem, tilt) in measured():
+        key, element, crop_pil, padded, _, image, crop = item
         records[key] = {"w": None, "plain": plain, "g": glyph, "size": element.font_size,
                         "v": round(stem, 2) if stem else None,
                         "short": len(_PUNCT.sub("", element.original_text or "")) <= _SHORT_CHARS,
                         "dots": bool(_DOTS_ONLY.fullmatch(element.original_text or "")),
-                        "tilt": int(round(estimate_text_angle(crop_pil)))}
+                        "tilt": tilt}
         keys.append(key)
         strokes[key] = element.stroke_per_em
         if element.stroke_per_em is None:
