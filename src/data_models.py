@@ -60,6 +60,8 @@ class TextElement:
     stroke_gain: Optional[float] = field(default=None, init=False, compare=False, repr=False)    # 손글씨·장식 글씨의 획을 키울 몫 (0~1)
     # 글자 읽기(extractor)가 붙이고 쪽 구조화(page_structure)가 읽는다 — 두 판독이 달라 다시 읽었는데 그 판독의 확신이 낮다
     unsure_reading: bool = field(default=False, init=False, compare=False, repr=False)
+    # 말풍선 밖 크기를 맞추기 전의 측정값. 옛 대사집에 없으면 저장된 크기를 그대로 쓴다.
+    freeform_raw_size: Optional[int] = None
 
     @property
     def needs_translation(self) -> bool:
@@ -109,6 +111,9 @@ class PageData:
     book_dialogue_px: Optional[float] = field(default=None, init=False, compare=False, repr=False)
     # 식자용 사본만: {대사 객체 id: 원래 쪽에서의 번호 b<순서>·f<순서>} (typeset_view)
     line_keys: Dict[int, str] = field(default_factory=dict, init=False, compare=False, repr=False)
+    # 지우기용 크기와 분리한 식자 보정값: 원래 객체 id → (크기, 글자 비율, 보이는 크기)
+    draw_sizes: Dict[int, tuple[int, Optional[float], Optional[float]]] = field(
+        default_factory=dict, init=False, compare=False, repr=False)
     # 식자용 사본만: 원문 그대로 둘 글자 상자들 — 지우지 않는다 (pipeline이 붙인다)
     untouched_boxes: List[List[float]] = field(default_factory=list, init=False, compare=False, repr=False)
     # 식자 작업 사본만: {사본 대사 객체 id: 받은 쪽 자료의 대사} (working_copy)
@@ -154,6 +159,9 @@ class PageData:
         이 쪽 자료에서의 순서로 — 사본에서 목록을 옮겨도 원래 번호로 가리키게). copied_from으로 사본 대사에서 이 쪽 자료의
         대사를 찾는다."""
         copies = {id(element): element.copy_with() for element in self.text_elements()}
+        for key, (size, ratio, visible) in self.draw_sizes.items():
+            if key in copies:
+                copies[key].font_size, copies[key].font_char_ratio, copies[key].visible_size = size, ratio, visible
         work = PageData(
             source_page=self.source_page,
             image_rgb=self.image_rgb,

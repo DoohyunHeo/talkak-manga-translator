@@ -356,6 +356,7 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
             boxes=[ft.text_box for ft in free_texts],
         )
         for free_text, new_size in zip(free_texts, new_sizes):
+            free_text.freeform_raw_size = free_text.font_size
             if new_size != free_text.font_size:
                 free_text.font_size = new_size
         page_data.freeform_texts = free_texts
