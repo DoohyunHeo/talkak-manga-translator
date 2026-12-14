@@ -5,10 +5,43 @@ import torch
 from manga_ocr.ocr import MangaOcr, MangaOcrModel
 from tqdm import tqdm
 from transformers import AutoTokenizer, ViTImageProcessor
+from transformers.generation.logits_process import NoRepeatNGramLogitsProcessor
 
 from src import config
 
 logger = logging.getLogger(__name__)
+
+
+
+class _DeviceNGram(NoRepeatNGramLogitsProcessor):
+    """Mark only completed n-grams whose prefix matches the current suffix."""
+
+    def __call__(self, input_ids, scores):
+        n = self.ngram_size
+        if not (input_ids.is_cuda and scores.device == input_ids.device and input_ids.ndim == scores.ndim == 2
+                and input_ids.dtype == torch.long and len(input_ids) == len(scores)):
+            return super().__call__(input_ids, scores)
+        length = input_ids.shape[1]
+        if length < n:
+            return scores.clone()
+        if n == 1:
+            return scores.scatter(1, input_ids, -float("inf"))
+        history = input_ids.unfold(1, n, 1)
+        matches = (history[:, :, :-1] == input_ids[:, None, 1-n:]).all(dim=-1)
+        # All updates set the same bit; unseen prefixes map to a discarded column.
+        selected = torch.where(matches, history[:, :, -1], scores.shape[1])
+        banned = torch.zeros((len(scores), scores.shape[1] + 1), dtype=torch.bool, device=scores.device)
+        banned.scatter_(1, selected, True)
+        return scores.masked_fill(banned[:, :-1], -float("inf"))
+
+
+class _BatchReaderModel(MangaOcrModel):
+    def _get_logits_processor(self, *args, **kwargs):
+        processors = super()._get_logits_processor(*args, **kwargs)
+        for index, processor in enumerate(processors):
+            if type(processor) is NoRepeatNGramLogitsProcessor:
+                processors[index] = _DeviceNGram(processor.ngram_size)
+        return processors
 
 
 class BatchMangaOcr(MangaOcr):
@@ -43,7 +76,7 @@ class BatchMangaOcr(MangaOcr):
             try:
                 processor = ViTImageProcessor.from_pretrained(model_name, **load_kwargs)
                 tokenizer = AutoTokenizer.from_pretrained(model_name, **load_kwargs)
-                model = MangaOcrModel.from_pretrained(model_name, **load_kwargs)
+                model = _BatchReaderModel.from_pretrained(model_name, **load_kwargs)
                 if local_only:
                     logger.info("BatchMangaOcr: OCR artifacts loaded from local cache only.")
                 return processor, tokenizer, model, local_only
