@@ -177,6 +177,8 @@ class MangaTranslationPipeline:
             styles = {id(e): tuple(getattr(e, name) for name in _STYLE_FIELDS)
                       for page in book_pages for e in page.text_elements()}
         # 글씨체는 책 단위로 정한다 — 모양 6분류 + 책 기준 굵기 (출력 폴더 font_style.json, 대사집에는 안 씀)
+        if mode == RunMode.FRESH and self._early_styles is None:
+            phrase_rules.start_preparation()
         self._apply_styles(book_pages, all_page_data)
         early_names = set(self._early)  # 번역 답을 기다리는 동안 먼저 쓴 쪽
         incomplete = bool(self._early_styles and self._early_styles.unreadable)
@@ -500,6 +502,9 @@ class MangaTranslationPipeline:
         지우기 모델과 줄 나누기에 쓰는 형태소 분석기는 알림 없이 읽는다. 쓰기 단계는 이 결과(font_style.json, 모델)를
         그대로 쓴다.
         """
+        # Only overlap independent CPU setup after the existing cancellation gate.
+        if self.models.get("size") is not None:
+            phrase_rules.start_preparation()
         basis = self._style_basis(book_pages)
         self._early_styles = basis
         if basis is None or basis.unreadable:

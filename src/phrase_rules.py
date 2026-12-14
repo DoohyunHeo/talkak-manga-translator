@@ -72,11 +72,33 @@ _AUXILIARY_FIRST_LETTERS = frozenset("주줘줬준줄줌줍드보봐봤본볼봄
 _lock = threading.Lock()
 _analyzer = None
 _analyzer_failed = False
+_pending = None
+
+
+def start_preparation():
+    """Start the CPU analyzer once, without holding up book-style measurement."""
+    global _pending
+    try:
+        from src import config
+
+        if (int(getattr(config, "PASS1_IMAGE_LOAD_WORKERS", 1)) <= 1
+                or not str(getattr(config, "DEVICE", "")).startswith("cuda")):
+            return
+        with _lock:
+            if _analyzer is None and not _analyzer_failed and _pending is None:
+                from src import phrase_worker
+                _pending = phrase_worker.start()
+    except Exception:
+        # This is optional: use the same synchronous loader on first demand.
+        return
 
 
 def _kiwi():
     """형태소 분석기 — 처음 쓸 때 한 번 읽는다. 읽지 못하면 None (한 번만 알린다)."""
-    global _analyzer, _analyzer_failed
+    global _analyzer, _analyzer_failed, _pending
+    if _pending is not None:
+        pending, _pending = _pending, None
+        _analyzer = pending.connect()
     if _analyzer is None and not _analyzer_failed:
         try:
             from kiwipiepy import Kiwi
