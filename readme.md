@@ -27,22 +27,20 @@
 | 운영체제 | Windows 10 / 11 (64비트) |
 | 그래픽 카드 | NVIDIA, VRAM 6GB 이상(8GB 이상 권장). 없으면 CPU로 돌지만 많이 느립니다 |
 | 디스크 | 약 10GB (프로그램 5GB, 모델 4GB 남짓) |
-| 인터넷 | 처음 설치할 때 약 3.3GB, 첫 번역 때 모델 약 4GB를 받습니다 |
+| 인터넷 | 처음 설치할 때 약 3.3GB, 처음 사용할 때 모델 약 4GB를 받습니다 |
 | 번역 AI | [Antigravity CLI](https://antigravity.google/), [Claude Code](https://github.com/anthropics/claude-code), [Codex CLI](https://github.com/openai/codex) 가운데 하나의 계정. 셋 다 없으면 실행 파일이 무엇을 쓸지 묻고 설치합니다 |
 
 미리 설치할 것은 없습니다. Python을 비롯해 필요한 것은 실행 파일이 모두 받아 이 폴더 안에 설치합니다.
 
 ### 그래픽 카드 메모리와 배치 크기
 
-번역하는 동안 그래픽 카드 메모리를 4GB쯤 씁니다. 대부분은 모델이 차지하는 몫이라, 설정의 **배치 크기**를 가장 낮게 잡아도 0.4GB쯤만 줄고 8%쯤 느려집니다.
-
-| VRAM | 권장 배치 크기 | |
+| 그래픽카드 메모리 | 설정 → 배치 크기 | 안내 |
 |---|---|---|
-| 6GB 미만 | — | 메모리가 모자라 번역할 수 없습니다 |
-| 6GB | 기본의 1/4 | 최소 사양. 기본으로도 돌지만 여유가 거의 없습니다 |
-| 8GB 이상 | 기본 | 권장 사양 |
+| 6GB 미만 | — | 동작을 확인하지 않았습니다. |
+| 6GB | 기본의 1/4 | 글자를 다시 읽을 때만 해당 모델을 그래픽카드에 올립니다. |
+| 8GB 이상 | 기본 | 권장 설정입니다. |
 
-모든 모델은 RTX 5070 Ti(16GB) 한 대에서 시험했습니다. 6~14GB는 그 카드에서 쓸 수 있는 메모리를 2GB 간격으로 제한해서(윈도우 화면이 쓰는 몫으로 1.5GB를 뺀 만큼) 확인한 값이라, 실제 그 용량의 카드에서는 조금 다를 수 있습니다. 쪽 해상도는 메모리 사용량에 거의 영향을 주지 않았습니다(약 8백만 화소 쪽까지 확인).
+RTX 5070 Ti(16GB)에서 화면 등에 쓸 1.5GB를 뺀 뒤 프로그램이 쓸 수 있는 메모리를 각각 4.5GB와 6.5GB로 제한해 20쪽을 끝까지 처리했습니다. 실제 6GB·8GB 카드에서 시험한 것은 아닙니다. 원고나 다른 프로그램에 따라 메모리가 부족할 수 있습니다. 배치 크기를 바꾸면 일부 글자를 다르게 읽을 수도 있습니다.
 
 ## 시작하기
 
@@ -51,7 +49,7 @@
 3. 처음 켰을 때는 설정을 영역별로 한 번씩 확인합니다. 그대로 두고 **다음**으로 넘겨도 되고, 나중에 설정에서 언제든 바꿀 수 있습니다.
 4. 책장이 열리면 **새 책**을 눌러 만화 쪽 그림이 든 폴더를 고르고 **번역 시작**을 누릅니다.
 
-첫 번역 때는 모델 파일(약 4GB)을 한 번 더 내려받습니다. 다음부터는 `launch.bat`만 누르면 바로 열립니다.
+처음 사용할 때는 모델 파일(약 4GB, 그중 글자 읽기 약 2.73GB)을 한 번 더 내려받습니다. 자체 모델이 이미 있으면 번역을 누르기 전에 읽기 모델을 미리 받을 수 있습니다. 다음부터는 `launch.bat`만 누르면 바로 열립니다.
 
 검은 실행 창을 닫으면 프로그램도 꺼집니다. 브라우저 창만 닫았다면 실행 창에 적힌 주소(기본 `http://127.0.0.1:7860`)로 다시 열 수 있습니다.
 
@@ -105,7 +103,7 @@
 기본 설정이 효과음·의태어를 원문 그대로 두는 것입니다. 설정에서 **효과음도 번역하기**를 켜고 번역하면 함께 번역합니다.
 
 **모델 파일을 받다가 멈췄어요.**
-인터넷 연결을 확인하고 다시 번역을 시작하면 못 받은 파일만 다시 받습니다. 계속 안 되면 [Releases](../../releases)의 `models-v1`에서 파일을 직접 받아 `data/models` 폴더에 넣으세요.
+인터넷 연결을 확인하고 다시 번역을 시작하면 못 받은 파일만 다시 받습니다. 직접 학습한 네 모델은 [Releases](../../releases)의 `models-v1`에서 받아 `data/models` 폴더에 넣을 수 있습니다. 글자 읽기·지우기 모델은 별도입니다. 아래 모델 링크가 열리는지 확인한 뒤 다시 시도하세요.
 
 **화면이 7860번이 아닌 주소로 열려요.**
 그 번호를 다른 프로그램이 쓰고 있으면 비어 있는 번호로 엽니다. 실제 주소는 실행 창에 적힙니다. 번호를 정하려면 환경 변수 `TALKAK_PORT`를 쓰세요.
@@ -139,8 +137,12 @@ python -m venv .venv
 
 ## 기반 기술
 
-[manga-ocr](https://github.com/kha-white/manga-ocr) · [Hayai OCR](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.5-nova) · [PaddleOCR-VL-For-Manga](https://huggingface.co/jzhang533/PaddleOCR-VL-For-Manga) · [RF-DETR](https://github.com/roboflow/rf-detr) · [comic-text-mask](https://huggingface.co/TareHimself/comic-text-mask) · [AnimeMangaInpainting (LaMa)](https://huggingface.co/dreMaz/AnimeMangaInpainting) · [skia-python](https://github.com/kyamagu/skia-python) · [Kiwi](https://github.com/bab2min/Kiwi)
+- 주 판독: [Hayai OCR 2.7 Supernova](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova/tree/90fc61482c33858ee9ea227cd797f6fdff33345c) · Apache-2.0. 이 판의 모델 코드와 [SigLIP2 설정](https://huggingface.co/google/siglip2-base-patch16-naflex/tree/b53b807d3a2d5e2b3911292f2d69e5341cdc064c)을 사용합니다. SigLIP2 가중치는 별도로 받지 않습니다.
+- 확인 판독: [Manga OCR Base CPT v2](https://huggingface.co/muscgab/manga-ocr-base-CPT/tree/783a691a35530dd6d09ca6331b5d58ba9e17bc39) · **CC BY-NC-SA 4.0**(저작자 표시·비영리·동일조건 변경허락).
+- 다시 읽기: [PaddleOCR-VL 1.8 만화판](https://huggingface.co/sorryhyun/paddleocr-vl-1.8-manga-ft/tree/f5dd948d65cc616b2f19ceb039a4b7a0c7bfa049/v1.1) · Apache-2.0. 저장소의 v1.1 폴더를 사용합니다.
+
+[RF-DETR](https://github.com/roboflow/rf-detr) · [comic-text-mask](https://huggingface.co/TareHimself/comic-text-mask) · [AnimeMangaInpainting (LaMa)](https://huggingface.co/dreMaz/AnimeMangaInpainting) · [skia-python](https://github.com/kyamagu/skia-python) · [Kiwi](https://github.com/bab2min/Kiwi)
 
 ## 라이선스
 
-코드는 [GPL-3.0](LICENSE)으로 공개합니다. 모델 파일은 위 학습 자료의 조건을 따라 비영리 용도로만 쓸 수 있습니다.
+코드는 [GPL-3.0](LICENSE)으로 공개합니다. 직접 학습한 모델은 위 학습 자료의 조건에 따라 비영리로만 사용합니다. 외부 모델은 각 모델의 라이선스를 따라야 하며, CPT v2는 상업적 이용을 허용하지 않습니다.
