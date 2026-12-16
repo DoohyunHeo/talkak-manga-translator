@@ -306,6 +306,8 @@ def _resized(job, size):
     wrapped, fits = rewrap_horizontal_at_size(job.element, job.target_width, job.target_height,
                                               job.font_path, job.style, size)
     source = job.element.translated_text
+    if size < plan.font_size and wrapped.count("\n") > plan.text.count("\n"):
+        return replace(plan, font_size=size)  # 줄여서 줄이 늘어나는 줄바꿈은 쓰지 않는다
     if job.seam_wrapped and size <= plan.font_size:
         fewer = fits and (count_midword_breaks(source, wrapped) < count_midword_breaks(source, plan.text)
                           and count_name_breaks(source, wrapped) <= count_name_breaks(source, plan.text)
@@ -550,9 +552,15 @@ def match_attached_finals(jobs, finalized, groups, img_size, report):
                 natural = job.natural_size or current
                 floor = job.shrink_floor if job.shrink_floor is not None else _SPEECH_SHRINK_FLOOR
                 target = max(size, int(math.ceil(floor * natural)))
-                plan = _plan_at(job, target) if current > target else None
+                if current <= target:
+                    continue
+                plan = _plan_at(job, target)
                 if plan is None:
                     continue
+                # 마무리가 줄 수를 줄여 놓은 글은 그 줄바꿈 그대로 줄인다 — 처음 계획에서 다시 줄이면 마무리가 고친 배치를 잃는다
+                done = finalized[k].plan
+                if done.text.count("\n") < plan.text.count("\n"):
+                    plan = replace(done, font_size=target)
                 job.plan, job.rendered = plan, None
                 report.elements = [e for e in report.elements if not (e.kind == "bubble" and e.index == i)]
                 finalized[k] = finalize_job(job, img_size, [r for n, r in enumerate(finalized) if n != k], report)
