@@ -40,7 +40,7 @@ class FourierUnit(nn.Module):
         batch = x.shape[0]
         # FFT는 half에서 불안정하므로 이 블록은 fp32 고정으로 돈다.
         ffted = torch.fft.rfftn(x.float(), dim=(-2, -1), norm="ortho")
-        ffted = torch.stack((ffted.real, ffted.imag), dim=-1)          # (b, c, h, w/2+1, 2)
+        ffted = torch.view_as_real(ffted)          # (b, c, h, w/2+1, 2)
         ffted = ffted.permute(0, 1, 4, 2, 3).contiguous()              # (b, c, 2, h, w/2+1)
         ffted = ffted.view((batch, -1,) + ffted.size()[3:])            # (b, 2c, h, w/2+1)
 
@@ -49,7 +49,8 @@ class FourierUnit(nn.Module):
 
         # 복소수로 묶을 때도 fp32여야 한다 (bf16 둘로는 복소수를 만들 수 없다)
         ffted = ffted.view((batch, -1, 2,) + ffted.size()[2:]).permute(0, 1, 3, 4, 2).contiguous().float()
-        ffted = torch.complex(ffted[..., 0], ffted[..., 1])
+        # The contiguous real/imaginary pairs above are already interleaved.
+        ffted = torch.view_as_complex(ffted)
         output = torch.fft.irfftn(ffted, s=x.shape[-2:], dim=(-2, -1), norm="ortho")
         return output.to(x.dtype)
 

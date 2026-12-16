@@ -3,8 +3,8 @@ from dataclasses import replace
 from src import config, typeset_qa
 from src.text_fitting import keeps_name_whole, policy_floor_size
 from src.text_layout import (
-    bubble_vertical_rescue, horizontal_wrap_alternatives, orphan_free_wrap_alternatives, place_freeform_plan,
-    rewrap_horizontal_at_size, short_word_split,
+    bubble_vertical_rescue, horizontal_wrap_alternatives, kinder_wrap_alternatives, orphan_free_wrap_alternatives,
+    place_freeform_plan, rewrap_horizontal_at_size, short_word_split,
 )
 from src.text_wrapping import count_midword_breaks, worsens_line_breaks, wrap_text_seams
 from src.freeform_jobs import follow_rim
@@ -29,23 +29,21 @@ def _bubble_wrap_variants(job: TextJob):
             job.element, job.target_width, job.target_height, job.font_path, job.style,
             plan.font_size, typeset_qa.MAX_WRAP_ALTERNATIVES + 1,
         )
-        return [replace(plan, text=text) for text in texts if text != plan.text][:typeset_qa.MAX_WRAP_ALTERNATIVES]
+        return (replace(plan, text=text) for text in texts if text != plan.text)
     return build
 
 
 def _bubble_size_variants(job: TextJob):
     def build(plan):
-        out = []
         # 줄이기 하한은 식자에 들어온 크기로 — 키운 사본의 크기로 재면 키운 줄은 원래 크기까지도 못 줄인다
         for size in _size_steps(plan.font_size, policy_floor_size(job.entry_size or job.element.font_size)):
             if plan.vertical or job.seam_wrapped or not rewrap_allowed(job.element):
-                out.append(replace(plan, font_size=size))  # 줄바꿈은 그대로, 크기만
+                yield replace(plan, font_size=size)  # 줄바꿈은 그대로, 크기만
             else:
                 wrapped, _ = rewrap_horizontal_at_size(
                     job.element, job.target_width, job.target_height, job.font_path, job.style, size
                 )
-                out.append(replace(plan, text=wrapped, font_size=size))
-        return out
+                yield replace(plan, text=wrapped, font_size=size)
     return build
 
 
@@ -90,15 +88,28 @@ def _bubble_squeeze_variants(job: TextJob):
     return build
 
 
+def _soft_picks(job, plan, *, in_bubble):
+    box = job if in_bubble else job.geometry
+    room = (job.element, box.target_width, box.target_height, job.font_path, job.style,
+            plan.font_size, plan.text, typeset_qa.MAX_SOFT_ALTERNATIVES)
+    # 같은 순서로 중복을 거른다. 앞 대안이 통과하면 외톨이 끝줄용 재탐색은 건너뛴다.
+    seen = set()
+    for pick in kinder_wrap_alternatives(*room, in_bubble=in_bubble):
+        if pick not in seen:
+            seen.add(pick)
+            yield pick
+    for text in orphan_free_wrap_alternatives(*room, in_bubble=in_bubble):
+        pick = text, plan.font_size
+        if pick not in seen:
+            seen.add(pick)
+            yield pick
+
+
 def _bubble_soft_variants(job: TextJob):
     def build(plan):
         if plan.vertical or not rewrap_allowed(job.element):
             return []
-        texts = orphan_free_wrap_alternatives(
-            job.element, job.target_width, job.target_height, job.font_path, job.style,
-            plan.font_size, plan.text, typeset_qa.MAX_SOFT_ALTERNATIVES,
-        )
-        return [replace(plan, text=text) for text in texts]
+        return (replace(plan, text=text, font_size=size) for text, size in _soft_picks(job, plan, in_bubble=True))
     return build
 
 
@@ -117,29 +128,27 @@ def _freeform_wrap_variants(job: TextJob):
             job.element, job.geometry.target_width, job.geometry.target_height, job.font_path, job.style,
             plan.font_size, typeset_qa.MAX_WRAP_ALTERNATIVES + 1, in_bubble=False,
         )
-        return [
+        return (
             _place_freeform_variant(job, text, plan.font_size, False, None)
             for text in texts if text != plan.text
-        ][:typeset_qa.MAX_WRAP_ALTERNATIVES]
+        )
     return build
 
 
 def _freeform_size_variants(job: TextJob):
     def build(plan):
-        out = []
         for size in _size_steps(plan.font_size, policy_floor_size(job.element.font_size)):
             if plan.vertical:
-                out.append(_place_freeform_variant(job, plan.text, size, True, plan.vertical_column_height,
-                                                   plan.vertical_columns))
+                yield _place_freeform_variant(job, plan.text, size, True, plan.vertical_column_height,
+                                              plan.vertical_columns)
             elif not rewrap_allowed(job.element):
-                out.append(_place_freeform_variant(job, plan.text, size, False, None))
+                yield _place_freeform_variant(job, plan.text, size, False, None)
             else:
                 wrapped, _ = rewrap_horizontal_at_size(
                     job.element, job.geometry.target_width, job.geometry.target_height,
                     job.font_path, job.style, size, in_bubble=False,
                 )
-                out.append(_place_freeform_variant(job, wrapped, size, False, None))
-        return out
+                yield _place_freeform_variant(job, wrapped, size, False, None)
     return build
 
 
@@ -147,11 +156,8 @@ def _freeform_soft_variants(job: TextJob):
     def build(plan):
         if plan.vertical or not rewrap_allowed(job.element):
             return []
-        texts = orphan_free_wrap_alternatives(
-            job.element, job.geometry.target_width, job.geometry.target_height, job.font_path, job.style,
-            plan.font_size, plan.text, typeset_qa.MAX_SOFT_ALTERNATIVES, in_bubble=False,
-        )
-        return [_place_freeform_variant(job, text, plan.font_size, False, None) for text in texts]
+        return (_place_freeform_variant(job, text, size, False, None)
+                for text, size in _soft_picks(job, plan, in_bubble=False))
     return build
 
 

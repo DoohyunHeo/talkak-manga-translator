@@ -115,8 +115,8 @@ def _error(status: int, message: str):
     raise HTTPException(status_code=status, detail=message)
 
 
-def _book_or_404(book_id: str) -> dict:
-    book = library.get_book(book_id)
+def _book_or_404(book_id: str, indexed: dict = None) -> dict:
+    book = library.get_book(book_id) if indexed is None else indexed.get(book_id)
     if not book:
         _error(404, "책장에 없는 책입니다.")
     return book
@@ -566,12 +566,11 @@ def freeform_preview(mode: str = None, shrink: int = None, widen: float = None):
 
 @app.get("/api/books")
 def books():
-    running = jobs.snapshot()
+    running, queued = jobs.active_book_ids()
     return {"books": [library.summary(book) for book in library.list_books()],
             # 책장 폴더 (책이 없는 빈 폴더도 든다) — 책마다 든 폴더는 folder_id
             "folders": library.list_folders(),
-            "running_book": running["book_id"] if running and running["status"] == "running" else None,
-            "queued_books": [item["book_id"] for item in jobs.queue_view()]}
+            "running_book": running, "queued_books": queued}
 
 
 @app.post("/api/books")
@@ -612,8 +611,7 @@ def book(book_id: str):
 @app.delete("/api/books/{book_id}")
 def remove_book(book_id: str):
     _book_or_404(book_id)
-    running = jobs.snapshot()
-    if running and running["book_id"] == book_id and running["status"] == "running":
+    if _busy_with(book_id):
         _error(409, "번역 중인 책은 책장에서 뺄 수 없습니다.")
     library.remove_book(book_id)
     return {"ok": True}
@@ -628,10 +626,10 @@ def _folder_or_404(folder_id: str) -> dict:
 
 def _busy_book_ids() -> set:
     """번역 중이거나 대기 중인 책 — 이 책들의 폴더는 옮기지 않는다."""
-    running = jobs.snapshot()
-    ids = {item["book_id"] for item in jobs.queue_view()}
-    if running and running["status"] == "running":
-        ids.add(running["book_id"])
+    running, queued = jobs.active_book_ids()
+    ids = set(queued)
+    if running is not None:
+        ids.add(running)
     return ids
 
 
@@ -692,8 +690,8 @@ def remove_folder(folder_id: str):
     """책장 폴더와 그 안의 책을 모두 책장에서 뺀다 (디스크의 폴더와 파일은 그대로)."""
     _folder_or_404(folder_id)
     ids = {book["id"] for book in library.folder_books(folder_id)}
-    running = jobs.snapshot()
-    if running and running["book_id"] in ids and running["status"] == "running":
+    running, _ = jobs.active_book_ids()
+    if running in ids:
         _error(409, "번역 중인 책이 있는 폴더는 책장에서 뺄 수 없습니다.")
     library.remove_folder(folder_id)
     return {"ok": True}
@@ -774,8 +772,8 @@ def _page_or_404(book: dict, name: str):
 
 
 def _busy_with(book_id: str) -> bool:
-    running = jobs.snapshot()
-    return bool(running and running["status"] == "running" and running["book_id"] == book_id)
+    running, _ = jobs.active_book_ids()
+    return running == book_id
 
 
 @app.get("/api/books/{book_id}/lines/{name}")
@@ -805,6 +803,9 @@ def save_page_lines(book_id: str, name: str, body: dict = Body(...)):
         _error(404, str(e.args[0]) if e.args else "대사를 찾을 수 없습니다.")
     except ValueError as e:  # 글꼴 파일이 없거나 글자 크기가 범위 밖
         _error(400, str(e))
+    # 편집 화면은 다시 쓴 뒤 대사를 새로 받는다. 기존 호출자에게는 계속 전체 내용을 준다.
+    if body.get("compact") is True:
+        return {"changed": changed, "version": editor.version(book["output_dir"])}
     return {"changed": changed, **editor.page_lines(book, name)}
 
 
@@ -917,14 +918,16 @@ def enqueue_books(body: dict = Body(...)):
         _error(400, "작업할 책을 선택하세요.")
     if mode not in _RUN_MODES:
         _error(400, "실행 방식이 올바르지 않습니다.")
-    books = [_book_or_404(str(book_id)) for book_id in book_ids]
+    indexed = library.books_by_id()
+    books = [_book_or_404(str(book_id), indexed) for book_id in book_ids]
     missing = [book["title"] for book in books if not os.path.isdir(book["input_dir"])]
     if missing:
         _error(400, f"원고 폴더를 찾지 못한 책이 있습니다: {', '.join(missing)}")
     if mode != "retypeset" and not translation_cli.resolve_backend():
         _error(400, _missing_backend_message())
     added = jobs.enqueue(books, mode)
-    return {"added": added, "queue": jobs.queue_view(), "job": jobs.snapshot()}
+    job = jobs.snapshot()
+    return {"added": added, "queue": job["queue"] if job is not None else jobs.queue_view(), "job": job}
 
 
 @app.delete("/api/queue")

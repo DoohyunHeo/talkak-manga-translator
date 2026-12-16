@@ -38,9 +38,9 @@ def load_detection_model():
 
 
 def load_ocr_model():
-    """글자 읽기 모델 — 겹쳐 읽기 (manga-ocr와 Hayai가 다르게 읽은 조각만 PaddleOCR-VL-For-Manga로 다시 읽는다)."""
+    """글자 읽기 모델 — Supernova와 CPT의 판독을 대조하고 필요한 조각만 만화용 VL로 다시 읽는다."""
     from src.ocr_ensemble import CascadeOcr
-    logger.info("OCR: 겹쳐 읽기 (manga-ocr + Hayai, 엇갈리면 PaddleOCR-VL-For-Manga)")
+    logger.info("OCR: Supernova로 읽고 CPT로 확인한 뒤 필요한 부분만 다시 읽습니다.")
     return CascadeOcr(config.DEVICE, config.OCR_BATCH_SIZE)
 
 

@@ -62,6 +62,11 @@ UNSURE_FRAGMENT_MAX_CHARS = 4
 _KANA = re.compile("[%s-%s]" % (chr(0x3040), chr(0x30FF)))
 
 
+def short_reading(text):
+    """부호를 뺀 길이가 짧은 조각의 재판독 범위에 드는가."""
+    return len(_FRAGMENT_MARKS.sub("", text or "")) <= UNSURE_FRAGMENT_MAX_CHARS
+
+
 def _stray_fragment(element):
     """말풍선 밖 글이 글로 치지 않을 조각인지."""
     score = element.detection_score
@@ -261,6 +266,37 @@ def drop_outvoted_texts(page_texts, free_texts, bubbles, image_rgb):
     return kept
 
 
+def _letters(text):
+    """부호·공백을 뺀 글자."""
+    return "".join(ch for ch in _plain(text) if ch.isalnum())
+
+
+def _rereads_part(part, whole):
+    """part가 whole과 같은 자리를 다시 읽었고(_reads_again), 판독이 whole의 일부인가."""
+    a, b = _letters(part.original_text), _letters(whole.original_text)
+    return part is not whole and bool(a) and len(a) < len(b) and a in b and _reads_again(part, whole)
+
+
+def drop_partial_rereads(page_texts, free_texts):
+    """말풍선 밖 글 하나의 일부만 다시 읽은 조각들을 뺀 (말풍선 글, 말풍선 밖 글).
+
+    조각은 말풍선 글이든 말풍선 밖 글이든 본다. 조각들의 글자를 그 글에서 차례로 지우고도 글자가 남을 때만 뺀다 —
+    조각들이 그 글을 다 덮으면 그대로 둔다 (그때는 drop_duplicate_free_texts가 온 글 쪽을 버린다).
+    """
+    partial = []
+    for whole in free_texts:
+        parts = [text for text in list(page_texts) + list(free_texts) if _rereads_part(text, whole)]
+        rest = _letters(whole.original_text)
+        for part in sorted(parts, key=lambda element: -len(_letters(element.original_text))):
+            rest = rest.replace(_letters(part.original_text), "", 1)
+        if parts and rest:
+            partial.extend(parts)
+    if not partial:
+        return page_texts, free_texts
+    return ([text for text in page_texts if not any(text is part for part in partial)],
+            [text for text in free_texts if not any(text is part for part in partial)])
+
+
 def drop_duplicate_free_texts(page_texts, free_texts):
     """말풍선 안 글자, 또는 앞서 남긴 말풍선 밖 글자와 같은 자리·같은 판독의 말풍선 밖 글자를 버린다 (먼저 것을 남긴다).
 
@@ -305,6 +341,7 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
         before = len(page_texts) + len(free_texts)
         page_texts = drop_repeated_texts(page_texts)
         page_texts = drop_outvoted_texts(page_texts, free_texts, page_bubbles, batch_images_rgb[page_idx])
+        page_texts, free_texts = drop_partial_rereads(page_texts, free_texts)
         free_texts = drop_duplicate_free_texts(page_texts, free_texts)
         _add(stats, "duplicates", before - len(page_texts) - len(free_texts))
 
@@ -351,6 +388,7 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
             boxes=[ft.text_box for ft in free_texts],
         )
         for free_text, new_size in zip(free_texts, new_sizes):
+            free_text.freeform_raw_size = free_text.font_size
             if new_size != free_text.font_size:
                 free_text.font_size = new_size
         page_data.freeform_texts = free_texts

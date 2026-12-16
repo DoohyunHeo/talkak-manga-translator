@@ -7,6 +7,7 @@
   (나눔선이 글자를 가로지르면 글자 안 획 틈이라 나누지 않는다). 재절단이 안 되면 잉크 없는 틈 너머의 좁고 옅은
   조각(본문 단에 바짝 붙은 후리가나)을 떼어 낸다
 """
+import itertools
 import math
 
 import cv2
@@ -192,10 +193,10 @@ def _glyph_ink(gray):
             if area > 0.1 * h * w and area > 0.8 * comp_w * comp_h:
                 continue  # 꽉 찬 큰 덩어리 = 검은 띠·상자 (글자는 이만큼 꽉 차지 않는다)
             keep.append(i)
-        if keep:
-            glyphs = np.isin(labels, keep)
-            if glyphs.sum() >= max(40, 0.01 * h * w):
-                return (glyphs * 255).astype(np.uint8), len(keep)
+        if keep and stats[keep, cv2.CC_STAT_AREA].sum(dtype=np.int64) >= max(40, 0.01 * h * w):
+            selected = np.zeros(num, np.uint8)
+            selected[keep] = 255
+            return selected[labels], len(keep)
     return None, 0
 
 
@@ -215,24 +216,29 @@ def _projection_tilt(ink):
         )
     ph, pw = padded.shape
 
-    def _sharpness(angle):
-        matrix = cv2.getRotationMatrix2D((pw / 2, ph / 2), angle, 1.0)
-        rotated = cv2.warpAffine(padded, matrix, (pw, ph))
-        return float(np.var(rotated.sum(axis=1)) + np.var(rotated.sum(axis=0)))
+    # 한 각도당 정수 합은 320×255 이하. 각 축별로 연속된 행을 만들어 기존 float64 분산을 일괄 계산한다.
+    # 거친 탐색과 세부 탐색에서 겹친 각도는 재측정하지 않는다. 동률은 원래 순서의 첫 값이다.
+    sharpness = {}
 
-    base = _sharpness(0.0)
-    best_angle, best_value = 0.0, base
-    for angle in range(-_TILT_SEARCH_LIMIT, _TILT_SEARCH_LIMIT + 1, 2):
-        if angle == 0:
-            continue
-        value = _sharpness(float(angle))
-        if value > best_value:
-            best_angle, best_value = float(angle), value
-    for angle in np.arange(best_angle - 2, best_angle + 2.01, 0.5):
-        value = _sharpness(float(angle))
-        if value > best_value:
-            best_angle, best_value = float(angle), value
-    return -best_angle, best_value / max(base, 1e-6)
+    def measure(angles):
+        todo = [a for a in angles if a not in sharpness]
+        rows = np.empty((len(todo), ph), np.int32)
+        cols = np.empty((len(todo), pw), np.int32)
+        for i, angle in enumerate(todo):
+            rotated = padded
+            if angle:
+                matrix = cv2.getRotationMatrix2D((pw / 2, ph / 2), angle, 1.0)
+                rotated = cv2.warpAffine(padded, matrix, (pw, ph))
+            cv2.reduce(rotated, 1, cv2.REDUCE_SUM, dst=rows[i, :, None], dtype=cv2.CV_32S)
+            cv2.reduce(rotated, 0, cv2.REDUCE_SUM, dst=cols[i, None, :], dtype=cv2.CV_32S)
+        values = np.var(rows, axis=1) + np.var(cols, axis=1)
+        sharpness.update(zip(todo, map(float, values)))
+
+    measure([0.0] + [float(a) for a in range(-_TILT_SEARCH_LIMIT, _TILT_SEARCH_LIMIT + 1, 2) if a])
+    best_angle = max(sharpness, key=sharpness.get)
+    measure([best_angle + step * 0.5 for step in range(-4, 5)])
+    best_angle = max(sharpness, key=sharpness.get)
+    return -best_angle, sharpness[best_angle] / max(sharpness[0.0], 1e-6)
 
 
 def _stroke_tilt(gray, glyphs):
@@ -288,6 +294,56 @@ def _is_column(glyphs, tilt):
     return (turned_y.max() - turned_y.min() + 1) > (turned_x.max() - turned_x.min() + 1) * 1.15
 
 
+# 말줄임표의 점 줄 — 크기가 비슷한 둥근 작은 덩어리 셋이 고른 간격으로 한 줄에 선 것. 글을 돌려 그렸으면 점 줄도 같이
+# 돌아가므로, 점 줄이 가로·세로로 똑바르면 줄 기울기는 글자 모양·단끼리 어긋난 높이가 만든 것이다
+_DOT_MAX_SIZE = 0.4            # 가장 큰 덩어리 대비 점의 크기
+_DOT_MIN_AREA = 9
+_DOT_MIN_SQUARE = 0.7          # 점 상자의 짧은 변 ÷ 긴 변
+_DOT_MIN_FILL = 0.6            # 점 넓이 ÷ 상자 넓이
+_DOT_MAX_COUNT = 12            # 이보다 많으면 톤·무늬로 보고 찾지 않는다
+_DOT_SIZE_SPREAD = 1.3         # 세 점의 크기 차
+_DOT_GAP = (1.0, 3.5)          # 이웃 점 사이 거리 (점 크기 대비)
+_DOT_GAP_SPREAD = 0.25         # 두 간격의 차
+_DOT_LINE_OFF = (0.15, 0.5)    # 가운데 점이 양 끝 점을 이은 선에서 벗어나도 되는 거리 (점 크기 대비 + px)
+_DOTS_UPRIGHT_MAX = 1.0        # 점 줄이 축에서 이만큼(도) 안으로 벗어났고
+_DOTS_UPRIGHT_SHARE = 0.4      # 잰 기울기의 이 배보다 작으면 기울지 않은 글로 본다
+
+
+def _ellipsis_lean(ink):
+    """말줄임표 점 줄이 가로·세로 축에서 벗어난 각도(°, 0 이상) — 점 줄이 없으면 None. 여럿이면 가장 긴 것."""
+    num, _, stats, centers = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    if num < 4:
+        return None
+    largest = max(max(int(stats[i][2]), int(stats[i][3])) for i in range(1, num))
+    dots = []
+    for i in range(1, num):
+        _, _, comp_w, comp_h, area = (int(v) for v in stats[i])
+        size = max(comp_w, comp_h)
+        if (area >= _DOT_MIN_AREA and size <= _DOT_MAX_SIZE * largest and min(comp_w, comp_h) >= _DOT_MIN_SQUARE * size
+                and area >= _DOT_MIN_FILL * comp_w * comp_h):
+            dots.append((float(centers[i][0]), float(centers[i][1]), float(size)))
+    if not 3 <= len(dots) <= _DOT_MAX_COUNT:
+        return None
+    longest, lean = 0.0, None
+    for trio in itertools.combinations(dots, 3):
+        sizes = [dot[2] for dot in trio]
+        if max(sizes) > _DOT_SIZE_SPREAD * min(sizes):
+            continue
+        along = 0 if max(d[0] for d in trio) - min(d[0] for d in trio) > max(d[1] for d in trio) - min(d[1] for d in trio) else 1
+        first, middle, last = sorted(trio, key=lambda dot: dot[along])
+        size = sum(sizes) / 3
+        gap_a, gap_b = math.dist(first[:2], middle[:2]), math.dist(middle[:2], last[:2])
+        if not _DOT_GAP[0] * size <= gap_a <= _DOT_GAP[1] * size or abs(gap_a - gap_b) > _DOT_GAP_SPREAD * max(gap_a, gap_b):
+            continue
+        span = math.dist(first[:2], last[:2])
+        off = abs((last[0] - first[0]) * (first[1] - middle[1]) - (first[0] - middle[0]) * (last[1] - first[1])) / max(span, 1e-6)
+        if off > _DOT_LINE_OFF[0] * size + _DOT_LINE_OFF[1] or span <= longest:
+            continue
+        dx, dy = abs(last[0] - first[0]), abs(last[1] - first[1])
+        longest, lean = span, math.degrees(math.atan2(min(dx, dy), max(dx, dy)))
+    return lean
+
+
 def estimate_text_angle(crop_pil) -> float:
     """원문 글의 기울기(°, 렌더러 규약: 양수 = 반시계)를 잰다. 기울지 않았거나 잴 수 없으면 0.
 
@@ -299,6 +355,7 @@ def estimate_text_angle(crop_pil) -> float:
       흐른 것이라, 따라 기울이면 원문에 없던 기울기가 된다. 그보다 크게 기울었으면 말풍선·상자째 돌린 글로 보고 따른다.
       가로쓰기는 줄 기울기를 따른다 (비스듬한 간판·올라가는 대사).
     - 28도를 넘으면 글이 아니라 그림·효과음의 선을 잡은 것으로 보고 0.
+    - 말줄임표의 점 줄이 가로·세로로 똑바르면 0 (_ellipsis_lean) — 돌려 그린 글은 점 줄도 같이 돈다.
     글자 1~2개짜리 크롭은 기준선이 없어 대개 0이 된다.
     """
     gray = np.array(crop_pil.convert("L"), dtype=np.uint8)
@@ -312,23 +369,37 @@ def estimate_text_angle(crop_pil) -> float:
     num, _, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
     # 글자 1~2개(블롭 몇 개)는 어느 각도로 돌려도 '정렬'될 수 있어 선명도 문턱이 무력하다
     by_ink = h >= 24 and w >= 24 and sum(1 for i in range(1, num) if stats[i][4] >= 16) >= 6
+    if not by_ink and pieces < _TILT_GLYPH_MIN_PIECES:
+        return 0.0  # 획 방향과 무관하게 채택할 수 없는 조각
     tilt, gain = _projection_tilt(ink if by_ink else glyphs)
-    stroke, concentration = _stroke_tilt(gray, glyphs)
-    if (by_ink and gain < _TILT_MIN_GAIN and pieces >= _TILT_GLYPH_MIN_PIECES
-            and concentration >= _STROKE_MIN_CONCENTRATION and abs(stroke) >= _GLYPH_RETRY_MIN_STROKE_TILT
-            and _overlap(ink, glyphs) < _GLYPH_RETRY_MAX_OVERLAP):
-        by_ink = False
-        tilt, gain = _projection_tilt(glyphs)
-    ratio = stroke / tilt if abs(tilt) > 1e-6 else 0.0
-    strokes_agree = (_STROKE_AGREE[0] <= ratio <= _STROKE_AGREE[1]
-                     and concentration >= _STROKE_MIN_CONCENTRATION)
-    if by_ink:
-        if gain < _TILT_MIN_GAIN:
+    if not by_ink and gain < _TILT_GLYPH_MIN_GAIN:
+        return 0.0
+    if by_ink and gain >= _TILT_MIN_GAIN:
+        # 정상 투영은 2~5도 사이 세로쓰기에서만 획 검사가 필요하다.
+        if abs(tilt) > _TILT_MAX:
             return 0.0
-    elif pieces < _TILT_GLYPH_MIN_PIECES or gain < _TILT_GLYPH_MIN_GAIN or not strokes_agree:
-        return 0.0
-    if abs(tilt) > _TILT_MAX:
-        return 0.0
-    if 2 < abs(tilt) < _COLUMN_MIN_TILT and not strokes_agree and _is_column(glyphs, tilt):
-        return 0.0
+        if 2 < abs(tilt) < _COLUMN_MIN_TILT and _is_column(glyphs, tilt):
+            stroke, concentration = _stroke_tilt(gray, glyphs)
+            if not (_STROKE_AGREE[0] <= stroke / tilt <= _STROKE_AGREE[1]
+                    and concentration >= _STROKE_MIN_CONCENTRATION):
+                return 0.0
+    else:
+        if by_ink and (pieces < _TILT_GLYPH_MIN_PIECES
+                       or _overlap(ink, glyphs) >= _GLYPH_RETRY_MAX_OVERLAP):
+            return 0.0
+        stroke, concentration = _stroke_tilt(gray, glyphs)
+        if by_ink:
+            if concentration < _STROKE_MIN_CONCENTRATION or abs(stroke) < _GLYPH_RETRY_MIN_STROKE_TILT:
+                return 0.0
+            tilt, gain = _projection_tilt(glyphs)
+        if abs(tilt) > _TILT_MAX or gain < _TILT_GLYPH_MIN_GAIN or abs(tilt) <= 1e-6:
+            return 0.0
+        if not (_STROKE_AGREE[0] <= stroke / tilt <= _STROKE_AGREE[1]
+                and concentration >= _STROKE_MIN_CONCENTRATION):
+            return 0.0
+    # 남은 예외는 말줄임표의 방향이다.
+    if tilt:
+        lean = _ellipsis_lean(ink)
+        if lean is not None and lean <= _DOTS_UPRIGHT_MAX and lean < _DOTS_UPRIGHT_SHARE * abs(tilt):
+            return 0.0
     return tilt

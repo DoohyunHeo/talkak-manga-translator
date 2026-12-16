@@ -170,7 +170,11 @@ def load_font_checkpoint(model_path, role):
         logger.info(f"Skipping font {role} checkpoint load: '{model_path}' does not exist.")
         return None
 
-    checkpoint = torch.load(model_path, map_location=config.DEVICE)
+    # Stage the checkpoint beside the CPU model; transfer the populated model only once.
+    location = config.DEVICE
+    if str(location).startswith("cuda") and hasattr(torch, "get_default_device") and torch.get_default_device().type == "cpu":
+        location = "cpu"
+    checkpoint = torch.load(model_path, map_location=location)
     style_mapping = checkpoint.get("style_mapping", {})
     num_classes = _infer_num_style_classes(checkpoint)
     backbone = checkpoint.get("backbone", "convnextv2_tiny.fcmae_ft_in1k")

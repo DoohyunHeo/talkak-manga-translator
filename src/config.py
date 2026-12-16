@@ -70,11 +70,11 @@ DIALOGUE_WIDTH_RANGE = (70, 100)
 ARTWORK_FILTER_LEVELS = {"off": 0.0, "weak": 0.2, "normal": 0.35, "strong": 0.5}
 # 같은 설정이 고르는 또 하나의 문턱 — 말풍선 밖의 한두 글자 조각은 판독이 엇갈리지 않아도 탐지 점수가 이보다 낮으면 그림으로 본다
 STRAY_FRAGMENT_LEVELS = {"off": 0.0, "weak": 0.1, "normal": 0.15, "strong": 0.2}
-# 같은 설정이 고르는 셋째 문턱 — 두 판독이 달라 다시 읽은 조각은 다시 읽은 판독의 확신(낱자 로그 확률의 평균)이 이보다 낮으면
+# 같은 설정이 고르는 셋째 문턱 — 다시 읽은 조각은 채택한 판독의 확신(낱자 로그 확률의 평균)이 이보다 낮으면
 # 미덥지 않은 판독으로 표시한다: (어느 조각에나 쓰는 문턱, 세 판독이 모두 엇갈리고 탐지 점수도 높지 않은 조각에 쓰는 문턱).
 # 표시한 조각 가운데 말풍선 밖의 짧은 가나 조각을 글로 치지 않는다 (extractor · page_structure)
 UNSURE_READING_LEVELS = {"off": (float("-inf"), float("-inf")), "weak": (-0.8, -0.8), "normal": (-0.7, -0.4),
-                         "strong": (-0.7, -0.3)}
+                         "strong": (-0.4, -0.3)}
 # 화면에서 고친 번역 지침의 최대 글자 수
 TRANSLATION_GUIDE_MAX = 30000
 # 번역 CLI — auto면 설치된 것 중 이 순서로 고른다 (src/translation_cli.resolve_backend)

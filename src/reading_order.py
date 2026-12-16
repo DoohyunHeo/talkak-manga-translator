@@ -7,6 +7,9 @@
 한 컷으로 보고 줄 단위로만 정렬한다. 컷 바깥 여백과 가장자리 광고 기둥의 글자(공지·감수 표기·
 쪽 번호 등)는 맨 뒤로 보낸다.
 """
+from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import List, NamedTuple, Optional, Sequence, Tuple
 
 import cv2
@@ -55,7 +58,10 @@ class Panel(NamedTuple):
 
 def _masks(image_rgb: np.ndarray, erase_boxes: Sequence[Sequence[float]]) -> Optional[Masks]:
     """먹 마스크와 지운 자리 마스크 (종이가 너무 어두우면 None)."""
-    gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
+    return _gray_masks(cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY), erase_boxes)
+
+
+def _gray_masks(gray, erase_boxes):
     paper = float(np.percentile(gray[::4, ::4], 95))
     if paper < _MIN_PAPER_LEVEL:
         return None
@@ -194,9 +200,39 @@ def _panels(masks: Masks, cell: Box, region: Box, limits: dict, depth: int = 0) 
     return [panel for part_cell, part in parts for panel in _panels(masks, part_cell, part, limits, depth + 1)]
 
 
+_panel_frame = ContextVar("panel_frame", default=None)
+
+
+@contextmanager
+def panel_frame():
+    """한 쪽의 식자 중에만 최대 두 벌(원색·회색 입력)의 칸을 재사용한다."""
+    recent = deque(maxlen=2)
+    token = _panel_frame.set(recent)
+    try:
+        yield
+    finally:
+        recent.clear()
+        _panel_frame.reset(token)
+
+
 def find_panels(image_rgb: np.ndarray, erase_boxes: Sequence[Sequence[float]] = ()) -> List[Panel]:
     """페이지를 컷들로 나눠 읽는 순서대로 돌려준다 (나눌 수 없으면 빈 목록)."""
-    masks = _masks(image_rgb, erase_boxes)
+    recent = _panel_frame.get()
+    if recent is None:
+        return _panels_from_masks(_masks(image_rgb, erase_boxes))
+
+    # 글을 옮기면 지울 곳이, 글을 합성하면 같은 그림의 화소가 달라진다. 둘 다 확인한다.
+    gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
+    boxes = tuple(tuple(int(v) for v in box[:4]) for box in erase_boxes)
+    for old_gray, old_boxes, panels in reversed(recent):
+        if boxes == old_boxes and gray.dtype == old_gray.dtype and np.array_equal(gray, old_gray):
+            return list(panels)
+    found = _panels_from_masks(_gray_masks(gray, boxes))
+    recent.append((gray, boxes, tuple(found)))
+    return found
+
+
+def _panels_from_masks(masks):
     if masks is None:
         return []
     h, w = masks[0].shape

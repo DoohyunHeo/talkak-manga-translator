@@ -1,3 +1,4 @@
+import hashlib
 import os
 import re
 import time
@@ -47,11 +48,14 @@ def list_page_images(folder):
     return [os.path.join(folder, name) for name in names]
 
 
-def read_image_bgr(path):
+def read_image_bgr(path, *, expected_sha1=None):
     """cv2.imread와 같지만 한글·일본어 등이 든 경로도 읽는다 (실패하면 None)."""
     try:
         data = np.fromfile(path, dtype=np.uint8)
     except OSError:
+        return None
+    # 비교하는 바이트와 실제 디코딩하는 바이트는 같아야 한다. 파일을 두 번 열지 않는다.
+    if expected_sha1 and hashlib.sha1(data).hexdigest() != expected_sha1:
         return None
     return cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
 

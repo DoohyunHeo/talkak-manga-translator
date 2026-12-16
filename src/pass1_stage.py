@@ -40,7 +40,8 @@ class _TranslationJob:
     """번역 창구에 넘긴 쪽 묶음 하나."""
     future: Future
     pages: List[PageData]
-    new: bool  # 이번 실행에서 새로 읽은 쪽 — 번역이 끝나면 대사집에 덧붙인다 (다시 요청한 쪽은 끝에 한꺼번에 저장)
+    new: bool  # 새로 읽은 쪽만 덧붙인다. 재개한 쪽은 원래 대기·실패였던 대사만 갱신한다.
+    retry_targets: tuple = ()
 
 
 class Pass1Stage:
@@ -141,8 +142,7 @@ class Pass1Stage:
 
         if extracted_names == expected_pages and not incomplete_pages:
             logger.info(f"완전한 체크포인트 JSON을 재사용합니다: {len(existing_page_data)}페이지")
-            ckpt.replace_pass1_data(existing_page_data, complete=True)
-            return existing_page_data
+            return existing_page_data  # run() 끝에서 한 번만 동기화한다
 
         if existing_page_data:
             logger.info(
@@ -151,7 +151,7 @@ class Pass1Stage:
             )
             ckpt.replace_pass1_data(existing_page_data, complete=False)
         if incomplete_pages:
-            self._retranslate_pages(incomplete_pages)
+            self._retranslate_pages(incomplete_pages, ckpt)
 
         remaining_paths = [
             path for path in image_paths
@@ -165,7 +165,7 @@ class Pass1Stage:
         new_page_data = self._extract_and_translate_data(remaining_paths, ckpt)
         return self.sort_page_data_by_input_order(existing_page_data + new_page_data, image_paths)
 
-    def _retranslate_pages(self, pages):
+    def _retranslate_pages(self, pages, ckpt):
         """추출은 끝났지만 번역이 덜 된 페이지 — OCR을 다시 하지 않고 남은 대사만 다시 요청한다.
 
         요청은 번역 창구에서 뒤에서 돌고, 그동안 아직 안 읽은 쪽을 읽는다.
@@ -180,21 +180,23 @@ class Pass1Stage:
         for size in _even_batches(len(pages), config.TRANSLATION_BATCH_SIZE):
             if self.should_stop():
                 break
-            self._send_translation(pages[start:start + size], ckpt=None, new=False)
+            self._send_translation(pages[start:start + size], ckpt=ckpt, new=False)
             start += size
 
     def _send_translation(self, pages, ckpt, new):
         """쪽 묶음의 대사를 번역 창구에 넘긴다 — 답은 뒤에서 받고, 그동안 다음 쪽을 읽는다."""
         numbers = [self._page_numbers.get(page.source_page, index) for index, page in enumerate(pages, start=1)]
+        # prepare_items가 요청 없이 제외로 바꾸는 항목도 있다. 기존 완료분은 저장 대상에서 뺀다.
+        retry_targets = () if new else tuple(e for page in pages for e in page.text_elements() if e.needs_translation)
         keyed_items = translator.prepare_items(pages, numbers)
         for page in pages:
             page.image_rgb = None  # 읽는 순서를 정했으니 그림은 더 쓰지 않는다
         if not keyed_items:
-            self._finish_pages(pages, ckpt, new)
+            self._finish_pages(pages, ckpt, new, retry_targets)
             return
         pool = self._translation_pool()
         label = translator.pages_label(numbers)
-        self._jobs.append(_TranslationJob(pool.submit(keyed_items, label), pages, new))
+        self._jobs.append(_TranslationJob(pool.submit(keyed_items, label), pages, new, retry_targets))
         self._sent.update(keyed_items)
         self._sent.free |= keyed_items.free
         progress = pool.progress()
@@ -204,11 +206,13 @@ class Pass1Stage:
             extras={**progress, "texts": len(keyed_items), "pages": len(pages)},
         ))
 
-    def _finish_pages(self, pages, ckpt, new):
+    def _finish_pages(self, pages, ckpt, new, retry_targets=()):
         """번역이 끝난(또는 멈춘) 쪽 묶음을 세고 저장한다."""
         self._count_outcomes(pages)
         if ckpt and new:
             ckpt.mark_pass1_batch_complete(pages)
+        elif ckpt and retry_targets:
+            ckpt.save_pass1_retries(pages, retry_targets)
 
     def _collect_translations(self, ckpt, wait=False, pages=None):
         """끝난 번역 요청을 거둬 저장한다. wait=True면 남은 요청이 다 끝날 때까지 기다린다.
@@ -231,7 +235,7 @@ class Pass1Stage:
                     error = failure
                     for other in self._jobs:
                         other.future.cancel()
-                self._finish_pages(job.pages, ckpt, job.new)
+                self._finish_pages(job.pages, ckpt, job.new, job.retry_targets)
             if not self._jobs or not (wait or error):
                 break
             if (wait and pages and error is None and self.typeset_translated and len(self._jobs) != handed
@@ -373,7 +377,8 @@ class Pass1Stage:
         changed = [element for element in elements
                    if (element.translated_text, element.translation_status) != before[id(element)]]
         flipped = {page.source_page for page in pages for element in page.text_elements()
-                   if element.translation_status != before[id(element)][1]}
+                   if element.translation_status != before[id(element)][1]
+                   or bool((element.translated_text or "").strip()) != bool((before[id(element)][0] or "").strip())}
         return changed, flipped
 
     def _count_outcomes(self, pages):

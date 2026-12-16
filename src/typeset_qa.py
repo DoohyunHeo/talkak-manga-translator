@@ -31,7 +31,8 @@
 """
 import logging
 from dataclasses import dataclass, field, replace
-from typing import Callable, List, Optional, Sequence, Tuple
+from itertools import islice
+from typing import Callable, Iterable, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image
@@ -74,7 +75,7 @@ OPTICAL_CENTER_DEADBAND_RATIO = 0.06
 MAX_COLLIDERS_FOR_SHIFT = 2
 
 Rect = Tuple[int, int, int, int]
-PlanFactory = Callable[[TextRenderPlan], Sequence[TextRenderPlan]]
+PlanFactory = Callable[[TextRenderPlan], Iterable[TextRenderPlan]]
 
 
 @dataclass(frozen=True)
@@ -137,6 +138,7 @@ def render_plan(plan: TextRenderPlan) -> RenderedText:
         layer, paste_x, paste_y, bbox = compose_vertical_text_layer(
             plan.text, plan.center_x, plan.center_y, plan.font_path, plan.font_size, plan.style,
             max_column_height=plan.vertical_column_height, max_columns=plan.vertical_columns,
+            angle=plan.angle if abs(plan.angle) > config.MIN_ROTATION_ANGLE else 0.0,
         )
     elif abs(plan.angle) > config.MIN_ROTATION_ANGLE:
         layer, paste_x, paste_y, bbox = compose_rotated_text_layer(
@@ -527,7 +529,8 @@ def repair(
                 break
             if factory is None:
                 continue
-            for alternative in list(factory(plan))[:limit]:
+            # 처음 통과한 뒤에는 남은 크기의 줄바꿈과 배치를 만들지 않는다.
+            for alternative in islice(factory(plan), limit):
                 if not is_safe_alternative(plan, alternative, source_text):
                     continue
                 rendered = render_plan(alternative)
@@ -543,7 +546,7 @@ def repair(
         if squeeze_alternatives is not None and best_result.hard >= SQUEEZE_MIN_PX_PER_SIZE * best.plan.font_size:
             allowed = SQUEEZE_KEEP_SHARE * best_result.hard
             passed = []
-            for order, alternative in enumerate(list(squeeze_alternatives(plan))[:MAX_SQUEEZE_ALTERNATIVES]):
+            for order, alternative in enumerate(islice(squeeze_alternatives(plan), MAX_SQUEEZE_ALTERNATIVES)):
                 if not keeps_text_and_look(plan, alternative, source_text):
                     continue
                 rendered = render_plan(alternative)
@@ -561,7 +564,7 @@ def repair(
     if best_result.ok:
         # 보기 좋게 1: 외톨이 끝줄 — 같은 크기 줄바꿈 대안 (확정 위반이 생기면 기각)
         if soft_wrap_alternatives is not None:
-            for alternative in list(soft_wrap_alternatives(best.plan))[:MAX_SOFT_ALTERNATIVES]:
+            for alternative in islice(soft_wrap_alternatives(best.plan), MAX_SOFT_ALTERNATIVES):
                 if not is_safe_alternative(best.plan, alternative, source_text):
                     continue
                 rendered = render_plan(alternative)

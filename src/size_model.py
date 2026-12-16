@@ -49,14 +49,28 @@ def _letterbox(crop):
     return np.asarray(canvas, dtype=np.float32) / 255.0, scale
 
 
+def _checkpoint_key(path):
+    stat = os.stat(path)
+    return os.path.abspath(path), stat.st_mtime_ns, stat.st_size
+
+
 class SizeModel:
     def __init__(self, path, device):
+        self._checkpoint = _checkpoint_key(path)
         self.device = device
         self.half = str(device).startswith("cuda")
         net = _SizeNet()
         net.load_state_dict({k: v.float() for k, v in torch.load(path, map_location="cpu").items()})
         net = net.to(device).eval()
         self.net = net.half() if self.half else net
+
+    def matches(self, path, device):
+        """같은 장치·정밀도와 같은 체크포인트를 사용하는 경우에만 재사용한다."""
+        try:
+            return (str(self.device) == str(device) and self.half == str(device).startswith("cuda")
+                    and self._checkpoint == _checkpoint_key(path))
+        except (OSError, TypeError):
+            return False
 
     def measure(self, crops):
         """조각마다 (원문 글자 칸 크기 px, 획 두께 ÷ 글자 칸). 너무 작은 조각은 (None, None)."""
@@ -65,7 +79,7 @@ class SizeModel:
         for start in range(0, len(todo), BATCH):
             chunk = todo[start:start + BATCH]
             arrays, scales = zip(*(_letterbox(crops[i]) for i in chunk))
-            x = torch.from_numpy((np.stack(arrays) - 0.5) / 0.25)[:, None].repeat(1, 3, 1, 1).to(self.device)
+            x = torch.from_numpy((np.stack(arrays) - 0.5) / 0.25)[:, None].to(self.device).repeat(1, 3, 1, 1)
             with torch.inference_mode():
                 size_logs, weight_logs = self.net(x.half() if self.half else x)
             for i, value, weight, scale in zip(chunk, size_logs.float().cpu().numpy(), weight_logs.float().cpu().numpy(), scales):

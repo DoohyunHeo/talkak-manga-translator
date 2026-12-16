@@ -15,6 +15,7 @@ import contextlib
 import contextvars
 import functools
 import logging
+import math
 import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -873,6 +874,7 @@ def compose_vertical_text_layer(
     style: TextStyle = None,
     max_column_height: Optional[float] = None,
     max_columns: Optional[int] = None,
+    angle: float = 0.0,
 ):
     """세로쓰기 블록 전체를 하나의 투명 레이어로 그린다. 페이지 이미지에는 합성하지 않는다.
 
@@ -880,6 +882,7 @@ def compose_vertical_text_layer(
     레이어를 그려 정수 좌표에 놓고 한 장으로 합친다 (회전 대상 글자는 시계 방향 90도로 돌린다).
     외곽선이 있으면 슬롯마다 외곽선과 본체를 따로 그려 모든 외곽선을 먼저 놓고 본체를 그 위에 놓는다 — 슬롯을
     통째로 차례로 놓으면 다음 슬롯의 외곽선이 앞 슬롯의 본체를 깎는다.
+    angle(°, 양수 = 반시계)을 주면 블록 가운데를 축으로 블록째 돌린다 — 그때 bbox는 돌린 레이어 전체 사각형.
 
     반환값:
         (RGBA 레이어 또는 None, 붙일 x, 붙일 y, bbox)
@@ -943,6 +946,17 @@ def compose_vertical_text_layer(
     canvas = Image.new("RGBA", (max(1, end_x - origin_x), max(1, end_y - origin_y)), (0, 0, 0, 0))
     for layer, px, py in pieces:
         canvas.alpha_composite(layer, dest=(px - origin_x, py - origin_y))
+    if angle:
+        # 블록 가운데가 레이어 가운데에 오게 넓힌 뒤 돌린다 — 돌린 레이어의 가운데가 그대로 블록 가운데다
+        half_w = int(math.ceil(max(center_x - origin_x, end_x - center_x)))
+        half_h = int(math.ceil(max(center_y - origin_y, end_y - center_y)))
+        centered = Image.new("RGBA", (2 * half_w, 2 * half_h), (0, 0, 0, 0))
+        centered.alpha_composite(canvas, dest=(int(round(half_w - (center_x - origin_x))),
+                                               int(round(half_h - (center_y - origin_y)))))
+        rotated = centered.rotate(angle, expand=True, resample=Image.Resampling.BICUBIC)
+        paste_x = int(center_x - rotated.width / 2)
+        paste_y = int(center_y - rotated.height / 2)
+        return rotated, paste_x, paste_y, (paste_x, paste_y, paste_x + rotated.width, paste_y + rotated.height)
     return canvas, origin_x, origin_y, bbox
 
 

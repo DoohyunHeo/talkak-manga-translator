@@ -72,11 +72,33 @@ _AUXILIARY_FIRST_LETTERS = frozenset("주줘줬준줄줌줍드보봐봤본볼봄
 _lock = threading.Lock()
 _analyzer = None
 _analyzer_failed = False
+_pending = None
+
+
+def start_preparation():
+    """Start the CPU analyzer once, without holding up book-style measurement."""
+    global _pending
+    try:
+        from src import config
+
+        if (int(getattr(config, "PASS1_IMAGE_LOAD_WORKERS", 1)) <= 1
+                or not str(getattr(config, "DEVICE", "")).startswith("cuda")):
+            return
+        with _lock:
+            if _analyzer is None and not _analyzer_failed and _pending is None:
+                from src import phrase_worker
+                _pending = phrase_worker.start()
+    except Exception:
+        # This is optional: use the same synchronous loader on first demand.
+        return
 
 
 def _kiwi():
     """형태소 분석기 — 처음 쓸 때 한 번 읽는다. 읽지 못하면 None (한 번만 알린다)."""
-    global _analyzer, _analyzer_failed
+    global _analyzer, _analyzer_failed, _pending
+    if _pending is not None:
+        pending, _pending = _pending, None
+        _analyzer = pending.connect()
     if _analyzer is None and not _analyzer_failed:
         try:
             from kiwipiepy import Kiwi
@@ -384,6 +406,37 @@ def _morphs(paragraph):
         except Exception as e:  # noqa: BLE001 — 분석 실패는 그 글만 형태소 없이
             logger.debug(f"형태소 분석 실패: {e}")
             return ()
+
+
+@lru_cache(maxsize=4096)
+def clause_subject_spots(paragraph):
+    """줄바꿈 없는 글에서 주어(…이/가)와 바로 뒤 꾸밈절 서술어(관형형) 사이의 띄어쓰기 자리들 — 공백을 뺀 누적 글자 수.
+    '내가 만든 집'의 '내가'와 '만든' 사이다. 분석기를 쓸 수 없으면 빈 튜플."""
+    words = paragraph.split(" ")
+    if len(words) < 3:
+        return ()
+    with _lock:
+        kiwi = _kiwi()
+        if kiwi is None:
+            return ()
+        try:
+            per_word, _ = _word_morphs(kiwi, words)
+        except Exception as e:  # noqa: BLE001 — 분석 실패는 그 글만 규칙 없이
+            logger.debug(f"형태소 분석 실패: {e}")
+            return ()
+    spots, count = [], 0
+    for i in range(len(words) - 1):
+        count += len(words[i])
+        left, right = per_word[i], per_word[i + 1]
+        if left and right and left[-1][1] == "JKS" and right[-1][1] == "ETM" and _is_predicate(right):
+            spots.append(count)
+    return tuple(spots)
+
+
+def spans_one_morph(letters, at):
+    """띄어쓰기 없는 글 letters에서 글자 번호 at을 가로지르는 형태소가 있는지 — 그 앞뒤 글자가 한 낱말로 읽힌다는 뜻이다.
+    분석기를 쓸 수 없으면 False."""
+    return any(token.start < at < token.start + token.len for token in _morphs(letters))
 
 
 @lru_cache(maxsize=4096)
