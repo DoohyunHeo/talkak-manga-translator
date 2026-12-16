@@ -32,15 +32,15 @@ Python이나 필요한 패키지를 미리 설치해 둘 필요는 없습니다.
 
 ### 그래픽카드 메모리와 배치 크기
 
-번역하는 동안 VRAM을 4GB쯤 씁니다. 대부분은 모델이 차지하는 몫이라, 설정의 **배치 크기**(한 번에 처리하는 양)를 가장 낮게 잡아도 0.4GB쯤만 줄고 8%쯤 느려집니다.
+번역하는 동안 VRAM을 5GB쯤 씁니다. 대부분은 모델이 차지하는 몫입니다. 설정의 **배치 크기**는 한 번에 처리하는 양입니다.
 
 | VRAM | 권장 배치 크기 | 비고 |
 |---|---|---|
-| 6GB 미만 | — | 메모리가 모자라 번역할 수 없습니다 |
-| 6GB | 기본의 1/4 | 최소 사양. 기본으로도 돌지만 여유가 거의 없습니다 |
-| 8GB 이상 | 기본 | 권장 사양 |
+| 6GB 미만 | — | 동작을 확인하지 않았습니다. |
+| 6GB | 기본의 1/4 | 글자를 다시 읽을 때만 해당 모델을 그래픽카드에 올립니다. |
+| 8GB 이상 | 기본 | 권장 설정입니다. |
 
-모든 모델은 RTX 5070 Ti(16GB) 한 대에서 시험했습니다. 6~14GB는 그 카드에서 쓸 수 있는 메모리를 2GB 간격으로 제한해서(Windows 화면이 쓰는 몫으로 1.5GB를 뺀 만큼) 확인한 값이라, 실제 그 용량의 카드에서는 조금 다를 수 있습니다. 페이지 해상도는 메모리 사용량에 거의 영향을 주지 않았습니다(약 8백만 화소 페이지까지 확인).
+RTX 5070 Ti(16GB)에서 화면 등에 쓸 1.5GB를 뺀 뒤 프로그램이 쓸 수 있는 메모리를 각각 4.5GB와 6.5GB로 제한해 20쪽을 끝까지 처리했습니다. 실제 6GB·8GB 카드에서 시험한 것은 아닙니다. 원고나 다른 프로그램에 따라 메모리가 부족할 수 있습니다. 배치 크기를 바꾸면 일부 글자를 다르게 읽을 수도 있습니다.
 
 ## 시작하기
 
@@ -49,7 +49,7 @@ Python이나 필요한 패키지를 미리 설치해 둘 필요는 없습니다.
 3. 처음 켰을 때는 설정을 영역별로 한 번씩 보여 줍니다. 그대로 두고 **다음**으로 넘겨도 되며, 나중에 설정에서 언제든 바꿀 수 있습니다.
 4. 책장이 열리면 만화 페이지 이미지가 든 폴더를 고르고 **번역 시작**을 누릅니다.
 
-첫 번역을 시작할 때 글자 인식과 지우기에 쓰는 모델 파일(약 4GB)을 한 번 더 내려받습니다. 다음부터는 `launch.bat`을 열면 곧장 실행됩니다. 함께 뜨는 검은 실행 창을 닫으면 프로그램도 꺼집니다. 브라우저 창만 실수로 닫았다면 실행 창에 적힌 주소(기본 `http://127.0.0.1:7860`)로 다시 열 수 있습니다.
+첫 번역을 시작할 때 글자 읽기와 지우기에 쓰는 모델 파일(약 4GB, 그중 글자 읽기 약 2.73GB)을 한 번 더 내려받습니다. 다음부터는 `launch.bat`을 열면 곧장 실행됩니다. 함께 뜨는 검은 실행 창을 닫으면 프로그램도 꺼집니다. 브라우저 창만 실수로 닫았다면 실행 창에 적힌 주소(기본 `http://127.0.0.1:7860`)로 다시 열 수 있습니다.
 
 <!-- 스크린샷: 책장과 번역 진행 화면 -->
 
@@ -98,7 +98,7 @@ Python이나 필요한 패키지를 미리 설치해 둘 필요는 없습니다.
 모델은 두 곳에서 내려받습니다.
 
 - 직접 학습한 모델 네 개(글자 찾기, 글씨 모양, 글자 크기·굵기, 대사 굵기 — 합쳐 약 365MB)는 [Releases](../../releases)의 `models-v1`에서 받아 프로그램 폴더의 `data/models`에 저장합니다.
-- 글자 읽기 모델(`manga-ocr`, `Hayai OCR`, `PaddleOCR-VL-For-Manga`)과 글자 모양 마스크(`comic-text-mask`)는 Hugging Face 기본 캐시 폴더에, 만화 특화 지우기 모델(`AnimeMangaInpainting`)은 `data/models/anime_lama`에 내려받습니다.
+- 글자 읽기 모델(`Hayai OCR 2.7 Supernova`, `Manga OCR Base CPT v2`, `PaddleOCR-VL 1.8 만화판`)과 글자 모양 마스크(`comic-text-mask`)는 Hugging Face 기본 캐시 폴더에, 만화 특화 지우기 모델(`AnimeMangaInpainting`)은 `data/models/anime_lama`에 내려받습니다.
 
 인터넷 연결을 확인하고 번역을 다시 시작하면 이미 받아 둔 파일은 건너뛰고 없는 모델만 다시 받습니다. 직접 학습한 모델 네 개가 계속 안 받아지면 위 Releases의 `models-v1`에서 직접 내려받아 `data/models` 폴더에 넣어도 됩니다.
 
@@ -133,8 +133,12 @@ python -m venv .venv
 
 ## 기반 기술
 
-[manga-ocr](https://github.com/kha-white/manga-ocr) · [Hayai OCR](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.5-nova) · [PaddleOCR-VL-For-Manga](https://huggingface.co/jzhang533/PaddleOCR-VL-For-Manga) · [RF-DETR](https://github.com/roboflow/rf-detr) · [comic-text-mask](https://huggingface.co/TareHimself/comic-text-mask) · [AnimeMangaInpainting (LaMa)](https://huggingface.co/dreMaz/AnimeMangaInpainting) · [skia-python](https://github.com/kyamagu/skia-python) · [Kiwi](https://github.com/bab2min/Kiwi)
+- 주 판독: [Hayai OCR 2.7 Supernova](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova/tree/90fc61482c33858ee9ea227cd797f6fdff33345c) · Apache-2.0. 이 판의 모델 코드와 [SigLIP2 설정](https://huggingface.co/google/siglip2-base-patch16-naflex/tree/b53b807d3a2d5e2b3911292f2d69e5341cdc064c)을 사용합니다. SigLIP2 가중치는 별도로 받지 않습니다.
+- 확인 판독: [Manga OCR Base CPT v2](https://huggingface.co/muscgab/manga-ocr-base-CPT/tree/783a691a35530dd6d09ca6331b5d58ba9e17bc39) · **CC BY-NC-SA 4.0**(저작자 표시·비영리·동일조건 변경허락).
+- 다시 읽기: [PaddleOCR-VL 1.8 만화판](https://huggingface.co/sorryhyun/paddleocr-vl-1.8-manga-ft/tree/f5dd948d65cc616b2f19ceb039a4b7a0c7bfa049/v1.1) · Apache-2.0. 저장소의 v1.1 폴더를 사용합니다.
+
+[RF-DETR](https://github.com/roboflow/rf-detr) · [comic-text-mask](https://huggingface.co/TareHimself/comic-text-mask) · [AnimeMangaInpainting (LaMa)](https://huggingface.co/dreMaz/AnimeMangaInpainting) · [skia-python](https://github.com/kyamagu/skia-python) · [Kiwi](https://github.com/bab2min/Kiwi)
 
 ## 라이선스
 
-코드는 [GPL-3.0](LICENSE)으로 공개합니다. 모델 파일은 위 학습 자료의 조건을 따라 비영리 용도로만 쓸 수 있습니다.
+코드는 [GPL-3.0](LICENSE)으로 공개합니다. 직접 학습한 모델은 위 학습 자료의 조건에 따라 비영리로만 사용합니다. 외부 모델은 각 모델의 라이선스를 따라야 하며, CPT v2는 상업적 이용을 허용하지 않습니다.

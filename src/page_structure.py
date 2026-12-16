@@ -62,6 +62,11 @@ UNSURE_FRAGMENT_MAX_CHARS = 4
 _KANA = re.compile("[%s-%s]" % (chr(0x3040), chr(0x30FF)))
 
 
+def short_reading(text):
+    """부호를 뺀 길이가 짧은 조각의 재판독 범위에 드는가."""
+    return len(_FRAGMENT_MARKS.sub("", text or "")) <= UNSURE_FRAGMENT_MAX_CHARS
+
+
 def _stray_fragment(element):
     """말풍선 밖 글이 글로 치지 않을 조각인지."""
     score = element.detection_score
@@ -351,6 +356,7 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
             boxes=[ft.text_box for ft in free_texts],
         )
         for free_text, new_size in zip(free_texts, new_sizes):
+            free_text.freeform_raw_size = free_text.font_size
             if new_size != free_text.font_size:
                 free_text.font_size = new_size
         page_data.freeform_texts = free_texts

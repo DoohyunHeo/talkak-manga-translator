@@ -377,7 +377,8 @@ class Pass1Stage:
         changed = [element for element in elements
                    if (element.translated_text, element.translation_status) != before[id(element)]]
         flipped = {page.source_page for page in pages for element in page.text_elements()
-                   if element.translation_status != before[id(element)][1]}
+                   if element.translation_status != before[id(element)][1]
+                   or bool((element.translated_text or "").strip()) != bool((before[id(element)][0] or "").strip())}
         return changed, flipped
 
     def _count_outcomes(self, pages):

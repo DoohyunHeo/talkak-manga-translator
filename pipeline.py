@@ -9,7 +9,7 @@ import torch
 
 from src import break_request, config, detection, fit_translation, model_files, model_loader, phrase_rules, serialization
 from src.checkpoint import CheckpointManager
-from src.font_relative import apply_book_styles, prepare_book_styles
+from src.font_relative import apply_book_styles, harmonize_typeset_freeforms, prepare_book_styles
 from src.glossary import load_dictionary
 from src.pass1_stage import Pass1Stage
 from src.pass2_stage import Pass2Stage
@@ -489,6 +489,8 @@ class MangaTranslationPipeline:
             if first_attempt and self._early_styles and self._early_styles.unreadable and not self._stop_requested():
                 self._early_styles = self._style_basis(book_pages)
             self._early_book = book_pages
+        for page in targets:
+            harmonize_typeset_freeforms(page, self._early_styles)
         if self._early_styles is None:
             logger.warning("글씨체 판정 모델이 없어 1단계 판정을 그대로 씁니다")
             return

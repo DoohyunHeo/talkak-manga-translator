@@ -1389,13 +1389,11 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
                   ))}
                 </select>
                 <span className="help"><Prose>
-                  글자를 읽고 지울 때 한 번에 처리하는 양입니다. 그래픽카드 메모리(VRAM)가 8GB 이상이면 ‘기본’을 권장합니다. 6GB면
-                  ‘기본의 1/4’을 권장합니다. 6GB보다 작으면 메모리가 모자라 번역할 수 없습니다. 가장 낮게 잡으면 메모리를 0.4GB쯤
-                  덜 쓰고 8%쯤 느려집니다.
+                  글자를 읽고 지울 때 한 번에 처리하는 양입니다. 그래픽카드 메모리(VRAM)가 8GB 이상이면 ‘기본’을, 6GB면 ‘기본의 1/4’을
+                  권장합니다. ‘기본의 1/4’은 글자를 다시 읽을 때만 해당 모델을 그래픽카드에 올려 메모리를 아낍니다.
                 </Prose></span>
                 <span className="help"><Prose>
-                  모든 모델은 RTX 5070 Ti(16GB)에서 시험했습니다. 6~14GB는 그 카드에서 쓸 수 있는 메모리를 그만큼으로 제한해서
-                  확인한 값입니다.
+                  RTX 5070 Ti(16GB)에서 메모리 사용량을 제한해 확인했습니다. 실제 카드와 원고에 따라 필요한 메모리는 달라질 수 있습니다.
                   {system?.gpu ? ` 지금 그래픽카드: ${system.gpu}` : ''}
                 </Prose></span>
               </div>

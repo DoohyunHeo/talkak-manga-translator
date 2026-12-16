@@ -280,7 +280,7 @@ def _usable_measurement(r, classes):
     if abs(sum(scores) - 1.) > (len(scores) + len(extra)) * .0001:
         return False
     return all(r.get(k) is None or (finite(r[k]) and r[k] > 0)
-               for k in ("w", "g", "size", "v", "wg", "ws"))
+               for k in ("w", "g", "raw_g", "size", "v", "wg", "ws"))
 
 
 
@@ -344,9 +344,11 @@ def measure_glyph(crop_pil, padded_pil=None, glyph_hint=None):
         return plain, None
     widest = max(b - a for a, b in columns)
     glyph = float(np.median([b - a for a, b in columns if b - a >= 0.62 * widest]))
-    if glyph_hint and glyph > _GLYPH_HINT_RATIO * glyph_hint:
-        glyph = float(glyph_hint)
-    return plain, glyph
+    return plain, _limit_glyph(glyph, glyph_hint)
+
+
+def _limit_glyph(glyph, hint):
+    return float(hint) if glyph and hint and glyph > _GLYPH_HINT_RATIO * hint else glyph
 
 
 _GLYPH_VIEW_MIN_DOT = 0.10   # 한 변이 글자 크기의 이 배인 정사각형보다 작은 잉크 덩어리는 톤 점·티로 보고 뺀다
@@ -493,7 +495,12 @@ def _use_model_strokes(records, strokes, unmeasured, views, glyph_views, size_mo
         for (key, (view, outlined)), (em, stroke) in zip(views.items(), size_model.measure([v for v, _ in views.values()])):
             short = records[key]["short"]
             if outlined and short:
-                records[key]["g"] = _view_glyph(view, records[key]["size"]) or records[key]["g"]
+                width = measure_glyph(view)[1]
+                if width:
+                    if "raw_g" in records[key]:
+                        records[key]["raw_g"] = width
+                    size = records[key]["size"]
+                    records[key]["g"] = _limit_glyph(width, size / _SIZE_PER_GLYPH if size else None)
             if not stroke:
                 continue
             strokes[key] = stroke
@@ -587,8 +594,8 @@ def _measure(book_pages, input_dir, size_model=None, *, only=None, captions=None
     # Workers compute independent CPU measurements only. Keep the queue bounded
     # and consume it in source order so model batches and records stay unchanged.
     def measure_cpu(item):
-        _, _, crop_pil, padded, hint, _, _ = item
-        plain, glyph = measure_glyph(crop_pil, padded, hint)
+        _, _, crop_pil, padded, _, _, _ = item
+        plain, glyph = measure_glyph(crop_pil, padded)
         stem = measure_stem(crop_pil)
         return plain, glyph, stem, int(round(estimate_text_angle(crop_pil)))
 
@@ -617,12 +624,14 @@ def _measure(book_pages, input_dir, size_model=None, *, only=None, captions=None
                 yield ready, future.result()
 
     for item, (plain, glyph, stem, tilt) in measured():
-        key, element, crop_pil, padded, _, image, crop = item
-        records[key] = {"w": None, "plain": plain, "g": glyph, "size": element.font_size,
+        key, element, crop_pil, padded, hint, image, crop = item
+        records[key] = {"w": None, "plain": plain, "g": _limit_glyph(glyph, hint), "size": element.font_size,
                         "v": round(stem, 2) if stem else None,
                         "short": len(_PUNCT.sub("", element.original_text or "")) <= _SHORT_CHARS,
                         "dots": bool(_DOTS_ONLY.fullmatch(element.original_text or "")),
                         "tilt": tilt}
+        if element.freeform_raw_size is not None:
+            records[key]["raw_g"] = glyph  # 번역이 끝나고 실제 식자 크기에 맞춰 제한할 수 있게 원폭도 보존
         keys.append(key)
         strokes[key] = element.stroke_per_em
         if element.stroke_per_em is None:
@@ -702,6 +711,14 @@ def load_or_measure(book_pages, output_dir, input_dir, callback=None, *, size_mo
 
     skipped = exclusions("too_small")
     legacy_skipped = exclusions("legacy_skipped") - skipped
+    # 원래 크기가 없는 옛 대사집은 기존 기록을 그대로 쓴다.
+    for page in book_pages:
+        for text in page.freeform_texts:
+            if text.freeform_raw_size is not None:
+                key = _key(page.source_page, text)
+                if key in valid and "raw_g" not in old[key]:
+                    valid.discard(key)
+                legacy_skipped.discard(key)
     missing = inputs.keys() - valid - skipped - legacy_skipped
     captions = saved.get("captions")
     captions = {k: v for k, v in captions.items() if k in valid} if isinstance(captions, dict) else {}
@@ -1285,12 +1302,38 @@ def _book_dialogue_size(book_pages, elements, names, bold_rule, narration_as_sta
     return median_size(sizes)
 
 
+def harmonize_typeset_freeforms(page, prepared):
+    """번역과 로고 제외가 끝난 뒤 실제로 식자할 자동 크기만 다시 맞춘다."""
+    from src.page_structure import harmonize_freeform_sizes
+    page.draw_sizes.clear()
+    texts = [t for t in page.freeform_texts if t.freeform_raw_size is not None
+             and t.size_choice is None and (t.translated_text or "").strip()]
+    if not texts:
+        return
+    sizes = harmonize_freeform_sizes(
+        [(t.font_style, t.freeform_raw_size) for t in texts], boxes=[t.text_box for t in texts])
+    for text, size in zip(texts, sizes):
+        # 외곽선을 걷어내고 다시 잰 줄의 측정값과 글자 비율은 보존한다.
+        if prepared and prepared.elements.get(_key(page.source_page, text), {}).get("sv"):
+            continue
+        if size != text.font_size:
+            page.draw_sizes[id(text)] = size, text.font_char_ratio, None
+
+
 def _match_visible_size(target_pages, elements):
     """식자할 글자 크기를 원문 글자 폭과 글꼴의 한글 높이에 맞춘다. 바꾼 수를 돌려준다."""
     changed = 0
     for page in target_pages:
         for element in page.text_elements():
             r = elements.get(_key(page.source_page, element))
+            if id(element) in page.draw_sizes and r:
+                # 글자 폭 제한도 식자용 크기로 다시 계산한다. 지우기에는 이전 측정값을 그대로 쓴다.
+                size, ratio, _ = page.draw_sizes[id(element)]
+                width = _limit_glyph(r.get("raw_g"), size / _SIZE_PER_GLYPH if size else None)
+                adjusted, visible = _visible_size(size, width, _hangul_body_ratio(element.font_style))
+                if ratio and size and adjusted != size:
+                    ratio *= adjusted / size
+                page.draw_sizes[id(element)] = adjusted, ratio, visible
             new_size, wanted = _visible_size(element.font_size, r.get("g") if r else None,
                                              _hangul_body_ratio(element.font_style))
             if wanted is None:
