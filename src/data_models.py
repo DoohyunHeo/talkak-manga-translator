@@ -56,6 +56,8 @@ class TextElement:
     stroke_score: Optional[float] = field(default=None, init=False, compare=False, repr=False)   # 세로획 배율을 섞지 않은 굵기 점수
     weight_score: Optional[float] = field(default=None, init=False, compare=False, repr=False)   # 말풍선 밖 글의 굵기 점수
     visible_size: Optional[float] = field(default=None, init=False, compare=False, repr=False)   # 원문 글자 폭으로 잰 보이는 크기
+    judged_size: Optional[float] = field(default=None, init=False, compare=False, repr=False)    # 식자용으로 맞추기 전의 판정 크기
+    drawn_cap: Optional[int] = field(default=None, init=False, compare=False, repr=False)        # 그릴 수 있는 가장 큰 크기
     style_inverted: bool = field(default=False, init=False, compare=False, repr=False)           # 어두운 바탕을 뒤집어 잰 흰 글자
     stroke_gain: Optional[float] = field(default=None, init=False, compare=False, repr=False)    # 손글씨·장식 글씨의 획을 키울 몫 (0~1)
     # 글자 읽기(extractor)가 붙이고 쪽 구조화(page_structure)가 읽는다 — 두 판독이 달라 다시 읽었는데 그 판독의 확신이 낮다

@@ -38,6 +38,8 @@ BLOWUP_BOX_RATIO = 1.25
 DUPLICATE_OVERLAP = 0.6
 # 같은 자리를 두 번 읽은 판독이 이만큼 닮으면 같은 글로 본다 — 긴 글은 부호 하나쯤 다르게 읽힌다
 SAME_READING_RATIO = 0.9
+# 긴 글의 한 토막을 따로 다시 읽은 조각은 글자의 이 비율까지 달리 읽혀도 그 글의 일부로 본다 — 탁점·닮은 글자
+MISREAD_PART_RATIO = 1 / 3
 # 말풍선 안 글자 없이 말풍선 밖 글자만 품은 말풍선은 탐지 점수가 이 이상일 때만 그 글자를 말풍선 대사로 끌어온다 —
 # 점수가 낮은 말풍선 상자는 테두리 없는 글·간판·제목 띠를 감싼 헛잡이가 많다
 PULL_MIN_BUBBLE_SCORE = 0.5
@@ -271,10 +273,20 @@ def _letters(text):
     return "".join(ch for ch in _plain(text) if ch.isalnum())
 
 
+def _misread_part(a, b):
+    """a가 b의 한 토막을 몇 글자 달리 읽은 것인가 — 같은 길이의 토막과 다른 글자가 a의 MISREAD_PART_RATIO 이하."""
+    return any(sum(x != y for x, y in zip(a, b[start:start + len(a)])) <= MISREAD_PART_RATIO * len(a)
+               for start in range(len(b) - len(a) + 1))
+
+
 def _rereads_part(part, whole):
-    """part가 whole과 같은 자리를 다시 읽었고(_reads_again), 판독이 whole의 일부인가."""
+    """part가 whole과 같은 자리를 다시 읽었고, 판독이 whole의 일부이거나 그 일부를 몇 글자 달리 읽은 것인가."""
     a, b = _letters(part.original_text), _letters(whole.original_text)
-    return part is not whole and bool(a) and len(a) < len(b) and a in b and _reads_again(part, whole)
+    if part is whole or not a or len(a) >= len(b):
+        return False
+    if a in b:
+        return _reads_again(part, whole)
+    return _overlap_of_smaller(part.text_box, whole.text_box) >= DUPLICATE_OVERLAP and _misread_part(a, b)
 
 
 def drop_partial_rereads(page_texts, free_texts):
