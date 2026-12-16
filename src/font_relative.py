@@ -29,6 +29,7 @@
 """
 import hashlib
 from collections import deque
+from fractions import Fraction
 from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
@@ -1190,8 +1191,14 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
                 else f"가장 흔한 굵기 {bold_rule.common:.4f}, 기준 글자 크기 {bold_rule.size:.0f}")
     if not narration_as_standard:
         _caption_boxes_in_narration(target_pages, input_dir, captions)
+    judged = [(element, _exact(element.font_size)) for page in target_pages for element in page.text_elements()]
     _match_visible_size(target_pages, elements)
+    matched = [_exact(element.font_size) for element, _ in judged]
     _soften_sizes(target_pages, book_size)
+    for (element, raw), old in zip(judged, matched):
+        pressed = _exact(element.font_size)
+        element.judged_size = float(raw)
+        element.drawn_cap = drawn_size_cap(raw, raw * pressed / old if old and pressed != old else raw)
 
 
 def _caption_boxes_in_narration(pages, input_dir, captions=None):
@@ -1318,6 +1325,20 @@ def harmonize_typeset_freeforms(page, prepared):
             continue
         if size != text.font_size:
             page.draw_sizes[id(text)] = size, text.font_char_ratio, None
+
+
+# 그린 글자 크기는 판정 크기의 이 배를 넘지 않는다 (drawn_cap)
+_DRAWN_SIZE_CAP = Fraction(11, 10)
+
+
+def _exact(size):
+    return Fraction(str(size or 0))
+
+
+def drawn_size_cap(judged, pressed=None):
+    """그릴 수 있는 가장 큰 크기 — 판정 크기(judged)와 눌러 쓴 기준(pressed) 가운데 작은 쪽의 _DRAWN_SIZE_CAP배."""
+    judged = _exact(judged)
+    return math.floor(min(judged, judged if pressed is None else pressed) * _DRAWN_SIZE_CAP)
 
 
 def _match_visible_size(target_pages, elements):

@@ -30,6 +30,7 @@ from src.bubble_jobs import TextJob, rewrap_allowed, page_dialogue_px, plan_spee
 from src.freeform_jobs import (
     follow_rim, freeform_neighbors, freeform_setup, mark_rim_carriers, multi_column_caption,
 )
+from src.drawn_cap import cap_bubbles, cap_freeform
 from src.job_finalize import finalize_bubble, finalize_job
 from src.page_sizes import (
     apply_dialogue_consistency, grow_dialogue, grow_emphasis, grow_emphasis_at_seams, match_attached_finals,
@@ -136,7 +137,8 @@ def _draw_freeform_texts(img_pil, page_data, bubble_text_rects, finalized, repor
             target_width=geometry.target_width, target_height=geometry.target_height, geometry=geometry,
             occupied_rects=tuple(occupied_rects), img_size=img_size, fixed_size=fixed,
         )
-        rendered = typeset_qa.legible(img_pil, finalize_job(job, img_size, finalized, report))
+        rendered = cap_freeform(job, finalize_job(job, img_size, finalized, report), img_size, finalized, report)
+        rendered = typeset_qa.legible(img_pil, rendered)
         typeset_qa.composite(img_pil, rendered)
         finalized.append(rendered)
         occupied_rects.append(rendered.bbox)
@@ -246,6 +248,7 @@ def render_page_text(inpainted_image, page_data: PageData, skip_steps=(), trace=
     if turned:
         regrow_after_upright(bubble_jobs, finalized, attached_groups, turned, img_size, report)
     match_attached_finals(bubble_jobs, finalized, attached_groups, img_size, report)
+    cap_bubbles(bubble_jobs, finalized, attached_groups, img_size, report)
     bubble_text_rects = []
     for at, rendered in enumerate(finalized):
         rendered = finalized[at] = typeset_qa.legible(img_pil, rendered)
