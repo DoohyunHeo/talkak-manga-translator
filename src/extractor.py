@@ -70,6 +70,9 @@ def extract_text_properties(models, batch_images_rgb, text_items, stats=None, cl
         if not _is_valid_text(ocr_text, item["box"]):
             dropped["ocr_invalid"] += 1
             continue
+        if item.get("class_name") == "free_text" and _is_long_mark_only(ocr_text):
+            dropped["ocr_invalid"] += 1
+            continue
         if _is_probably_artwork(item.get("crop")):
             # 컬러 일러스트를 텍스트로 오인하면 그림을 지우고 글자를 식자하는
             # 사고가 난다. 만화 글자는 컬러 페이지에서도 저채도이므로
@@ -170,6 +173,20 @@ def _is_valid_text(text, box):
     if not any(_is_cjk_or_kana(c) or c.isalpha() for c in text):
         return False
     return True
+
+
+_LONG_MARKS = "ー〜~—―－"
+_SMALL_TSU = "っッ"
+_MARK_PUNCT = re.compile(r"[\s…・.。、,!?！？\-⋯‥]")
+
+
+def _is_long_mark_only(text):
+    """판독이 글자 없이 장음 부호뿐인가 — 문장부호를 빼고 장음 부호만 남거나, 장음 부호로 시작해 장음 부호와 작은 っ만 있는 글."""
+    letters = _MARK_PUNCT.sub("", text.strip())
+    if not letters:
+        return False
+    return all(c in _LONG_MARKS for c in letters) or (
+        letters[0] in _LONG_MARKS and all(c in _LONG_MARKS + _SMALL_TSU for c in letters))
 
 
 def _is_cjk_or_kana(char):
