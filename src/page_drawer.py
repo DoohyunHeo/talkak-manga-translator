@@ -17,6 +17,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from src import config, typeset_qa
+from src.apart_texts import restore_original
 from src.final_ink import refine, restore_shouts, strengthen_folded, strengthen_tone_columns
 from src.source_rim import mark_source_rims
 from src.reading_order import panel_frame
@@ -36,15 +37,15 @@ from src.freeform_jobs import (
     follow_rim, freeform_neighbors, freeform_setup, mark_rim_carriers, multi_column_caption, settle_bare_rims,
 )
 from src.drawn_cap import cap_bubbles, cap_freeform
-from src.body_size import calibrated_freeform, match_bodies
+from src.body_size import calibrated_freeform, match_bodies, restore_small_captions
 from src.outside_pop import settle_outside_pop
 from src.bubble_rows import place_bubble_rows
-from src.bubble_position import balance_source_center, ease_contacts
+from src.bubble_position import avoid_ink, balance_source_center, ease_contacts
 from src.freeform_layers import source_layers
 from src.opening_emphasis import emphasize_openings
 from src.speech_lead import place_speech_leads
 from src.stroke_restore import restore_source_strokes
-from src.job_finalize import finalize_bubble, finalize_job
+from src.job_finalize import balance_final_ink, finalize_bubble, finalize_job
 from src.glyph_metrics import freeform_body_angle
 from src.item_lines import split_item_lines
 from src.freeform_rows import level_row_sizes, place_separate_rows, split_staggered_texts
@@ -67,7 +68,7 @@ _COLUMN_NEIGHBOR_RATIO = 0.9
 _WEIGHT_CHOICE_GAIN = {"standard": 0.0, "semibold": 0.5, "shouting": 1.0}
 
 
-def _column_follow(img_pil, page_data, bubble_text_rects, screen_rows, dialogue_px, page_gray):
+def _column_follow(img_pil, page_data, bubble_text_rects, screen_rows, dialogue_px, page_gray, clean_gray):
     """{말풍선 밖 글 번호: 곁의 세로 글을 따라 세로로 쓸 크기 비율}."""
     texts = page_data.freeform_texts
     keys = [i for i, text in enumerate(texts)
@@ -81,7 +82,7 @@ def _column_follow(img_pil, page_data, bubble_text_rects, screen_rows, dialogue_
     def stands(i):
         element, font_path, style = freeform_setup(img_pil, texts[i], dialogue_px)
         plan, _ = plan_freeform_text(element, bubble_text_rects, img_size, font_path, style, page_gray=page_gray,
-                                     **freeform_neighbors(page_data, i))
+                                     frame_gray=clean_gray, **freeform_neighbors(page_data, i))
         return plan.vertical
 
     def near(i, j):
@@ -117,6 +118,341 @@ def _turn_freeform(element, plan, geometry, font_path, style, occupied, img_size
     return follow_rim(turned, element)
 
 
+def _strip_style(style, element, frame, original, gray):
+    # 외접 상자의 흰 여백을 빼고 검은 띠 안에서 지워진 흰 획만 확인한다.
+    look = element.look or {}
+    if (original is None or original.ndim != 3 or element.look_chosen or look.get("basis") not in (None, "ink", "plain")
+            or any(look.get(k) for k in ("outline", "rim_px", "tint", "rim_tint"))
+            or style.outer_color is not None or style.hollow_body or style.item_colors):
+        return style
+    mask, x, y = frame.interior
+    h, w = mask.shape
+    inside = mask.astype(bool)
+    ground = gray[y:y+h, x:x+w][inside]
+    if not ground.size or np.mean(ground < 64) < 0.98:
+        return style
+    source = original[y:y+h, x:x+w][inside]
+    white = (source.min(axis=1) >= 200) & (ground < 64)
+    if not 0.025 <= white.mean() <= 0.45:
+        return style
+    return replace(style, color=(255, 255, 255), stroke_width=0.0, stroke_color=(0, 0, 0))
+
+
+def _plate_positions(gray, rect, others, page, frame, minimum):
+    """밝은 바탕에서 보호 영역과 이미 인쇄한 글을 뺀다."""
+    import cv2
+
+    x, y, r, b = rect
+    blocked = (gray[y:b, x:r] < minimum).astype(np.uint8)
+    for left, top, right, bottom in (*page.label_boxes, *page.panel_boxes, *page.untouched_boxes,
+                                     *(box for _, box in page.erase_guard_holds)):
+        cv2.rectangle(blocked, (int(left)-x, int(top)-y), (int(right)-x, int(bottom)-y), 1, -1)
+    for poly in page.protected_polygons:
+        cv2.fillConvexPoly(blocked, np.asarray(poly, np.int32) - (x, y), 1)
+    for other in others:
+        if other.layer is None:
+            continue
+        u, v = other.paste_x, other.paste_y
+        l, t = max(x, u), max(y, v)
+        end, base = min(r, u + other.layer.width), min(b, v + other.layer.height)
+        if l < end and t < base:
+            a = np.asarray(other.layer.getchannel("A"))
+            blocked[t-y:base-y, l-x:end-x] |= a[t-v:base-v, l-u:end-u] > 0
+    if minimum > 128:
+        blocked = cv2.dilate(blocked, np.ones((3, 3), np.uint8))
+    if frame and frame.interior:
+        mask, u, v = frame.interior
+        allowed = np.zeros_like(blocked)
+        l, t = max(x, u), max(y, v)
+        end, base = min(r, u + mask.shape[1]), min(b, v + mask.shape[0])
+        if l < end and t < base:
+            allowed[t-y:base-y, l-x:end-x] = mask[t-v:base-v, l-u:end-u] > 0
+        blocked |= allowed == 0
+    return blocked
+
+
+def _nearest_plate(trial, ctx, blocked, center, reach):
+    """회전 보간 끝까지 실제 알파로 빈 자리를 찾고 정수 좌표에서 재검사한다."""
+    import cv2
+    from src.alpha_contact import touches
+
+    if trial.ink_bbox is None:
+        return
+    alpha = np.asarray(trial.layer.getchannel("A")) > 0
+    l, t, r, b = trial.layer.getchannel("A").getbbox()
+    ink = alpha[t:b, l:r].astype(np.uint8)
+    if any(a > b for a, b in zip(ink.shape, blocked.shape)):
+        return
+    x, y = ctx.safe_rect[:2]
+    score = cv2.matchTemplate(blocked, ink, cv2.TM_CCORR)
+    rows, cols = np.nonzero(score < .5)
+    if not len(rows):
+        return
+    dist = (cols + x + ink.shape[1]/2 - center[0])**2 + (rows + y + ink.shape[0]/2 - center[1])**2
+    i = dist.argmin()
+    if dist[i] > reach**2:
+        return
+    u, v = int(cols[i]), int(rows[i])
+    if (blocked[v:v+b-t, u:u+r-l] & ink).any():
+        return
+    placed = typeset_qa.moved(trial, (x+u-l-trial.paste_x, y+v-t-trial.paste_y))
+    full = replace(placed, ink_offset=(0, 0), ink_mask=alpha, fit_mask=None)
+    if typeset_qa.evaluate(full, ctx).ok and not touches(placed, ctx.occupied):
+        return placed
+
+
+def _plate_layouts(old, element, escaped):
+    """작아진 한 줄은 먼저 테만 줄이고, 밀려난 글은 어절 경계에서만 더 나눈다."""
+    plan = old.plan
+    size = plan.font_size
+    style = replace(plan.style, stroke_width=1.)
+    if not escaped:
+        limit = min(round(element.judged_size), size + max(2, round(size * .35)))
+        for px in range(limit, size, -1):
+            yield replace(plan, font_size=px, style=style)
+        return
+    texts = [plan.text]
+    source = element.translated_text or ""
+    if rewrap_allowed(element) and "\n" not in source and 2 <= len(source.split()) <= 6:
+        for pos, ch in enumerate(plan.text):
+            if ch == " ":
+                texts.append(plan.text[:pos] + "\n" + plan.text[pos+1:])
+        texts.append(source.replace(" ", "\n"))
+    for px in range(size, max(config.MIN_READABLE_TEXT_SIZE, round(.8*size))-1, -1):
+        for text in dict.fromkeys(texts):
+            new = replace(plan, text=text, style=style, font_size=px)
+            if text == plan.text or typeset_qa.is_safe_alternative(plan, new, source):
+                yield new
+
+
+def _band_edges(gray, box):
+    """상자 중심의 위아래를 둘러싼 긴 두 변 중 가장 가까운 평행 쌍을 잰다."""
+    import cv2
+
+    x, y, r, b = box
+    w, h = r-x, b-y
+    pad = min(w, h)//2
+    l, t = max(0, x-pad), max(0, y-pad)
+    crop = gray[t:b+pad//4, l:r+pad]
+    edges = cv2.HoughLinesP(cv2.Canny(crop, 70, 150), 1, np.pi/360, round(.23*w),
+                             minLineLength=round(.49*w), maxLineGap=max(4, round(.05*h)))
+    if edges is None:
+        return
+    sides = []
+    for i, j, u, v in edges[:, 0]:
+        angle = np.degrees(np.arctan2(j-v, u-i))
+        if not 6 <= abs(angle) <= 60:
+            continue
+        rad = np.radians(angle)
+        d = ((x+r)/2-l-i)*np.sin(rad) + ((y+b)/2-t-j)*np.cos(rad)
+        if .12*h < abs(d) < .7*h:
+            sides.append((d, angle))
+    pairs = [(a-below, (top+bottom)/2, a, below) for a, top in sides for below, bottom in sides
+             if a > 0 > below and abs(top-bottom) < 4 and .32*h < a-below < h]
+    if pairs:
+        return min(pairs)
+
+
+def _fit_band(old, element, box, gray, page, others, row):
+    """기울기가 빠진 큰 글을 지워진 본획 가까이에 두고 띠 밖과 그림을 모두 피한다."""
+    import cv2
+
+    plan = old.plan
+    x, y, r, b = box
+    w, h = r-x, b-y
+    source = element.translated_text or ""
+    if (min(w, h) < 12 or not .65*h < w < 2*h or plan.font_size < .16*h or "\n" not in plan.text
+            or not source or "\n" in source or not rewrap_allowed(element) or page.image_rgb is None
+            or _role_dark(old, gray)[0] < .025 * plan.font_size**2):
+        return
+    dark = min(plan.style.color[:3]) >= 230
+    if not dark and max(plan.style.color[:3]) > 50:
+        return
+    paper = gray[y:b, x:r]
+    ink = page.image_rgb[y:b, x:r]
+    removed = ((ink.min(2) > 190) & (paper < 65) if dark else (ink.max(2) < 75) & (paper >= 170))
+    if not .035 < removed.mean() < .35:
+        return
+    edges = _band_edges(gray, box)
+    if not edges:
+        return
+    height, angle, above, below = edges
+    sy, sx = np.nonzero(removed)
+    center = (float(np.median(sx)+x), float(np.median(sy)+y))
+    pad = round(.18 * min(w, h))
+    l, t = max(0, x-pad), max(0, y-pad)
+    rect = l, t, min(gray.shape[1], r+pad), min(gray.shape[0], b+pad)
+    back = 255-gray if dark else gray
+    blocked = _plate_positions(back, rect, others, page, None, 180 if dark else 160)
+    margin = max(2, round(.06*plan.font_size))
+    blocked = cv2.dilate(blocked, np.ones((2*margin+1, 2*margin+1), np.uint8))
+    yy, xx = np.indices(blocked.shape)
+    rad = np.radians(angle)
+    normal = (xx+l-(x+r)/2)*np.sin(rad) + (yy+t-(y+b)/2)*np.cos(rad)
+    gap = .06*height
+    blocked |= (normal < -above+gap) | (normal > -below-gap)
+    ctx = typeset_qa.QAContext(gray.shape[::-1], rect, occupied=others, full_ink=True)
+    style = replace(plan.style, stroke_width=0. if dark else 1.)
+    texts = [source] if dark else [plan.text]
+    if not dark:
+        texts.extend(source[:i]+"\n"+source[i+1:] for i, c in enumerate(source) if c == " ")
+    safe = [text for text in dict.fromkeys(texts)
+            if typeset_qa.is_safe_alternative(plan, replace(plan, text=text), source)]
+    for size in range(min(plan.font_size, round(.85*height)),
+                      max(config.MIN_READABLE_TEXT_SIZE, round(.45*plan.font_size))-1, -1):
+        for text in safe:
+            trial = replace(plan, angle=float(angle), style=style, text=text, line_join=None,
+                            align="center", anchor="mm", center_x=center[0], center_y=center[1], font_size=size)
+            row.renders += 1
+            placed = _nearest_plate(typeset_qa.render_plan(trial), ctx, blocked, center, .22*min(w, h))
+            if placed and all(a <= b for a, b in zip(_role_dark(placed, gray), _role_dark(old, gray))):
+                return placed, ctx, "dark_band" if dark else "paper_band"
+
+
+def _turned_outline(original, patch, size):
+    """흰 바탕에 검은 테로 둘러싸인 넓은 흰 속이 여러 글자에서 반복되는지 본다."""
+    import cv2
+
+    if np.mean(patch >= 235) < .98:
+        return False
+    line = original.max(axis=2) < 170
+    if not .06 < line.mean() < .32:
+        return False
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((~line).astype(np.uint8), connectivity=4)
+    x, y, w, h, area = stats.T
+    closed = ((x > 0) & (y > 0) & (x+w < patch.shape[1]) & (y+h < patch.shape[0])
+              & (area >= .03*size**2) & (area < size**2))
+    inside = closed[labels]
+    near = cv2.dilate(inside.astype(np.uint8), np.ones((5, 5), np.uint8))
+    return closed.sum() >= 8 and .55*line.sum() < inside.sum() < 1.6*line.sum() and near[line].mean() > .65
+
+
+def _light_plate(old, e, box, gray, page, others, row, geometry):
+    x, y, r, b = box
+    h, w = gray.shape
+    center = ((x+r)/2, (y+b)/2)
+    plan = old.plan
+    size = plan.font_size
+    patch = gray[y:b, x:r]
+    if ("\n" in plan.text and page.image_rgb is not None
+            and _turned_outline(page.image_rgb[y:b, x:r], patch, size)):
+        rect = (max(0, x-2*size), max(0, y-2*size), min(w, r+2*size), min(h, b+2*size))
+        ctx = typeset_qa.QAContext((w, h), rect, occupied=others, full_ink=True)
+        style = _role_style(plan, "outlined_face", None)
+        row.renders += 1
+        trial = typeset_qa.render_plan(replace(plan, style=style))
+        if trial.ink_bbox is None:
+            return
+        blocked = _plate_positions(gray, rect, others, page, geometry.frame, 200)
+        yy, xx = np.nonzero(np.asarray(trial.layer.getchannel("A")))
+        full = replace(trial, ink_mask=np.asarray(trial.layer.getchannel("A")) > 0, ink_offset=(0, 0), fit_mask=None)
+        if (typeset_qa.evaluate(full, ctx).ok
+                and not blocked[yy+trial.paste_y-rect[1], xx+trial.paste_x-rect[0]].any()):
+            return trial, ctx, "turned_outline"
+        return
+    cx, cy = center
+    distance = np.hypot(cx-plan.center_x, cy-plan.center_y)
+    escaped = distance > max(2*size, (b-y)*.7)
+    if escaped:
+        if np.mean(patch >= 160) < .94:
+            return
+        yy, xx = np.nonzero((np.asarray(old.layer.getchannel("A")) > 0) & (np.asarray(old.layer.convert("L")) < 100))
+        yy, xx = yy + old.paste_y, xx + old.paste_x
+        if (not len(xx) or min(xx.min(), yy.min()) < 0 or xx.max() >= w or yy.max() >= h
+                or np.mean(gray[yy, xx] < 100) < .15):
+            return
+    elif "\n" in plan.text and distance > .5*size:
+        return
+    elif size >= .92 * e.judged_size or np.mean(patch >= 185) < .72 or np.median(patch) < 220:
+        return
+    frame = geometry.frame
+    pad = size if escaped else round(.5 * size)
+    rect = (max(0, x-pad), max(0, y-pad), min(w, r+pad), min(h, b+pad))
+    blocked = _plate_positions(gray, rect, others, page, frame, 155 if escaped else 128)
+    ctx = typeset_qa.QAContext((w, h), rect, occupied=others, full_ink=True,
+                               interior=frame.interior if frame else None)
+    reach = min(distance * .6, (r-x)*.42) if escaped else size * .6
+    for option in _plate_layouts(old, e, escaped):
+        row.renders += 1
+        trial = _nearest_plate(typeset_qa.render_plan(option), ctx, blocked, center, reach)
+        if trial is not None:
+            return trial, ctx, "plate_return" if escaped else "plate_thin"
+
+
+def _settle_plates(ground, gray, image, report, drawn, geometries):
+    from src.freeform_rows import replay
+
+    rows = {(row.kind, row.index): row for row in report.elements}
+    page = report.page
+    accepted = False
+    for at, (kind, index, old) in enumerate(drawn):
+        plan, style = old.plan, old.plan.style
+        if (kind != "freeform" or plan.vertical or old.ink_bbox is None
+                or plan.opening or style.item_colors or style.hollow_body
+                or style.outer_color is not None or style.stroke_width <= 2
+                or plan.lead_offset != (0, 0)):
+            continue
+        e = page.freeform_texts[index]
+        row = rows.get((kind, index))
+        look = e.look or {}
+        if (not row or not row.final.ok or e.user_edited or e.look_chosen or e.line_box or e.bounded_piece
+                or page.line_keys.get(id(e)) in report.pieces or not e.judged_size
+                or any(look.get(k) for k in ("tint", "rim_tint", "item_looks", "row_looks"))):
+            continue
+        x, y, r, b = map(round, e.text_box)
+        w, h = image.size
+        if not (0 <= x < r <= w and 0 <= y < b <= h):
+            continue
+        others = tuple(t for i, (_, _, t) in enumerate(drawn) if i != at)
+        box = x, y, r, b
+        if plan.angle:
+            if (plan.line_join or min(style.stroke_color[:3]) < 240 or max(style.color[:3]) > 64
+                    or look.get("polarity") != "dark" or look.get("outline") or look.get("rim_px")):
+                continue
+            result = _light_plate(old, e, box, gray, page, others, row, geometries[index])
+        else:
+            result = _fit_band(old, e, box, gray, page, others, row)
+        if not result:
+            continue
+        trial, ctx, strategy = result
+        if not accepted and not np.array_equal(np.asarray(image), np.asarray(replay(ground, drawn))):
+            return image
+        drawn[at] = kind, index, trial
+        row.plan_after, row.final = trial.plan, typeset_qa.evaluate(trial, ctx)
+        row.strategy += "+" + strategy
+        accepted = True
+    return replay(ground, drawn) if accepted else image
+
+
+
+def _fit_turned_ink(job, gray):
+    # 회전 보간과 테두리까지 포함한 실제 잉크가 안쪽에 드는지 확인한다.
+    mask, x, y = job.interior
+    height, width = mask.shape
+    sizes = range(job.plan.font_size, max(config.MIN_FONT_SIZE, int(job.plan.font_size * 0.8)) - 1, -1)
+    choices = [(job.plan.style, size) for size in sizes]
+    style = job.plan.style
+    look = job.element.look or {}
+    # 흰 판에서 자동으로 붙인 흰 테두리만 넘칠 때는 획을 더 줄이기 전에 테두리를 얇게 한다.
+    if (not job.element.look_chosen and style.stroke_width > 2 and min(style.stroke_color[:3]) >= 240
+            and max(style.color[:3]) <= 64 and style.outer_color is None and not style.hollow_body
+            and not any(look.get(k) for k in ("outline", "rim_px", "rim_tint", "tint"))
+            and mask.any() and np.mean(gray[y:y+height, x:x+width][mask > 0] >= 220) >= 0.9):
+        choices.extend((replace(style, stroke_width=1.0), size) for size in sizes)
+    for style, size in choices:
+        plan = replace(job.plan, font_size=size, style=style)
+        rendered = typeset_qa.render_plan(plan)
+        if rendered.layer is None:
+            break
+        rows, cols = np.nonzero(np.asarray(rendered.layer.getchannel("A")))
+        cols += rendered.paste_x - x
+        rows += rendered.paste_y - y
+        if (len(cols) and cols.min() >= 0 and rows.min() >= 0 and cols.max() < width and rows.max() < height
+                and mask[rows, cols].all()):
+            return replace(job, style=style, plan=plan, rendered=rendered)
+    return job
+
+
 def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, finalized, report, clean_gray,
                          screen_sizes=None, screen_rows=(), line_flow=None, row_groups=(), around=(), geometries=None):
     """번역된 말풍선 밖 글자를 계획·검수하고 페이지에 합성한다.
@@ -138,7 +474,7 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
     # 컷 경계 스캔용 그레이스케일 (가로 확장이 옆 칸/이미지 끝을 넘지 않게)
     page_gray = np.asarray(img_pil.convert("L"))
     dialogue_px = page_dialogue_px(page_data)
-    follow = _column_follow(img_pil, page_data, bubble_text_rects, screen_rows, dialogue_px, page_gray)
+    follow = _column_follow(img_pil, page_data, bubble_text_rects, screen_rows, dialogue_px, page_gray, clean_gray)
     group_of, waiting = {i: group for group in row_groups for i in group[0]}, {}
     for index, element in enumerate(page_data.freeform_texts):
         if not element.translated_text:
@@ -148,12 +484,24 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
         occupied = occupied_rects + [rendered.bbox for rendered in fixtures]
         element, font_path, style = freeform_setup(img_pil, element, dialogue_px)
         style = source_layers(page_data.image_rgb, clean_gray, element, font_path, style)
+        # 분리된 조각은 띠 전체가 없어도 중앙의 지운 바탕과 원래 흰 획으로 반전 인쇄를 판별한다.
+        if (element.bounded_piece and not element.look_chosen and page_data.image_rgb is not None
+                and clean_gray is not None and style.outer_color is None and not style.item_colors
+                and not style.hollow_body and not any((element.look or {}).get(k) for k in ("tint", "rim_tint"))):
+            x, y, r, b = map(int, element.text_box)
+            dx, dy = (r-x)//8, (b-y)//4
+            area = np.s_[y+dy:b-dy, x+dx:r-dx]
+            dark = clean_gray[area] < 64
+            if dark.size and dark.mean() >= .98:
+                white = page_data.image_rgb[area].min(axis=2) >= 200
+                if .025 <= (white & dark).mean() <= .45:
+                    style = replace(style, color=(255, 255, 255), stroke_width=0., stroke_color=(0, 0, 0))
         if index in (line_flow or {}):
             start, width = line_flow[index][:2]
             element = element.copy_with(text_box=[start, element.text_box[1], start + width, element.text_box[3]])
         plan, geometry = plan_freeform_text(element, occupied, img_size, font_path, style, page_gray=page_gray,
                                             screen_row=index in screen_rows, follow=follow.get(index),
-                                            **freeform_neighbors(page_data, index))
+                                            frame_gray=clean_gray, **freeform_neighbors(page_data, index))
         if geometries is not None:
             geometries[index] = geometry
         plan = follow_rim(plan, element)
@@ -200,6 +548,11 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
             if angle != element.angle:
                 element = element.copy_with(angle=angle)
                 plan = _turn_freeform(element, plan, geometry, font_path, style, occupied, img_size)
+        if geometry.frame and geometry.frame.interior and abs(element.angle) > config.MIN_ROTATION_ANGLE:
+            ink = _strip_style(plan.style, element, geometry.frame, page_data.image_rgb, clean_gray)
+            if ink != plan.style or plan.vertical:
+                style = ink
+                plan = replace(plan, style=ink)
         job = TextJob(
             kind="freeform", index=index, element=element, font_path=font_path, style=style, plan=plan,
             target_width=geometry.target_width, target_height=geometry.target_height, geometry=geometry,
@@ -207,6 +560,8 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
             interior=geometry.frame.interior if geometry.frame else None,
             occupied_rects=tuple(occupied), img_size=img_size, fixed_size=fixed,
         )
+        if job.interior and not fixed and abs(element.angle) > config.MIN_ROTATION_ANGLE:
+            job = _fit_turned_ink(job, clean_gray)
         others = finalized + fixtures
         rendered = cap_freeform(job, finalize_job(job, img_size, others, report), img_size, others, report)
         if geometry.frame:
@@ -365,7 +720,7 @@ def render_page_text(inpainted_image, page_data: PageData, skip_steps=(), trace=
     그대로다. skip_steps·trace와 보고서의 page는 _draw_page에 적은 대로다."""
     chosen = [element for element in page_data.text_elements() if element.look_chosen]
     if not chosen:
-        img_pil, report, _ = _draw_page(inpainted_image, page_data, skip_steps, trace, final_ground=final_ground)
+        img_pil, report, drawn = _draw_page(inpainted_image, page_data, skip_steps, trace, final_ground=final_ground)
     else:
         plain = page_data.without_choices()
         _, report, drawn = _draw_page(inpainted_image, plain, skip_steps, trace, separate=False)
@@ -389,10 +744,384 @@ def render_page_text(inpainted_image, page_data: PageData, skip_steps=(), trace=
     report.log()
     result = np.array(img_pil)
     # 수동 이동을 포함한 최종 합성에서도 번호판 안에는 글을 찍지 않는다.
+    restore_original(page_data, result, inpainted_image)
     for box in page_data.panel_boxes:
         x, y, r, b = map(int, box)
         result[y:b, x:r] = inpainted_image[y:b, x:r]
+    if page_data.erase_guard_holds:
+        clipped = []
+        for key, (x, y, r, b) in page_data.erase_guard_holds:
+            ground = inpainted_image[y:b, x:r]
+            pixels = int(np.count_nonzero(np.any(result[y:b, x:r] != ground, axis=2)))
+            if pixels:
+                clipped.append((key, pixels))
+            result[y:b, x:r] = ground
+        # 실제 합성 RGB에서 되돌린 화소만 센다. 같은 색인 알파는 여기서 검출되지 않는다.
+        report.erase_guard_clipped_rgb = tuple(clipped)
     return result, report
+
+
+def _role_style(plan, role, color):
+    style = plan.style
+    size = plan.font_size
+    if role == "solid_color":
+        return replace(style, color=color)
+    if role == "light_face":
+        return replace(style, color=(255, 255, 255), stroke_color=(112, 112, 112),
+                       stroke_width=min(2., .045*size), embolden=True, embolden_amount=1.15)
+    if role == "outlined_face":
+        return replace(style, color=(255, 255, 255), stroke_color=(0, 0, 0),
+                       stroke_width=.12*size, embolden=True, embolden_amount=1.25)
+    if role == "strong_face" and size >= 36:
+        return replace(style, embolden=True, embolden_amount=1.4, stroke_width=max(style.stroke_width, .14*size))
+
+
+def _role_dark(layer, gray):
+    alpha = np.asarray(layer.layer.getchannel("A"))
+    y, x = np.nonzero((alpha > 0) & (np.asarray(layer.layer.convert("L")) < 100))
+    yy, xx = y + layer.paste_y, x + layer.paste_x
+    valid = (yy >= 0) & (xx >= 0) & (yy < gray.shape[0]) & (xx < gray.shape[1])
+    dark = gray[yy[valid], xx[valid]] < 100
+    return int(dark.sum()), int((dark & (alpha[y[valid], x[valid]] >= 24)).sum())
+
+
+def _role_trial(old, trial, gray, ctx, protected, reach):
+    """복잡한 바탕에서는 본획이 그림에 묻히지 않는 가까운 자리를 찾는다."""
+    from src.alpha_contact import touches
+
+    if trial.ink_bbox is None:
+        return
+    import cv2
+
+    before = _role_dark(old, gray)
+    mask = np.asarray(trial.layer.getchannel("A")) > 0
+    ys, xs = np.nonzero(mask)
+    offsets = [(0, 0)]
+    if reach:
+        # 먼저 상관 연산으로 겹치는 먹이 늘지 않는 후보를 좁힌다.
+        x, y = trial.paste_x, trial.paste_y
+        h, w = mask.shape
+        l, t = max(0, x-reach), max(0, y-reach)
+        r, b = min(gray.shape[1], x+w+reach), min(gray.shape[0], y+h+reach)
+        if r-l < w or b-t < h:
+            return
+        ink = mask & (np.asarray(trial.layer.convert("L")) < 100)
+        costs = cv2.matchTemplate((gray[t:b, l:r] < 100).astype(np.uint8), ink.astype(np.uint8), cv2.TM_CCORR)
+        v, u = np.nonzero(costs <= before[0] + .5)
+        offsets = sorted(zip((u+l-x).tolist(), (v+t-y).tolist()), key=lambda p: p[0]**2 + p[1]**2)
+    for offset in offsets:
+        placed = typeset_qa.moved(trial, offset)
+        full = replace(placed, ink_mask=mask, ink_offset=(0, 0), fit_mask=None)
+        if (not typeset_qa.evaluate(full, ctx).ok or touches(placed, ctx.occupied)
+                or protected[ys + placed.paste_y, xs + placed.paste_x].any()):
+            continue
+        if all(a <= b for a, b in zip(_role_dark(placed, gray), before)):
+            return placed
+
+
+def _recover_roles(ground, image, report, drawn):
+    import cv2
+    from src.freeform_rows import replay
+
+    rows = {(row.kind, row.index): row for row in report.elements}
+    page = report.page
+    gray = None
+    accepted = False
+    for at, (kind, index, old) in enumerate(drawn):
+        if kind != "freeform" or old.ink_bbox is None:
+            continue
+        e = page.freeform_texts[index]
+        measured = (e.look or {}).get("letter_role")
+        row = rows.get((kind, index))
+        plan, style = old.plan, old.plan.style
+        if (not measured or not row or not row.final.ok or e.user_edited or e.look_chosen
+                or e.bounded_piece or e.line_box or page.line_keys.get(id(e)) in report.pieces
+                or plan.line_join or plan.angle or plan.opening or "center_native_ellipsis" in row.strategy
+                or style.color != (0, 0, 0) or style.stroke_color != (255, 255, 255)
+                or style.item_colors or style.hollow_body or style.outer_color is not None):
+            continue
+        role, color = measured
+        new = _role_style(plan, role, color)
+        if not new or new == style:
+            continue
+        if gray is None:
+            gray = cv2.cvtColor(ground, cv2.COLOR_RGB2GRAY)
+            protected = np.zeros_like(gray)
+            for x, y, r, b in (*page.label_boxes, *page.panel_boxes, *page.untouched_boxes):
+                cv2.rectangle(protected, (int(x), int(y)), (int(r), int(b)), 1, -1)
+            for polygon in page.protected_polygons:
+                cv2.fillConvexPoly(protected, np.asarray(polygon, np.int32), 1)
+        others = tuple(t for i, (_, _, t) in enumerate(drawn) if i != at)
+        reach = round(plan.font_size * .27) if role == "strong_face" else 0
+        x, y, r, b = old.ink_bbox
+        margin = reach + 4
+        rect = (x-margin, y-margin, r+margin, b+margin)
+        if reach:
+            # 집중선 너머로 옮길 때 긴 가로·세로 칸선을 넘지 않는다.
+            x, y = max(0, rect[0]), max(0, rect[1])
+            patch = gray[y:rect[3], x:rect[2]]
+            ink = (patch < 64).astype(np.uint8)
+            for shape in ((1, plan.font_size), (plan.font_size, 1)):
+                protected[y:rect[3], x:rect[2]] |= cv2.morphologyEx(
+                    ink, cv2.MORPH_OPEN, np.ones(shape, np.uint8), borderValue=0)
+        ctx = typeset_qa.QAContext(image.size, rect, occupied=others, full_ink=True)
+        variants = [new]
+        if role == "strong_face":
+            variants.extend(replace(new, embolden_amount=a) for a in (1., .7, .5, .35, .25))
+        if role == "light_face":
+            variants.append(replace(new, stroke_width=0.))
+        for variant in variants:
+            trial = typeset_qa.render_plan(replace(plan, style=variant))
+            row.renders += 1
+            result = _role_trial(old, trial, gray, ctx, protected, reach)
+            if result is not None:
+                break
+        if result is None:
+            continue
+        if not accepted and not np.array_equal(np.asarray(replay(ground, drawn)), np.asarray(image)):
+            return image
+        drawn[at] = kind, index, result
+        row.plan_after, row.final = result.plan, typeset_qa.evaluate(result, ctx)
+        row.strategy += "+" + role
+        accepted = True
+    return replay(ground, drawn) if accepted else image
+
+
+def _contact_plans(plan, element, width):
+    """좁은 자리에서는 어절 단위 줄바꿈과 작은 장평 보정을 먼저 비교한다."""
+    from src.text_renderer import LINE_HEAD_FORBIDDEN, LINE_TAIL_FORBIDDEN
+    from src.text_wrapping import (
+        count_midword_breaks, count_name_breaks, count_single_char_lines,
+        is_layout_equivalent, wrap_text_chars_loose, wrap_text_korean, wrap_text_seams,
+    )
+
+    source = element.translated_text or ""
+    if (not rewrap_allowed(element) or plan.vertical or abs(plan.angle) > 12
+            or plan.anchor != "mm" or plan.align != "center" or len(source) > 80):
+        return
+
+    # 좁은 칸의 긴 줄만 분할한다. 붙여야 하는 부호와 이름은 나누지 않는다.
+    splits = []
+    lines = plan.text.splitlines()
+    for i, line in enumerate(lines):
+        if len(line) < 4 or len(line)*plan.font_size < width:
+            continue
+        mid = len(line)//2
+        if (line[mid] in LINE_HEAD_FORBIDDEN or line[mid-1] in LINE_TAIL_FORBIDDEN
+                or not line[mid-1:mid+1].isalpha()):
+            continue
+        splits.append("\n".join(lines[:i]+[line[:mid], line[mid:]]+lines[i+1:]))
+    # 작은 기울기 때문에 좁은 칸의 양 끝이 넘치면 가로 배치로 돌린다.
+    floor = max(config.MIN_FONT_SIZE, round(.84 * plan.font_size), plan.font_size - 2)
+    for size in range(plan.font_size, floor - 1, -1):
+        for scale in (1., .9, .8):
+            style = replace(plan.style, horizontal_scale=plan.style.horizontal_scale * scale,
+                            line_spacing=max(plan.style.line_spacing, 1.28),
+                            stroke_width=min(plan.style.stroke_width, 1.))
+            texts = [plan.text, *splits]
+            for limit in (width, width * .85):
+                for wrap in (wrap_text_korean, wrap_text_seams, wrap_text_chars_loose):
+                    texts.append(wrap(source, plan.font_path, size, style, limit))
+            for text in dict.fromkeys(texts):
+                if (not is_layout_equivalent(source, text)
+                        or count_name_breaks(source, text) > count_name_breaks(source, plan.text)):
+                    continue
+                cost = (3 * (plan.font_size - size) + 15 * (1 - scale)
+                        + 4 * count_midword_breaks(source, text) + 6 * count_single_char_lines(text)
+                        + .3 * text.count("\n"))
+                yield cost, replace(plan, text=text, font_size=size, style=style, angle=0.)
+
+
+def _contact_fit(old, element, row, job, image, gray, page, others, side):
+    """원문 중심에 가까운 흰 바탕을 찾아 실제 알파 전체로 여백을 확인한다."""
+    from src.job_finalize import with_text_margin
+    from src.bubble_jobs import OUTLINE_MARGIN_RATIO
+
+    x, y, r, b = element.text_box
+    center = (x+r)/2, (y+b)/2
+    best = None
+    width = min(side[2]-side[0], job.safe_rect[2]-job.safe_rect[0])
+    blocked_by_rect = {}
+    for cost, plan in sorted(_contact_plans(old.plan, element, width), key=lambda p: p[0]):
+        if best and cost >= best[0]:
+            break
+        size = plan.font_size
+        rect = job.safe_rect
+        if job.element.room is None:
+            rect = with_text_margin(rect, size, job.margin_ratio)
+        # 여백 판정에 쓰지 않는 희미한 번짐도 분할선이나 실제 바탕의 선을 넘지 못한다.
+        pad = max(1, round(.25 * size))
+        left, top = max(rect[0]-pad, side[0]), max(rect[1]-pad, side[1])
+        right, bottom = min(rect[2]+pad, side[2]), min(rect[3]+pad, side[3])
+        if left >= right or top >= bottom:
+            continue
+        bounds = left, top, right, bottom
+        ctx = typeset_qa.QAContext(image.size, bounds, occupied=others, interior=job.interior,
+                                   interior_margin_ratio=OUTLINE_MARGIN_RATIO, full_ink=True)
+        trial = typeset_qa.render_plan(plan)
+        row.renders += 1
+        if bounds not in blocked_by_rect:
+            blocked_by_rect[bounds] = _plate_positions(gray, bounds, others, page, job, 200)
+        placed = _nearest_plate(trial, ctx, blocked_by_rect[bounds], center, 1.6 * size)
+        ctx = replace(ctx, safe_rect=rect)
+        if (placed is None or not typeset_qa.evaluate(placed, ctx).ok
+                or not typeset_qa.evaluate(placed, replace(ctx, full_ink=False)).ok):
+            continue
+        score = cost + ((placed.plan.center_x-center[0])**2 + (placed.plan.center_y-center[1])**2) / size**2
+        if not best or score < best[0]:
+            best = score, placed, ctx
+    return best
+
+
+def _share_room(pair, image, gray, page, others):
+    """원문 두 중심이 한 말풍선에 놓인 경우에만 좌우 순서를 지키며 함께 다시 맞춘다."""
+    def center(item):
+        x, y, r, b = item[1].text_box
+        return (x+r)/2, (y+b)/2
+
+    a, b = sorted(pair, key=center)
+    (x, y), (u, v) = center(a), center(b)
+    if u-x <= abs(y-v):
+        return
+    for _, _, _, job in (a, b):
+        if not job or job.interior is None or not job.safe_rect:
+            continue
+        l, t, r, d = job.safe_rect
+        if not (0 <= l <= x < u < r <= image.width and 0 <= t <= min(y, v) <= max(y, v) < d <= image.height):
+            continue
+        em = min(a[0].plan.font_size, b[0].plan.font_size)
+        gap = max(3, round(.55 * em))
+        # 먼저 놓인 큰 글도 줄을 나눌 수 있게 두 원문 사이에서 분할선을 바꿔 본다.
+        best = None
+        for fraction in (.5, .4, .6, .3, .7):
+            cut = round(x + (u-x) * fraction - gap/2)
+            fits = []
+            for item, side in ((a, (l, t, cut, d)), (b, (cut+gap, t, r, d))):
+                old, element, row, own = item
+                fit = _contact_fit(old, element, row, own or job, image, gray, page, others, side)
+                if not fit:
+                    break
+                fits.append(fit)
+            if len(fits) == 2:
+                score = fits[0][0] + fits[1][0]
+                if not best or score < best[0]:
+                    best = score, {id(item[0]): fit[1:] for item, fit in zip((a, b), fits)}
+        if best:
+            return best[1]
+
+
+def _separate_edge(old, image, gray, page, others, gap):
+    """옅은 테만 맞닿은 바깥글은 모양을 그대로 두고 가장 가까운 빈자리로 옮긴다."""
+    import cv2
+    from src.alpha_contact import alpha_mask, touches
+
+    reach = min(24, round(.45 * old.plan.font_size))
+    x, y = old.paste_x, old.paste_y
+    l, t = max(0, x-reach-gap), max(0, y-reach-gap)
+    r, b = min(image.width, x+old.layer.width+reach+gap), min(image.height, y+old.layer.height+reach+gap)
+    if l >= r or t >= b:
+        return
+    blocked = _plate_positions(gray, (l, t, r, b), others, page, None, 0)
+    blocked = cv2.dilate(blocked, np.ones((2*gap+1, 2*gap+1), np.uint8))
+    ys, xs = np.nonzero(alpha_mask(old))
+    ctx = typeset_qa.QAContext(image.size, occupied=others, full_ink=True)
+    before = _role_dark(old, gray)
+    steps = range(-reach, reach+1)
+    for _, dx, dy in sorted((i*i+j*j, i, j) for i in steps for j in steps if 0 < i*i+j*j <= reach**2):
+        xx, yy = xs+x+dx-l, ys+y+dy-t
+        if (xx.min() < 0 or yy.min() < 0 or xx.max() >= r-l or yy.max() >= b-t or blocked[yy, xx].any()):
+            continue
+        placed = old.shifted(dx, dy)
+        if (typeset_qa.evaluate(placed, ctx).ok and not touches(placed, others)
+                and all(a <= b for a, b in zip(_role_dark(placed, gray), before))):
+            return placed, ctx
+
+
+def _resolve_contacts(ground, image, report, drawn, jobs, framed):
+    """최종 알파가 겹친 쌍과 이웃에 붙은 좁은 말풍선의 여백 이탈을 다시 검사한다."""
+    import cv2
+    from src.alpha_contact import touches
+    from src.freeform_rows import replay
+
+    page = report.page
+    rows = {(row.kind, row.index): row for row in report.elements}
+    bubbles = {j.index: j for j in jobs}
+    gray = None
+
+    def entry(i):
+        kind, index, old = drawn[i]
+        e = _element_at(page, kind, index)
+        row = rows.get((kind, index))
+        job = bubbles.get(index) if kind == "bubble" else None
+        p = old.plan
+        if (not row or not old.ink_bbox or e.text_box is None or e.user_edited or e.look_chosen or e.line_box or e.bounded_piece
+                or e.size_choice or e.offset_choice or e.keeps_breaks or page.line_keys.get(id(e)) in report.pieces
+                or p.opening or p.line_join or p.lead_offset != (0, 0) or p.style.item_colors
+                or p.style.outer_color or p.style.hollow_body or max(p.style.color[:3]) >= 100
+                or (job is None and index in framed) or (job and not job.safe_rect)
+                or any(step in row.strategy for step in ("center_marks", "center_native_ellipsis", "wider_rows"))):
+            return
+        return old, e, row, job
+
+    def groups():
+        for i, (_, _, old) in enumerate(drawn):
+            if old.ink_bbox is None:
+                continue
+            for j in range(i+1, len(drawn)):
+                if touches(drawn[i][2], (drawn[j][2],)):
+                    yield i, j
+        for i in range(len(drawn)):
+            item = entry(i)
+            if not item or not item[3] or not item[2].final.outside_px:
+                continue
+            old, _, _, job = item
+            x, y, r, b = job.safe_rect
+            if (job.interior is None or old.plan.vertical or r-x > 2.5 * old.plan.font_size
+                    or b-y < 3*(r-x) or old.ink_bbox[2]-old.ink_bbox[0] <= r-x):
+                continue
+            # 가로로 이웃한 두 안전 영역 사이가 한 글자보다 좁은 경우로 제한한다.
+            if any(other.index != job.index and other.safe_rect and other.safe_rect[0] < r+old.plan.font_size
+                   and other.safe_rect[2] > x-old.plan.font_size and other.safe_rect[1] < b and other.safe_rect[3] > y
+                   for other in jobs):
+                yield (i,)
+
+    changed = False
+    for group in groups():
+        items = [entry(i) for i in group]
+        if not all(items):
+            continue
+        if gray is None:
+            if not np.array_equal(np.asarray(replay(ground, drawn)), np.asarray(image)):
+                return image
+            gray = cv2.cvtColor(ground, cv2.COLOR_RGB2GRAY)
+        others = tuple(o for i, (_, _, o) in enumerate(drawn) if i not in group)
+        if len(group) == 1:
+            old, e, row, job = items[0]
+            fit = _contact_fit(old, e, row, job, image, gray, page, others, (0, 0, *image.size))
+            picks = {id(old): fit[1:]} if fit else None
+        else:
+            picks = _share_room(items, image, gray, page, others)
+            if not picks and all(item[2].final.ok for item in items):
+                gap = max(2, round(.15 * min(item[0].plan.font_size for item in items)))
+                for old, _, _, job in sorted(items, key=lambda p: p[0].layer.width * p[0].layer.height):
+                    if job:
+                        continue
+                    fixed = tuple(o for _, _, o in drawn if o is not old)
+                    fit = _separate_edge(old, image, gray, page, fixed, gap)
+                    if fit:
+                        picks = {id(old): fit}
+                        break
+        if not picks:
+            continue
+        for i, (old, _, row, _) in zip(group, items):
+            if id(old) not in picks:
+                continue
+            placed, ctx = picks[id(old)]
+            drawn[i] = row.kind, row.index, placed
+            row.plan_after, row.final = placed.plan, typeset_qa.evaluate(placed, ctx)
+            row.strategy = "separate_ink" if row.strategy == "none" else row.strategy + "+separate_ink"
+        changed = True
+    return replay(ground, drawn) if changed else image
 
 
 def _layout_locks(report, drawn):
@@ -422,6 +1151,8 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     img_pil = Image.fromarray(inpainted_image)
     img_size = (img_pil.width, img_pil.height)
     page_data = page_data.working_copy()
+    page_data.omit_held_erase_owners()
+    restore_small_captions(page_data)
     report = typeset_qa.PageTypesetReport(page=page_data)
 
     for element in page_data.text_elements():
@@ -547,6 +1278,12 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
             inpainted_image, img_pil, report, drawn, bubble_jobs, shaped | locked_b)
         img_pil, drawn = strengthen_tone_columns(
             inpainted_image, report.page.image_rgb, img_pil, report, drawn, screen_rows | framed | locked_f)
+        img_pil, drawn = avoid_ink(inpainted_image, page_gray, img_pil, report, drawn, bubble_jobs,
+                                    shaped | locked_b, screen_rows | framed | locked_f)
+        img_pil = _settle_plates(inpainted_image, page_gray, img_pil, report, drawn, geometries)
+        img_pil = balance_final_ink(inpainted_image, img_pil, report, drawn)
+        img_pil = _recover_roles(inpainted_image, img_pil, report, drawn)
+        img_pil = _resolve_contacts(inpainted_image, img_pil, report, drawn, bubble_jobs, framed | screen_rows)
     return img_pil, report, drawn
 
 

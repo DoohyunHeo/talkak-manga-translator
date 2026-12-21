@@ -117,6 +117,42 @@ def _join_lines(rows):
     return "\n".join(" ".join(row) for row in rows if row)
 
 
+def balanced_tail_wraps(source, wrapped):
+    """이미 나뉜 한 어절의 한 음절 꼬리만 두 줄 안에서 고친다."""
+    if ("\n" not in wrapped or not re.fullmatch(r"\S+(?: \S+)*", source)
+            or any(not re.fullmatch(r"\S+(?: \S+)*", row) for row in wrapped.split("\n"))
+            or not is_layout_equivalent(source, wrapped)):
+        return ()
+    rows = _line_tokens(wrapped)
+    words, offset = {}, 0
+    for word in source.split(" "):
+        words[offset, offset + len(word)] = word
+        offset += len(word)
+    offset = 0
+    for i, (left, right) in enumerate(zip(rows, rows[1:])):
+        offset += sum(map(len, left))
+        head, tail = left[-1], right[0]
+        source_word = words.get((offset - len(head), offset + len(tail)))
+        if source_word != head + tail or not re.fullmatch(r"[가-힣]{3,}", head):
+            continue
+        if not re.fullmatch(r"[가-힣][.!?…⋯‥！？”’」』]*", tail):
+            continue
+        before, after = left[:-1], right[1:]
+        proposals = []
+        if before:
+            proposals.append((0, i, _join_lines(rows[:i] + [before, [source_word] + after] + rows[i + 2:])))
+        if after:
+            proposals.append((0, i, _join_lines(rows[:i] + [before + [source_word], after] + rows[i + 2:])))
+        letters = len(head) + 1
+        # 한 어절을 한 줄에 두지 못하면 양쪽을 최소 두 음절씩 둔다.
+        for cut in sorted(range(2, letters - 1), key=lambda n: (abs(2 * n - letters), n)):
+            proposals.append((1, i, _join_lines(rows[:i] +
+                              [before + [source_word[:cut]], [source_word[cut:]] + after] + rows[i + 2:])))
+        return tuple(item for item in dict.fromkeys(proposals)
+                     if item[2] != wrapped and is_layout_equivalent(source, item[2]))
+    return ()
+
+
 def whole_word_rewraps(source_text, wrapped_text):
     """낱말 가운데에서 바뀐 줄마다, 갈린 낱말을 통째로 한 줄에 둔 배치들 — 그 낱말이 앞줄이나 뒷줄을 다른 낱말과 같이 쓸
     때만이다. 앞 토막을 다음 줄로 내린 배치를 먼저, 뒤 토막을 앞줄로 올린 배치를 그다음에 낸다. 두 줄 넘게 걸친 낱말과

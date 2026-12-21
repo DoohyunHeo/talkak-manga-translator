@@ -642,6 +642,20 @@ class RepairOutcome:
     strategy: str  # none | 적용 단계들을 '+'로 이은 문자열 (placement/wrap/size/orphan/optical)
 
 
+def _clear_join(rendered, ctx):
+    """줄 합치기는 희미한 테두리까지 쪽 안에 있고 이웃과 떨어졌을 때만 쓴다."""
+    def full(item):
+        mask = np.asarray(item.layer.getchannel("A")) > 0
+        return replace(item, ink_mask=mask, ink_offset=(0, 0))
+
+    if rendered.layer is None or rendered.ink_mask is None:
+        return False
+    ink = full(rendered)
+    if _pixels_outside(ink.ink_mask, ink.paste_x, ink.paste_y, (0, 0, *ctx.img_size)):
+        return False
+    return not any(overlap_pixels(ink, full(other)) for other in ctx.occupied if other.layer is not None)
+
+
 def repair(
     plan: TextRenderPlan,
     ctx: QAContext,
@@ -731,6 +745,19 @@ def repair(
                     best, best_result = rendered, result
                     strategies.append("orphan")
                     break
+        # 크기 통일이나 재배치로 기준이 바뀌었으면 미리 잰 대안은 쓰지 않는다.
+        if plan.line_join and best is base and base_result.ok:
+            before, joined = plan.line_join
+            alternative = replace(joined, style=plan.style)
+            if (replace(plan, line_join=None, style=before.style) == before
+                    and (alternative.text == source_text if alternative.vertical
+                         else is_safe_alternative(plan, alternative, source_text))):
+                rendered = render_plan(alternative)
+                renders += 1
+                result = evaluate(rendered, ctx)
+                if result.ok and _clear_join(rendered, ctx):
+                    best, best_result = rendered, result
+                    strategies.append("join")
         # 보기 좋게 2: 사각 영역 안 잉크 여백 균형 (이동만, 재렌더 없음)
         if ctx.optical_rect is not None:
             centered = optical_center_shift(best, ctx.optical_rect, policy)

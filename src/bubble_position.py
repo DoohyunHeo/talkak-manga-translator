@@ -5,8 +5,10 @@ from dataclasses import replace
 import cv2
 import numpy as np
 
-from src import bubble_shape, job_finalize, typeset_qa as qa
-from src.bubble_jobs import OUTLINE_MARGIN_RATIO
+from src.alpha_contact import alpha_mask, touches
+from src.text_renderer import measure_text
+from src import bubble_shape, config, job_finalize, typeset_qa as qa
+from src.bubble_jobs import OUTLINE_MARGIN_RATIO, rewrap_allowed
 from src.freeform_rows import replay as _replay
 from src.page_consistency import DIALOGUE_STYLES
 
@@ -374,3 +376,137 @@ def balance_source_center(ground, gray, image, report, drawn, jobs, groups, fixe
             paired_done.update((i, partner))
         changed = True
     return (_replay(ground, layers), layers) if changed else (image, drawn)
+
+
+def _clear_position(layer, gray, ctx, center, reach):
+    # 실제 알파와 진한 선 사이에 빈틈이 남는 모든 정수 이동을 한꺼번에 찾는다.
+    left, top, right, bottom = ctx.safe_rect
+    alpha = alpha_mask(layer)
+    y, x = np.nonzero(alpha)
+    if not len(x):
+        return
+    l, t = x.min(), y.min()
+    ink = alpha[t:y.max()+1, l:x.max()+1].astype(np.uint8)
+    h, w = ink.shape
+    if h > bottom-top or w > right-left:
+        return
+    paper = gray[top:bottom, left:right]
+    side = 3 if layer.plan.font_size < config.MIN_READABLE_TEXT_SIZE else 5
+    wall = cv2.dilate((paper < 165).astype(np.uint8), np.ones((side, side), np.uint8))
+    hits = cv2.matchTemplate(wall, ink, cv2.TM_CCORR)
+    penalty = np.zeros_like(hits)
+    if ctx.interior is not None:
+        dist, ox, oy = ctx.interior
+        allowed = np.zeros_like(wall)
+        a, b = max(left, ox), max(top, oy)
+        r, d = min(right, ox+dist.shape[1]), min(bottom, oy+dist.shape[0])
+        if a >= r or b >= d:
+            return
+        allowed[b-top:d-top, a-left:r-left] = (
+            dist[b-oy:d-oy, a-ox:r-ox] >= layer.plan.font_size * OUTLINE_MARGIN_RATIO)
+        penalty = cv2.matchTemplate(1-allowed, ink, cv2.TM_CCORR)
+    ys, xs = np.nonzero(hits < 0.5)
+    cost = (xs + left + w/2 - center[0])**2 + (ys + top + h/2 - center[1])**2
+    near = np.flatnonzero(cost <= reach**2)
+    for i in near[np.lexsort((cost[near], np.rint(penalty[ys[near], xs[near]])))[:32]]:
+        if wall[ys[i]+y-t, xs[i]+x-l].any():
+            continue
+        moved = layer.shifted(xs[i]+left-l-layer.paste_x, ys[i]+top-t-layer.paste_y)
+        if not touches(moved, ctx.occupied):
+            return moved
+
+
+def avoid_ink(ground, gray, image, report, drawn, jobs, skip, skip_free):
+    # 테두리 없는 검은 본획이 밝은 바탕의 원화와 실제로 겹칠 때만 다시 놓는다.
+    result = drawn.copy()
+    rows = {(row.kind, row.index): row for row in report.elements}
+    bubbles = {j.index: j for j in jobs}
+    changed = False
+    for at, (kind, index, old) in enumerate(drawn):
+        bubble = kind == "bubble"
+        if index in (skip if bubble else skip_free) or (kind, index) not in rows or not old.ink_bbox:
+            continue
+        job = bubbles[index] if bubble else None
+        e = job.element if bubble else report.page.freeform_texts[index]
+        plan, row = old.plan, rows[kind, index]
+        style = plan.style
+        if (e.user_edited or e.look_chosen or e.size_choice or e.offset_choice or e.line_box or e.keeps_breaks
+                or plan.angle or plan.opening or plan.anchor != "mm" or style.stroke_width or style.item_colors
+                or style.outer_color or style.hollow_body or max(style.color[:3]) >= 100
+                or row.final.clipped_px or row.final.collision_px or (job and job.fixed_size)
+                or plan.text.split() != (e.translated_text or "").split()):
+            continue
+        y, x = np.nonzero(alpha_mask(old))
+        y += old.paste_y
+        x += old.paste_x
+        height, width = gray.shape
+        if x.min() < 0 or y.min() < 0 or x.max() >= width or y.max() >= height:
+            continue
+        under = gray[y, x]
+        if np.mean(under >= 210) < 0.7 or np.count_nonzero(under < _DARK_LINE) < max(4, len(x)*0.003):
+            continue
+        rect = job.safe_rect if bubble else e.text_box
+        if rect is None:
+            continue
+        l, t, r, b = map(round, rect)
+        if not bubble:
+            # 원문 바깥글 상자는 획에 꼭 맞으므로 작은 여백까지 살핀다.
+            pad = round(plan.font_size * 0.12)
+            l, t, r, b = max(0, l-pad), max(0, t-pad), min(width, r+pad), min(height, b+pad)
+        if not (0 <= l < r <= width and 0 <= t < b <= height):
+            continue
+        others = tuple(layer for n, (_, _, layer) in enumerate(result) if n != at)
+        center = plan.center_x, plan.center_y
+        size = plan.font_size
+        floor = max(round(size * 0.72), int(np.ceil((e.judged_size or size) * 0.65)),
+                    config.MIN_READABLE_TEXT_SIZE, config.MIN_FONT_SIZE)
+        # 같은 크기로 줄 수를 먼저 줄여 보고, 기존 검수에서도 벗어난 말풍선만 축소한다.
+        variants = []
+        for n in range(size, min(size, floor)-1, -1):
+            smaller = replace(plan, font_size=n)
+            if bubble and not plan.vertical and "\n" in plan.text and rewrap_allowed(e):
+                lines = []
+                for word in plan.text.split():
+                    merged = lines[-1] + " " + word if lines else word
+                    if lines and measure_text(merged, plan.font_path, n, style)[0] <= r-l:
+                        lines[-1] = merged
+                    else:
+                        lines.append(word)
+                if len(lines) <= plan.text.count("\n"):
+                    variants.append(replace(smaller, text="\n".join(lines)))
+            variants.append(smaller)
+            if not bubble or not row.final.outside_px:
+                break
+            if size >= config.MIN_READABLE_TEXT_SIZE and (plan.vertical or x.max()-x.min() > (r-l)*0.85):
+                narrow = replace(style, horizontal_scale=style.horizontal_scale * 0.8)
+                variants.append(replace(smaller, style=narrow))
+        best = None
+        for variant in variants:
+            safe = (l, t, r, b)
+            if bubble and e.room is None:
+                safe = job_finalize.with_text_margin(safe, variant.font_size, job.margin_ratio)
+            ctx = qa.QAContext(image.size, safe, occupied=others, interior=job.interior if bubble else None,
+                               interior_margin_ratio=OUTLINE_MARGIN_RATIO, full_ink=True)
+            layer = old
+            if variant != plan:
+                layer = qa.render_plan(variant)
+                row.renders += 1
+            if not layer.ink_bbox:
+                continue
+            found = _clear_position(layer, gray, ctx, center, size*1.5 if bubble else size*0.6)
+            if found is None:
+                continue
+            check = qa.evaluate(found, ctx)
+            # 원화와 이웃을 모두 비웠어도 검수 여백 위반이 크게 줄어야 채택한다.
+            if check.ok or (check.hard < row.final.hard * 0.25 and (best is None or check.hard < best[1].hard)):
+                best = found, check
+                if check.ok:
+                    break
+        if best:
+            found, check = best
+            if not changed and not np.array_equal(np.asarray(_replay(ground, drawn)), np.asarray(image)):
+                return image, drawn
+            result[at] = kind, index, found
+            row.plan_after, row.final, row.strategy = found.plan, check, "avoid_ink"
+            changed = True
+    return (_replay(ground, result), result) if changed else (image, drawn)

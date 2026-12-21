@@ -1342,6 +1342,17 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
     names, elements, bold_rule, captions, _ = prepared
     if not elements:
         return
+    # 조각 자체의 판정을 우선하고, 이전 대사집에 전체 상자만 있으면 그 글꼴 근거를 빌린다.
+    inherited = {}
+    for page in target_pages:
+        for text in page.freeform_texts:
+            if text.style_source_box:
+                key = _key(page.source_page, text)
+                parent = _key(page.source_page, text.copy_with(text_box=text.style_source_box))
+                if key not in elements and parent in elements:
+                    inherited[key] = {k: v for k, v in elements[parent].items() if k not in ("tilt", "sv")}
+    if inherited:
+        elements = {**elements, **inherited}
     # 번역 답이 도착하면 둥근 글꼴 후보와 그에 따른 책 기준 크기는 달라질 수 있다.
     narration_as_standard = bool(config.NARRATION_AS_STANDARD)
     changed = 0
@@ -1625,6 +1636,20 @@ def drawn_size_cap(judged, pressed=None):
     return math.floor(max(judged, min(judged, judged if pressed is None else pressed) * _DRAWN_SIZE_CAP))
 
 
+def _outlier_glyph(element, record):
+    if (not record or not element.font_size or element.look_chosen or element.user_edited
+            or element.line_box is not None or record.get("tilt") or record.get("dots")
+            or _char_count(element) < 3):
+        return None
+    glyph = record.get("g") or 0
+    raw = record.get("raw_g") or glyph
+    if glyph >= 10 and element.font_size >= 1.5 * glyph:
+        return glyph
+    if raw >= _MIN_GLYPH_PX and raw / 1.75 <= element.font_size <= 0.7 * raw:
+        return raw
+    return None
+
+
 def _match_visible_size(target_pages, elements):
     """식자할 글자 크기를 원문 글자 폭과 글꼴의 한글 높이에 맞춘다. 바꾼 수를 돌려준다."""
     changed = 0
@@ -1640,6 +1665,7 @@ def _match_visible_size(target_pages, elements):
                 if ratio and size and adjusted != size:
                     ratio *= adjusted / size
                 page.draw_sizes[id(element)] = adjusted, ratio, visible
+            element.outlier_glyph = _outlier_glyph(element, r)
             element.source_glyph_px = r.get("g") if r else None
             new_size, wanted = _visible_size(element.font_size, element.source_glyph_px,
                                              _hangul_body_ratio(face))

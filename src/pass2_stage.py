@@ -135,6 +135,16 @@ class Pass2Stage:
                     if ckpt:
                         ckpt.mark_pass2_page_complete(page_data.source_page)
                     page_elapsed = time.perf_counter() - page_started_at + inpaint_share
+                    if page_data.erase_guard_holds:
+                        self.callback(ProgressEvent(
+                            PipelinePhase.PASS2_PAGE, completed_pages, total_pages,
+                            "지우기 소유를 확인하지 못한 글은 원문을 남겼습니다",
+                            level=EventLevel.WARNING,
+                            extras={
+                                "erase_guard_held": [key for key, _ in page_data.erase_guard_holds],
+                                "erase_guard_clipped_rgb": dict(getattr(report, "erase_guard_clipped_rgb", ())),
+                            },
+                        ))
                     self.callback(
                         ProgressEvent(
                             PipelinePhase.PASS2_PAGE,

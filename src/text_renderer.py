@@ -618,8 +618,91 @@ def _embolden_width(style: TextStyle, font_size: float) -> float:
     return painted
 
 
+_NATIVE_ELLIPSIS = re.compile(r"(?<![.\d])\.{3,}(?![.\d])|(?<!・)・{3}(?!・)|[⋯…‥]")
+_CENTER_NATIVE_ELLIPSIS = contextvars.ContextVar("center_native_ellipsis", default=False)
+
+
+@contextlib.contextmanager
+def center_native_ellipsis():
+    """완성 직전의 검수용 렌더에서만 말줄임표 안의 점을 가운데에 그린다."""
+    token = _CENTER_NATIVE_ELLIPSIS.set(True)
+    try:
+        yield
+    finally:
+        _CENTER_NATIVE_ELLIPSIS.reset(token)
+
+
+def _native_ellipsis_shape(left, right, old_height, waist, scale):
+    """기존 본획 가로 폭과 높이 이내에서 분리된 점 세 개를 만든다."""
+    width = right - left
+    radius = min(old_height / 2, width / 8)
+    if radius < scale / 2 or width <= 6 * radius:
+        return None
+    return (left + radius, (left + right) / 2, right - radius), waist, radius
+
+
+def _native_marks(line, runs, primary_font, font_size, style_key, style, scale):
+    spans = tuple(_NATIVE_ELLIPSIS.finditer(line))
+    if not spans or style.hollow_body or style.outer_color is not None or style.item_colors:
+        return {}
+    reference = _make_font_cached(primary_font, font_size, style_key)
+    refs = reference.textToGlyphs(_HANGUL_BODY_SAMPLE)
+    mid = []
+    for glyph in refs:
+        if not glyph:
+            continue
+        path = reference.getPath(glyph)
+        if path is not None and not path.isEmpty():
+            box = path.computeTightBounds()
+            if box.height() > 0:
+                mid.append((box.top() + box.bottom()) / 2)
+    if not mid:
+        return {}
+    waist = float(np.median(mid))
+    spans_by_run = {}
+    at = 0
+    for run_i, (font_path, glyphs, positions) in enumerate(runs):
+        end = at + len(glyphs)
+        sub = line[at:end]
+        if len(sub) != len(glyphs):
+            return {}
+        font = _make_font_cached(font_path, font_size, style_key)
+        if tuple(font.textToGlyphs(sub)) != glyphs:
+            return {}
+        picked = []
+        for m in spans:
+            if not at <= m.start() < m.end() <= end:
+                continue
+            i, j = m.start() - at, m.end() - at
+            boxes = []
+            for glyph, pos in zip(glyphs[i:j], positions[i:j], strict=True):
+                path = font.getPath(glyph) if glyph else None
+                if path is None or path.isEmpty():
+                    break
+                box = path.computeTightBounds()
+                boxes.append((pos + box.left(), pos + box.right(), box.height(),
+                              (box.top() + box.bottom()) / 2))
+            if len(boxes) != j - i:
+                continue
+            shape = _native_ellipsis_shape(min(b[0] for b in boxes), max(b[1] for b in boxes),
+                                           max(b[2] for b in boxes), waist, scale)
+            if (j-i == 3 or sub[i:j] in ("…", "⋯")) and (
+                    shape is not None and abs(float(np.median([b[3] for b in boxes])) - waist) >= scale / 2
+                    and shape[0][1] - shape[0][0] > 2 * shape[2] + _embolden_width(style, font_size) + style.stroke_width):
+                picked.append((i, j, shape))
+            else:
+                # 테가 두껍거나 점 수가 다른 경우 글리프 전체를 정수 화소만큼 옮긴다.
+                delta = round((waist-float(np.median([b[3] for b in boxes])))/scale)*scale
+                if delta:
+                    picked.append((i, j, ((), delta, 0)))
+        if picked:
+            spans_by_run[run_i] = picked
+        at = end
+    return spans_by_run if at == len(line) else {}
+
+
 def _paint_line_runs(canvas: skia.Canvas, runs, x_offset: float, baseline_y: float,
-                     font_size: int, style_key: Tuple, style: TextStyle, kind: str):
+                     font_size: int, style_key: Tuple, style: TextStyle, kind: str, markers=None):
     """한 줄의 모든 런을 stroke 또는 fill 단일 패스로 그립니다."""
     bolder = _embolden_width(style, font_size)
     if kind == "stroke":
@@ -636,13 +719,33 @@ def _paint_line_runs(canvas: skia.Canvas, runs, x_offset: float, baseline_y: flo
     else:
         paint = skia.Paint(Color=skia.Color(*style.color), AntiAlias=True)
 
-    for font_path, glyphs, x_positions in runs:
+    for run_i, (font_path, glyphs, x_positions) in enumerate(runs):
         if not glyphs:
             continue
         font = _make_font_cached(font_path, font_size, style_key)
-        builder = skia.TextBlobBuilder()
-        builder.allocRunPosH(font, list(glyphs), [x + x_offset for x in x_positions], baseline_y)
-        canvas.drawTextBlob(builder.make(), 0, 0, paint)
+        points = markers.get(run_i) if markers else None
+        if not points:
+            builder = skia.TextBlobBuilder()
+            builder.allocRunPosH(font, list(glyphs), [x + x_offset for x in x_positions], baseline_y)
+            canvas.drawTextBlob(builder.make(), 0, 0, paint)
+            continue
+
+        def draw_span(first, last, dy=0):
+            if first < last:
+                builder = skia.TextBlobBuilder()
+                builder.allocRunPosH(font, list(glyphs[first:last]),
+                                     [x + x_offset for x in x_positions[first:last]], baseline_y + dy)
+                canvas.drawTextBlob(builder.make(), 0, 0, paint)
+
+        at = 0
+        for first, last, (centers, middle, radius) in points:
+            draw_span(at, first)
+            if not centers:
+                draw_span(first, last, middle)
+            for center in centers:
+                canvas.drawCircle(x_offset + center, baseline_y + middle, radius, paint)
+            at = last
+        draw_span(at, len(glyphs))
 
 
 def _item_line_colors(text, items):
@@ -754,6 +857,11 @@ def _render_text_layer(
     layered = style.hollow_body or style.outer_color is not None
     if layered:
         paint_passes = ("fill",)
+    markers = ()
+    if _CENTER_NATIVE_ELLIPSIS.get() and not layered and not style.item_colors:
+        markers = tuple(_native_marks(line, runs, font_path, layout["font_size"], layout["style_key"],
+                                      oversampled_style, oversample)
+                        for line, (runs, _) in zip(text.split("\n"), layout["lines_data"], strict=True))
     for kind in paint_passes:
         for line_index, (runs, line_width) in enumerate(layout["lines_data"]):
             if not runs:
@@ -777,6 +885,7 @@ def _render_text_layer(
             _paint_line_runs(
                 canvas, runs, x_offset, baseline_y,
                 layout["font_size"], layout["style_key"], paint_style, kind,
+                markers[line_index] if markers else None,
             )
 
     # 글자 층의 기본 채널 차례는 기기마다 다르다 — 빨강·파랑이 바뀌지 않게 차례를 정해서 받는다
@@ -1163,7 +1272,8 @@ def compose_vertical_text_layer(
     for col, col_w in zip(columns, col_widths):
         col_center_x = cursor_right - col_w / 2.0
         cur_y = top_y
-        centered = _vertical_ellipsis_slots(col) if not angle and not style.hollow_body else set()
+        align_marks = not style.hollow_body and (not angle or _CENTER_NATIVE_ELLIPSIS.get())
+        centered = _vertical_ellipsis_slots(col) if align_marks else set()
         for slot_index, (token, slot_w, slot_h, rotate) in enumerate(col):
             if token.isspace():
                 cur_y += slot_h
@@ -1183,6 +1293,10 @@ def compose_vertical_text_layer(
                 paste_y = int(round(cur_y + _VERTICAL_MARK_TOP * font_size - painted[1]))
             elif slot_index in centered:
                 paste_x = _center_vertical_ellipsis_x(layers, col_center_x, col_w, paste_x)
+                if _CENTER_NATIVE_ELLIPSIS.get():
+                    bounds = body.getchannel("A").getbbox()
+                    if bounds:
+                        paste_y = round(cur_y + (slot_h-bounds[1]-bounds[3])/2)
             for pieces, layer in zip(pieces_by_pass, layers, strict=True):
                 pieces.append((layer, paste_x, paste_y))
             cur_y += slot_h

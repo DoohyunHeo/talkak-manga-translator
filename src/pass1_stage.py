@@ -497,6 +497,10 @@ class Pass1Stage:
                 bubble_scores_by_page=bubble_scores,
             )
 
+            for page in untranslated_page_data:
+                apart_texts.divide_readings(page, getattr(self.models["ocr"], "read", None),
+                                           config.UNSURE_READING_LEVELS[config.ARTWORK_FILTER][0])
+
             # 번역은 뒤에서 — 대사집 저장은 번역을 받은 뒤 (_collect_translations)
             self._send_translation(untranslated_page_data, ckpt, new=True)
             all_page_data.extend(untranslated_page_data)

@@ -60,14 +60,14 @@ def _letter_heights(plan, chars):
 letter_heights = _letter_heights
 
 
-def _body_height(plan):
+def _body_height(plan, minimum=3):
     """테와 회전을 뺀 한글 본획 높이의 상위 사분위값. 낮은 자형과 부호의 영향을 줄인다."""
     letters = [c for c in plan.text if c.isalnum()]
     hangul = [c for c in letters if "가" <= c <= "힣"]
     if len(hangul) * 2 <= len(letters):
         return 0
     heights = _letter_heights(plan, hangul[:12])
-    return sorted(heights)[3 * len(heights) // 4] if len(heights) >= 3 else 0
+    return sorted(heights)[3 * len(heights) // 4] if len(heights) >= minimum else 0
 
 # 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
 body_height = _body_height
@@ -234,6 +234,133 @@ def _narrow_rows(source, plan, job, ctx, original, ground, row):
     return None
 
 
+def _ink_runs(mask):
+    return np.flatnonzero(np.diff(np.r_[False, mask, False])).reshape(-1, 2)
+
+
+def _confirmed_body(gray, glyph, inverted):
+    # 본문보다 가는 후리가나와 점을 빼고 줄 두께와 낱자 잉크를 함께 확인한다.
+    if gray.size == 0:
+        return False
+    ink = gray > 150 if inverted else gray < 145
+    if glyph < 12:
+        # 작은 글은 테두리에서 떨어진 낱자 넷의 높이가 일치해야 한다.
+        stats = cv2.connectedComponentsWithStats(ink.astype(np.uint8))[2]
+        heights = [h for x, y, w, h, area in stats[1:]
+                   if min(x, y) > 0 and x + w < gray.shape[1] and y + h < gray.shape[0]
+                   and 0.65 * glyph <= w <= 1.3 * glyph and glyph <= h <= 1.4 * glyph
+                   and 0.15 <= area / (w * h) <= 0.75]
+        return len(heights) >= 4 and max(heights) - min(heights) <= 2
+    if gray.shape[0] > gray.shape[1]:
+        ink = ink.T
+    lines = _ink_runs(ink.mean(axis=1) > 0.035)
+    if not len(lines) or max(end - start for start, end in lines) > 1.2 * glyph:
+        return False
+    count = 0
+    for start, end in lines:
+        if end - start < 0.8 * glyph:
+            continue
+        line = ink[start:end]
+        for left, right in _ink_runs(line.any(axis=0)):
+            if not 0.55 * glyph <= right - left <= 1.7 * glyph:
+                continue
+            piece = line[:, left:right]
+            rows = np.flatnonzero(piece.any(axis=1))
+            if rows[-1] - rows[0] + 1 >= 0.7 * glyph and 0.1 <= piece.mean() <= 0.75:
+                count += 1
+    return count >= 3
+
+
+def restore_small_captions(page):
+    # 좁고 긴 원문은 줄을 나누기 전에 식자 사본만 키우고 판 안쪽 맞춤과 상한은 그대로 둔다.
+    if page.image_rgb is None:
+        return
+    for element in page.freeform_texts:
+        glyph, size = element.outlier_glyph, element.font_size
+        if (not glyph or not size or size > 0.7 * glyph or element.look_chosen or element.user_edited
+                or element.keeps_breaks or element.text_box is None):
+            continue
+        x, y, r, b = (max(0, round(v)) for v in element.text_box[:4])
+        crop = page.image_rgb[y:b, x:r]
+        if not crop.size or b - y < 4 * (r - x):
+            continue
+        if _confirmed_body(cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY), glyph, element.style_inverted):
+            element.font_size = round(min(1.3 * size, glyph))
+            if element.font_char_ratio:
+                element.font_char_ratio *= element.font_size / size
+
+
+def _match_outlier(source, old, ctx, original, row):
+    # 책과 쪽의 크기 맞춤이 끝난 뒤 해당 글만 고쳐 이웃 대사와 지우기 크기를 유지한다.
+    plan, glyph = old.plan, source.outlier_glyph
+    if (not glyph or not source.judged_size or source.look_chosen or source.user_edited
+            or plan.angle or plan.style.item_colors or source.text_box is None):
+        return None
+    x, y, r, b = (max(0, round(v)) for v in source.text_box[:4])
+    crop = original[y:b, x:r]
+    if not crop.size or not _confirmed_body(cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY), glyph, source.style_inverted):
+        return None
+    height = _body_height(plan, minimum=1)
+    size = plan.font_size
+    if not height:
+        return None
+    if source.judged_size >= 1.5 * glyph:
+        if height < 1.15 * glyph:
+            return None
+        wanted = max(config.MIN_READABLE_TEXT_SIZE, round(0.95 * glyph * size / height), int(np.ceil(size * 0.75)))
+        if wanted >= size:
+            return None
+    else:
+        if source.judged_size > 0.7 * glyph or height >= 0.8 * glyph or not source.drawn_cap:
+            return None
+        wanted = min(source.drawn_cap, round(glyph * size / height))
+        if wanted <= size:
+            return None
+    trial = replace(plan, font_size=wanted, initial_bbox=None)
+    adjusted = _body_height(trial, minimum=1)
+    if adjusted < 0.9 * glyph or abs(adjusted - glyph) >= abs(height - glyph):
+        return None
+    row.renders += 1
+    layer = qa.render_plan(trial)
+    if not layer.ink_bbox or not qa.evaluate(replace(layer, fit_mask=None), ctx).ok:
+        return None
+    return layer
+
+
+def _clear_caption(old, source, ground, others):
+    # 큰 가로 자막이 흰 여백의 선에 닿을 때만 글자 크기를 유지한 채 빈 자리로 옮긴다.
+    plan = old.plan
+    if ((source.judged_size or 0) < 64 or source.look_chosen or source.user_edited
+            or source.line_box is not None or plan.vertical or plan.angle or "\n" in plan.text
+            or max(plan.style.color[:3]) >= 128 or plan.style.item_colors):
+        return None
+    x, y, r, b = old.ink_bbox
+    if r - x < 3 * (b - y) or min(x, y) < 0 or r > ground.shape[1] or b > ground.shape[0]:
+        return None
+    if np.mean(ground[y:b, x:r] >= 220) < 0.95:
+        return None
+    gap = max(2, plan.font_size // 12)
+    reach = plan.font_size // 2
+    left, top = max(0, x - reach - gap), max(0, y - reach - gap)
+    paper = ground[top:b + reach + gap, left:r + reach + gap]
+    shade = cv2.cvtColor(paper, cv2.COLOR_RGB2GRAY)
+    walls = cv2.erode(shade, np.ones((2 * gap + 1,) * 2, np.uint8), borderValue=0)
+    hits = cv2.matchTemplate((walls < 150).astype(np.uint8), old.ink_mask.astype(np.uint8), cv2.TM_CCORR)
+    if hits[y - top, x - left] < 0.5:
+        return None
+    dy, dx = np.nonzero(hits < 0.5)
+    dx, dy = dx + left - x, dy + top - y
+    distance = dx * dx + dy * dy
+    ctx = qa.QAContext((ground.shape[1], ground.shape[0]), occupied=others)
+    for i in np.argsort(distance):
+        if distance[i] > reach * reach:
+            break
+        moved = old.shifted(int(dx[i]), int(dy[i]))
+        if qa.evaluate(replace(moved, fit_mask=None), ctx).ok:
+            return moved
+    return None
+
+
 def match_bodies(ground, image, report, drawn, jobs, groups, screen_bubbles, fixed_rows):
     """글마다 쓰기 방향과 가용 영역을 유지하고 실제 잉크가 들어가는 대안만 합성한다."""
     page = report.page
@@ -252,7 +379,7 @@ def match_bodies(ground, image, report, drawn, jobs, groups, screen_bubbles, fix
         job = bubbles[index] if kind == "bubble" else None
         if job:
             if (index in attached or index in screen_bubbles or job.fixed_size or plan.vertical
-                    or job.interior is None or job.element.room is None or not rewrap_allowed(job.element)):
+                    or job.interior is None or not rewrap_allowed(job.element)):
                 continue
             element = page.speech_bubbles[index].text_element
             ctx = qa.QAContext(image.size, job.safe_rect, interior=job.interior, interior_margin_ratio=OUTLINE_MARGIN_RATIO)
@@ -268,8 +395,15 @@ def match_bodies(ground, image, report, drawn, jobs, groups, screen_bubbles, fix
             continue
         others = tuple(r for n, (_, _, r) in enumerate(result) if n != at)
         ctx = replace(ctx, occupied=others)
-        new = _fit(source, plan, job, ctx, page.image_rgb, ground, row)
-        if new is None and job:
+        room = not job or job.element.room is not None
+        new = _fit(source, plan, job, ctx, page.image_rgb, ground, row) if room else None
+        if new is None:
+            new = _match_outlier(source, old, ctx, page.image_rgb, row)
+        if new is None and not job:
+            new = _clear_caption(old, source, ground, others)
+            if new is not None:
+                ctx = replace(ctx, safe_rect=None)
+        if new is None and job and room:
             new = _narrow_rows(source, plan, job, ctx, page.image_rgb, ground, row)
         if new is None:
             continue

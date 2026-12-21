@@ -6,6 +6,7 @@
 작은 글씨로 쓴 조각은 그만큼 작게 쓴다.
 """
 import re
+import unicodedata
 from typing import NamedTuple
 
 import cv2
@@ -275,3 +276,326 @@ def rejoin_broken_lines(text_items, read_items):
     whole = [{key: value for key, value in {**lines[line][0], "box": lines[line][0]["line_box"]}.items()
               if key not in PIECE_KEYS} for line in sorted(broken)]
     return kept, whole
+
+
+def _aligned_ink(gray):
+    """배경과 잉크의 행별 비율이 가장 뚜렷한 기울기를 찾는다."""
+    h, w = gray.shape
+    _, binary = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    best = np.inf
+    mean = binary.mean()
+    for angle in range(-15, 16):
+        slope = np.tan(np.radians(angle))
+        matrix = np.array([[1., 0., 0.], [-slope, 1., slope*w/2+h]])
+        view = cv2.warpAffine(binary, matrix, (w, 3*h), flags=cv2.INTER_NEAREST, borderValue=2)
+        count = np.maximum(1, (view != 2).sum(1))
+        share = (view == 1).sum(1) / count
+        score = -np.square((share-mean)*count).sum()
+        if score < best:
+            best, chosen, tilt = score, view[h:2*h], slope
+    count = np.maximum(1, (chosen != 2).sum(1))
+    share = (chosen == 1).sum(1) / count
+    light = np.median(share[h//3:2*h//3]) < .5
+    ink = chosen == int(light)
+    density = ink.sum(1)/count
+    return ink, density, tilt, light
+
+
+def _bands(gray):
+    ink, density, tilt, light = _aligned_ink(gray)
+    result = []
+    for top, bottom in runs((density > .035) & (density < .85)):
+        h = bottom - top
+        if h < 7:
+            continue
+        strip = ink[top:bottom]
+        cols = runs(strip.any(0))
+        # 원고 가장자리에 걸린 좁은 그림 조각은 폭에서 뺀다.
+        while len(cols) > 1 and cols[0][0] == 0 and cols[0][1] < h and cols[1][0] - cols[0][1] > .4*h:
+            cols.pop(0)
+        while (len(cols) > 1 and cols[-1][1] == gray.shape[1] and cols[-1][1] - cols[-1][0] < h
+               and cols[-1][0] - cols[-2][1] > .5*h):
+            cols.pop()
+        gaps = sorted(((b-a, a, b) for (_, a), (b, _) in zip(cols, cols[1:])), reverse=True)
+        result.append((top, bottom, cols[0][0], cols[-1][1], gaps))
+    return result, tilt, ink
+
+
+_JAPANESE = r"[ぁ-ゖァ-ヺ一-鿿々ー]"
+_LATIN = r"[A-Za-z]{5,}"
+
+
+def _compact(text):
+    return "".join(unicodedata.normalize("NFKC", text or "").split())
+
+
+def _latin_side(text):
+    if not re.search("[一-鿿]", text):
+        return
+    for i in (0, 1):
+        patterns = [_LATIN, _JAPANESE + "{2,}"]
+        if re.fullmatch("".join(patterns[i:] + patterns[:i]), text):
+            return i
+
+
+class Division(NamedTuple):
+    kind: str
+    latin: int | None
+    slope: float
+    boxes: list
+    polygons: list
+    crops: list
+    height: int
+    gap: int
+
+
+def _repeated_mark(rgb, box, h, slope):
+    """줄 끝의 가는 획과 점이 바로 옆에 같은 간격과 높이로 반복될 때만 상자를 넓힌다."""
+    x, y, r, b = box
+    left, end = max(x, r-h), min(rgb.shape[1], r+2*h)
+    gray = cv2.cvtColor(rgb[y:b, left:end], cv2.COLOR_RGB2GRAY)
+    if not gray.size or np.mean(gray < 64) < .8:
+        return
+    stats = cv2.connectedComponentsWithStats((gray > 105).astype(np.uint8))[2][1:]
+    marks = []
+    for u, v, w, n, area in stats:
+        if not (.45*h <= n <= .8*h and w <= .3*h and n <= area <= n*w):
+            continue
+        if any(abs(a+c/2-u-w/2) < .15*h and 0 <= t-v-n <= .22*h
+               and max(c, d) <= .25*h and size >= 2 for a, t, c, d, size in stats):
+            marks.append((left+int(u), int(v), int(w), int(n)))
+    for a, t, c, d in marks:
+        for u, v, w, n in marks:
+            if (a < r <= u and .8*h <= u-a <= 1.6*h and abs(w-c) <= 1 and abs(n-d) <= 1
+                    and abs(v-t-slope*(u-a)) <= .15*h and u+w < end):
+                box[2] = min(end, u+w+2)
+                return
+
+
+def division(rgb, element, outside):
+    """한 축에서 두 구간만 뚜렷할 때 재판독할 원고 조각과 역변환 좌표를 구한다."""
+    text = _compact(element.original_text)
+    latin = _latin_side(text)
+    x, y, r, b = map(int, element.text_box[:4])
+    if (element.line_box or element.unsure_reading or min(x, y) < 0 or b-y < 12
+            or r > rgb.shape[1] or b > rgb.shape[0] or r-x <= b-y):
+        return
+    if latin is None and (not outside or r-x < 3*(b-y) or len(text) < 6
+                          or re.search("[A-Za-z]", text) or not re.search(_JAPANESE, text)):
+        return
+    if latin == 0 and re.match(_LATIN + "[がをはにでとのもへ]", text):
+        return
+    source = rgb[y:b, x:r]
+    height, width = source.shape[:2]
+    gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY)
+    rows, slope, ink = _bands(gray)
+    if len(rows) == 2 and latin is not None:
+        kind = "A1"
+        gap = rows[1][0] - rows[0][1]
+        h = min(q-p for p, q, *_ in rows)
+        slots = [(a, p, z, q) for p, q, a, z, _ in rows]
+        if gap < max(2, .15*h):
+            # 양끝 테두리가 줄 사이를 잇는 경우 중앙부에서 같은 골의 폭만 다시 잰다.
+
+            edge = width // 6
+            clear = ink[:, edge:width-edge].mean(axis=1) <= .05
+            valley = [(u, v) for u, v in runs(clear) if u <= rows[0][1] and v >= rows[1][0]]
+            if not valley:
+                return
+            u, v = valley[0]
+            gap = v - u
+            slots = [(*slots[0][:3], u), (slots[1][0], v, *slots[1][2:])]
+            if gap < max(2, .15*h) or gap > .5*h:
+                return
+        if any(q-p < 7 or z-a < 2*(q-p) for a, p, z, q in slots):
+            return
+    elif len(rows) == 1:
+        kind = "A2" if latin is not None else "B"
+        top, end, left, right, gaps = rows[0]
+        h = end-top
+        if not gaps:
+            return
+        gap, u, v = gaps[0]
+        if (gap <= h or min(u-left, right-v) < 2*h
+                or any(size*2 > gap for size, a, z in gaps[1:] if a-left >= h and right-z >= h)):
+            return
+        slots = [(left, top, u, end), (v, top, right, end)]
+    else:
+        return
+
+    boxes, polygons, crops = [], [], []
+    for i, (a, p, z, q) in enumerate(slots):
+        pad = min(max(2, round(.2*(q-p))), max(1, gap//2))
+        a, z = max(0, a-pad), min(width, z+pad)
+        p, q = max(0, p-pad), min(height, q+pad)
+        transform = np.array([[1., 0., -a], [-slope, 1., slope*width/2-p]])
+        crops.append(cv2.warpAffine(source, transform, (z-a, q-p), borderMode=cv2.BORDER_REPLICATE))
+        # 작은 꼬리획은 투영 문턱 아래에 남을 수 있어 반대쪽 여백까지 보존한다.
+        if i == latin and kind == "A1":
+            a, z = 0, width
+            if i == 0:
+                p = 0
+            else:
+                q = height
+        polygon = [[x+j, y+round(k+slope*(j-width/2))] for j, k in ((a, p), (z, p), (z, q), (a, q))]
+        if i == latin and kind == "A1":
+            for j in ((0, 1) if i == 0 else (2, 3)):
+                polygon[j][1] = y if i == 0 else b - 1
+        polygons.append(polygon)
+        boxes.append([x+a, max(y, min(pt[1] for pt in polygon)), x+z, min(b, max(pt[1] for pt in polygon))])
+        if boxes[-1][1] >= boxes[-1][3]:
+            return
+    if kind == "B" and text.endswith("!"):
+        _repeated_mark(rgb, boxes[1], h, slope)
+    return Division(kind, latin, slope, boxes, polygons, crops, h, gap)
+
+
+def _peer(first, second):
+    """비슷한 크기와 기울기의 이웃 줄에서 같은 열이 비는지 확인한다."""
+    a, b = first.boxes
+    c, d = second.boxes
+    h = first.height
+    return (second.kind == "B" and abs(first.slope-second.slope) < .06
+            and .75*h <= second.height <= 1.3*h and h < abs(a[1]-c[1]) < 10*h
+            and abs(a[0]-c[0]) < 2*h and abs(b[0]-d[0]) < 2*h)
+
+
+def _verified(element, plan, texts):
+    parts = [_compact(t) for t in texts]
+    if "".join(parts) != _compact(element.original_text):
+        return False
+    if plan.latin is not None:
+        return (re.fullmatch(_LATIN, parts[plan.latin]) is not None
+                and re.fullmatch(_JAPANESE + "{2,}", parts[1-plan.latin]) is not None)
+    return (all(len(re.findall(_JAPANESE, part)) >= 3 for part in parts)
+            and parts[0][-1].isalnum() and parts[1][0].isalnum())
+
+
+def _confirmed_boundary(element, plan, first, second):
+    """독립된 영문 줄을 두 번 똑같이 읽고 한자 한 자만 다르면 경계만 채택한다."""
+    if plan.kind != "A1":
+        return
+    i = plan.latin
+    latin = _compact(first[i])
+    source = _compact(element.original_text)
+    if not re.fullmatch(_LATIN, latin) or latin != _compact(second[i]):
+        return
+    rest = source.removeprefix(latin) if i == 0 else source.removesuffix(latin)
+    if not re.fullmatch(r"[一-鿿]{3,}", rest):
+        return
+    readings = [_compact(pair[1-i]) for pair in (first, second)]
+    if any(len(s) != len(rest) or not re.fullmatch(r"[一-鿿]+", s) for s in readings):
+        return
+    if sum(a != b for a, b in zip(rest, readings[1])) != 1:
+        return
+    # 한자 줄 자체도 두 번 읽은 결과가 한 자리 넘게 흔들리면 경계를 확정하지 않는다.
+    if sum(a != b for a, b in zip(*readings)) > 1:
+        return
+    return rest
+
+
+def _uncertain(flags, scores, threshold):
+    return any(flags) or any(v is not None and v < threshold for v in scores)
+
+
+def divide_readings(page, read, threshold):
+    """구조화한 원문과 조각 판독을 대조해 경계가 확인된 경우만 번역 단위를 바꾼다."""
+    if read is None or page.image_rgb is None:
+        return
+    outside = {id(e) for e in page.freeform_texts}
+    plans = []
+    for element in page.text_elements():
+        if not element.needs_translation or element.user_edited or element.translated_text:
+            continue
+        plan = division(page.image_rgb, element, id(element) in outside)
+        if plan:
+            plans.append((element, plan))
+    plans = [(e, p) for e, p in plans if p.kind != "B" or p.gap >= 1.5*p.height
+             or any(_peer(p, other) for _, other in plans)]
+    if not plans:
+        return
+    from PIL import Image
+    crops = [Image.fromarray(c) for _, plan in plans for c in plan.crops]
+    texts, flags, levels = read(crops)
+    if not len(texts) == len(flags) == len(levels) == len(crops):
+        return
+    # 가장자리에 붙은 글은 바탕색 여백을 두고 한 번 더 읽는다. 같은 쌍의 두 판독을 섞지 않는다.
+    children = {}
+    for index, (element, plan) in enumerate(plans):
+        pair = slice(2*index, 2*index+2)
+        words, unsure, scores = texts[pair], flags[pair], levels[pair]
+        first = None
+        if plan.latin is not None and _uncertain(unsure, scores, threshold):
+            if not _uncertain([unsure[plan.latin]], [scores[plan.latin]], threshold):
+                first = words
+            padded = []
+            for crop in plan.crops:
+                margin = max(2, round(crop.shape[0] * .15))
+                bg = 255 if np.median(crop) > 127 else 0
+                padded.append(Image.fromarray(np.pad(crop, ((margin, margin), (margin, margin), (0, 0)),
+                                                     constant_values=bg)))
+            words, unsure, scores = read(padded)
+            if not len(words) == len(unsure) == len(scores) == 2:
+                continue
+        if _uncertain(unsure, scores, threshold):
+            continue
+        retained = None
+        if not _verified(element, plan, words):
+            retained = _confirmed_boundary(element, plan, first, words) if first else None
+            if not retained:
+                continue
+        pieces = []
+        for i, box in enumerate(plan.boxes):
+            if i == plan.latin:
+                page.protected_polygons.append(plan.polygons[i])
+                continue
+            size = min(element.font_size, round(plan.crops[i].shape[0]))
+            pieces.append(element.copy_with(
+                original_text=retained or words[i], text_box=box, font_size=size, freeform_raw_size=size,
+                style_source_box=list(element.text_box) if plan.latin is not None else None,
+                line_box=None if plan.kind == "A1" else list(element.text_box),
+                line_mid=(box[1]+box[3])/2, line_ink=plan.height,
+                angle=-round(np.degrees(np.arctan(plan.slope))), furigana=None, piece_scale=1.,
+                bounded_piece=True))
+        if plan.kind == "B":
+            # 원래 상자 왼쪽에 걸린 그림은 팽창 마스크와 합성에서 뺀다.
+            x, y, _, b = map(int, element.text_box)
+            end = plan.boxes[0][0] - 1
+            if end-x > .5*plan.height:
+                # 기울어진 줄은 앞 그림의 위아래가 탐지 상자 밖까지 이어질 수 있다.
+                y = max(0, y - plan.height)
+                b = min(page.image_rgb.shape[0]-1, b + plan.height)
+                page.protected_polygons.append([[x, y], [end, y], [end, b], [x, b]])
+        children[id(element)] = pieces
+    if not children:
+        return
+    # 독립 표기가 든 판은 풍선 폭을 다시 쓰지 않도록 바깥글로 옮긴다.
+    free = [child for e in page.freeform_texts for child in children.get(id(e), [e])]
+    for bubble in page.speech_bubbles:
+        free.extend(children.get(id(bubble.text_element), []))
+    page.speech_bubbles = [b for b in page.speech_bubbles if id(b.text_element) not in children]
+    page.freeform_texts = free
+
+
+def _protection_mask(page, shape):
+    if page.protected_polygons:
+        mask = np.zeros(shape[:2], np.uint8)
+        for polygon in page.protected_polygons:
+            cv2.fillConvexPoly(mask, np.asarray(polygon, np.int32), 1)
+        return mask.astype(bool)
+
+
+def reserve_original(page, erase, fills):
+    """지우기와 직접 칠하기 양쪽에서 보존 영역을 뺀다."""
+    mask = _protection_mask(page, erase.shape)
+    if mask is not None:
+        erase[mask] = 0
+        for fill, _ in fills:
+            fill[mask] = False
+
+
+def restore_original(page, result, source):
+    """후처리와 합성이 끝나면 보존 영역을 원래 픽셀로 고정한다."""
+    mask = _protection_mask(page, result.shape)
+    if mask is not None:
+        result[mask] = source[mask]

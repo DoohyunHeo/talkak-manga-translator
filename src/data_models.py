@@ -79,6 +79,7 @@ class TextElement:
     judged_size: Optional[float] = field(default=None, init=False, compare=False, repr=False)    # 식자용으로 맞추기 전의 판정 크기
     unpressed_size: Optional[float] = field(default=None, init=False, compare=False, repr=False)  # 책 보정 전 크기
     source_glyph_px: Optional[float] = field(default=None, init=False, compare=False, repr=False)  # 원문 글자 폭
+    outlier_glyph: Optional[float] = field(default=None, init=False, compare=False, repr=False)  # 식자 뒤 원고와 대조할 폭
     drawn_cap: Optional[int] = field(default=None, init=False, compare=False, repr=False)        # 그릴 수 있는 가장 큰 크기
     speech_style: Optional[str] = field(default=None, init=False, compare=False, repr=False)     # 대사로 쓸 때 원문 굵기에 맞는 글씨체 칸
     folded_decoration: bool = field(default=False, init=False, compare=False, repr=False)
@@ -100,6 +101,9 @@ class TextElement:
     line_ink: Optional[float] = None
     # 조각을 쓸 글자 가운데 높이(쪽 좌표)와, 같은 줄의 가장 큰 조각에 견준 글자 크기 비 (작은 글씨로 쓴 조각만 1보다 작다)
     line_mid: Optional[float] = None
+    bounded_piece: bool = False
+    # 영문을 보존하고 남긴 글의 분리 전 글꼴 판정 위치
+    style_source_box: Optional[List[float]] = None
     piece_scale: Optional[float] = None
 
     @property
@@ -169,6 +173,7 @@ class PageData:
     label_boxes: List[List[float]] = field(default_factory=list)
     # 반전 번호판은 테와 바탕까지 원래 화소를 유지한다.
     panel_boxes: List[List[float]] = field(default_factory=list)
+    protected_polygons: List[List[List[int]]] = field(default_factory=list)
     # ── 실행 중 값 (대사집에 쓰지 않는다) ──
     # 대사집을 읽을 때 겹친 글이라 목록에서 뺀 항목 [(목록 이름, 대사집에서의 순서, 항목)] — 저장할 때 제자리에 다시 쓴다
     set_aside: List[tuple] = field(default_factory=list, init=False, compare=False, repr=False)
@@ -184,6 +189,8 @@ class PageData:
         default_factory=dict, init=False, compare=False, repr=False)
     # 식자용 사본만: 원문 그대로 둘 글자 상자들 — 지우지 않는다 (pipeline이 붙인다)
     untouched_boxes: List[List[float]] = field(default_factory=list, init=False, compare=False, repr=False)
+    # 지우기 때만 확인한 원키와 원축의 반열림 상자. 대사집에는 쓰지 않는다.
+    erase_guard_holds: tuple = field(default=(), init=False, compare=False, repr=False)
     # 식자 작업 사본만: {사본 대사 객체 id: 받은 쪽 자료의 대사} (working_copy)
     copied_from: Dict[int, TextElement] = field(default_factory=dict, init=False, compare=False, repr=False)
 
@@ -220,6 +227,7 @@ class PageData:
             image_rgb=self.image_rgb,
             label_boxes=self.label_boxes,
             panel_boxes=self.panel_boxes,
+            protected_polygons=self.protected_polygons,
             speech_bubbles=[b for b in self.speech_bubbles if b.text_element.translation_status == done],
             freeform_texts=[t for t in self.freeform_texts if t.translation_status == done],
         )
@@ -247,10 +255,29 @@ class PageData:
         view.book_dialogue_px = self.book_dialogue_px
         view.label_boxes = self.label_boxes
         view.panel_boxes = self.panel_boxes
+        view.protected_polygons = self.protected_polygons
         view.untouched_boxes = self.untouched_boxes
+        view.erase_guard_holds = self.erase_guard_holds
         view.line_keys = {id(plain[key]): number for key, number in self.line_numbers().items()}
         view.draw_sizes = {id(plain[key]): sizes for key, sizes in self.draw_sizes.items() if key in plain}
         return view
+
+    def omit_held_erase_owners(self) -> None:
+        """식자 작업 사본에서만 지우지 않은 원키를 빼고 나머지 번호는 유지한다."""
+        if not self.erase_guard_holds:
+            return
+        held = {key for key, _ in self.erase_guard_holds}
+        boxes = list(self.untouched_boxes)
+        seen = {tuple(box) for box in boxes}
+        for _, box in self.erase_guard_holds:
+            if box not in seen:
+                boxes.append(list(box))
+                seen.add(box)
+        self.untouched_boxes = boxes
+        self.freeform_texts = [text for text in self.freeform_texts if self.line_keys.get(id(text)) not in held]
+        live = {id(text) for text in self.text_elements()}
+        self.line_keys = {key: value for key, value in self.line_keys.items() if key in live}
+        self.copied_from = {key: value for key, value in self.copied_from.items() if key in live}
 
     def working_copy(self) -> "PageData":
         """식자가 고쳐 써도 되는 사본 — 두 목록과 대사 객체가 모두 새것이라, 식자가 글씨체를 맞추거나 대사를 말풍선 밖 글로
@@ -272,7 +299,9 @@ class PageData:
         work.book_dialogue_px = self.book_dialogue_px
         work.label_boxes = self.label_boxes
         work.panel_boxes = self.panel_boxes
+        work.protected_polygons = self.protected_polygons
         work.untouched_boxes = self.untouched_boxes
+        work.erase_guard_holds = self.erase_guard_holds
         numbers = self.line_numbers()
         work.line_keys = {id(copy): numbers[key] for key, copy in copies.items()}
         work.copied_from = {id(copies[id(element)]): element for element in self.text_elements()}

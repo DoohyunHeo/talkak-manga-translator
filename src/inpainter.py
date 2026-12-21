@@ -13,11 +13,13 @@ logger = logging.getLogger(__name__)
 
 from src import config
 from src.data_models import PageData
+from src.freeform_frame import find_frame
 from src.font_attributes import (
     distinct_tints, is_grayscale as _is_grayscale,
     measure_text_look, measure_text_tint, measure_tint_rim, read_rim, read_white_text, rim_window_px, text_rows,
 )
 
+from src.apart_texts import reserve_original, restore_original
 from src.erase_geometry import (
     clip_coords_to_image as _from_clip_coords_to_image,
     bubble_crop_box as _from_bubble_crop_box,
@@ -1249,6 +1251,47 @@ def _restore_tone_plate(source, result, active, glyph):
         result[inner & active] = _paper_median(source, sample)
 
 
+def _clear_plate_bleed(page, result, active):
+    # 기울어진 흰 판의 지우기 마스크 안에서 새로 번진 먹만 걷어 낸다.
+    gray = None
+    for element in page.freeform_texts:
+        if (not element.translated_text or element.look_chosen or element.line_box
+                or abs(element.angle) <= config.MIN_ROTATION_ANGLE):
+            continue
+        if gray is None:
+            gray = cv2.cvtColor(result, cv2.COLOR_RGB2GRAY)
+        frame = find_frame(gray, element.text_box, element.font_size, element.angle)
+        if not frame:
+            continue
+        x, y, r, b = frame.rect
+        if any(x < u and l < r and y < v and t < b for l, t, u, v in
+               [*page.untouched_boxes, *page.label_boxes]):
+            continue
+        roi = np.s_[y:b, x:r]
+        mask = frame.interior[0]
+        if not mask.any():
+            continue
+        hull = cv2.convexHull(cv2.findNonZero(mask))
+        plate = cv2.fillConvexPoly(np.zeros_like(mask), hull, 1).astype(bool)
+        erased = gray[roi]
+        if np.mean(erased[plate] >= 240) < 0.7:
+            continue
+        source = cv2.cvtColor(page.image_rgb[roi], cv2.COLOR_RGB2GRAY)
+        changed = plate & (active[roi] > 0) & (erased < 160) & (source >= 235)
+        if changed.sum() < 0.04 * plate.sum():
+            continue
+        # 원래 두꺼운 먹과 테두리는 남기고 잔글씨 폭 이내의 흰 종이만 복구한다.
+        paper = cv2.morphologyEx(source, cv2.MORPH_CLOSE, np.ones((13, 13), np.uint8))
+        left, top, right, bottom = map(int, element.text_box[:4])
+        clear = plate & (active[roi] > 0) & (paper >= 235) & (erased < 245)
+        clear[:, :max(0, left-x)] = False
+        clear[:, right-x:] = False
+        clear[:max(0, top-y)] = False
+        clear[bottom-y:] = False
+        result[roi][clear] = 255
+        erased[clear] = 255
+
+
 def _restore_slanted_rule(source, result, active, glyph):
     """사각 마스크를 가로질러 서로 다른 두 변에 닿는 가는 판선만 복구한다."""
     gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY)
@@ -1598,6 +1641,66 @@ def _measure_plain_rim(look, source, ground, mask, size):
             look.update(polarity="light", basis="erased", white=white, bare=("light",))
 
 
+def _uniform_letter_color(source, ground, own):
+    """무채색 띠에서 지워진 획이 처음부터 끝까지 같은 색인지 확인한다."""
+    chroma = np.ptp(source, axis=2)
+    changed = np.max(cv2.absdiff(source, ground), axis=2) > 55
+    flat = (np.ptp(ground, axis=2) < 48) & (ground.min(axis=2) > 150)
+    colored = own & changed & (chroma >= 75)
+    count = colored.sum()
+    if count < max(60, own.sum() * .25) or np.mean(flat[colored]) < .9:
+        return
+    # 다른 색 획과 무채색 획이 섞인 문구는 전체에 단색을 입히지 않는다.
+    if (np.count_nonzero(own & changed & (chroma < 35) & (source.max(axis=2) < 160)) > .025 * count
+            or np.count_nonzero(own & changed & (source.min(axis=2) > 220) & ~flat) > .08 * count):
+        return
+    hue = cv2.cvtColor(source, cv2.COLOR_RGB2HSV)[:, :, 0].astype(int)
+    peak = np.bincount(hue[colored]).argmax()
+    consistent = np.abs((hue-peak+90) % 180 - 90) <= 9
+    if np.mean(consistent[colored]) < .96:
+        return
+    axis = int(source.shape[1] > source.shape[0])
+    for band, sample in zip(np.array_split(own, 4, axis), np.array_split(colored, 4, axis)):
+        if sample.sum() < max(.08 * count, .18 * band.sum()):
+            return
+    core = colored & consistent & (chroma >= np.percentile(chroma[colored], 65))
+    return tuple(map(int, np.median(source[core], axis=0)))
+
+
+def _letter_role(source, ground, own, look):
+    """글자 마스크 안의 명암 변화와 획 안팎의 연결 관계를 함께 본다."""
+    n = np.count_nonzero(own)
+    if n < 100 or any(look.get(k) for k in ("tint", "rim_tint", "outline", "row_looks", "item_looks")):
+        return
+    if np.mean(np.ptp(source[own], axis=1) > 45) > .02:
+        tint = _uniform_letter_color(source, ground, own)
+        return ("solid_color", tint) if tint else None
+    gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY).astype(np.int16)
+    back = cv2.cvtColor(ground, cv2.COLOR_RGB2GRAY).astype(np.int16)
+    dark = (gray < 90) & (back - gray > 60) & own
+    light = (gray > 225) & (gray - back > 32) & own
+    h, w = gray.shape
+    if (light.sum() > .32*n and np.mean(gray[own] < 80) < .025 and np.median(back[own]) < 210
+            and max(w, h) >= 3 * min(w, h) and look.get("polarity") != "dark"):
+        return "light_face", None
+    if (look.get("rim_px", 0) and h > 2*w and dark.sum() > .25*n and light.sum() > .11*n
+            and np.percentile(back[own], 10) > 80 and np.median(back[own]) > 180):
+        return "strong_face", None
+    if (w < 3*h or np.mean(back[own] > 225) < .96 or look.get("basis")
+            or not .08*n < dark.sum() < .28*n):
+        return
+    # 얇은 검은 윤곽 안의 흰 면은 보통 글자의 작은 빈 공간과 면적과 개수로 구별한다.
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((gray >= 145).astype(np.uint8), connectivity=4)
+    x, y, width, height, area = stats.T
+    closed = (x > 0) & (y > 0) & (x+width < w) & (y+height < h) & (area >= 5)
+    fill = closed[labels] & own
+    near = cv2.dilate(fill.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    line = (gray < 145) & own
+    if closed.sum() >= 8 and .48*line.sum() < fill.sum() < 1.6*line.sum() and near[line].mean() > .6:
+        return "outlined_face", None
+
+
+
 def _measure_rims(all_page_data, inpainted_pages, rim_jobs, gray_pages=()):
     """말풍선 밖 글자마다 원문 테두리 폭을 지운 그림을 바탕 삼아 재서 look["rim_px"]·["rim_polarity"]에 붙인다. 테두리 없이
     쓴 것이 확인된 글자 극성은 look["bare"]에 붙인다. 흑백 쪽(gray_pages)이 아니면 색 테두리도 재서 look["rim_tint"]에 붙인다.
@@ -1623,6 +1726,11 @@ def _measure_rims(all_page_data, inpainted_pages, rim_jobs, gray_pages=()):
                     look["rim_tint"] = rim_tint
             if not plain:
                 _measure_plain_rim(look, source, ground, mask, element.font_size)
+                x, y, r, b = box
+                own = _without_others(glyph, entries, index) > 0
+                role = _letter_role(original[y:b, x:r], erased[y:b, x:r], own, look)
+                if role:
+                    look["letter_role"] = role
 
 
 def _expand_box_within(text_box, pad, outer_box=None, border_keep=2):
@@ -1837,6 +1945,7 @@ def inpaint_pages_in_batch(models, all_page_data: List[PageData], *, on_ready=No
     rim_jobs = []  # (쪽 번호, 말풍선 밖 (대사, 박스), 글자 마스크) — 다 지운 뒤 원문 테두리 폭을 잰다
     bubble_rim_jobs = []  # 말풍선 글의 같은 것
 
+    direct_masks = {}
     residue_jobs = {}
     filled_pages = set()
 
@@ -1844,8 +1953,13 @@ def inpaint_pages_in_batch(models, all_page_data: List[PageData], *, on_ready=No
         # 복구와 잔획 정리까지 마친 뒤 테를 포함한 원화 전체를 보장한다.
         for idx in indices:
             page, result = all_page_data[idx], inpainted_pages[idx]
+            if idx in gray_pages and idx in page_masks:
+                _clear_plate_bleed(page, result, page_masks[idx])
             for box in page.panel_boxes:
                 x, y, r, b = map(int, box)
+                result[y:b, x:r] = page.image_rgb[y:b, x:r]
+            restore_original(page, result, page.image_rgb)
+            for _, (x, y, r, b) in page.erase_guard_holds:
                 result[y:b, x:r] = page.image_rgb[y:b, x:r]
             if on_ready is not None:
                 on_ready(page, result)
@@ -1861,12 +1975,19 @@ def inpaint_pages_in_batch(models, all_page_data: List[PageData], *, on_ready=No
 
     # 원본 이미지를 복사하여 최종 결과물로 사용할 리스트를 초기화합니다.
     inpainted_pages = [p.image_rgb.copy() for p in all_page_data]
+    for page in all_page_data:
+        page.erase_guard_holds = ()
 
     bubble_pad = max(0, int(config.INPAINT_BUBBLE_MASK_PADDING))
     freeform_pad = max(0, int(config.INPAINT_MASK_PADDING))
 
     def collect_page(page_idx, page_data, plan):
         coords_to_erase, own_regions, full_page_mask, fills, freeform_entries, freeform_glyphs, bubble_job, grayscale = plan
+        reserve_original(page_data, full_page_mask, fills)
+        for _, (x, y, r, b) in page_data.erase_guard_holds:
+            full_page_mask[y:b, x:r] = 0
+            for fill, _ in fills:
+                fill[y:b, x:r] = False
         # 팽창한 마스크와 직접 칠할 영역 양쪽에서 번호판을 뺀다.
         for box in page_data.panel_boxes:
             x, y, r, b = map(int, box)
@@ -1892,10 +2013,12 @@ def inpaint_pages_in_batch(models, all_page_data: List[PageData], *, on_ready=No
                     active = fill[roi]
                     source[roi][active] = color
                     full_page_mask[roi][active] = 0
-        if grayscale:
+        if grayscale or (fills and (page_data.untouched_boxes or page_data.label_boxes)):
             direct = np.zeros(full_page_mask.shape, bool)
             for fill, _ in fills:
                 direct |= fill
+            direct_masks[page_idx] = direct
+        if grayscale:
             residue_jobs[page_idx] = direct, bubble_job, (freeform_entries, freeform_glyphs)
         page_masks[page_idx] = full_page_mask
         if grayscale and page_data.speech_bubbles:
@@ -1945,48 +2068,31 @@ def inpaint_pages_in_batch(models, all_page_data: List[PageData], *, on_ready=No
         if pending is not None:
             pending.result()
 
-    if not all_patches_to_inpaint:
-        finish_residues(residue_jobs)
-        logger.info("지우기 모델에 넘길 조각이 없습니다.")
-        for idx, lines in art_lines.items():
-            _restore_art_lines(all_page_data[idx].image_rgb, inpainted_pages[idx], lines)
-        for page, result in zip(all_page_data, inpainted_pages):
-            _restore_original_ink(page, result)
-        # 모델에 넘긴 조각이 없어도 직접 칠한 자리는 고정점 복원과 테두리 계측이 필요하다.
-        def finished_jobs(jobs):
-            selected = []
-            for idx, entries, glyphs in jobs:
-                if idx not in filled_pages:
-                    continue
-                before = all_page_data[idx].image_rgb
-                after = inpainted_pages[idx]
-                checked = []
-                for (_, (x, y, r, b)), glyph in zip(entries, glyphs):
-                    roi = np.s_[y:b, x:r]
-                    ready = (glyph is not None and glyph.any()
-                             and not page_masks[idx][roi].any()
-                             and np.any((before[roi] != after[roi]).any(axis=2) & glyph.astype(bool)))
-                    checked.append(glyph if ready else None)
-                selected.append((idx, entries, checked))
-            return selected
+    # 실제로 수집된 조각이 없는 쪽은 묶음과 무관하게 직접 칠 순서로 복원한다.
+    indices = range(len(all_page_data))
+    by_page = [[] for _ in indices]
+    for i, meta in enumerate(all_patches_metadata):
+        by_page[meta['page_idx']].append(i)
 
-        for idx, entries, glyphs in bubble_rim_jobs:
-            if idx not in filled_pages or idx not in gray_pages:
+    def finished_jobs(jobs):
+        selected = []
+        for idx, entries, glyphs in jobs:
+            if by_page[idx]:
+                selected.append((idx, entries, glyphs))
                 continue
-            page = all_page_data[idx]
-            direct = residue_jobs[idx][0]
-            bubbles = {id(b.text_element): b for b in page.speech_bubbles}
-            for (element, box), glyph in zip(entries, glyphs):
-                if glyph is None or not glyph.any():
-                    continue
-                x, y, r, b = box
-                if any(x < u and l < r and y < v and t < b for l, t, u, v in
-                       [*page.untouched_boxes, *page.label_boxes]):
-                    continue
-                _restore_pins(page, bubbles[id(element)], glyph, box, inpainted_pages[idx], direct)
-        _measure_rims(all_page_data, inpainted_pages, finished_jobs(rim_jobs), gray_pages)
-        _measure_bubble_rims(all_page_data, inpainted_pages, finished_jobs(bubble_rim_jobs))
-        return finish_panels(range(len(all_page_data)))
+            if idx not in filled_pages:
+                continue
+            before = all_page_data[idx].image_rgb
+            after = inpainted_pages[idx]
+            checked = []
+            for (_, (x, y, r, b)), glyph in zip(entries, glyphs):
+                roi = np.s_[y:b, x:r]
+                ready = (glyph is not None and glyph.any()
+                         and not page_masks[idx][roi].any()
+                         and np.any((before[roi] != after[roi]).any(axis=2) & glyph.astype(bool)))
+                checked.append(glyph if ready else None)
+            selected.append((idx, entries, checked))
+        return selected
 
     def paste(i, patch):
         meta = all_patches_metadata[i]
@@ -1998,17 +2104,20 @@ def inpaint_pages_in_batch(models, all_page_data: List[PageData], *, on_ready=No
         _flatten_plain_spots(all_page_data[idx].image_rgb, inpainted_pages[idx], page_masks[idx])
 
     def restore(indices, rims, bubble_rims, progress=None):
+        finish_residues(idx for idx in indices if not by_page[idx])
         for idx in indices:
             if idx in art_lines:
                 _restore_art_lines(all_page_data[idx].image_rgb, inpainted_pages[idx], art_lines[idx])
         for idx in indices:
-            if idx in page_masks:
-                page, result = all_page_data[idx], inpainted_pages[idx]
+            page, result = all_page_data[idx], inpainted_pages[idx]
+            if by_page[idx]:
                 _clean_numbered_rows(page, result, page_masks[idx])
-                _restore_original_ink(page, result)
+            _restore_original_ink(page, result, page_masks.get(idx), direct_masks.get(idx))
         # 직접 칠하거나 모델로 지운 뒤 판면을 복구한다. 글이 겹친 부분은 제외한다.
         for jobs, freeform in ((rims, True), (bubble_rims, False)):
             for idx, entries, glyphs in jobs:
+                if not by_page[idx] and (freeform or idx not in filled_pages or idx not in gray_pages):
+                    continue
                 page = all_page_data[idx]
                 bubbles = {id(b.text_element): b for b in page.speech_bubbles}
                 for (element, box), glyph in zip(entries, glyphs):
@@ -2017,6 +2126,9 @@ def inpaint_pages_in_batch(models, all_page_data: List[PageData], *, on_ready=No
                     x, y, r, b = box
                     if any(x < u and l < r and y < v and t < b for l, t, u, v in
                            [*page.untouched_boxes, *page.label_boxes]):
+                        continue
+                    if not by_page[idx]:
+                        _restore_pins(page, bubbles[id(element)], glyph, box, inpainted_pages[idx], direct_masks[idx])
                         continue
                     roi = np.s_[y:b, x:r]
                     active = page_masks[idx][roi] > 0
@@ -2033,30 +2145,31 @@ def inpaint_pages_in_batch(models, all_page_data: List[PageData], *, on_ready=No
                         _restore_slanted_rule(source, result, active, glyph)
         if progress is not None:
             progress[indices[0]] = 1
-        _measure_rims(all_page_data, inpainted_pages, rims, gray_pages)
+        _measure_rims(all_page_data, inpainted_pages, finished_jobs(rims), gray_pages)
         if progress is not None:
             progress[indices[0]] = 2
-        _measure_bubble_rims(all_page_data, inpainted_pages, bubble_rims)
+        _measure_bubble_rims(all_page_data, inpainted_pages, finished_jobs(bubble_rims))
         if progress is not None:
             progress[indices[0]] = 3
-        finish_residues(indices)
+        finish_residues(idx for idx in indices if by_page[idx])
         finish_panels(indices)
 
-    indices = range(len(all_page_data))
+    if not all_patches_to_inpaint:
+        logger.info("지우기 모델에 넘길 조각이 없습니다.")
+        restore(indices, rim_jobs, bubble_rim_jobs)
+        return inpainted_pages
+
     if on_ready is None:
         patches = erase_patches_in_batch(lama_model, all_patches_to_inpaint)
         for i, patch in enumerate(tqdm(patches, desc="Applying Patches")):
             paste(i, patch)
         with ThreadPoolExecutor(max_workers=min(4, len(page_masks))) as workers:
-            list(workers.map(flatten, page_masks))
+            list(workers.map(flatten, (idx for idx in page_masks if by_page[idx])))
         restore(indices, rim_jobs, bubble_rim_jobs)
         return inpainted_pages
 
     # 캔버스 크기순으로 받은 조각을 쪽 안에서는 원래 순서로 붙인다.
     # 입력이 직접 칠한 결과의 뷰일 수 있어 그 쪽의 마지막 전송까지 기다린다.
-    by_page = [[] for _ in indices]
-    for i, meta in enumerate(all_patches_metadata):
-        by_page[meta['page_idx']].append(i)
     remaining = list(map(len, by_page))
     tasks = {}
     progress = [0] * len(indices)
@@ -2064,7 +2177,7 @@ def inpaint_pages_in_batch(models, all_page_data: List[PageData], *, on_ready=No
     def finish(idx, patches):
         for i in by_page[idx]:
             paste(i, patches[i])
-        if idx in page_masks:
+        if by_page[idx]:
             flatten(idx)
         restore([idx], [job for job in rim_jobs if job[0] == idx],
                 [job for job in bubble_rim_jobs if job[0] == idx], progress)
@@ -2298,7 +2411,7 @@ def _clean_numbered_rows(page, result, mask):
         area[inside] = smooth[inside]
 
 
-def _restore_original_ink(page, result):
+def _restore_original_ink(page, result, model_mask, direct_mask):
     """지우기 모델이 이웃 획을 따라 그리지 않도록 합성 뒤에 보존할 원문 획만 되돌린다."""
     boxes = [*page.untouched_boxes, *page.label_boxes]
     if not boxes:
@@ -2339,6 +2452,16 @@ def _restore_original_ink(page, result):
         if np.array_equal(result[roi][strokes], image[roi][strokes]):
             continue
         protected = cv2.dilate(strokes.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        # 팽창한 보호 획에서도 번역 상자 안의 실제 지우기 영역은 뺀다.
+        for x1, y1, x2, y2 in erase_boxes:
+            if x1 >= box[2] or y1 >= box[3] or x2 <= box[0] or y2 <= box[1]:
+                continue
+            area = np.s_[max(0, int(y1) - y):int(np.ceil(y2)) - y,
+                         max(0, int(x1) - x):int(np.ceil(x2)) - x]
+            if model_mask is not None:
+                protected[area] &= model_mask[roi][area] == 0
+            if direct_mask is not None:
+                protected[area] &= ~direct_mask[roi][area]
         result[roi][protected] = image[roi][protected]
 
 
@@ -2360,6 +2483,59 @@ def _crop_glyphs(page_data, text_mask_model, bubble_erase_entries):
     valid_crops = [box for box in bubble_crops if box is not None]
     crop_glyphs = _glyph_masks(text_mask_model, page_data.image_rgb, valid_crops)
     return bubble_crops, crop_glyphs
+
+
+def _guard_flat_box(crop):
+    """흰 종이·먹칠의 표면과 글자 주변이 고르면 기존 상자 지우기를 유지한다."""
+    if min(crop.shape[:2]) < 8:
+        return False
+    ring = np.concatenate((crop[:2].reshape(-1, 3), crop[-2:].reshape(-1, 3),
+                           crop[2:-2, :2].reshape(-1, 3), crop[2:-2, -2:].reshape(-1, 3)))
+    color = np.median(ring, axis=0).astype(np.int16)
+    if np.ptp(color) > 4 or not (int(color.min()) >= 225 or int(color.max()) <= 40):
+        return False
+    if np.max(np.abs(ring.astype(np.int16) - color)) > 4:
+        return False
+    near = np.abs(crop.astype(np.int16) - color).max(axis=2) <= 4
+    return float(near.mean()) >= .67 and np.max(np.ptp(crop, axis=2)) <= 4
+
+
+def _weak_freeform_holds(page, entries, glyphs, has_mask_model):
+    """모양을 못 잰 자동 바깥글 중 이웃 raw 상자와 분리된 것만 지우지 않는다."""
+    if not has_mask_model or len(entries) != len(glyphs):
+        return {}
+    names = page.line_numbers()
+    if len(set(names.values())) != len(names):
+        return {}
+    image = page.image_rgb
+    h, w = image.shape[:2]
+    peers = list(page.text_elements())
+    held = {}
+    for (text, (left, top, right, bottom)), glyph in zip(entries, glyphs):
+        key = names.get(id(text), "")
+        if (not key.startswith("f") or not key[1:].isascii() or not key[1:].isdigit()
+                or not text.translated_text or text.user_edited or text.line_box
+                or text.bounded_piece or text.style_source_box):
+            continue
+        if glyph is not None:
+            if glyph.dtype != np.bool_ or glyph.shape != (bottom - top, right - left) or not glyph.size:
+                continue
+            if float(glyph.mean()) >= _MIN_GLYPH_RATIO:
+                continue
+        raw = text.text_box
+        if not (len(raw) == 4 and 0 <= raw[0] < raw[2] <= w and 0 <= raw[1] < raw[3] <= h):
+            continue
+        box = _clip_coords_to_image(image, raw)
+        x, y, r, b = box
+        if min(b - y, r - x) < 8 or _guard_flat_box(image[top:bottom, left:right]):
+            continue
+        # 교차하는 원래 글이 있으면 그 획의 소유를 추측해 잘라 내지 않는다.
+        others = [_clip_coords_to_image(image, peer.text_box) for peer in peers if peer is not text]
+        if any(other is not None and x < other[2] and other[0] < r and y < other[3] and other[1] < b
+               for other in others):
+            continue
+        held[id(text)] = key, box
+    return held
 
 
 def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, freeform_pad: int, prepared=None):
@@ -2398,6 +2574,21 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
 
     # 글자 모양 마스크(넓히기 전) — 말풍선 밖 글자 지우기와 원문 글자 모양 실측에 함께 쓴다
     freeform_glyphs = _glyph_masks(text_mask_model, page_data.image_rgb, freeform_boxes)
+    held = _weak_freeform_holds(page_data, freeform_entries, freeform_glyphs, text_mask_model is not None)
+    if held:
+        page_data.erase_guard_holds = tuple(held.values())
+        kept = [(entry, slot, glyph) for entry, slot, glyph in zip(freeform_entries, freeform_slots, freeform_glyphs)
+                if id(entry[0]) not in held]
+        removed = {slot for (text, _), slot in zip(freeform_entries, freeform_slots) if id(text) in held}
+        positions = {old: new for new, old in enumerate(i for i in range(len(all_coords_to_erase)) if i not in removed)}
+        all_coords_to_erase = [all_coords_to_erase[i] for i in positions]
+        own_regions = [own_regions[i] for i in positions]
+        freeform_entries = [entry for entry, _, _ in kept]
+        freeform_slots = [positions[slot] for _, slot, _ in kept]
+        freeform_glyphs = [glyph for _, _, glyph in kept]
+        freeform_boxes = [box for _, box in freeform_entries]
+        if not all_coords_to_erase:
+            return None
     if prepared is None:
         bubble_boxes, bubble_entries, bubble_glyphs = _bubble_glyphs(page_data, text_mask_model, bubble_erase_entries)
     else:
@@ -2442,7 +2633,8 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
     # 상자 곁에 남은 글자 조각(첫 글자·후리가나·떨어진 기호)도 지운다 — 다른 글자 상자는 건드리지 않는다
     all_text_boxes = ([b.text_element.text_box for b in page_data.speech_bubbles]
                       + [t.text_box for t in page_data.freeform_texts]
-                      + list(getattr(page_data, "untouched_boxes", [])))  # 원문으로 둘 글자 (pipeline이 붙임)
+                      + list(getattr(page_data, "untouched_boxes", []))
+                      + [box for _, box in page_data.erase_guard_holds])
     fills = []
     for (ff_text, box), slot, glyph_mask, glyph in zip(freeform_entries, freeform_slots, glyph_masks, freeform_glyphs):
         # 독립 번호판 옆 흰 종이의 제목은 판 무늬가 번지지 않도록 종이색으로 직접 칠한다.

@@ -16,13 +16,14 @@ import cv2
 import numpy as np
 
 from src import config
-from src.freeform_frame import Frame, find_frame
+from src.freeform_frame import Frame, find_frame, source_strip
 from src.text_fitting import (
     FitRequest,
     find_best_fit_font,
     fits_target,
     find_best_fit_font_vertical,
     get_char_ratio_target,
+    policy_floor_size,
     rank_wraps_for_size,
     score_wrap_for_size,
     seam_wrap_for_size,
@@ -33,7 +34,7 @@ from src.text_renderer import (
 )
 from src.text_wrapping import (
     TALL_BUBBLE_MIN_CHARS, TALL_BUBBLE_RATIO, count_midword_breaks, join_predicate_end, subject_down_rewraps,
-    text_density, visible_len, whole_word_rewraps,
+    count_single_char_lines, is_layout_equivalent, text_density, visible_len, whole_word_rewraps,
 )
 from src.utils import rects_intersect
 from src.font_strokes import full_embolden_amount, with_font_stroke_floor, synthetic_bold_amount
@@ -130,6 +131,8 @@ class TextRenderPlan:
     vertical_columns: int = 1
     opening: Optional[tuple[int, float]] = None  # 독립 첫 줄의 크기와 본획 폭 하한
     lead_offset: tuple[int, int] = (0, 0)  # 첫 줄의 오른쪽·위 이동; 본문은 고정
+    # 크기 통일에는 원래 계획을 쓰고 검수에서만 두 계획을 견준다.
+    line_join: Optional[tuple["TextRenderPlan", "TextRenderPlan"]] = None
 
 
 class Attachment(StrEnum):
@@ -620,10 +623,13 @@ def _fit_bubble_text(element, target_width, target_height, font_path, style, ver
 
 def _fit_across(element, target_width, target_height, font_path, style):
     """말풍선 밖 글의 가로 (줄바꿈 텍스트, 글자 크기) — 화면 속 채팅 한 줄과 한 줄에서 갈라 낸 조각은 한 줄 그대로."""
-    piece = bool(element.line_box) and "\n" not in (element.translated_text or "")
+    piece = bool(element.line_box or element.bounded_piece) and "\n" not in (element.translated_text or "")
     if piece or is_chat_line(element):
         single = _single_line_fit(element, target_width, font_path, style, within_box=not piece)
         if single is not None:
+            if element.bounded_piece and not element.line_box:
+                # 독립 줄은 위아래의 보존 영역 앞에서 외곽선까지 끝나도록 한다.
+                single = min(single, max(1, int(target_height - 2 * style.stroke_width)))
             return element.translated_text, single
     return find_best_fit_font(_horizontal_fit_request(element, target_width, target_height, font_path, style,
                                                       in_bubble=False))
@@ -716,6 +722,8 @@ def piece_line_end(line_box):
 def _piece_reach(element, neighbors):
     """한 줄에서 갈라 낸 조각이 오른쪽으로 쓸 수 있는 끝 — 같은 줄의 다음 조각 앞(PIECE_GAP_RATIO)까지, 마지막 조각은 줄
     끝(piece_line_end)까지. 조각이 아니면 None."""
+    if element.bounded_piece:
+        return element.text_box[2]
     line = element.line_box
     if not line:
         return None
@@ -729,7 +737,7 @@ def _piece_reach(element, neighbors):
 
 
 def resolve_freeform_geometry(element, page_gray=None, fit: Optional[FreeformFit] = None,
-                              neighbors=(), screen_row=False) -> FreeformGeometry:
+                              neighbors=(), screen_row=False, frame_gray=None) -> FreeformGeometry:
     """프리텍스트의 목표 영역(폭·높이)과 붙는 쪽, 넓혀도 되는 가장 넓은 폭을 정한다 (피팅 전 단계). fit이 없으면 설정값,
     neighbors는 넓힐 때 피할 같은 쪽의 다른 상자(_widest_freeform), screen_row는 화면 글줄 묶음에 든 줄인지."""
     box_width = element.text_box[2] - element.text_box[0]
@@ -758,6 +766,9 @@ def resolve_freeform_geometry(element, page_gray=None, fit: Optional[FreeformFit
     #   가운데로 쓴다. 벽의 반대쪽이 막혔을 때도 막힌 쪽에 붙여 벽 앞까지 넓힌다. 양쪽이 다 막혔으면 넓히지 않는다
     # - 테두리로 둘러싸인 판 위의 글은 양옆 테두리 사이 가운데에 두고 테두리 앞까지만 넓힌다 (_plate_gaps)
     # - 한 줄에서 갈라 낸 조각은 제 상자 왼쪽 끝에서 시작하고, 다음 조각 앞까지만 쓴다 (_piece_reach)
+    if element.bounded_piece and not element.line_box:
+        # 위아래로 갈린 독립 줄은 띠나 옆 칸의 벽 대신 자기 줄의 중심에 맞춘다.
+        return FreeformGeometry(box_width, box_height, Attachment.NONE)
     reach = _piece_reach(element, neighbors)
     if reach is not None:
         target_width = max(box_width, reach - element.text_box[0])
@@ -806,9 +817,19 @@ def resolve_freeform_geometry(element, page_gray=None, fit: Optional[FreeformFit
                                 column_span=column_span)
     if attachment == Attachment.NONE and not starts_left:
         geometry = replace(geometry, one_sided=_one_sided(geometry, box_width, wanted_width, clear, rooms))
-    if (page_gray is not None and not screen_row and not starts_left and not element.line_box
-            and not element.look_chosen and abs(element.angle) <= config.MIN_ROTATION_ANGLE):
-        frame = find_frame(page_gray, element.text_box, element.font_size)
+    # 판과 띠는 식자 전 바탕에서 찾고, 여백과 충돌은 합성판에서 확인한다.
+    if frame_gray is None:
+        frame_gray = page_gray
+    if (frame_gray is not None and not screen_row and not starts_left and not element.line_box
+            and not element.look_chosen):
+        if abs(element.angle) > config.MIN_ROTATION_ANGLE:
+            frame = find_frame(frame_gray, element.text_box, element.font_size, element.angle)
+            if frame is None:
+                frame = source_strip(frame_gray, element.text_box, element.angle)
+            if frame:
+                return FreeformGeometry(frame.width, frame.height, Attachment.NONE, frame=frame)
+            return geometry
+        frame = find_frame(frame_gray, element.text_box, element.font_size)
         if frame:
             width = min(target_width, frame.width)
             widest = min(frame.width, rooms[0], box_width + rooms[1] + rooms[2]) if rooms else width
@@ -975,14 +996,39 @@ def _column_span(page_gray, text_box, font_size):
 
 
 def plan_freeform_text(element, bubble_text_rects, img_size, font_path, style, page_gray=None, screen_row=False,
-                       fit: Optional[FreeformFit] = None, neighbors=(), bubbles=(), follow: Optional[float] = None):
+                       fit: Optional[FreeformFit] = None, neighbors=(), bubbles=(), follow: Optional[float] = None,
+                       frame_gray=None):
     """(계획, 목표 영역) — 자리를 넓혔으면 목표 영역 폭은 넓힌 폭이다. screen_row: 화면 글줄 묶음에 든 줄인지
     (FreeformGeometry.screen_row), fit이 없으면 설정값. neighbors는 그 쪽의 다른 말풍선 밖 글 상자, bubbles는 말풍선 상자 —
     자리를 넓힐 때와 세로로 길쭉한 상자의 가로 덩어리를 놓을 때 피한다. follow: 같은 칸의 다른 글이 세로로 쓰일 때, 이 글도
     세로가 가로 크기의 이 배 이상이면 따라 세로로 쓴다."""
     fit = fit or FreeformFit.from_config()
     geometry = resolve_freeform_geometry(element, page_gray=page_gray, fit=fit, neighbors=(*neighbors, *bubbles),
-                                         screen_row=screen_row)
+                                         screen_row=screen_row, frame_gray=frame_gray)
+    frame = geometry.frame
+    if (frame and frame.angle and frame.height > frame.width and config.ENABLE_VERTICAL_TEXT
+            and element.font_size and element.translated_text and not element.size_choice
+            and not element.keeps_breaks and not style.item_colors and not style.hollow_body
+            and style.outer_color is None):
+        # 세로 판은 한 단을 우선하고 긴 문장은 가운데 어절 경계에서 두 단으로 나눈다.
+        text = element.translated_text.strip()
+        choices = [(text, 1)]
+        gaps = [i for i, ch in enumerate(text) if ch.isspace()]
+        if gaps:
+            mid = min(gaps, key=lambda i: abs(2*i - len(text)))
+            choices.append((text[:mid] + "\n" + text[mid+1:], 2))
+        elif len(text) > 1:
+            choices.append((text, 2))
+        minimum = max(config.MIN_FONT_SIZE, math.ceil(0.65 * (element.judged_size or element.font_size)))
+        for size in range(int(element.font_size), minimum - 1, -1):
+            for content, columns in choices:
+                ink = style if (element.look or {}).get("outline") else replace(style, stroke_width=0.0)
+                if columns > 1:
+                    ink = replace(ink, horizontal_scale=min(style.horizontal_scale, 0.78))
+                width, height = measure_vertical_text(content, font_path, size, ink, frame.height, columns)
+                if width <= frame.width and height <= frame.height:
+                    return place_freeform_plan(element, geometry, content, size, True, frame.height,
+                                               font_path, ink, bubble_text_rects, img_size, columns=columns), geometry
     geometry, (wrapped_text, font_size) = _fit_freeform(element, geometry, font_path, style, fit)
 
     def across(geometry, text=element):
@@ -1034,7 +1080,113 @@ def plan_freeform_text(element, bubble_text_rects, img_size, font_path, style, p
     if drop > 0:
         geometry = replace(geometry, drop=drop)
         plan = across(geometry)
-    return plan, geometry
+    return _join_freeform_lines(element, plan, geometry, bubble_text_rects, img_size, page_gray, neighbors, bubbles)
+
+
+def _join_freeform_lines(element, plan, geometry, occupied, img_size, page_gray, neighbors, bubbles):
+    """자동 가로 식자에서 어절을 가르거나 한 글자를 남긴 줄 경계만 없애 본다."""
+    source = element.translated_text or ""
+    if (element.user_edited or element.size_choice or element.keeps_breaks or element.line_box or geometry.line_piece
+            or geometry.screen_row or is_chat_line(element) or geometry.frame or "\n" in source
+            or any(not line or line.strip() != line for line in plan.text.split("\n"))
+            or "\n" not in plan.text or sum("가" <= c <= "힣" for c in source) < 3
+            or " ".join(source.split()) != source or not is_layout_equivalent(source, plan.text)):
+        return plan, geometry
+
+    if not (count_midword_breaks(source, plan.text) or count_single_char_lines(plan.text)):
+        return plan, geometry
+
+    lines = plan.text.split("\n")
+    seams = []
+    offset = 0
+    for left, right in zip(lines, lines[1:]):
+        offset += len(left)
+        if offset >= len(source):
+            return plan, geometry
+        if source[offset] != " ":
+            seams.append("")
+        else:
+            seams.append(" " if min(visible_len(left), visible_len(right)) == 1 else None)
+            offset += 1
+
+    size = int(plan.font_size)
+    low = max(size - 2, math.ceil(size * _WHOLE_WORD_SHRINK_RATIO), policy_floor_size(element.font_size),
+              min(config.MIN_READABLE_TEXT_SIZE, int(element.font_size)))
+    limit = geometry.max_width or geometry.target_width
+    box = element.text_box
+
+    def overlap(area, bubble):
+        return (max(0, min(area[2], bubble[2]) - max(area[0], bubble[0]))
+                * max(0, min(area[3], bubble[3]) - max(area[1], bubble[1])))
+
+    best = None
+    for px in range(size, low - 1, -1):
+        rows = [lines[0]]
+        for seam, line in zip(seams, lines[1:]):
+            if seam is not None:
+                joined = rows[-1] + seam + line
+                if measure_text(joined, plan.font_path, px, plan.style)[0] <= limit:
+                    rows[-1] = joined
+                    continue
+            rows.append(line)
+        if len(rows) == len(lines):
+            continue
+        text = "\n".join(rows)
+        width, height = measure_text(text, plan.font_path, px, plan.style)
+        if width > limit or height > geometry.target_height:
+            continue
+        trial = place_freeform_plan(element, geometry, text, px, False, None, plan.font_path, plan.style,
+                                    occupied, img_size)
+        rect = trial.initial_bbox
+        if trial.anchor == "mm" and trial.angle:
+            # 회전으로 넓어진 모서리는 기존 상자와 겹친 말풍선의 실제 잉크로 판정한다.
+            dx = max(-2, min(2, trial.center_x - (rect[0] + rect[2]) / 2))
+            rect = rect[0] + dx, rect[1], rect[2] + dx, rect[3]
+            trial = replace(trial, initial_bbox=rect, center_x=(rect[0] + rect[2]) / 2,
+                            center_y=(rect[1] + rect[3]) / 2)
+        elif any(rects_intersect(rect, other) for other in occupied):
+            continue
+        # 기존 배치에 걸쳐 있던 말풍선은 겹치는 넓이가 늘 때만 다시 검사한다.
+        nearby = [b for b in bubbles if not overlap(plan.initial_bbox, b)
+                  or overlap(rect, b) > overlap(plan.initial_bbox, b)]
+        if (_block_clash(box, rect, (), neighbors, nearby, img_size, _CLEAR_MARGIN_PX, px)
+                or _art_share(page_gray, rect, box, px) > _ART_CLEAN):
+            continue
+        rank = (count_midword_breaks(source, text), count_single_char_lines(text), len(rows), -px)
+        if best is None or rank < best[0]:
+            best = rank, trial
+    if best:
+        return replace(plan, line_join=(plan, best[1])), geometry
+
+    return _try_single_column(element, plan, geometry, occupied, img_size, page_gray, neighbors, bubbles)
+
+
+def _try_single_column(element, plan, geometry, occupied, img_size, page_gray, neighbors, bubbles):
+    source, size, box = element.translated_text, plan.font_size, element.text_box
+    # 세로 원문 자리에서 같은 크기의 한 단으로 온전히 읽을 수 있을 때만 세로로 돌린다.
+    if (not config.ENABLE_VERTICAL_TEXT or plan.angle or size < config.MIN_READABLE_TEXT_SIZE
+            or any(c.isalnum() and not "가" <= c <= "힣" for c in source)):
+        return plan, geometry
+    height = box[3] - box[1]
+    width, used = measure_vertical_text(source, plan.font_path, size, plan.style)
+    if used > height or width > min(geometry.target_width, plan.initial_bbox[2] - plan.initial_bbox[0]):
+        return plan, geometry
+    trial = place_freeform_plan(element, geometry, source, size, True, height, plan.font_path, plan.style,
+                                occupied, img_size)
+    left, top, right, bottom = trial.initial_bbox
+    dx = 0
+    if width > box[2] - box[0]:
+        if geometry.attachment == Attachment.RIGHT:
+            dx = plan.initial_bbox[2] - right
+        elif geometry.attachment == Attachment.LEFT:
+            dx = plan.initial_bbox[0] - left
+    rect = left + dx, top, right + dx, bottom
+    allowed = max(_ART_CLEAN, _art_share(page_gray, plan.initial_bbox, box, size))
+    if (_block_clash(box, rect, occupied, neighbors, bubbles, img_size, _CLEAR_MARGIN_PX, size)
+            or _art_share(page_gray, rect, box, size) > allowed):
+        return plan, geometry
+    trial = replace(trial, center_x=(rect[0] + rect[2]) / 2, center_y=(top + bottom) / 2, initial_bbox=rect)
+    return replace(plan, line_join=(plan, trial)), geometry
 
 
 def is_column_box(box):
@@ -1380,7 +1532,11 @@ def place_freeform_plan(element, geometry, wrapped_text, font_size, vertical, co
         element, geometry, text_w, text_h, vertical, attachment, font_size,
     )
 
-    adj_x, adj_y = _adjust_freeform_position(initial_bbox, anchor_x, center_y, bubble_text_rects, img_size)
+    # 회전한 줄의 빈 모서리끼리 겹쳐도 원문 자리를 지키고 실제 잉크 충돌은 검수에서 고친다.
+    if geometry.frame and abs(element.angle) > config.MIN_ROTATION_ANGLE:
+        adj_x, adj_y = anchor_x, center_y
+    else:
+        adj_x, adj_y = _adjust_freeform_position(initial_bbox, anchor_x, center_y, bubble_text_rects, img_size)
 
     return TextRenderPlan(
         text=wrapped_text,

@@ -272,7 +272,7 @@ def screen_group_sizes(img_pil, page_data, groups, bubble_jobs, *, page_gray=Non
             elif page_data.freeform_texts[i].translated_text and not page_data.freeform_texts[i].size_choice:
                 element, font_path, style = freeform_setup(img_pil, page_data.freeform_texts[i], dialogue_px)
                 plan, _ = plan_freeform_text(element, [], img_size, font_path, style, page_gray=page_gray,
-                                             **freeform_neighbors(page_data, i))
+                                             screen_row=True, **freeform_neighbors(page_data, i))
                 if not plan.vertical:
                     planned[(kind, i)] = int(plan.font_size)
         if len(planned) < 2:
