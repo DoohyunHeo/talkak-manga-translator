@@ -31,6 +31,7 @@ class RFDETRDetector:
         self.device = device
         self.model = torch.jit.load(path, map_location=device).eval()
 
+    @torch.inference_mode()
     def predict(self, image_rgb, threshold):
         """[(분류, xyxy, 점수)] — 점수가 threshold를 넘는 것만, 점수 높은 순."""
         h, w = image_rgb.shape[:2]
@@ -43,7 +44,7 @@ class RFDETRDetector:
         precision = torch.get_float32_matmul_precision()
         torch.set_float32_matmul_precision("high")
         try:
-            with torch.no_grad(), torch.jit.optimized_execution(False):
+            with torch.jit.optimized_execution(False):
                 boxes, logits = self.model(x)[:2]
         finally:
             torch.set_float32_matmul_precision(precision)
@@ -57,9 +58,10 @@ class RFDETRDetector:
         xyxy = torch.stack([cx - 0.5 * bw, cy - 0.5 * bh, cx + 0.5 * bw, cy + 0.5 * bh], dim=-1)[query]
         scale = torch.tensor([w, h, w, h], dtype=xyxy.dtype, device=xyxy.device)
         xyxy = (xyxy * scale).clamp_min(0.0).clamp(max=scale)
-        keep = scores > threshold
+        # 후보 수가 고정된 채로 옮겨 가변 길이 색인마다 장치를 기다리지 않는다.
+        keep = (scores > threshold).cpu().numpy()
         return [(_CLASSES.get(int(c)), box, float(s))
-                for box, c, s in zip(xyxy[keep].cpu().numpy(), label[keep].tolist(), scores[keep].tolist())]
+                for box, c, s in zip(xyxy.cpu().numpy()[keep], label.cpu().numpy()[keep], scores.cpu().numpy()[keep])]
 
 
 def detect_objects(detection_model, batch_images_rgb):
@@ -119,10 +121,13 @@ def merge_text_boxes(text_items):
             if len(component) > 1:
                 cluster_items = [items[k] for k in component]
                 merged_box = merge_boxes([item["box"] for item in cluster_items])
-                final_items.append({
+                merged = {
                     "page_idx": page_idx, "box": merged_box, "class_name": class_name,
                     "score": max(item.get("score", 1.0) for item in cluster_items),
-                })
+                }
+                if class_name == "free_text":
+                    merged["source_boxes"] = [item["box"] for item in cluster_items]
+                final_items.append(merged)
             else:
                 final_items.append(items[component[0]])
 

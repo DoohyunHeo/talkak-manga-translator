@@ -2,10 +2,10 @@
 import math
 
 
-from src.font_relative import weight_tier
+from src.font_relative import HANDWRITING_MIN_PROB, interior_stems, weight_tier
 from src.speech_groups import (
     CHAIN_REASONS, MEASURED_BOLD, PAGE_BOLD_REASONS, WEIGHT_STYLES, attached_boxes, bubble_panels,
-    joined_bubble_groups, linked_groups, same_size_px, speech_px,
+    one_interior as _one_interior, joined_bubble_groups, linked_groups, same_size_px, size_clusters, speech_px,
 )
 
 # 이어지는 말은 한 글씨로 쓴다. 한 사람이 이어 하는 말 — 붙은 말풍선 무리(joined_bubble_groups)와, 상자가 맞닿고 원문 글자
@@ -83,6 +83,8 @@ _SPEECH_STYLE_STEPS = (
      lambda page_data, page_gray, group_of, strong: _unify_speech_weights(page_data, group_of)),
     ("panel_pieces", lambda page_data, page_gray, group_of, strong: _raise_panel_pieces(page_data, page_gray, group_of)),
     ("repeated_sounds", lambda page_data, page_gray, group_of, strong: _unify_repeated_sounds(page_data)),
+    ("panel_dialogue", lambda page_data, page_gray, group_of, strong:
+     _match_panel_dialogue(page_data, page_gray, group_of)),
 )
 SPEECH_STYLE_STEPS = tuple(name for name, _ in _SPEECH_STYLE_STEPS)
 
@@ -104,6 +106,7 @@ def unify_speech_styles(page_data, page_gray=None, skip=(), trace=None, joined=N
     if unknown:
         raise ValueError(f"없는 단계 이름: {sorted(unknown)} (있는 이름: {SPEECH_STYLE_STEPS})")
     groups = joined_bubble_groups(page_data.speech_bubbles, page_gray) if joined is None else joined
+    page_data.speech_size_groups = []
     group_of = {i: number for number, group in enumerate(groups) for i in group}
     # 쪽 단위 굵기 맞추기의 기준 — 이어지는 말을 맞추기 전에, 제 굵기로 굵게 판정된 긴 대사만
     strong = [(bubble.text_element, bubble.text_element.font_style, bubble.text_element.font_style_reason)
@@ -321,6 +324,116 @@ def _letter_count(element):
 def _shape_share(element, name):
     """모양 모델이 그 글씨 모양에 준 확률 — 상위 3개에 없으면 0."""
     return float((element.font_style_scores or {}).get(name, 0.0))
+
+
+def _close_values(values, ratio):
+    return all(values) and max(values) <= ratio * min(values)
+
+
+def _same_handwriting(group, texts):
+    """같은 짧은 소리에서 손글씨가 과반이면 그 획 보정을 함께 쓴다."""
+    members = [texts[i] for i in group]
+    hands = [e for e in members if e.font_style == "handwriting"]
+    if not (len(members) / 2 < len(hands) < len(members)):
+        return False
+    if any(e.speech_style == "shouting" or not _shape_share(e, "handwriting") for e in members):
+        return False
+    if not _close_values([e.stem_ratio for e in members], _ATTACHED_STROKE_RATIO):
+        return False
+    gain = sum(e.stroke_gain or 0 for e in hands) / len(hands)
+    for e in members:
+        e.font_style, e.font_style_reason, e.stroke_gain = "handwriting", "repeated_handwriting", gain
+    return True
+
+
+def _match_pair(page, gray, i, j, joined):
+    """같은 크기의 두 대사에서 글씨체나 굵기가 갈린 쪽을 맞춘다."""
+    a, b = page.speech_bubbles[i], page.speech_bubbles[j]
+    light, heavy = a.text_element, b.text_element
+    if heavy.font_style == "standard":
+        light, heavy = heavy, light
+    if light.font_style != "standard" or heavy.font_style == "standard":
+        return False
+    if not same_size_px(light, heavy, source=lambda e: e.judged_size):
+        return False
+    attached = attached_boxes(a.bubble_box, b.bubble_box)
+    if attached and not _one_interior(gray, a, b):
+        return False
+    if heavy.font_style == "handwriting":
+        if not (joined and attached and heavy.speech_style == "standard" and light.speech_style == "standard"
+                and _close_values([heavy.stroke_weight, light.stroke_weight], _PAGE_BOLD_RATIO)):
+            return False
+        letters = [_letter_count(e) for e in (light, heavy)]
+        share = sum(n * _shape_share(e, "handwriting") for n, e in zip(letters, (light, heavy))) / sum(letters)
+        if share >= HANDWRITING_MIN_PROB:
+            return False
+        heavy.font_style, heavy.font_style_reason, heavy.stroke_gain = "standard", "speech_shape", None
+        return True
+    if not same_size_px(light, heavy, source=speech_px) or heavy.speech_style != heavy.font_style:
+        return False
+    if joined and attached and light.stroke_weight and heavy.stroke_weight and heavy.font_style == "shouting":
+        # 가장자리 잉크를 빼면 굵은 쪽의 세로획이 줄고 두 조각의 세로획이 일치하는지 본다.
+        strong = interior_stems(page.image_rgb, heavy)
+        plain = interior_stems(page.image_rgb, light)
+        if (strong and plain and strong[0] > _SPEECH_BOLD_RATIO * strong[1]
+                and _close_values([plain[0], plain[1], strong[1]], _PAGE_BOLD_RATIO)):
+            heavy.font_style, heavy.font_style_reason = "standard", "interior_stem"
+            return True
+    if heavy.font_style != "semibold" or bool(heavy.stroke_weight) == bool(light.stroke_weight):
+        return False
+    if attached:
+        # 위아래로 붙은 조각도 같은 흰 바탕과 비슷한 세로획이면 긴 쪽을 따른다.
+        if not heavy.stroke_weight or not _close_values([light.stem_ratio, heavy.stem_ratio], _ATTACHED_STROKE_RATIO):
+            return False
+    elif not (light.stroke_weight and light.boldness >= _PANEL_LONG_BOLDNESS
+              and (light.stroke_score or 0) >= _PANEL_LONG_SCORE
+              and _close_values([light.stroke_per_em, heavy.stroke_per_em], _ATTACHED_STROKE_RATIO)):
+        return False
+    light.font_style, light.font_style_reason = "semibold", "panel_medium"
+    return True
+
+
+def _match_panel_dialogue(page, gray, group_of):
+    """한 칸 안의 같은 소리와 이어진 대사, 두 풍선뿐인 칸의 짝을 맞춘다."""
+    if gray is None:
+        return
+    texts = [b.text_element for b in page.speech_bubbles]
+    keys = [i for i, e in enumerate(texts) if e.translated_text and not e.look_chosen and not e.style_inverted
+            and e.judged_size and e.boldness and e.font_style_raw in ("standard", "handwriting")
+            and e.font_style in (*WEIGHT_STYLES, "handwriting")]
+    if len({texts[i].font_style for i in keys}) < 2:
+        return
+    panel = bubble_panels(page, gray, range(len(texts)))
+    if not panel:
+        return
+    sounds = {}
+    for i in keys:
+        e = texts[i]
+        if not e.stroke_weight and _sound(e):
+            sounds.setdefault((panel[i], _sound(e)), []).append(i)
+    used = set()
+    for group in size_clusters(sounds.values(), lambda i: texts[i].judged_size):
+        if _same_handwriting(group, texts):
+            page.speech_size_groups.append(group)
+            used.update(group)
+    by_panel = {}
+    for i, number in panel.items():
+        by_panel.setdefault(number, []).append(i)
+    bubbles = page.speech_bubbles
+    available = set(keys) - used
+    for indexes in by_panel.values():
+        # 떨어진 풍선은 칸 구분이 되고 그 칸에 둘만 있을 때 짝으로 본다.
+        if len(by_panel) > 1 and len(indexes) == 2:
+            groups = [indexes]
+        else:
+            groups = linked_groups(indexes, lambda i, j: attached_boxes(bubbles[i].bubble_box, bubbles[j].bubble_box))
+        for group in groups:
+            if len(group) != 2 or not available.issuperset(group):
+                continue
+            i, j = group
+            joined = group_of.get(i, -1) == group_of.get(j, -2)
+            if _match_pair(page, gray, i, j, joined):
+                page.speech_size_groups.append(group)
 
 
 def _unify_speech_shapes(page_data, group_of):

@@ -54,38 +54,77 @@ class TextMaskModel:
         self.device = device
         self.model = torch.jit.load(_download("model.pt"), map_location=device).eval()
 
-    def _predict(self, images):
-        """RGB 그림들 → 그림마다 같은 크기의 글자 마스크(bool)."""
+    def _submit_tiles(self, images):
+        """조각 묶음을 차례로 넣고 마지막 묶음의 완료를 기다릴 함수를 돌려준다."""
         masks = []
+        exact_threshold = float(np.float32(self.threshold)) == self.threshold
+        cuda = str(self.device).startswith("cuda") and exact_threshold
+        pending = None
+
+        def collect(mask, places, ready):
+            if ready is not None:
+                ready.synchronize()
+                mask = mask.numpy()
+            for p, (oy, ox, nh, nw, h, w) in zip(mask, places):
+                local = p[oy:oy + nh, ox:ox + nw]
+                masks.append(cv2.resize(local, (w, h), interpolation=cv2.INTER_NEAREST) > 0)
+
         for start in range(0, len(images), self.BATCH):
-            squares, places = [], []
-            for image in images[start:start + self.BATCH]:
+            group = images[start:start + self.BATCH]
+            places = []
+            # 한 묶음에 한 번만 할당하고 패딩과 크기 조절 결과를 그 자리에 쓴다.
+            host = torch.empty((len(group), self.size, self.size, 3), dtype=torch.uint8,
+                               device="cpu", pin_memory=cuda)
+            squares = host.numpy()
+            squares.fill(0)
+            for square, image in zip(squares, group):
                 h, w = image.shape[:2]
                 scale = self.size / max(h, w)
                 nh, nw = max(1, round(h * scale)), max(1, round(w * scale))
                 oy, ox = (self.size - nh) // 2, (self.size - nw) // 2
-                square = np.zeros((self.size, self.size, 3), np.uint8)
-                square[oy:oy + nh, ox:ox + nw] = cv2.resize(image, (nw, nh), interpolation=cv2.INTER_AREA)
-                squares.append(square)
+                region = square[oy:oy + nh, ox:ox + nw]
+                if image.dtype == np.uint8 and image.ndim == 3 and image.shape[2] == 3:
+                    cv2.resize(image, (nw, nh), dst=region, interpolation=cv2.INTER_AREA)
+                else:
+                    region[:] = cv2.resize(image, (nw, nh), interpolation=cv2.INTER_AREA)
                 places.append((oy, ox, nh, nw, h, w))
-            batch = torch.from_numpy(np.stack(squares)).permute(0, 3, 1, 2).to(self.device)
+            batch = host.permute(0, 3, 1, 2).to(self.device, non_blocking=cuda)
             with torch.inference_mode():
                 prob = self.model(batch)[:, 0].float()
-                # The decision, not the full probability map, is used on the host.
-                if prob.is_cuda and float(np.float32(self.threshold)) == self.threshold:
-                    mask = (prob > self.threshold).byte().cpu().numpy()
+                if prob.is_cuda and exact_threshold:
+                    mask = (prob > self.threshold).byte().to("cpu", non_blocking=True)
+                    ready = torch.cuda.current_stream(prob.device).record_event()
                 else:
                     mask = (prob.cpu().numpy() > self.threshold).astype(np.uint8)
-            for p, (oy, ox, nh, nw, h, w) in zip(mask, places):
-                local = p[oy:oy + nh, ox:ox + nw]
-                masks.append(cv2.resize(local, (w, h), interpolation=cv2.INTER_NEAREST) > 0)
-        return masks
+                    ready = None
+            # 다음 묶음을 제출한 뒤 이전 판정만 기다린다.
+            if pending is not None:
+                collect(*pending)
+            pending = mask, places, ready
+
+        def finish():
+            nonlocal pending
+            if pending is not None:
+                collect(*pending)
+                pending = None
+            return masks
+
+        return finish
+
+    def submit_masks(self, crops):
+        """추론을 먼저 제출한다. 반환한 함수는 마스크를 쓸 때 한 번만 부른다."""
+        jobs = [(index, area) for index, crop in enumerate(crops) for area in _tiles(*crop.shape[:2])]
+        receive = self._submit_tiles([crops[index][y1:y2, x1:x2] for index, (y1, y2, x1, x2) in jobs])
+        shapes = [crop.shape[:2] for crop in crops]
+
+        def finish():
+            masks = [np.zeros(shape, bool) for shape in shapes]
+            for (index, (y1, y2, x1, x2)), piece in zip(jobs, receive()):
+                masks[index][y1:y2, x1:x2] |= piece
+            return masks
+
+        return finish
 
     def __call__(self, crops):
-        """RGB 조각 리스트 → 조각마다 같은 크기의 글자 마스크(bool) 리스트."""
-        jobs = [(index, area) for index, crop in enumerate(crops) for area in _tiles(*crop.shape[:2])]
-        pieces = self._predict([crops[index][y1:y2, x1:x2] for index, (y1, y2, x1, x2) in jobs])
-        masks = [np.zeros(crop.shape[:2], bool) for crop in crops]
-        for (index, (y1, y2, x1, x2)), piece in zip(jobs, pieces):
-            masks[index][y1:y2, x1:x2] |= piece
-        return masks
+        """그림마다 원래 크기의 글자 마스크를 돌려준다."""
+        return self.submit_masks(crops)()

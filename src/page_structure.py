@@ -11,7 +11,6 @@
 import difflib
 import os
 import re
-import unicodedata
 from dataclasses import replace
 
 import cv2
@@ -20,11 +19,12 @@ import numpy as np
 from src import config
 from src.bubble_shape import bubble_interior
 from src.data_models import PageData, SpeechBubble, TranslationStatus
-from src.utils import is_box_inside
+from src.utils import is_box_inside, nfkc_without_whitespace as _nfkc_without_whitespace
+from src.page_block_geometry import (
+    MERGE_MAX_GAP_FONT_RATIO, area as _area, assign_bubble as _assign_bubble, box_gap as _box_gap,
+    proximity_groups as _proximity_groups, reading_order as _reading_order, overlap_of_smaller as _overlap_of_smaller,
+)
 
-# 한 말풍선 안 두 블록 사이가 글자 크기의 이 배수보다 멀면 합치지 않고 따로 살린다 —
-# 탐지가 말풍선 두 개를 하나로 잡았을 때 서로 다른 대사를 한 덩어리로 식자하지 않도록.
-MERGE_MAX_GAP_FONT_RATIO = 1.5
 # 본문 곁의 작은 글(곁글) — 한 말풍선 안에서 본문 가까이에 따로 쓴 작은 글은 본문과 합치지 않고 따로 살린다. 합치면 번역이
 # 본문과 뒤섞이고 본문 크기로 말풍선 한가운데에 함께 식자된다. 가장 넓은 블록(본문)에 견줘 글자 크기가 이 배 이하이고 부호를
 # 뺀 글자가 ASIDE_MIN_CHARS자 이상인 블록을 곁글로 본다 — 말줄임 점·느낌표처럼 부호만 있는 블록과 한두 글자 조각(탐지기가
@@ -85,54 +85,6 @@ def _unsure_fragment(element):
     return 0 < len(letters) <= UNSURE_FRAGMENT_MAX_CHARS and all(_KANA.match(ch) for ch in letters)
 
 
-def _center(box):
-    return ((box[0] + box[2]) / 2, (box[1] + box[3]) / 2)
-
-
-def _area(box):
-    return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
-
-
-def _assign_bubble(text_box, bubbles):
-    """글자 블록이 속할 말풍선 번호 — 블록의 중심이 안에 든 말풍선 중 가장 작은 것 (없으면 None).
-
-    중심이 말풍선 상자 밖에 놓인 블록은 가까워도 그 말풍선의 글이 아니다 — 말풍선 옆에 쓰인 손글씨·효과음이
-    대사에 섞이지 않게 한다. 말풍선마다 가장 가까운 글자를 고르면 OCR 필터로 비어버린 말풍선이 옆 말풍선의
-    글자를 훔쳐가므로, 글자 쪽에서 자기 말풍선을 고른다.
-    """
-    cx, cy = _center(text_box)
-    inside = [(_area(b), i) for i, b in enumerate(bubbles) if b[0] <= cx <= b[2] and b[1] <= cy <= b[3]]
-    return min(inside)[1] if inside else None
-
-
-def _box_gap(a, b):
-    """두 박스 사이의 빈 거리 (겹치면 0)."""
-    dx = max(0.0, max(a[0], b[0]) - min(a[2], b[2]))
-    dy = max(0.0, max(a[1], b[1]) - min(a[3], b[3]))
-    return float(np.hypot(dx, dy))
-
-
-def _proximity_groups(elements):
-    """서로 가까운 블록끼리 묶은 무리들 (넓이가 큰 무리부터)."""
-    parent = list(range(len(elements)))
-
-    def find(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
-        return i
-
-    for i in range(len(elements)):
-        for j in range(i + 1, len(elements)):
-            limit = MERGE_MAX_GAP_FONT_RATIO * max(elements[i].font_size, elements[j].font_size, 1)
-            if _box_gap(elements[i].text_box, elements[j].text_box) <= limit:
-                parent[find(i)] = find(j)
-    groups = {}
-    for i, element in enumerate(elements):
-        groups.setdefault(find(i), []).append(element)
-    return sorted(groups.values(), key=lambda group: -sum(_area(e.text_box) for e in group))
-
-
 def _split_asides(elements):
     """한 말풍선의 가까운 블록 무리를 (본문으로 합칠 블록들, 따로 살릴 곁글들)로 나눈다 — 곁글은 가장 넓은 블록보다 글자
     크기가 ASIDE_MAX_SIZE_RATIO배 이하이고 부호를 뺀 글자가 ASIDE_MIN_CHARS자 이상인 블록."""
@@ -146,23 +98,38 @@ def _split_asides(elements):
     return [element for element in elements if not any(element is aside for aside in asides)], asides
 
 
-def _reading_order(elements):
-    """한 말풍선 안 블록의 읽는 순서: 윗줄부터, 같은 줄(세로 범위가 반 이상 겹침)은 오른쪽부터."""
-    rows = []
-    for element in sorted(elements, key=lambda e: e.text_box[1]):
-        top, bottom = element.text_box[1], element.text_box[3]
-        for row in rows:
-            overlap = min(bottom, row["bottom"]) - max(top, row["top"])
-            if overlap > 0.5 * min(bottom - top, row["bottom"] - row["top"]):
-                row["items"].append(element)
-                row["top"], row["bottom"] = min(top, row["top"]), max(bottom, row["bottom"])
-                break
+def _split_edge_notes(members, gray, bubble_box, dual):
+    """말풍선 가장자리의 짧은 글을 방향과 거리, 중복 탐지 여부로 가려 밖글로 뗀다."""
+    main = max(members, key=lambda m: _area(m.text_box))
+    box = main.text_box
+    interior = bubble_interior(gray, bubble_box, box)
+    if interior is None:
+        return members, []
+    distance, left, top = interior
+
+    def share(b):
+        x, y, r, t = map(int, b[:4])
+        region = distance[max(0, y - top):max(0, t - top), max(0, x - left):max(0, r - left)]
+        return np.count_nonzero(region) / max(1, (r - x) * (t - y))
+
+    if share(box) < 0.9:
+        return members, []
+    w, h = box[2] - box[0], box[3] - box[1]
+    body, notes = [], []
+    for part in members:
+        b = part.text_box
+        if (part is main or not short_reading(part.original_text) or not _letters(part.original_text)
+                or _area(b) > 0.45 * _area(box) or share(b) > 0.65):
+            body.append(part)
+            continue
+        pw, ph = b[2] - b[0], b[3] - b[1]
+        across = (h >= 1.8 * w and pw >= ph) or (w >= 1.8 * h and ph >= pw)
+        far = _box_gap(box, b) >= 0.75 * max(1, main.font_size)
+        if across and (far or id(part) in dual) and not (_stray_fragment(part) or _unsure_fragment(part)):
+            notes.append(part)
         else:
-            rows.append({"top": top, "bottom": bottom, "items": [element]})
-    ordered = []
-    for row in sorted(rows, key=lambda r: r["top"]):
-        ordered.extend(sorted(row["items"], key=lambda e: -e.text_box[2]))
-    return ordered
+            body.append(part)
+    return body, notes
 
 
 def _merge_elements(elements):
@@ -188,16 +155,8 @@ def _add(stats, key, amount=1):
     stats[key] = stats.get(key, 0) + amount
 
 
-def _overlap_of_smaller(a, b):
-    """교집합 ÷ 두 박스 중 작은 쪽 넓이."""
-    ix = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
-    iy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
-    smaller = min(_area(a), _area(b))
-    return ix * iy / smaller if smaller > 0 else 0.0
-
-
 def _plain(text):
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or ""))
+    return _nfkc_without_whitespace(text)
 
 
 def _same_reading(a, b):
@@ -289,20 +248,26 @@ def _rereads_part(part, whole):
     return _overlap_of_smaller(part.text_box, whole.text_box) >= DUPLICATE_OVERLAP and _misread_part(a, b)
 
 
-def drop_partial_rereads(page_texts, free_texts):
-    """말풍선 밖 글 하나의 일부만 다시 읽은 조각들을 뺀 (말풍선 글, 말풍선 밖 글).
+def partial_rereads(page_texts, free_texts):
+    """말풍선 밖 글 하나의 일부만 다시 읽은 조각과 그 글의 짝 [(조각, 온 글)].
 
-    조각은 말풍선 글이든 말풍선 밖 글이든 본다. 조각들의 글자를 그 글에서 차례로 지우고도 글자가 남을 때만 뺀다 —
-    조각들이 그 글을 다 덮으면 그대로 둔다 (그때는 drop_duplicate_free_texts가 온 글 쪽을 버린다).
+    조각은 말풍선 글이든 말풍선 밖 글이든 본다. 조각들의 글자를 그 글에서 차례로 지우고도 글자가 남을 때만 짝으로 친다 —
+    조각들이 그 글을 다 덮으면 치지 않는다 (그때는 drop_duplicate_free_texts가 온 글 쪽을 버린다).
     """
-    partial = []
+    pairs = []
     for whole in free_texts:
         parts = [text for text in list(page_texts) + list(free_texts) if _rereads_part(text, whole)]
         rest = _letters(whole.original_text)
         for part in sorted(parts, key=lambda element: -len(_letters(element.original_text))):
             rest = rest.replace(_letters(part.original_text), "", 1)
         if parts and rest:
-            partial.extend(parts)
+            pairs.extend((part, whole) for part in parts)
+    return pairs
+
+
+def drop_partial_rereads(page_texts, free_texts):
+    """말풍선 밖 글 하나의 일부만 다시 읽은 조각들(partial_rereads)을 뺀 (말풍선 글, 말풍선 밖 글)."""
+    partial = [part for part, _ in partial_rereads(page_texts, free_texts)]
     if not partial:
         return page_texts, free_texts
     return ([text for text in page_texts if not any(text is part for part in partial)],
@@ -315,14 +280,16 @@ def drop_duplicate_free_texts(page_texts, free_texts):
     탐지기가 한 글자 덩어리를 두 분류로 다 잡으면 같은 대사를 두 번 식자한다. 분류가 달라
     박스 병합에서 합쳐지지 않으므로, 같은 자리를 다시 읽은 글(_reads_again)일 때만 중복으로 본다 —
     겹쳐도 다른 글자면 둘 다 살린다. 번역된 글은 짝이 번역되지
-    않았으면 버리지 않는다 (대사집을 읽을 때도 이 규칙으로 옛 대사집의 중복을 뺀다 — serialization).
+    않았으면 버리지 않는다 — 짝의 번역을 사용자가 비운 것이면 그 자리는 원문을 그대로 둘 자리라 버린다. 사용자가 손댄 글은
+    버리지 않는다 (대사집을 읽을 때도 이 규칙으로 대사집의 중복을 뺀다 — serialization).
     """
     kept = []
     for free in free_texts:
-        if any(_reads_again(free, other)
-               and (free.translation_status != TranslationStatus.TRANSLATED
-                    or other.translation_status == TranslationStatus.TRANSLATED)
-               for other in list(page_texts) + kept):
+        if not free.user_edited and any(
+                _reads_again(free, other)
+                and (free.translation_status != TranslationStatus.TRANSLATED
+                     or other.translation_status == TranslationStatus.TRANSLATED or other.user_emptied)
+                for other in list(page_texts) + kept):
             continue
         kept.append(free)
     return kept
@@ -340,6 +307,10 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
     batch_page_data = []
     for page_idx, path in enumerate(batch_paths):
         page_data = PageData(source_page=os.path.basename(path), image_rgb=batch_images_rgb[page_idx])
+        page_data.label_boxes = [box for item in processed_text_elements if item["page_idx"] == page_idx
+                                 for box in item.get("label_boxes", ())]
+        page_data.panel_boxes = [box for item in processed_text_elements if item["page_idx"] == page_idx
+                                 for box in item.get("panel_boxes", ())]
         page_bubbles = all_bubbles_by_page[page_idx]
         page_scores = bubble_scores_by_page[page_idx] if bubble_scores_by_page is not None else None
         page_texts = [
@@ -354,6 +325,8 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
         page_texts = drop_repeated_texts(page_texts)
         page_texts = drop_outvoted_texts(page_texts, free_texts, page_bubbles, batch_images_rgb[page_idx])
         page_texts, free_texts = drop_partial_rereads(page_texts, free_texts)
+        dual = {id(t) for t in page_texts if short_reading(t.original_text)
+                and any(_reads_again(f, t) for f in free_texts)}
         free_texts = drop_duplicate_free_texts(page_texts, free_texts)
         _add(stats, "duplicates", before - len(page_texts) - len(free_texts))
 
@@ -366,6 +339,8 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
             else:
                 by_bubble.setdefault(index, []).append(element)
 
+        gray = None
+        detached = []
         for index, bubble_box in enumerate(page_bubbles):
             members = by_bubble.get(index)
             if not members:
@@ -376,6 +351,12 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
                 if not members:
                     continue
                 free_texts = [ft for ft in free_texts if not any(ft is m for m in members)]
+            if len(members) > 1 and any(short_reading(m.original_text) for m in members):
+                if gray is None and batch_images_rgb[page_idx] is not None:
+                    gray = cv2.cvtColor(batch_images_rgb[page_idx], cv2.COLOR_RGB2GRAY)
+                members, separate = _split_edge_notes(members, gray, bubble_box, dual)
+                detached.extend(separate)
+                _add(stats, "kept_as_freeform", len(separate))
             groups = _proximity_groups(members)
             for extra in groups[1:]:
                 free_texts.extend(extra)  # 멀리 떨어진 블록은 합치지 않고 따로 살린다
@@ -391,14 +372,12 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
                 text_element=_merge_elements(body),
             ))
 
+        free_texts.extend(detached)
         kept = [ft for ft in free_texts if not (_stray_fragment(ft) or _unsure_fragment(ft))]
         _add(stats, "stray_fragments", len(free_texts) - len(kept))
         free_texts = kept
 
-        new_sizes = harmonize_freeform_sizes(
-            [(ft.font_style, ft.font_size) for ft in free_texts],
-            boxes=[ft.text_box for ft in free_texts],
-        )
+        new_sizes = harmonize_text_sizes(free_texts, lambda ft: ft.font_size)
         for free_text, new_size in zip(free_texts, new_sizes):
             free_text.freeform_raw_size = free_text.font_size
             if new_size != free_text.font_size:
@@ -407,6 +386,29 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
         batch_page_data.append(page_data)
 
     return batch_page_data
+
+
+def harmonize_text_sizes(texts, size_of):
+    """말풍선 밖 글 목록의 크기(size_of(글))를 harmonize_freeform_sizes로 맞춘 새 크기 목록 — 한 줄에서 갈라 낸 조각들
+    (TextElement.line_box)은 줄 상자를 가진 한 줄로 센다."""
+    rows, row_of = [], []
+    lines = {}
+    for text in texts:
+        # 독립 역할은 자기 크기를 유지하고, 다른 본문의 다수 크기 투표에도 넣지 않는다.
+        if getattr(text, "split_size_aux", False) is True:
+            row_of.append(None)
+            continue
+        line = tuple(text.line_box) if text.line_box else None
+        if line is None or line not in lines:
+            if line is not None:
+                lines[line] = len(rows)
+            row_of.append(len(rows))
+            rows.append(text)
+        else:
+            row_of.append(lines[line])
+    sizes = harmonize_freeform_sizes([(t.font_style, size_of(t)) for t in rows],
+                                     boxes=[t.line_box or t.text_box for t in rows])
+    return [size_of(text) if row is None else sizes[row] for text, row in zip(texts, row_of)]
 
 
 def harmonize_freeform_sizes(style_size_pairs, boxes=None):

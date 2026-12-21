@@ -30,10 +30,12 @@
 해결되지 않은 위반은 구조화된 리포트와 로그로 남긴다.
 """
 import logging
+import math
 from dataclasses import dataclass, field, replace
 from itertools import islice
-from typing import Callable, Iterable, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -130,22 +132,67 @@ def _ink_mask(layer: Image.Image):
     x0, x1 = int(cols[0]), int(cols[-1]) + 1
     return np.ascontiguousarray(ink[y0:y1, x0:x1]), (x0, y0)
 
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+ink_mask = _ink_mask
 
-def render_plan(plan: TextRenderPlan) -> RenderedText:
+
+def _opening_layer(plan):
+    """첫 줄 자리만 비운 본문과 별도로 그린 첫 줄을 쪽 좌표로 합친다."""
+    first, _, rest = plan.text.partition("\n")
+    size, floor = plan.opening
+    style = replace(plan.style, min_stroke_px=floor)
+    step = plan.font_size * plan.style.line_spacing
+    bottom = plan.center_y - rest.count("\n") * step / 2 - (size - plan.font_size) / 4
+    head, hx, hy, hb = compose_text_layer(first, plan.center_x, bottom, plan.font_path, size, style, anchor="mb")
+    body, bx, by, bb = compose_text_layer("\n" + rest, plan.center_x, plan.center_y,
+                                          plan.font_path, plan.font_size, plan.style)
+    # 머리 글자 레이어만 움직여 본문 레이어 안쪽과 원축의 화소는 그대로 둔다.
+    right, up = plan.lead_offset
+    hx, hy = hx + right, hy - up
+    x, y = min(hx, bx), min(hy, by)
+    layer = Image.new("RGBA", (max(hx + head.width, bx + body.width) - x,
+                               max(hy + head.height, by + body.height) - y))
+    layer.paste(body, (bx - x, by - y))
+    layer.alpha_composite(head, (hx - x, hy - y))
+    hb = (hb[0] + right, hb[1] - up, hb[2] + right, hb[3] - up)
+    return layer, x, y, (min(hb[0], bb[0]), min(hb[1], bb[1]), max(hb[2], bb[2]), max(hb[3], bb[3]))
+
+
+def _horizontal_fit_layer(plan):
+    return compose_text_layer(
+        plan.text, plan.center_x, plan.center_y,
+        plan.font_path, plan.font_size, plan.style, plan.align, plan.anchor, hung=False,
+        lead_offset=plan.lead_offset,
+    )[0]
+
+
+def with_horizontal_fit_mask(rendered: RenderedText) -> RenderedText:
+    """실제 레이어를 그대로 두고, 가로 줄 끝을 내밀지 않은 검수 마스크만 보탠다."""
+    plan = rendered.plan
+    if (plan.opening or plan.vertical or plan.angle
+            or not line_end_hang(plan.text, plan.font_path, plan.font_size, plan.style)):
+        return rendered
+    fit, offset = _ink_mask(_horizontal_fit_layer(plan))
+    return replace(rendered, fit_mask=fit, fit_offset=offset)
+
+
+def render_plan(plan: TextRenderPlan, *, include_fit: bool = True) -> RenderedText:
     """계획을 합성 없이 렌더한다 (page_drawer의 그리기 분기와 같은 규약)."""
     fit_layer = None  # 가로쓰기에서 줄 끝 부호를 줄 폭 밖으로 내민 줄이 있으면, 내밀지 않고 그린 레이어
-    if plan.vertical:
+    if plan.opening:
+        layer, paste_x, paste_y, bbox = _opening_layer(plan)
+    elif plan.vertical:
         layer, paste_x, paste_y, bbox = compose_vertical_text_layer(
             plan.text, plan.center_x, plan.center_y, plan.font_path, plan.font_size, plan.style,
             max_column_height=plan.vertical_column_height, max_columns=plan.vertical_columns,
-            angle=plan.angle if abs(plan.angle) > config.MIN_ROTATION_ANGLE else 0.0,
+            angle=plan.angle,
         )
-    elif abs(plan.angle) > config.MIN_ROTATION_ANGLE:
+    elif plan.angle:
         layer, paste_x, paste_y, bbox = compose_rotated_text_layer(
             plan.text, plan.center_x, plan.center_y, plan.angle,
             plan.font_path, plan.font_size, plan.style, plan.align,
         )
-        if line_end_hang(plan.text, plan.font_path, plan.font_size, plan.style):
+        if include_fit and line_end_hang(plan.text, plan.font_path, plan.font_size, plan.style):
             fit_layer = compose_rotated_text_layer(
                 plan.text, plan.center_x, plan.center_y, plan.angle,
                 plan.font_path, plan.font_size, plan.style, plan.align, hung=False,
@@ -153,19 +200,100 @@ def render_plan(plan: TextRenderPlan) -> RenderedText:
     else:
         layer, paste_x, paste_y, bbox = compose_text_layer(
             plan.text, plan.center_x, plan.center_y,
-            plan.font_path, plan.font_size, plan.style, plan.align, plan.anchor,
+            plan.font_path, plan.font_size, plan.style, plan.align, plan.anchor, lead_offset=plan.lead_offset,
         )
-        if line_end_hang(plan.text, plan.font_path, plan.font_size, plan.style):
-            fit_layer = compose_text_layer(
-                plan.text, plan.center_x, plan.center_y,
-                plan.font_path, plan.font_size, plan.style, plan.align, plan.anchor, hung=False,
-            )[0]
+        if include_fit and line_end_hang(plan.text, plan.font_path, plan.font_size, plan.style):
+            fit_layer = _horizontal_fit_layer(plan)
     mask, offset = (None, (0, 0))
     if layer is not None:
         mask, offset = _ink_mask(layer)
     fit_mask, fit_offset = _ink_mask(fit_layer) if fit_layer is not None else (None, (0, 0))
     return RenderedText(plan=plan, layer=layer, paste_x=paste_x, paste_y=paste_y, bbox=bbox,
                         ink_mask=mask, ink_offset=offset, fit_mask=fit_mask, fit_offset=fit_offset)
+
+
+def moved(rendered: RenderedText, offset) -> RenderedText:
+    """렌더 결과를 (가로, 세로) 화소만큼 옮긴 결과 — 옮길 것이 없으면 그대로 돌려준다."""
+    if not offset or not any(offset):
+        return rendered
+    dx, dy = int(round(offset[0])), int(round(offset[1]))
+    x1, y1, x2, y2 = rendered.bbox
+    plan = replace(rendered.plan, center_x=rendered.plan.center_x + dx, center_y=rendered.plan.center_y + dy)
+    return replace(rendered, plan=plan, paste_x=rendered.paste_x + dx, paste_y=rendered.paste_y + dy,
+                   bbox=(x1 + dx, y1 + dy, x2 + dx, y2 + dy))
+
+
+def turned(pieces, angle) -> list:
+    """똑바로 놓은 렌더 결과들을 한 덩어리로 보고, 그 가운데를 축으로 angle도 돌려 그린 결과 — angle이 없으면 그대로."""
+    if not angle:
+        return list(pieces)
+    x1, y1, x2, y2 = zip(*(piece.bbox for piece in pieces))
+    middle_x, middle_y = (min(x1) + max(x2)) / 2, (min(y1) + max(y2)) / 2
+    cos, sin = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    made = []
+    for piece in pieces:
+        x, y = (piece.bbox[0] + piece.bbox[2]) / 2 - middle_x, (piece.bbox[1] + piece.bbox[3]) / 2 - middle_y
+        made.append(render_plan(replace(piece.plan, angle=float(angle), anchor="mm",
+                                        center_x=middle_x + x * cos + y * sin, center_y=middle_y - x * sin + y * cos)))
+    return made
+
+
+# 다른 글을 피해 밀려난 글을 처음 자리 쪽으로 되돌릴 때 먼저 그린 글의 글자와 두는 틈 (그릴 글자 크기의 배, 최소 px)
+_HOME_GAP_RATIO = 0.2
+_HOME_GAP_MIN_PX = 3
+_HOME_MAX_LEFT = 0.5  # 밀려난 거리가 이 배 이하로 줄 때만 옮긴다 — 조금 나은 자리를 찾아 옆 칸으로 건너가지 않게
+
+
+def nearer_home(rendered: RenderedText, rects, drawn, img_size) -> RenderedText:
+    """다른 글을 피해 밀려난 글을, 글자끼리 닿지 않는 자리 가운데 처음 놓으려던 자리에서 가장 가까운 곳으로 옮긴 결과.
+
+    배치는 글의 바깥 사각형끼리 겹치면 한쪽 끝까지 통째로 밀어내므로, 기울거나 짧은 줄이 섞인 글은 글자가 닿지 않아도
+    원래 자리를 벗어난다. rects는 글자 모양을 보지 않고 피할 사각형(말풍선 글), drawn은 먼저 그린 말풍선 밖 글이다.
+    밀려난 거리가 절반 이하로 줄지 않으면 그대로 돌려준다.
+    """
+    home, ink = rendered.plan.initial_bbox, rendered.ink_bbox
+    if home is None or ink is None:
+        return rendered
+    x1, y1, x2, y2 = rendered.bbox
+    back_x, back_y = round((home[0] + home[2] - x1 - x2) / 2), round((home[1] + home[3] - y1 - y2) / 2)
+    gap = max(_HOME_GAP_MIN_PX, round(_HOME_GAP_RATIO * rendered.plan.font_size))
+    reach = math.hypot(back_x, back_y)
+    if reach <= gap:
+        return rendered
+    # 처음 자리에서 옮길 만한 거리 안의 모든 자리를 한 번에 본다 — taken은 그 범위와 둘레(gap)에서 이미 글자가 놓인 곳
+    span = int(_HOME_MAX_LEFT * reach)
+    height, width = rendered.ink_mask.shape
+    left, top = ink[0] + back_x - span - gap, ink[1] + back_y - span - gap
+    taken = np.zeros((height + 2 * (span + gap), width + 2 * (span + gap)), np.uint8)
+
+    def window(box):
+        a, b, c, d = (int(round(v)) for v in box)
+        return max(0, a - left), max(0, b - top), min(taken.shape[1], c - left), min(taken.shape[0], d - top)
+
+    for other in drawn:
+        if other.ink_bbox is None:
+            continue
+        a, b, c, d = window(other.ink_bbox)
+        if a < c and b < d:
+            ox, oy = other.ink_bbox[0] - left, other.ink_bbox[1] - top
+            taken[b:d, a:c] |= other.ink_mask[b - oy:d - oy, a - ox:c - ox].astype(np.uint8)
+    taken = cv2.dilate(taken, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * gap + 1, 2 * gap + 1)))
+    for rect in rects:
+        a, b, c, d = window(rect)
+        if a < c and b < d:
+            taken[b:d, a:c] = 1
+    taken = taken[gap:-gap, gap:-gap]
+    touched = cv2.matchTemplate(taken.astype(np.float32), rendered.ink_mask.astype(np.float32), cv2.TM_CCORR)
+    steps_y, steps_x = np.mgrid[-span:span + 1, -span:span + 1]
+    far = np.hypot(steps_x, steps_y)
+    page_w, page_h = img_size
+    at_x, at_y = ink[0] + back_x + steps_x, ink[1] + back_y + steps_y
+    free = (touched < 0.5) & (at_x >= 0) & (at_x + width <= page_w) & (at_y >= 0) & (at_y + height <= page_h)
+    far[~free] = np.inf
+    best = np.unravel_index(int(np.argmin(far)), far.shape)
+    if far[best] > _HOME_MAX_LEFT * reach:
+        return rendered
+    return rendered.shifted(back_x + int(steps_x[best]), back_y + int(steps_y[best]))
 
 
 def composite(img_pil: Image.Image, rendered: RenderedText) -> None:
@@ -229,6 +357,7 @@ class QAContext:
     # interior_margin_ratio배보다 가까운 잉크도 안전 영역을 벗어난 것으로 센다 (None이면 사각 영역만)
     interior: Optional[tuple] = field(default=None, compare=False, hash=False)
     interior_margin_ratio: float = 0.0
+    full_ink: bool = False  # 판·컷 경계는 줄 밖으로 내민 부호도 실제 알파로 검사한다
 
 
 @dataclass(frozen=True)
@@ -257,8 +386,11 @@ def improves(new: "QAResult", old: "QAResult") -> bool:
 
 
 def _pixels_outside(mask: np.ndarray, ox: int, oy: int, rect: Rect) -> int:
-    total = int(mask.sum())
     h, w = mask.shape
+    if (type(mask) is np.ndarray and mask.dtype == np.bool_ and rect[0] <= ox and rect[1] <= oy
+            and ox + w <= rect[2] and oy + h <= rect[3]):
+        return 0
+    total = int(mask.sum())
     x1 = max(0, rect[0] - ox)
     y1 = max(0, rect[1] - oy)
     x2 = min(w, rect[2] - ox)
@@ -267,9 +399,31 @@ def _pixels_outside(mask: np.ndarray, ox: int, oy: int, rect: Rect) -> int:
         return total
     return total - int(mask[y1:y2, x1:x2].sum())
 
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+pixels_outside = _pixels_outside
+
 
 def _pixels_off_shape(mask: np.ndarray, ox: int, oy: int, rect: Optional[Rect], interior, margin: float) -> int:
     """사각 영역 밖이거나 안쪽 흰 영역의 테두리에서 margin보다 가까운(영역 밖 포함) 잉크 픽셀 수."""
+    dist, x0, y0 = interior
+    # 정수 좌표의 불리언 마스크는 원축 점 목록 대신 공통 사각형의 유효 잉크만 세면 된다.
+    bounds = (ox, oy, x0, y0) + (() if rect is None else tuple(rect))
+    if (type(mask) is np.ndarray and mask.dtype == np.bool_ and mask.ndim == 2
+            and type(dist) is np.ndarray and dist.ndim == 2 and dist.dtype.kind in "fiu"
+            and all(type(v) is int and -2**30 < v < 2**30 for v in bounds)):
+        h, w = mask.shape
+        left, top = max(ox, x0), max(oy, y0)
+        right, bottom = min(ox + w, x0 + dist.shape[1]), min(oy + h, y0 + dist.shape[0])
+        if rect is not None:
+            left, top = max(left, rect[0]), max(top, rect[1])
+            right, bottom = min(right, rect[2]), min(bottom, rect[3])
+        total = int(np.count_nonzero(mask))
+        if right <= left or bottom <= top:
+            return total
+        fragment = mask[top - oy:bottom - oy, left - ox:right - ox]
+        ground = dist[top - y0:bottom - y0, left - x0:right - x0]
+        # 원래의 '가깝지 않음' 판정이다. NaN에서 '이상'으로 바꾸면 다른 뜻이다.
+        return total - int(np.count_nonzero(fragment & ~(ground < margin)))
     ys, xs = np.nonzero(mask)
     px, py = xs + ox, ys + oy
     off = np.zeros(len(xs), dtype=bool)
@@ -281,6 +435,9 @@ def _pixels_off_shape(mask: np.ndarray, ox: int, oy: int, rect: Optional[Rect], 
     near = np.ones(len(xs), dtype=bool)
     near[inside] = dist[qy[inside], qx[inside]] < margin
     return int((off | near).sum())
+
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+pixels_off_shape = _pixels_off_shape
 
 
 def overlap_pixels(a: RenderedText, b: RenderedText) -> int:
@@ -302,7 +459,7 @@ def evaluate(rendered: RenderedText, ctx: QAContext) -> QAResult:
         return QAResult()
     ox, oy = rendered.ink_bbox[:2]
     mask = rendered.ink_mask
-    if rendered.fit_mask is not None:
+    if rendered.fit_mask is not None and not ctx.full_ink:
         # 줄 끝 부호는 잰 줄 폭 밖으로 내밀어 그린 것이다 — 이미지 밖·안전 영역은 맞출 때 잰 폭 그대로의 모양으로 본다
         mask = rendered.fit_mask
         ox, oy = rendered.paste_x + rendered.fit_offset[0], rendered.paste_y + rendered.fit_offset[1]
@@ -620,31 +777,48 @@ class PageTypesetReport:
     # 식자한 쪽 자료 — 받은 쪽 자료의 작업 사본(PageData.working_copy)에 글씨체 맞추기와 안팎 재분류가 끝난 상태.
     # elements의 kind·index는 이 자료의 목록을 가리킨다
     page: Optional[object] = None
+    # {대사 번호(page의 line_keys): 글씨체 칸} — 번역 고치기에서 정한 것이 없을 때 그 글을 그리는 글씨체
+    auto_styles: Dict[str, str] = field(default_factory=dict)
+
+    # 원래 대사 번호별로 조각의 순서·크기·위치·검수 수치와 분리 판단을 남긴다.
+    pieces: dict = field(default_factory=dict)
+    row_decisions: dict = field(default_factory=dict)
 
     def log(self, page_name: str = ""):
+        """원자료 식별자나 글 내용 없이 보정 수치만 기록한다."""
         for adj in self.consistency:
             logger.info(
-                "[page-consistency] %s bubble#%d '%s' 크기 %d->%d (글자몸통 %.1f->%.1f, 기준 %.1f)",
-                page_name, adj.key, adj.text_preview, adj.size_before, adj.size_after,
+                "[page-consistency] bubble#%d 크기 %d->%d (글자몸통 %.1f->%.1f, 기준 %.1f)",
+                adj.key, adj.size_before, adj.size_after,
                 adj.body_before, adj.body_after, adj.cluster_center,
             )
+        public_strategies = (
+            "none", "placement", "wrap", "size", "squeeze", "orphan", "optical",
+            "recover", "separate_rows", "body_size", "inside_wall", "center_inside", "whole_words", "recover_stems",
+            "opening_lead", "opening_emphasis", "speech_lead", "placement",
+        )
         for e in self.elements:
             if e.strategy == "none" and e.final.ok:
+                continue
+            kind = e.kind if e.kind in ("bubble", "freeform") else "text"
+            steps = e.strategy.split("+") if isinstance(e.strategy, str) else ()
+            strategy = "+".join(steps) if steps and all(s in public_strategies for s in steps) else "other"
+            if strategy == "separate_rows" and not e.unresolved:
+                logger.info("[typeset-qa] %s#%d size=%d hard=%d",
+                            kind, e.index, e.plan_after.font_size, e.final.hard)
                 continue
             dx, dy = e.shift
             if e.unresolved:
                 logger.warning(
-                    "[typeset-qa] %s %s#%d '%s' 미해결: 잘림=%dpx 말풍선밖=%dpx 겹침=%dpx "
+                    "[typeset-qa] %s#%d 미해결: 잘림=%dpx 말풍선밖=%dpx 겹침=%dpx "
                     "(처음 %dpx -> 최선 %dpx, 렌더 %d회, 전략=%s, 크기 %d->%d, 이동 (%d,%d))",
-                    page_name, e.kind, e.index, e.text_preview,
-                    e.final.clipped_px, e.final.outside_px, e.final.collision_px,
-                    e.baseline.hard, e.final.hard, e.renders, e.strategy,
+                    kind, e.index, e.final.clipped_px, e.final.outside_px, e.final.collision_px,
+                    e.baseline.hard, e.final.hard, e.renders, strategy,
                     e.plan_before.font_size, e.plan_after.font_size, dx, dy,
                 )
             else:
                 logger.info(
-                    "[typeset-qa] %s %s#%d '%s' 보정=%s: 위반 %dpx -> 0 (렌더 %d회, 크기 %d->%d, 이동 (%d,%d))",
-                    page_name, e.kind, e.index, e.text_preview, e.strategy,
-                    e.baseline.hard, e.renders,
+                    "[typeset-qa] %s#%d 보정=%s: 위반 %dpx -> 0 (렌더 %d회, 크기 %d->%d, 이동 (%d,%d))",
+                    kind, e.index, strategy, e.baseline.hard, e.renders,
                     e.plan_before.font_size, e.plan_after.font_size, dx, dy,
                 )

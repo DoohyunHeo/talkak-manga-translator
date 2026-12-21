@@ -6,12 +6,13 @@ import time
 from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Callable, List, Optional, Sequence
 
 import cv2
 
-from src import config, detection, extractor, page_structure, model_loader, translator
+from src import apart_texts, config, detection, extractor, page_structure, model_loader, translator
 from src.data_models import PageData, TranslationStatus
 from src.glossary import load_dictionary, unify_honorifics
 from src.kana_hangul import hangul_for_kana
@@ -76,6 +77,7 @@ class Pass1Stage:
         self._page_numbers = {os.path.basename(path): number for number, path in enumerate(image_paths, start=1)}
         try:
             all_page_data = self._prepare_pass1_data(image_paths, ckpt=ckpt)
+            self._release_read_models()
             if self._jobs:
                 self._emit_waiting()  # 다 읽었다 — 화면이 식자 준비 전에 바로 '번역 기다리는 중'으로 넘어가게
             if self._jobs and all_page_data and self.while_translating and not self.should_stop():
@@ -102,6 +104,16 @@ class Pass1Stage:
         self.callback(ProgressEvent(PipelinePhase.SAVING_JSON, 1, 1, "JSON 저장 완료"))
         logger.info(f"번역 데이터를 '{json_path}' 파일로 저장했습니다.")
         return all_page_data
+
+    def _release_read_models(self):
+        """배치 크기를 줄여 쓰는 설정이면 쪽을 다 읽은 뒤 탐지·OCR 모델을 내린다 — 지우기와 식자가 그 메모리를 쓴다.
+        다음 실행의 읽기 단계가 다시 읽는다 (_ensure_pass1_models)."""
+        if config.BATCH_SCALE >= 100:
+            return
+        with self.models_lock:
+            released = [name for name in ("detection", "ocr") if self.models.pop(name, None) is not None]
+        if released:
+            model_loader.free_unused_memory()
 
     def _ensure_pass1_models(self):
         """읽기 단계에 필요한 탐지·OCR·크기와 굵기 모델만 불러온다."""
@@ -151,7 +163,7 @@ class Pass1Stage:
             )
             ckpt.replace_pass1_data(existing_page_data, complete=False)
         if incomplete_pages:
-            self._retranslate_pages(incomplete_pages, ckpt)
+            self._retranslate_pages(incomplete_pages, ckpt, image_paths)
 
         remaining_paths = [
             path for path in image_paths
@@ -165,7 +177,7 @@ class Pass1Stage:
         new_page_data = self._extract_and_translate_data(remaining_paths, ckpt)
         return self.sort_page_data_by_input_order(existing_page_data + new_page_data, image_paths)
 
-    def _retranslate_pages(self, pages, ckpt):
+    def _retranslate_pages(self, pages, ckpt, image_paths):
         """추출은 끝났지만 번역이 덜 된 페이지 — OCR을 다시 하지 않고 남은 대사만 다시 요청한다.
 
         요청은 번역 창구에서 뒤에서 돌고, 그동안 아직 안 읽은 쪽을 읽는다.
@@ -176,11 +188,19 @@ class Pass1Stage:
             f"지난 실행에서 번역이 안 된 대사 {pending}개를 다시 요청합니다 ({len(pages)}페이지)",
             extras={"failed_retry": pending},
         ))
+        paths = {os.path.basename(path): path for path in image_paths}
         start = 0
         for size in _even_batches(len(pages), config.TRANSLATION_BATCH_SIZE):
             if self.should_stop():
                 break
-            self._send_translation(pages[start:start + size], ckpt=ckpt, new=False)
+            batch = pages[start:start + size]
+            for page in batch:
+                if any(e.needs_translation and any(c.isdecimal() for c in e.original_text or "")
+                       for e in page.freeform_texts):
+                    image = read_image_bgr(paths[page.source_page])
+                    if image is not None:
+                        page.image_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+            self._send_translation(batch, ckpt=ckpt, new=False)
             start += size
 
     def _send_translation(self, pages, ckpt, new):
@@ -199,6 +219,7 @@ class Pass1Stage:
         self._jobs.append(_TranslationJob(pool.submit(keyed_items, label), pages, new, retry_targets))
         self._sent.update(keyed_items)
         self._sent.free |= keyed_items.free
+        self._sent.groups.extend(keyed_items.groups)
         progress = pool.progress()
         self.callback(ProgressEvent(
             PipelinePhase.TRANSLATION, progress["requests_done"], progress["requests_total"],
@@ -346,6 +367,7 @@ class Pass1Stage:
                                             extras={"review_waiting": True}))
             try:
                 changes = self._pool.finish_check(pending)
+                self._sent.join_parts({id(self._sent[key]) for key, *_ in changes})
             except Exception as exc:  # noqa: BLE001 — 확인은 다듬기일 뿐, 실패해도 번역은 그대로 쓴다
                 logger.warning(f"의심 대사 확인을 하지 못했습니다 — 받은 번역을 그대로 씁니다: {exc}")
                 changes = []
@@ -426,7 +448,13 @@ class Pass1Stage:
         pool = self._translation_pool()
         pool.reading = True
         try:
-            return self._read_pages(image_paths, ckpt)
+            vl = getattr(self.models.get("ocr"), "vl", None)
+            keep = getattr(vl, "keep_weights", None)
+            multiple = len(image_paths) > config.TRANSLATION_BATCH_SIZE
+            if hasattr(vl, "release_idle"):
+                vl.release_idle(force=not multiple or config.BATCH_SCALE != 100)
+            with keep() if keep and multiple and config.BATCH_SCALE == 100 else nullcontext():
+                return self._read_pages(image_paths, ckpt)
         finally:
             pool.reading = False
 
@@ -526,6 +554,7 @@ class Pass1Stage:
         raw_box_count = len(all_text_items)
         bubble_count = sum(len(page_bubbles) for page_bubbles in all_bubbles_by_page)
         merged_text_items = detection.merge_text_boxes(all_text_items)
+        merged_text_items = apart_texts.split_apart_texts(merged_text_items, batch_images_rgb, all_bubbles_by_page)
         merged_box_count = len(merged_text_items)
         detection_elapsed = time.perf_counter() - detection_started_at
         self.clock.add("글자 찾기", detection_elapsed)
@@ -559,6 +588,10 @@ class Pass1Stage:
             stats=self._stats,
             clock=self.clock,
         )
+        processed_text_elements, whole_lines = apart_texts.rejoin_broken_lines(merged_text_items, processed_text_elements)
+        if whole_lines:
+            processed_text_elements += extractor.extract_text_properties(
+                self.models, batch_images_rgb, whole_lines, stats=self._stats, clock=self.clock)
         kept_count = len(processed_text_elements)
         filtered_count = max(0, merged_box_count - kept_count)
         ocr_elapsed = time.perf_counter() - ocr_started_at

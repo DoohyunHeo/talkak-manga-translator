@@ -14,7 +14,8 @@
   점수(_BoldRule.score)와 세로획 배율(_BoldRule.stem_ratio)의 기하 평균으로 세 단을 가른다 — _JOINT_BOLD 이상이면 굵은 대사
   글꼴(shouting), _JOINT_MIDDLE 이상이거나 점수가 _MIDDLE_SCORE를 넘으면 중간 굵기 대사 글꼴(semibold)이다 (글꼴은
   src/font_family.py). 세로획을 쓸 수 없는 짧은 조각·작은 글·말풍선 밖 글은 점수만으로 가른다(_MIDDLE_SCORE ·
-  _BOLD_SCORE). 크게 쓴 글은 같은
+  _BOLD_SCORE). 말풍선 밖 글은 같은 칸에 한 글씨로 쓴 글이 모두 함께 굵어질 수 있을 때만 세로획까지 본 칸(stem_tier)으로
+  올린다 (freeform_groups.raise_by_stem). 크게 쓴 글은 같은
   배율이어도 더 굵은 글씨로 읽혀 점수를 올리고, 한 글자짜리 조각은 굵기가 높게 재져 점수를 내린다. 3자 이하·흰 바탕이 아닌
   조각(톤·그림·검은 바탕 위)과 작은 글자(1단계 크기가 기준 가운데 값의 0.7배 미만)는 기준에서만 빼고 판정은 한다. 검은 바탕 흰
   글자와 점만 있는 조각은 기준에서 빼고 판정도 하지 않는다.
@@ -27,9 +28,13 @@
 - 조각마다 확률·굵기·기울기를 출력 폴더의 font_style.json에 저장하고, 캐시 표식과 필요한 조각 목록이 맞으면 재사용한다.
   책 단위 글씨체·크기 보정과 기울기는 메모리의 요소에 적용하며 대사집(translation_data.json)에는 쓰지 않는다.
 """
+import copy
 import hashlib
 from collections import deque
 from fractions import Fraction
+from functools import lru_cache, wraps
+from threading import RLock
+from itertools import groupby
 from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
@@ -40,8 +45,6 @@ from typing import NamedTuple, Optional
 
 import cv2
 import numpy as np
-import torch
-import torchvision.transforms as transforms
 from PIL import Image
 
 from src import config
@@ -50,12 +53,13 @@ from src.font_attributes import is_hollow_lettering, is_hollow_lettering_wide, o
 from src.font_strokes import OWN_WEIGHT_STYLES
 from src.glyph_metrics import estimate_text_angle
 from src.progress import PipelinePhase, ProgressEvent
+from src.speech_groups import source_px
 from src.utils import Letterbox, read_image_bgr, replace_file
 
 logger = logging.getLogger(__name__)
 
 STYLE_FILE = "font_style.json"
-_MEASURE_VERSION = 21
+_MEASURE_VERSION = 23
 _MEASURE_PAD_PX = 8          # 글자 폭은 상자를 이만큼 넓힌 조각에서 잰다 (가장자리에 닿는 바탕 덩어리를 가려내려고)
 _INNER_INK_MIN_SHARE = 0.3   # 가장자리에 닿지 않는 잉크가 이 비율 이상 남을 때만 바탕 덩어리를 뺀다
 _GLYPH_HINT_RATIO = 1.5
@@ -148,7 +152,13 @@ _STEM_MIN_SIZE_RATIO = 0.6
 # 쓴다 — 획이 고른 굵은 고딕은 세로획이 보통 대사와 비슷하게 재져 기하 평균만으로는 보통 대사로 떨어진다
 _JOINT_MIDDLE = 1.18
 _JOINT_BOLD = 1.28
-_MIN_BASE_ELEMENTS = 15    # 기준을 잡을 보통체 조각이 이보다 적으면 굵기 판정을 하지 않는다
+# 그림 위의 말풍선 밖 글은 배경 선이 세로획에 섞여 터무니없이 굵게 재질 때가 있다 — 세로획 배율이 굵기 점수의 이 배를 넘으면 못 잰
+# 것으로 본다 (_stem_tier)
+_FREE_STEM_MAX_GAP = 1.2
+_MIN_BASE_ELEMENTS = 15    # 기준을 잡을 보통체 조각이 이보다 적으면 그 책의 값만으로 기준을 잡지 않는다
+# 기준 조각이 모자란 책(한두 쪽만 번역할 때)의 기준 — 여러 책에서 잰 보통 대사의 값(보통 굵기, 기준 글자 크기, 보통 세로획
+# 두께 ÷ 글자 크기)에 그 책의 조각으로 잰 값을 섞는다. 조각이 n개면 책 쪽 몫은 n ÷ (n + _MIN_BASE_ELEMENTS)
+_STOCK_RULE = (0.12090, 22.0, 0.11332)
 # 책 기준에는 1단계 글자 크기가 기준 조각 가운데 값의 이 배 이상인 조각만 — 작은 안내문·크레딧은 가는 글꼴이 많아
 # 보통 굵기를 끌어내린다 (판정은 작은 글자도 한다)
 _BASE_MIN_SIZE_RATIO = 0.7
@@ -158,8 +168,52 @@ _SHORT_CHARS = 3           # 이 글자 수 이하는 굵기를 믿지 않는다
 _MIN_GLYPH_PX = 12         # 글자 폭이 이보다 작으면 보이는 크기 맞추기(_match_visible_size)를 하지 않는다
 _DOTS_ONLY = re.compile(r"[\s・…‥⋯、。.．･]+")  # 점만 있는 조각 — 굵기를 판정하지 않는다
 _PUNCT = re.compile(r"[\s・…、。！？!?\-ー―~〜「」『』()（）.,]")
-_TRANSFORM = transforms.Compose([Letterbox((224, 224)), transforms.ToTensor(),
-                                 transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])])
+_LETTERBOX = Letterbox((224, 224))
+
+
+_NORMALIZER_LOCK = RLock()
+globals().pop("_NORMALIZE", None)
+
+
+@lru_cache(maxsize=1)
+def _build_normalizer():
+    """모델이 실제 입력을 요구할 때만 원래 정규화 변환을 준비한다."""
+    import torchvision.transforms as transforms
+
+    return transforms.Compose([transforms.ToTensor(),
+                               transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])])
+
+
+def _normalizer():
+    with _NORMALIZER_LOCK:
+        return _build_normalizer()
+
+
+def _lazy_no_grad(function):
+    """호출 스레드에서 원래와 같은 no_grad 범위를 열고 닫는다."""
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        import torch
+
+        with torch.no_grad():
+            return function(*args, **kwargs)
+
+    return wrapped
+
+
+def __getattr__(name):
+    """기존 이름을 명시적으로 요청한 경우에만 해당 모델 모듈을 가져온다."""
+    if name == "_NORMALIZE":
+        return _normalizer()
+    if name == "torch":
+        import torch
+
+        return torch
+    if name == "transforms":
+        import torchvision.transforms as transforms
+
+        return transforms
+    raise AttributeError(f"module 'src.font_relative' has no attribute '{name}'")
 
 
 def _key(page_name, element):
@@ -218,7 +272,7 @@ def _source_digest(page, input_dir, fingerprints):
         return f"{image.dtype}:{image.shape}:{hashlib.sha256(image).hexdigest()}"
     if fingerprints is not None and fingerprints.get(page.source_page):
         return fingerprints[page.source_page]
-    from src.checkpoint import _file_fingerprint
+    from src.checkpoint import file_fingerprint as _file_fingerprint
     try:
         return _file_fingerprint(os.path.join(input_dir, page.source_page))
     except OSError:
@@ -397,12 +451,42 @@ def _run_lengths(ink):
     return result
 
 
+def interior_stems(image_rgb, element):
+    """원문 글 상자의 전체 세로획과 가장자리에 닿은 잉크를 뺀 세로획을 잰다."""
+    if image_rgb is None:
+        return None
+    x, y, right, bottom = (max(0, int(v)) for v in element.text_box[:4])
+    crop = image_rgb[y:bottom, x:right]
+    if not crop.size:
+        return None
+    gray = _darkness_gray(Image.fromarray(crop))
+    ink, flipped = _ink(gray)
+    if flipped or not ink.any():
+        return None
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8))
+    x, y, w, h = stats[:, :4].T
+    edge = (x == 0) | (y == 0) | (x + w == gray.shape[1]) | (y + h == gray.shape[0])
+    edge[0] = False
+    removed = edge[labels]
+    if (ink & ~removed).sum() < _INNER_INK_MIN_SHARE * ink.sum():
+        return None
+    raw = measure_stem(Image.fromarray(gray))
+    core = measure_stem(Image.fromarray(np.where(removed, 255, gray))) if removed.any() else raw
+    return (raw, core) if raw and core else None
+
+
 def measure_stem(crop_pil):
     """세로획 두께 px — 세로로 이어진 길이가 가로로 이어진 길이의 두 배 이상인 잉크 화소들의 가로 길이 가운데 값. 못 재면 None.
 
     획이 고른 고딕은 모델이 재는 획 굵기와 나란히 가고, 가로획이 가는 명조풍 글씨는 세로획만 굵게 재진다. 조각을 _STEM_ZOOM배
     키워 재고(작은 쪽의 획은 두세 화소뿐이다), 어두운 바탕의 밝은 글자는 밝은 쪽을 잉크로 본다.
     """
+    widths = _stem_widths(crop_pil)
+    return float(np.median(widths[0])) / _STEM_ZOOM if widths is not None else None
+
+
+def _stem_widths(crop_pil):
+    """키운 조각의 세로획과 가로획 화소마다 획을 가로지르는 길이를 구한다."""
     gray = _darkness_gray(crop_pil)
     if min(gray.shape) < 6:
         return None
@@ -418,7 +502,25 @@ def measure_stem(crop_pil):
     upright, level = ink & (down >= 2 * across), ink & (across >= 2 * down)
     if np.count_nonzero(upright) < _STEM_MIN_PX or np.count_nonzero(level) < _STEM_MIN_PX:
         return None
-    return float(np.median(across[upright])) / _STEM_ZOOM
+    return across[upright], down[level]
+
+
+_STEM_CONTRAST = 1.5
+
+
+def narration_gain(text, image_rgb):
+    """원문 그대로는 보통이고 잉크만 남기면 중간인 글에서 가로획이 가늘면 해설체의 획만 키울 몫을 구한다."""
+    if (image_rgb is None or text.boldness is None or text.boldness >= _JOINT_MIDDLE
+            or not text.weight_score or not text.stem_ratio or text.style_inverted):
+        return None
+    x, y, right, bottom = (max(0, int(v)) for v in text.text_box[:4])
+    crop = image_rgb[y:bottom, x:right]
+    if not crop.size:
+        return None
+    widths = _stem_widths(Image.fromarray(crop))
+    if widths is None or np.median(widths[0]) < _STEM_CONTRAST * np.median(widths[1]):
+        return None
+    return _stroke_gain(math.sqrt(text.weight_score * text.stem_ratio))
 
 
 _BORDER_RATIO = 0.05       # 바탕 밝기를 볼 조각 테두리 띠 (바깥 5%)
@@ -515,19 +617,36 @@ def _use_model_strokes(records, strokes, unmeasured, views, glyph_views, size_mo
         records[key]["w"] = round(stroke, 5) if stroke else None
 
 
+@_lazy_no_grad
 def _measure(book_pages, input_dir, size_model=None, *, only=None, captions=None, sources=None, skipped=None):
+    import torch
+
+    from src.font_model import clear_book_models
+    try:
+        return _measure_book(book_pages, input_dir, size_model, only=only, captions=captions,
+                             sources=sources, skipped=skipped)
+    except RuntimeError as exc:
+        # 굵기 모델 로더는 메모리 부족 예외를 원인으로 담아 다시 던진다.
+        if isinstance(exc, torch.OutOfMemoryError) or isinstance(exc.__cause__, torch.OutOfMemoryError):
+            clear_book_models()
+        raise
+
+
+def _measure_book(book_pages, input_dir, size_model=None, *, only=None, captions=None, sources=None, skipped=None):
     """책 전체 글자 조각의 {열쇠: {p: 분류 확률, w: 굵기, v: 세로획 두께 px, plain: 흰 바탕, short: 3자 이하, tilt: 기울기 °,
     wv·sv: 어두운 바탕 조각을 바꾼 그림으로 굵기·크기를 다시 쟀는가, wg: 밝은 바탕의 말풍선 밖 글을 글자 잉크만 남긴
     그림(glyph_view)으로 잰 굵기, ws: 밝은 바탕의 말풍선 대사를 대사 굵기 모델로 잰 굵기, hollow: 말풍선 대사가 검은
     외곽선만 그린 속 빈 글씨인가}}와 분류 이름."""
-    from src.font_model import cuda_autocast_context, load_font_checkpoint, resolve_style_name
+    import torch
+
+    from src.font_model import book_style_model, book_weight_model, cuda_autocast_context, resolve_style_name
 
     # 번역 제외된 글자도 잰다 — 책 기준(굵기·글자 폭)이 그 실행의 번역 결과('번역 불가' 답)에 따라 흔들리지 않게
     wanted = [(page, element) for page in book_pages for element in page.text_elements()
               if only is None or _key(page.source_page, element) in only]
     if not wanted:
         return {}, []
-    model = load_font_checkpoint(config.FONT_STYLE6_MODEL_PATH, "style6")
+    model = book_style_model()
     if model is None:
         return {}, []
     names = [resolve_style_name(model, i) for i in range(len(model.style_mapping))]
@@ -535,6 +654,12 @@ def _measure(book_pages, input_dir, size_model=None, *, only=None, captions=None
     # 책 전체의 224×224 실수 텐서를 쌓아 두지 않고 같은 순서·묶음 크기로 판정한다.
     batch_size = max(1, int(config.FONT_MODEL_BATCH_SIZE))
     keys, tensors, records = [], [], {}
+    # 기존 변환으로 채널별 256단계 정규화 표를 만든다. 크기 조정과 여백 채우기는 그대로 둔다.
+    lut = None
+    normalize = globals()["_NORMALIZE"] if "_NORMALIZE" in globals() else _normalizer()
+    if torch.get_default_dtype() == torch.float32:
+        ramp = Image.fromarray(np.arange(256, dtype=np.uint8).reshape(16, 16)).convert("RGB")
+        lut = normalize(ramp).reshape(3, 256).T.contiguous().numpy().reshape(1, 256, 3)
 
     @torch.inference_mode()
     def classify_batch():
@@ -551,31 +676,45 @@ def _measure(book_pages, input_dir, size_model=None, *, only=None, captions=None
     strokes, unmeasured, views, glyph_views = {}, {}, {}, {}
     loose = {id(text) for page in book_pages for text in page.freeform_texts}
     speech = {}
-    def crops():
-        cached_page, cached_rgb = None, None
+
+    def load_page(page):
+        name = page.source_page
+        path = os.path.join(input_dir, name)
+        expected = (sources or {}).get(name)
+        bgr = read_image_bgr(path, expected_sha1=expected) if expected else read_image_bgr(path)
+        found = {}
+        if bgr is None:
+            return None, found
+        if captions is not None and not config.NARRATION_AS_STANDARD:
+            gray = None
+            for bubble in page.speech_bubbles:
+                key = _key(name, bubble.text_element)
+                if only is not None and key not in only:
+                    continue
+                if gray is None:
+                    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                caption = is_caption_box(gray, bubble.bubble_box, bubble.text_element.text_box)
+                found[key] = [_caption_key(bubble), bool(caption), expected]
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), found
+
+    def crops(executor=None):
+        # 현재 쪽의 글자를 재는 동안 다음 원고 한 장만 미리 읽는다. 기록은 원래 순서로 합친다.
+        disk = (page for page, _ in wanted if page.image_rgb is None)
+        pages = (next(group) for _, group in groupby(disk, key=lambda p: p.source_page))
+        cached_page, cached_rgb, future = None, None, None
         for page, element in wanted:
             image = page.image_rgb
             if image is None:
                 if page.source_page != cached_page:
-                    # 실행 도중 다른 원고로 교체되었다면 이전 지문으로 판정값을 저장하지 않는다.
-                    path = os.path.join(input_dir, page.source_page)
-                    expected = (sources or {}).get(page.source_page)
-                    bgr = read_image_bgr(path, expected_sha1=expected) if expected else read_image_bgr(path)
-                    cached_rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB) if bgr is not None else None
+                    if future is None:
+                        cached_rgb, found = load_page(next(pages))
+                    else:
+                        cached_rgb, found = future.result()
                     cached_page = page.source_page
-                    if bgr is not None and captions is not None and not config.NARRATION_AS_STANDARD:
-                        # 원본이 이미 열려 있을 때 모양만 기억한다. 최종 사용 여부는 글씨체 확정 뒤에 결정한다.
-                        gray = None
-                        for bubble in page.speech_bubbles:
-                            key = _key(cached_page, bubble.text_element)
-                            if only is not None and key not in only:
-                                continue
-                            if gray is None:
-                                gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-                            caption = is_caption_box(gray, bubble.bubble_box, bubble.text_element.text_box)
-                            captions[key] = [_caption_key(bubble), bool(caption), (sources or {}).get(cached_page)]
-                        del gray
-                    del bgr
+                    if captions is not None:
+                        captions.update(found)
+                    upcoming = next(pages, None) if executor is not None else None
+                    future = executor.submit(load_page, upcoming) if upcoming is not None else None
                 image = cached_rgb
             if image is None:
                 continue
@@ -592,8 +731,8 @@ def _measure(book_pages, input_dir, size_model=None, *, only=None, captions=None
             hint = element.font_size / _SIZE_PER_GLYPH if element.font_size else None
             yield key, element, crop_pil, padded, hint, image, crop
 
-    # Workers compute independent CPU measurements only. Keep the queue bounded
-    # and consume it in source order so model batches and records stay unchanged.
+    # 작업자는 서로 독립인 CPU 계측만 한다. 대기열의 크기를 제한하고
+    # 원래 순서로 결과를 꺼내 모델 묶음과 저장 기록이 바뀌지 않게 한다.
     def measure_cpu(item):
         _, _, crop_pil, padded, _, _, _ = item
         plain, glyph = measure_glyph(crop_pil, padded)
@@ -609,11 +748,12 @@ def _measure(book_pages, input_dir, size_model=None, *, only=None, captions=None
         pending = deque()
         queued_area = 0
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="font-cpu") as executor:
-            for item in crops():
-                # Flush at page boundaries and before the 3x stem masks of large
-                # crops could compound. One large crop still runs on its own.
+            for item in crops(executor):
+                # 쪽이 바뀌거나 큰 조각의 세 배 획 마스크가 겹치기 전에는 대기분을 비운다.
+                # 큰 조각 하나는 홀로 처리할 수 있다.
                 area = item[2].width * item[2].height
-                while pending and (pending[0][0][5] is not item[5] or len(pending) >= workers
+                # 작업자마다 다음 조각 하나까지 대기시키되 합산 면적 제한은 유지한다.
+                while pending and (pending[0][0][5] is not item[5] or len(pending) >= 2 * workers
                                    or queued_area + area > 1024 * 1024):
                     ready, pixels, future = pending.popleft()
                     queued_area -= pixels
@@ -639,7 +779,11 @@ def _measure(book_pages, input_dir, size_model=None, *, only=None, captions=None
             unmeasured[key] = crop_pil
         # 학습 때처럼 원래 조각 그대로 (후리가나 열을 떼지 않는다) — 검은·회색 바탕 흰 글자만 뒤집는다
         model_input, records[key]["inv"] = to_dark_on_light(crop_pil)
-        tensors.append(_TRANSFORM(model_input.convert("RGB")))
+        square = _LETTERBOX(model_input.convert("RGB"))
+        if lut is None:
+            tensors.append(normalize(square))
+        else:
+            tensors.append(torch.from_numpy(cv2.LUT(np.asarray(square), lut)).permute(2, 0, 1))
         if len(tensors) == batch_size:
             classify_batch()
         if records[key]["inv"]:
@@ -647,6 +791,10 @@ def _measure(book_pages, input_dir, size_model=None, *, only=None, captions=None
             # 뒤집기만 한 짧은 글은 다시 재지 않는다 (긴 줄표 하나에 굵기가 흔들린다) — 외곽선 글자는 짧아도 채움으로 굵기를 다시 잰다
             if view is not None and (outlined or not records[key]["short"]):
                 views[key] = (view, outlined)
+            if outlined:
+                # 원래 조각에서는 흰 외곽선이 잉크로 잡힌다 — 세로획도 채움만 남긴 그림에서 다시 잰다
+                stem = measure_stem(view)
+                records[key]["v"] = round(stem, 2) if stem else None
         elif id(element) in loose:
             view = glyph_view(padded, element.font_size)
             if view is not None:
@@ -661,8 +809,7 @@ def _measure(book_pages, input_dir, size_model=None, *, only=None, captions=None
     _use_model_strokes(records, strokes, unmeasured, views, glyph_views, size_model)
     if speech:
         # 밝은 바탕의 말풍선 대사는 대사 굵기 모델로도 잰다 (ws) — 크기·굵기 모델은 같은 글꼴도 든 글자에 따라 굵기를 달리 잰다
-        from src.size_model import load_weight_model
-        weight_model = load_weight_model()
+        weight_model = book_weight_model()
         for key, (_, stroke) in zip(speech, weight_model.measure(list(speech.values()))):
             if stroke:
                 records[key]["ws"] = round(stroke, 5)
@@ -827,7 +974,7 @@ def regular_weight(log_weights):
 
 class _BoldRule(NamedTuple):
     """책의 굵기 기준 — 가장 흔한 굵기(common), 기준 조각의 1단계 글자 크기 가운데 값(size), 보통 대사의 세로획 두께 ÷ 글자
-    크기(stem, 잴 조각이 모자라면 None)."""
+    크기(stem, 아직 안 쟀으면 None)."""
     common: float
     size: float
     stem: Optional[float] = None
@@ -925,28 +1072,38 @@ def _kanji_share(element):
     return len(_KANJI.findall(text)) / len(text) if text else None
 
 
+def _blend(stock, measured, count):
+    """기본값과 책에서 잰 값을 로그 눈금에서 섞은 값 — 책 쪽 몫은 count ÷ (count + _MIN_BASE_ELEMENTS). 잰 값이 없으면 기본값."""
+    if not measured or count <= 0:
+        return stock
+    share = count / (count + _MIN_BASE_ELEMENTS)
+    return math.exp((1 - share) * math.log(stock) + share * math.log(measured))
+
+
 def _bold_rule(record, names):
-    """책의 굵기 기준(_BoldRule). 기준 조각이 모자라면 None.
+    """책의 굵기 기준(_BoldRule). 보통체 글씨 모양이 없는 모델이면 None.
 
     기준은 흰 바탕·4자 이상 보통체 조각. 글자 크기 기준은 그 조각들의 1단계 글자 크기 가운데 값이고, 보통 대사의 굵기는 그 가운데
     글자 크기가 가운데 값의 _BASE_MIN_SIZE_RATIO배 이상인 조각의 굵기에서 찾는다 (regular_weight). 보통 대사의 세로획은 기준 조각
-    가운데 굵기 점수가 _STEM_REGULAR_SCORES 사이인 것들의 세로획 두께 ÷ 글자 크기의 가운데 값이다.
+    가운데 굵기 점수가 _STEM_REGULAR_SCORES 사이인 것들의 세로획 두께 ÷ 글자 크기의 가운데 값이다. 굵기를 잴 조각이
+    _MIN_BASE_ELEMENTS보다 적으면 세 값 모두, 세로획을 잰 조각만 그보다 적으면 세로획만 기본값(_STOCK_RULE)과 섞는다 (_blend).
     """
     standard = names.index("standard") if "standard" in names else None
     if standard is None:
         return None
     base = [r for r in record["elements"].values() if int(np.argmax(r["p"])) == standard and _weighable(r)]
-    if not base:
-        return None
-    size = float(np.median([r.get("size") or 0 for r in base]))
+    size = float(np.median([r.get("size") or 0 for r in base])) if base else None
     weights = [r["w"] for r in base if (r.get("size") or 0) >= _BASE_MIN_SIZE_RATIO * size]
-    if len(weights) < _MIN_BASE_ELEMENTS:
-        return None
-    rule = _BoldRule(regular_weight(np.log(weights)), size)
+    rule = _BoldRule(regular_weight(np.log(weights)), size) if weights else None
     low, high = _STEM_REGULAR_SCORES
     stems = [r["v"] / r["size"] for r in base
-             if r.get("v") and r.get("size") and low <= rule.score(r["w"], r["size"], _SHORT_CHARS + 1) <= high]
-    return rule._replace(stem=float(np.median(stems))) if len(stems) >= _MIN_BASE_ELEMENTS else rule
+             if r.get("v") and r.get("size") and low <= rule.score(r["w"], r["size"], _SHORT_CHARS + 1) <= high] if rule else []
+    stem = float(np.median(stems)) if stems else None
+    common, stock_size, stock_stem = _STOCK_RULE
+    if len(weights) >= _MIN_BASE_ELEMENTS:
+        return rule._replace(stem=stem if len(stems) >= _MIN_BASE_ELEMENTS else _blend(stock_stem, stem, len(stems)))
+    return _BoldRule(_blend(common, rule and rule.common, len(weights)), _blend(stock_size, size, len(base)),
+                     _blend(stock_stem, stem, len(stems)))
 
 
 def _stroke_gain(score):
@@ -959,6 +1116,16 @@ def _speech_weight(r):
     두 모델은 같은 글씨를 서로 다르게 낮게 잴 때가 있고, 굵게 쓴 대사가 보통으로 나오는 쪽이 그 반대보다 훨씬 눈에 거슬린다 —
     어느 쪽으로든 굵게 재진 대사는 굵게 쓴다."""
     return max(r["w"], r.get("ws") or 0.0)
+
+
+def _stem_tier(r, bold_rule, chars, kanji=None):
+    """말풍선 밖 글의 굵기 점수와 세로획 배율의 기하 평균으로 가른 굵은 글씨체(weight_tier) — 굵지 않거나 세로획을 쓸 수 없으면 None.
+    굵은 명조로 쓴 독백·제목은 가로획이 가늘어 굵기 점수만으로는 보통 글로 떨어진다."""
+    score = _free_weight(r, bold_rule, chars)
+    ratio = bold_rule.stem_ratio(r.get("size"), r.get("v"), kanji)
+    if ratio is None or ratio > _FREE_STEM_MAX_GAP * score or not bold_rule.stem_usable(r.get("size"), chars):
+        return None
+    return weight_tier(math.sqrt(score * ratio))
 
 
 def _free_weight(r, bold_rule, chars):
@@ -1041,7 +1208,21 @@ def _join_page_mates(choices, elements, names, loose, typeset):
             continue
         if slot == "handwriting" and key not in loose:
             continue
+        if slot == "pop" and key in loose:
+            choices[key] = (style, "pop_size_reference")
+            continue
         choices[key] = (slot, "page_mate")
+
+
+def _speech_tier(r, bold_rule, chars, in_bubble, kanji):
+    """대사로 쓸 조각의 굵기에 맞는 (글꼴 설정 키, 이유) — 보통 굵기이거나 굵기를 판정할 수 없으면 None. 인수는 _choose와
+    같다."""
+    if bold_rule is None or not _judgeable(r):
+        return None
+    if in_bubble:
+        return bold_rule.style(_speech_weight(r), r.get("size"), chars, r.get("v"), kanji)
+    tier = score_tier(_free_weight(r, bold_rule, chars))
+    return (tier, "bold_weight" if tier == "shouting" else "medium_weight") if tier else None
 
 
 def _choose(r, names, bold_rule, narration_as_standard, chars=0, in_bubble=False, kanji=None, round_ok=False):
@@ -1071,14 +1252,9 @@ def _choose(r, names, bold_rule, narration_as_standard, chars=0, in_bubble=False
             shape, reason = "standard", "mincho_setting"
         elif probs[names.index("mincho")] < MINCHO_MIN_PROB:
             shape, reason = "standard", "mincho_threshold"
-    if shape == "standard" and bold_rule is not None and _judgeable(r):
-        if in_bubble:
-            bold = bold_rule.style(_speech_weight(r), r.get("size"), chars, r.get("v"), kanji)
-        else:
-            tier = score_tier(_free_weight(r, bold_rule, chars))
-            bold = (tier, "bold_weight" if tier == "shouting" else "medium_weight") if tier else None
-        if bold is not None:
-            return bold
+    bold = _speech_tier(r, bold_rule, chars, in_bubble, kanji) if shape == "standard" else None
+    if bold is not None:
+        return bold
     return _SHAPE_TO_FONT_KEY.get(shape, "standard"), reason
 
 
@@ -1092,8 +1268,11 @@ class _BookStyleBasis(NamedTuple):
 
 def prepare_book_styles(book_pages, output_dir, input_dir, callback=None, *, size_model=None, fingerprints=None):
     """같은 실행에서 바뀌지 않는 원고 측정값과 굵기 기준만 보관한다."""
-    record = load_or_measure(book_pages, output_dir, input_dir, callback, size_model=size_model,
-                             fingerprints=fingerprints)
+    return _style_basis(load_or_measure(book_pages, output_dir, input_dir, callback, size_model=size_model,
+                                        fingerprints=fingerprints), book_pages)
+
+
+def _style_basis(record, book_pages):
     names = record.get("classes") or []
     elements = record.get("elements") or {}
     if not names:
@@ -1107,10 +1286,54 @@ def prepare_book_styles(book_pages, output_dir, input_dir, callback=None, *, siz
     return _BookStyleBasis(names, elements, bold_rule, captions if isinstance(captions, dict) else {}, unreadable)
 
 
+def recorded_styles(book_pages, page, output_dir, input_dir):
+    """출력 폴더의 판정 기록만으로 정한 그 쪽의 글씨체 {대사 객체 id: (글씨체 칸, 대사로 쓸 때의 칸)} — 새로 재지 않고 대사도 고치지 않는다.
+    기록이 없거나 읽지 못하면 빈 dict. 쪽 안에서 이웃 글과 맞추는 일은 식자가 하므로 그린 글씨체와 다를 수 있다."""
+    try:
+        with open(os.path.join(output_dir, STYLE_FILE), encoding="utf-8") as f:
+            record = json.load(f)
+        names = record["classes"]
+        record = {**record, "elements": {k: r for k, r in record["elements"].items() if _usable_measurement(r, names)}}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+    basis = _style_basis(record, book_pages)
+    if basis is None:
+        return {}
+    view = copy.deepcopy(page)
+    apply_book_styles(book_pages, [view], output_dir, input_dir, prepared=basis)
+    return {id(element): (judged.font_style, judged.speech_style)
+            for element, judged in zip(page.text_elements(), view.text_elements())}
+
+
+# 자동 보통체가 합산 순위에서만 이긴 검은 대사를 표시한다. 글꼴과 책 기준은 여기서 바꾸지 않는다.
+def _folded_decoration(r, names):
+    p, extra = r["p"], r.get("x") or {}
+    if (len(p) != len(names) or len(names) != 6 or set(names) != set(_SHAPE_TO_FONT_KEY)
+            or set(extra) != _EXTRA_SHAPE_TO_FONT_KEY.keys()
+            or max(extra.values()) >= _EXTRA_MIN_PROB or r.get("hollow") or r.get("inv") or r.get("dots")):
+        return False
+    if any(not math.isfinite(v) or v < 0 for v in (*p, *extra.values())):
+        return False
+    score = dict(zip(names, p))
+    folded = score["standard"]
+    if any(folded - v <= 0.0002 for k, v in score.items() if k != "standard"):
+        return False
+    score["standard"] = round(folded - sum(extra.values()), 4)
+    score.update(extra)
+    rank = sorted(score, key=score.get, reverse=True)
+    return (0 <= score["standard"] <= 0.05 and rank[0] in {"brush", "horror", "handwriting"}
+            and score[rank[0]] - score[rank[1]] > 0.0001
+            and sum(score[k] for k in ("brush", "round", "horror", "handwriting")) >= 0.85
+            and score["round"] < max(score["brush"], 0.10))
+
+
 def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=None, *,
                       prepared=None, size_model=None) -> None:
     """책 단위 판정을 메모리의 대사 객체에만 적용한다. 모델이 없으면 1단계 판정을 유지한다."""
     from src.data_models import TranslationStatus
+    for page in target_pages:
+        for element in page.text_elements():
+            element.folded_decoration = False
     if prepared is None:
         prepared = prepare_book_styles(book_pages, output_dir, input_dir, callback, size_model=size_model)
     if prepared is None:
@@ -1127,7 +1350,7 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
     for page in target_pages:
         page.book_dialogue_px = book_size  # 말풍선이 적은 쪽의 대사 크기 기준 (식자가 쓴다)
         loose = {id(text) for text in page.freeform_texts}
-        choices, typeset = {}, set()
+        choices, typeset, stems = {}, set(), {}
         for element in page.text_elements():
             key = _key(page.source_page, element)
             r = elements.get(key)
@@ -1136,6 +1359,9 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
             style, reason = _choose(r, names, bold_rule, narration_as_standard, _char_count(element),
                                     in_bubble=id(element) not in loose, kanji=_kanji_share(element),
                                     round_ok=key in round_keys)
+            if (style in ("standard", "semibold") and id(element) in loose and bold_rule is not None
+                    and _judgeable(r)):
+                stems[key] = _stem_tier(r, bold_rule, _char_count(element), _kanji_share(element))
             if style == "standard" and id(element) in loose and not narration_as_standard and not r.get("inv"):
                 style = "narration"  # 말풍선 밖 평문(해설·속말)은 해설 글꼴로 — 어두운 바탕의 흰 글자(화면·채팅 글자)는 빼고
             choices[key] = (style, reason)
@@ -1150,6 +1376,10 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
                 continue
             kanji = _kanji_share(element)
             style, reason = choices[key]
+            element.folded_decoration = (style == "standard" and reason == "shape_model"
+                                         and id(element) not in loose and key in typeset and key not in round_keys
+                                         and not element.user_edited and not element.unsure_reading
+                                         and element.line_box is None and _folded_decoration(r, names))
             order = np.argsort(r["p"])[::-1][:3]
             element.font_style_raw = names[int(order[0])]
             element.font_style_scores = {names[int(i)]: r["p"][int(i)] for i in order}
@@ -1164,6 +1394,9 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
             element.stroke_gain = (
                 _stroke_gain(bold_rule.score(r["w"], r.get("size"), _char_count(element)))
                 if style not in OWN_WEIGHT_STYLES and bold_rule is not None and _judgeable(r) else None)
+            # 번역 고치기에서 글씨체만 대사로 정한 글의 굵기 칸
+            tier = _speech_tier(r, bold_rule, _char_count(element), id(element) not in loose, kanji)
+            element.speech_style = tier[0] if tier else "standard"
             # 원문 획 굵기 — 짧은 조각은 획이 적어 튀므로 없음으로 (이어지는 말의 굵기 맞추기가 쓴다)
             weight = _speech_weight(r) if r.get("w") and id(element) not in loose else r.get("w")
             element.stroke_weight = weight if not r.get("short") else None
@@ -1178,6 +1411,7 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
             # 말풍선 밖 글의 굵기 점수 (같은 칸 말풍선 밖 글의 굵기 칸 맞추기가 쓴다)
             element.weight_score = (_free_weight(r, bold_rule, _char_count(element))
                                     if judged and id(element) in loose else None)
+            element.stem_tier, element.plain_style = stems.get(key), None
             element.angle = r.get("tilt", element.angle)
             if r.get("sv") and r.get("size") and element.font_size and r["size"] != element.font_size:
                 if element.font_char_ratio:
@@ -1195,10 +1429,41 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
     _match_visible_size(target_pages, elements)
     matched = [_exact(element.font_size) for element, _ in judged]
     _soften_sizes(target_pages, book_size)
+    unsized = {id(b.text_element): page.draw_sizes[id(b.text_element)][0] for page in target_pages
+               for b in page.speech_bubbles if id(b.text_element) in page.draw_sizes}
     for (element, raw), old in zip(judged, matched):
-        pressed = _exact(element.font_size)
+        pressed = _exact(unsized.get(id(element), element.font_size))
         element.judged_size = float(raw)
+        element.unpressed_size = float(old)
         element.drawn_cap = drawn_size_cap(raw, raw * pressed / old if old and pressed != old else raw)
+    _match_line_pieces(target_pages)
+
+
+# 한 줄에서 갈라 낸 조각끼리 맞추는 값 — 크기와 기울기는 줄 전체에서 재어 같지만, 글자 수에 따라 달라지는 판정이 조각마다
+# 갈릴 수 있다. 글씨체와 굵기(_LINE_PIECE_VOICE)는 조각마다 따로 두되 (한 줄에 놓였을 뿐 다른 글씨로 쓴 글일 수 있다), 획 굵기를
+# 못 잰 조각만 가장 긴 조각의 것을 따른다 — 못 잰 글은 보통 굵기로 식자되어 곁의 굵은 조각과 갈린다
+_LINE_PIECE_FIELDS = ("font_size", "font_char_ratio", "angle", "visible_size", "visible_body", "judged_size",
+                      "drawn_cap")
+_LINE_PIECE_VOICE = ("font_style", "font_style_raw", "font_style_scores", "font_style_reason", "style_inverted", "stroke_gain",
+                     "speech_style", "stroke_weight", "boldness", "stem_ratio", "stroke_score", "weight_score",
+                     "stem_tier")
+
+
+def _match_line_pieces(pages):
+    """한 줄에서 갈라 낸 조각(line_box가 같은 말풍선 밖 글)의 크기·기울기를 원문이 가장 긴 조각의 값으로 맞춘다. 획 굵기를
+    못 잰 조각은 글씨체·굵기도 그 조각의 것을 따른다."""
+    for page in pages:
+        lines = {}
+        for text in page.freeform_texts:
+            if text.line_box:
+                lines.setdefault(tuple(text.line_box), []).append(text)
+        for pieces in lines.values():
+            lead = max(pieces, key=lambda text: len(text.original_text or ""))
+            for text in pieces:
+                if text is not lead:
+                    unmeasured = text.stroke_weight is None and lead.stroke_weight is not None
+                    for name in _LINE_PIECE_FIELDS + (_LINE_PIECE_VOICE if unmeasured else ()):
+                        setattr(text, name, getattr(lead, name))
 
 
 def _caption_boxes_in_narration(pages, input_dir, captions=None):
@@ -1217,7 +1482,7 @@ def _caption_boxes_in_narration(pages, input_dir, captions=None):
                       and isinstance(item[1], bool) and item[2])
             if cached and not checked:
                 checked = True
-                from src.checkpoint import _file_fingerprint
+                from src.checkpoint import file_fingerprint as _file_fingerprint
                 try:
                     digest = _file_fingerprint(os.path.join(input_dir, page.source_page))
                 except OSError:
@@ -1278,6 +1543,25 @@ def _hangul_body_ratio(style_name):
     return _BODY_RATIO_CACHE[key]
 
 
+def rimless_px(element):
+    """원문 글자 크기(source_px) — 외곽선 두른 흰 글자는 글자 폭이 검은 외곽선까지 재질 때가 있어, 1단계 크기로 셈한 글자 폭을
+    넘지 않게 한다."""
+    size, look = source_px(element), element.look or {}
+    if (look.get("outline") and look.get("polarity") == "light" and element.visible_size and element.visible_body
+            and element.judged_size):
+        size = min(size, _VISIBLE_FILL * element.judged_size / _SIZE_PER_GLYPH / element.visible_body)
+    return size
+
+
+def plain_source_px(element):
+    """글씨체가 다른 글끼리 견줄 원문 글자 크기 — 보이는 크기는 쓸 글꼴의 한글 높이로 나눈 값이라 같은 원문도 글씨체에 따라 다르다.
+    평범한 대사 글꼴로 썼을 때의 크기로 바꾼다. 원문 글자 폭을 못 쟀으면 1단계 크기."""
+    plain = _hangul_body_ratio("standard")
+    if not element.visible_size or not element.visible_body or not plain:
+        return source_px(element)
+    return rimless_px(element) * element.visible_body / plain
+
+
 def _visible_size(size, glyph, body_ratio):
     """(식자 기준 크기, 원문 글자 폭 기준 크기) — 글자 폭을 못 쟀거나 글꼴의 한글 높이 비를 모르면 (크기 그대로, None)."""
     if not glyph or glyph < _MIN_GLYPH_PX or not body_ratio or not size:
@@ -1310,15 +1594,14 @@ def _book_dialogue_size(book_pages, elements, names, bold_rule, narration_as_sta
 
 
 def harmonize_typeset_freeforms(page, prepared):
-    """번역과 로고 제외가 끝난 뒤 실제로 식자할 자동 크기만 다시 맞춘다."""
-    from src.page_structure import harmonize_freeform_sizes
+    """번역과 로고 제외가 끝난 뒤 실제로 식자할 자동 크기만 다시 맞춘다. 번역 고치기에서 크기를 정한 글도 묶음에 넣어, 이웃
+    글의 크기가 그 글을 고치기 전과 같게 한다 (정한 글 자신은 정한 크기로 그린다)."""
+    from src.page_structure import harmonize_text_sizes
     page.draw_sizes.clear()
-    texts = [t for t in page.freeform_texts if t.freeform_raw_size is not None
-             and t.size_choice is None and (t.translated_text or "").strip()]
+    texts = [t for t in page.freeform_texts if t.freeform_raw_size is not None and (t.translated_text or "").strip()]
     if not texts:
         return
-    sizes = harmonize_freeform_sizes(
-        [(t.font_style, t.freeform_raw_size) for t in texts], boxes=[t.text_box for t in texts])
+    sizes = harmonize_text_sizes(texts, lambda t: t.freeform_raw_size)
     for text, size in zip(texts, sizes):
         # 외곽선을 걷어내고 다시 잰 줄의 측정값과 글자 비율은 보존한다.
         if prepared and prepared.elements.get(_key(page.source_page, text), {}).get("sv"):
@@ -1336,9 +1619,10 @@ def _exact(size):
 
 
 def drawn_size_cap(judged, pressed=None):
-    """그릴 수 있는 가장 큰 크기 — 판정 크기(judged)와 눌러 쓴 기준(pressed) 가운데 작은 쪽의 _DRAWN_SIZE_CAP배."""
+    """그릴 수 있는 가장 큰 크기 — 판정 크기(judged)와 눌러 쓴 기준(pressed) 가운데 작은 쪽의 _DRAWN_SIZE_CAP배.
+    판정 크기보다 작아지지는 않는다."""
     judged = _exact(judged)
-    return math.floor(min(judged, judged if pressed is None else pressed) * _DRAWN_SIZE_CAP)
+    return math.floor(max(judged, min(judged, judged if pressed is None else pressed) * _DRAWN_SIZE_CAP))
 
 
 def _match_visible_size(target_pages, elements):
@@ -1347,20 +1631,22 @@ def _match_visible_size(target_pages, elements):
     for page in target_pages:
         for element in page.text_elements():
             r = elements.get(_key(page.source_page, element))
+            face = "pop" if element.font_style_reason == "pop_size_reference" else element.font_style
             if id(element) in page.draw_sizes and r:
                 # 글자 폭 제한도 식자용 크기로 다시 계산한다. 지우기에는 이전 측정값을 그대로 쓴다.
                 size, ratio, _ = page.draw_sizes[id(element)]
                 width = _limit_glyph(r.get("raw_g"), size / _SIZE_PER_GLYPH if size else None)
-                adjusted, visible = _visible_size(size, width, _hangul_body_ratio(element.font_style))
+                adjusted, visible = _visible_size(size, width, _hangul_body_ratio(face))
                 if ratio and size and adjusted != size:
                     ratio *= adjusted / size
                 page.draw_sizes[id(element)] = adjusted, ratio, visible
-            new_size, wanted = _visible_size(element.font_size, r.get("g") if r else None,
-                                             _hangul_body_ratio(element.font_style))
+            element.source_glyph_px = r.get("g") if r else None
+            new_size, wanted = _visible_size(element.font_size, element.source_glyph_px,
+                                             _hangul_body_ratio(face))
             if wanted is None:
                 continue
             # 식자 키우기 상한의 기준으로 쓴다 (bubble_jobs._reference_size) — 실행 중 값, 대사집에는 쓰지 않는다
-            element.visible_size = wanted
+            element.visible_size, element.visible_body = wanted, _hangul_body_ratio(face)
             if new_size == element.font_size:
                 continue
             if element.font_char_ratio:
@@ -1381,7 +1667,8 @@ _SIZE_SOFTEN_POWER = 0.75
 def _soften_sizes(target_pages, book_size):
     """말풍선 글의 식자 기준 크기를 책 대사 크기(book_size) 쪽으로 누른다. 바꾼 수를 돌려준다.
 
-    말풍선 밖 글과 번역 고치기에서 크기를 정한 줄, 탐지기가 말풍선 밖 글자로 본 말풍선 대사(outside_score)는 그대로 둔다.
+    말풍선 밖 글과 탐지기가 말풍선 밖 글자로 본 말풍선 대사(outside_score)는 그대로 둔다. 번역 고치기에서 크기를 정한 줄도
+    그대로 두되, 누른 값을 draw_sizes에 따로 적는다 — 이웃 글의 크기는 그 값으로 맞춘다.
     원문 글자 폭 기준 크기(visible_size)와 글자 높이 비도 같은 배율로 고쳐, 키우기 상한과 줄바꿈 채점이 누른 크기를 기준으로
     삼게 한다."""
     if not book_size or _SIZE_SOFTEN_POWER >= 1.0:
@@ -1391,12 +1678,16 @@ def _soften_sizes(target_pages, book_size):
         for bubble in page.speech_bubbles:
             element = bubble.text_element
             size = float(element.font_size or 0)
-            if size <= 0 or element.size_choice is not None or element.outside_score is not None:
+            if size <= 0 or element.outside_score is not None:
                 continue
             new_size = max(1, int(round(book_size * (size / book_size) ** _SIZE_SOFTEN_POWER)))
             if new_size == size:
                 continue
             ratio = new_size / size
+            if element.size_choice is not None:
+                page.draw_sizes[id(element)] = (new_size, element.font_char_ratio and element.font_char_ratio * ratio,
+                                                element.visible_size and element.visible_size * ratio)
+                continue
             if element.font_char_ratio:
                 element.font_char_ratio *= ratio
             if getattr(element, "visible_size", None):

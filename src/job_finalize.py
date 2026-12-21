@@ -119,6 +119,9 @@ def _place_freeform_variant(job: TextJob, text, size, vertical, column_height, c
         job.font_path, job.style, list(job.occupied_rects), job.img_size, columns=columns,
     ), job.element)
 
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+place_freeform_variant = _place_freeform_variant
+
 
 def _freeform_wrap_variants(job: TextJob):
     def build(plan):
@@ -183,8 +186,9 @@ def finalize_job(job: TextJob, img_size, finalized, report) -> typeset_qa.Render
                        if job.kind == "bubble" and not shaped else job.safe_rect),
             optical_rect=job.target_rect if job.kind == "bubble" else None,
             occupied=tuple(finalized),
-            interior=job.interior if job.kind == "bubble" else None,
-            interior_margin_ratio=OUTLINE_MARGIN_RATIO,
+            interior=job.interior,
+            interior_margin_ratio=OUTLINE_MARGIN_RATIO if job.kind == "bubble" else 0.0,
+            full_ink=job.kind == "freeform" and job.safe_rect is not None,
         )
         return typeset_qa.repair(
             plan, ctx, policy=policy,
@@ -301,3 +305,6 @@ def _with_text_margin(safe_rect, font_size, ratio):
     if extra <= 0 or x2 - x1 <= 4 * extra or y2 - y1 <= 4 * extra:
         return safe_rect
     return (x1 + extra, y1 + extra, x2 - extra, y2 - extra)
+
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+with_text_margin = _with_text_margin

@@ -3,6 +3,9 @@
 저장하는 값은 생성자 인자인 dataclass 필드뿐이다 — PageData·TextElement의 실행 중 값(init=False로 선언한 style_inverted·
 visible_size 등)은 쓰지 않고, 쪽 그림(image_rgb)과 실행마다 다시 재는 원문 글자 모양(look)·말풍선 안쪽 모양(room)은
 비우거나 뺀다. SpeechBubble은 들고 있는 값을 모두 쓴다. 읽을 때는 필드 목록을 기준으로 복원하고 빠진 필드는 기본값으로 둔다.
+
+읽을 때 겹친 글이라 목록에서 뺀 항목은 쪽이 따로 들고 있다가(PageData.set_aside) 저장할 때 제자리에 다시 쓴다 — 읽고
+저장하는 것만으로 대사집의 글이 없어지지 않는다.
 """
 import json
 import logging
@@ -12,8 +15,8 @@ from typing import List
 
 import numpy as np
 
-from src.data_models import PageData, SpeechBubble, TextElement
-from src.page_structure import drop_duplicate_free_texts
+from src.data_models import PageData, SpeechBubble, TextElement, TranslationStatus
+from src.page_structure import drop_duplicate_free_texts, partial_rereads
 from src.utils import replace_file
 
 logger = logging.getLogger(__name__)
@@ -28,6 +31,8 @@ class _PageDataEncoder(json.JSONEncoder):
         if isinstance(o, PageData):
             d = {k: v for k, v in o.__dict__.items() if k in _PAGE_FIELDS}  # 식자용 임시 값은 빼고
             d.pop('image_rgb', None)
+            for name, at, item in o.set_aside:  # 앞 순서부터라 넣을 때마다 뒤가 밀려 제자리가 된다
+                d[name] = [*d[name][:at], item, *d[name][at:]]
             return d
         if isinstance(o, TextElement):
             # 식자 때 붙이는 임시 값(style_inverted 등)은 대사집에 쓰지 않는다. 원문 글자 모양(look — 테두리 두께 rim_px 포함)은
@@ -57,15 +62,36 @@ def save_page_data_json(all_page_data: List[PageData], path: str) -> None:
     _write_json_atomic(all_page_data, path, cls=_PageDataEncoder)
 
 
+def _printed_twice(page: PageData) -> list:
+    """번역이 두 번 찍히는 글들 — 번역된 말풍선 밖 글의 일부만 다시 읽어 따로 번역된 글 (page_structure.partial_rereads).
+    온 글의 번역을 사용자가 비웠으면 그 일부도 찍지 않는다. 사용자가 번역 고치기에서 손댄 글은 넣지 않는다."""
+    done = TranslationStatus.TRANSLATED
+    return [part for part, whole in partial_rereads([b.text_element for b in page.speech_bubbles], page.freeform_texts)
+            if part.translation_status == done and not part.user_edited
+            and (whole.translation_status == done or whole.user_emptied)]
+
+
+def _set_repeats_aside(page: PageData) -> None:
+    """겹친 글을 두 목록에서 빼 쪽의 set_aside에 대사집에서의 순서와 함께 둔다."""
+    bubbles, freeform = page.speech_bubbles, page.freeform_texts
+    page.freeform_texts = drop_duplicate_free_texts([b.text_element for b in bubbles], freeform)
+    twice = {id(element) for element in _printed_twice(page)}
+    page.speech_bubbles = [b for b in bubbles if id(b.text_element) not in twice]
+    page.freeform_texts = [element for element in page.freeform_texts if id(element) not in twice]
+    for name, before in (("speech_bubbles", bubbles), ("freeform_texts", freeform)):
+        kept = {id(item) for item in getattr(page, name)}
+        page.set_aside += [(name, at, item) for at, item in enumerate(before) if id(item) not in kept]
+
+
 def load_page_data_json(path: str) -> List[PageData]:
-    """JSON 파일에서 PageData 리스트를 복원합니다. 같은 자리를 두 번 잡아 함께 저장된 말풍선 밖 글자는 빼고 읽는다
-    (page_structure.drop_duplicate_free_texts — 대사집을 읽는 곳마다 같은 목록을 보도록 여기서 뺀다)."""
+    """JSON 파일에서 PageData 리스트를 복원합니다. 같은 자리를 두 번 잡아 함께 저장된 말풍선 밖 글자와, 번역이 두 번
+    찍히는 글(_printed_twice)은 목록에서 빼고 읽는다 (page_structure.drop_duplicate_free_texts — 대사집을 읽는 곳마다 같은
+    목록을 보도록 여기서 뺀다)."""
     with open(path, 'r', encoding='utf-8') as f:
         data = json.load(f)
     pages = [PageData.from_dict(d) for d in data]
     for page in pages:
-        page.freeform_texts = drop_duplicate_free_texts([b.text_element for b in page.speech_bubbles],
-                                                        page.freeform_texts)
+        _set_repeats_aside(page)
     return pages
 
 

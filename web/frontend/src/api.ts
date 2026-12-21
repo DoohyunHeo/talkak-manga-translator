@@ -42,15 +42,18 @@ export type Line = {
   status: LineStatus
   note: string | null
   font: string // 고른 글꼴 파일 이름 (빈 값 = 자동)
-  font_auto: string // 자동일 때 쓰는 글꼴 파일 이름 (글씨체 칸의 글꼴)
   size: number | null // 정한 글자 크기 px
   size_drawn: number | null // 지난번 식자가 그린 크기
   size_source: number // 원문에서 잰 크기
-  style: string // 고른 글씨체 칸 (빈 값 = 자동)
-  style_auto: string // 책 단위 판정이 정한 글씨체 칸
+  style: string // 고른 글씨체 (빈 값 = 자동) — 대사는 굵기와 상관없이 standard
+  style_auto: string // 자동일 때 그리는 글씨체
+  weight: string // 고른 굵기 (빈 값 = 자동)
+  weight_auto: string // 대사로 쓸 때의 자동 굵기 (모르면 빈 값)
+  translation_auto: string | null // 번역문을 고치기 전의 자동 번역문 (고친 적이 없으면 null)
   slant: boolean | null // 기울여 쓰기 (null = 자동)
   angle: number | null // 정한 회전 각도 ° (가로로 쓰는 글에만 먹는다)
   angle_auto: number // 원문에서 잰 기울기 °
+  offset: [number, number] | null // 글을 옮긴 만큼 (쪽 화소, 가로·세로 — null = 식자가 정한 자리)
   score: number | null // 글자 탐지 점수 (예전에 번역한 책은 없음)
 }
 
@@ -60,17 +63,21 @@ export type LineEdit = {
   font?: string
   size?: number | null
   style?: string
+  weight?: string
   slant?: boolean | null
   angle?: number | null
+  offset?: [number, number] | null
 }
 
 export type PageLines = {
   page: string
+  weights: { id: string; label: string }[]
   size: [number, number]
   version: string
   has_page: boolean
   lines: Line[]
   styles: Choice[] // 고를 수 있는 글씨체 칸
+  style_fonts: Record<string, string> // 글씨체 칸마다 쓰는 글꼴 파일 — 대사는 굵기(standard·semibold·shouting)마다
   fonts: string[] // 고를 수 있는 글꼴 파일
   font_labels?: Record<string, string> // 윈도우에 설치된 글꼴의 화면 이름 (파일 이름 → 글꼴 이름)
   size_range: [number, number]
@@ -234,8 +241,9 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   } catch {
     throw new ApiError('프로그램과 연결이 끊겼습니다. 딸깍을 실행한 창이 켜져 있는지 확인하세요.', 0)
   }
-  const data = await res.json().catch(() => ({}))
-  if (!res.ok) throw new ApiError(data.message || `요청이 실패했습니다 (${res.status})`, res.status)
+  const data = await res.json().catch(() => undefined)
+  if (!res.ok) throw new ApiError(data?.message || `요청이 실패했습니다 (${res.status})`, res.status)
+  if (data === undefined) throw new ApiError('프로그램의 응답을 읽지 못했습니다. 잠시 뒤 다시 시도하세요.', res.status)
   return data as T
 }
 

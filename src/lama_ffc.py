@@ -49,7 +49,7 @@ class FourierUnit(nn.Module):
 
         # 복소수로 묶을 때도 fp32여야 한다 (bf16 둘로는 복소수를 만들 수 없다)
         ffted = ffted.view((batch, -1, 2,) + ffted.size()[2:]).permute(0, 1, 3, 4, 2).contiguous().float()
-        # The contiguous real/imaginary pairs above are already interleaved.
+        # 앞에서 모은 실수부와 허수부는 이미 하나씩 번갈아 들어 있다.
         ffted = torch.view_as_complex(ffted)
         output = torch.fft.irfftn(ffted, s=x.shape[-2:], dim=(-2, -1), norm="ortho")
         return output.to(x.dtype)
@@ -88,12 +88,17 @@ class FFC(nn.Module):
         self.ratio_gin = ratio_gin
         self.ratio_gout = ratio_gout
 
+        # 같은 지역 입력을 두 합성곱이 함께 읽을 때 반사 패딩은 한 번만 만든다.
+        share = padding_type == "reflect" and isinstance(padding, int) and in_cl and out_cl and out_cg
+        self.shared_pad = padding if share else 0
+        local_pad = 0 if self.shared_pad else padding
+        local_mode = "zeros" if self.shared_pad else padding_type
         module = nn.Identity if in_cl == 0 or out_cl == 0 else nn.Conv2d
-        self.convl2l = module(in_cl, out_cl, kernel_size, stride, padding,
-                              dilation, groups, bias, padding_mode=padding_type)
+        self.convl2l = module(in_cl, out_cl, kernel_size, stride, local_pad,
+                              dilation, groups, bias, padding_mode=local_mode)
         module = nn.Identity if in_cl == 0 or out_cg == 0 else nn.Conv2d
-        self.convl2g = module(in_cl, out_cg, kernel_size, stride, padding,
-                              dilation, groups, bias, padding_mode=padding_type)
+        self.convl2g = module(in_cl, out_cg, kernel_size, stride, local_pad,
+                              dilation, groups, bias, padding_mode=local_mode)
         module = nn.Identity if in_cg == 0 or out_cl == 0 else nn.Conv2d
         self.convg2l = module(in_cg, out_cl, kernel_size, stride, padding,
                               dilation, groups, bias, padding_mode=padding_type)
@@ -102,6 +107,8 @@ class FFC(nn.Module):
 
     def forward(self, x):
         x_l, x_g = x if isinstance(x, tuple) else (x, 0)
+        if self.shared_pad:
+            x_l = nn.functional.pad(x_l, (self.shared_pad,) * 4, mode="reflect")
         out_xl, out_xg = 0, 0
         if self.ratio_gout != 1:
             out_xl = self.convl2l(x_l) + self.convg2l(x_g)

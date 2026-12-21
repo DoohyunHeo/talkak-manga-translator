@@ -16,7 +16,7 @@ export type Brought = { books: Book[]; failed: { title: string; message: string 
 export const failedLine = (failed: Brought['failed']) =>
   failed.length === 1
     ? `‘${failed[0].title}’: ${failed[0].message}`
-    : `${failed.length}권을 옮기지 못했습니다. ‘${failed[0].title}’: ${failed[0].message}`
+    : `${failed.length}권을 옮기지 못했습니다. 그중 ‘${failed[0].title}’: ${failed[0].message}`
 
 const parentOf = (dir: string) => dir.replace(/[\\/]+[^\\/]+[\\/]*$/, '')
 
@@ -176,7 +176,9 @@ export function ImportDialog({ folder, onCancel, onDone }: ImportProps) {
     setBusy(true)
     setError('')
     try {
-      const chosen = await post<{ path: string | null }>('/api/dialog/folder', { title: '가져올 책 폴더 고르기' })
+      const chosen = await post<{ path: string | null }>('/api/dialog/folder', {
+        title: `고른 폴더를 바로 옮깁니다. 옮겨질 곳: ${folder.title}`,
+      })
       if (chosen.path) await bring(chosen.path)
     } catch (e) {
       if (e instanceof ApiError && e.status === 501) setTyping(true) // 폴더 고르기 창을 못 띄우면 경로를 적게
@@ -209,8 +211,8 @@ export function ImportDialog({ folder, onCancel, onDone }: ImportProps) {
       <h2 id="import-title">책 가져오기</h2>
       <p>
         <Prose>
-          고른 폴더는 ‘{folder.title}’ 폴더 안으로 옮겨집니다. 원래 있던 자리에는 남지 않습니다. 이미 번역한 책은 번역 결과
-          폴더도 함께 옮깁니다.
+          {typing ? '입력한 폴더를' : '폴더를 고르면 바로'} ‘{folder.title}’ 폴더 안으로 옮깁니다. 원래 있던 자리에는 남지 않습니다. 이미
+          번역한 책은 번역 결과 폴더도 함께 옮깁니다.
         </Prose>
       </p>
       <p>
@@ -254,7 +256,7 @@ export function ImportDialog({ folder, onCancel, onDone }: ImportProps) {
           ) : (
             <button className="btn primary" type="button" ref={pickRef} onClick={pick} aria-disabled={busy}>
               {busy ? <span className="spinner" aria-hidden="true" /> : <FolderIcon />}
-              가져올 폴더 고르기…
+              폴더 골라 옮기기…
             </button>
           )}
         </div>

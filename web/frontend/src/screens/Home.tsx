@@ -124,10 +124,11 @@ export function Home({ manual }: { manual: boolean }) {
     return (
       <>
         <section className="welcome" aria-labelledby="welcome-title">
-          <h1 id="welcome-title">만화 폴더를 고르면 번역을 시작합니다</h1>
+          <h1 id="welcome-title">번역할 만화 폴더를 고르세요</h1>
           <p><Prose>
-            만화 그림 파일(jpg, png, webp)이 든 폴더를 고르세요. 번역본은 그 폴더 옆의 ‘폴더 이름_번역’ 폴더에 같은 파일
-            이름으로 저장됩니다. 여러 권을 번역하려면 ‘여러 권 한꺼번에’를 눌러 권별 폴더가 모여 있는 상위 폴더를 고르세요.
+            만화 그림 파일(jpg, png, webp)이 든 폴더를 고르세요. 책장에 추가되며, ‘번역 시작’을 누르면 번역합니다. 번역본은
+            그 폴더 옆의 ‘폴더 이름_번역’ 폴더에 같은 파일 이름으로 저장됩니다. 여러 권을 추가하려면 ‘여러 권 추가’를 눌러
+            권별 폴더가 모여 있는 상위 폴더를 고르세요.
           </Prose></p>
           <div className="row">
             <button className="btn primary" onClick={pick} aria-disabled={busy}>
@@ -136,7 +137,7 @@ export function Home({ manual }: { manual: boolean }) {
             </button>
             <button className="btn" onClick={pickMany} aria-disabled={busy}>
               <FolderIcon />
-              여러 권 한꺼번에…
+              여러 권 추가…
             </button>
             {typeLink}
           </div>
@@ -167,11 +168,11 @@ export function Home({ manual }: { manual: boolean }) {
           </button>
           <button className="btn" onClick={pickMany} aria-disabled={busy}>
             <FolderIcon />
-            여러 권 한꺼번에…
+            여러 권 추가…
           </button>
           <button className="btn primary" onClick={pick} aria-disabled={busy}>
             {busy ? <span className="spinner" aria-hidden="true" /> : <PlusIcon />}
-            새 책 번역하기
+            새 책 추가
           </button>
         </div>
       </header>

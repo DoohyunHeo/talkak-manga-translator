@@ -227,7 +227,9 @@ class JobManager:
             job.error_kind = "error"
             with self._lock:
                 job.log.append(f"오류: {type(e).__name__}: {e}")  # 원래 오류는 '자세한 기록'에
-            self._finish(job, "error", "작업이 예상치 못하게 멈췄습니다. 진행한 곳까지는 저장되어 있으니 ‘이어서 번역’으로 "
+            # 줄바꿈 위치를 묻다가 멈춘 책은 끝난 책 그대로라 ‘이어서 번역’이 없다
+            again = "메뉴의 ‘줄바꿈 다듬기’로" if job.mode == "rebreak" else "‘이어서 번역’으로"
+            self._finish(job, "error", f"작업이 예상치 못하게 멈췄습니다. 진행한 곳까지는 저장되어 있으니 {again} "
                                        "다시 시도하세요. 또 멈추면 ‘자세한 기록’의 마지막 줄을 확인하세요.")
         finally:
             try:

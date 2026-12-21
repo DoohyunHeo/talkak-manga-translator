@@ -5,6 +5,7 @@
 """
 import logging
 import re
+import unicodedata
 import time
 from collections import Counter
 
@@ -13,6 +14,9 @@ import numpy as np
 from PIL import Image
 
 from src import config
+from src.text_filters import numeric_label
+from src.numeric_rows import label_pieces, reversed_number
+from src.apart_texts import MARKS_ONLY as _MARKS_ONLY
 # 기존 탐지·병합 호출 경로와의 호환을 위해 재노출한다.
 from src.detection import detect_objects, merge_text_boxes  # noqa: F401
 from src.font_analysis import measure_font_properties
@@ -34,6 +38,92 @@ def _prepare_crops(text_items, batch_images_rgb):
         item["crop"] = Image.fromarray(image_rgb[coords[1]:coords[3], coords[0]:coords[2]])
         crops.append(item["crop"])
     return crops
+
+
+def _line_item(item, batch_images_rgb):
+    """크기·굵기를 잴 항목 — 한 줄에서 갈라 낸 조각(line_box)은 그 줄 전체의 그림으로 잰다."""
+    if "parent_crop" in item:
+        return {**item, "crop": item["parent_crop"]}
+    if item.get("line_box") is None:
+        return item
+    x1, y1, x2, y2 = (int(v) for v in item["line_box"][:4])
+    return {**item, "crop": Image.fromarray(batch_images_rgb[item["page_idx"]][max(0, y1):y2, max(0, x1):x2])}
+
+
+def _exact_label_reading(text):
+    folded = "".join(unicodedata.normalize("NFKC", text).split())
+    return re.sub(r"(?<=\d)ー(?=\d)", "-", folded)
+
+
+def _read_label_pieces(kept, images, read, unsure_below):
+    """조각을 다시 읽어 하나라도 검증에 실패하면 원래 상자를 쓴다."""
+    groups, pieces = {}, []
+    panels = set()
+    for i, (item, text, split, level) in enumerate(kept):
+        parts = label_pieces(item, text)
+        if (not parts and item.get("check_labels") and not split
+                and not _unsure_reading(level, split, item.get("score", 1.0), unsure_below)):
+            parts = reversed_number(item, text, images[item["page_idx"]])
+            if parts:
+                panels.add(i)
+        if parts:
+            groups[i] = (len(pieces), parts, item.pop("exact_label_parts", False))
+            pieces.extend({**item, "box": box} for _, box in parts)
+    if not pieces:
+        return kept
+
+    texts, flags, levels = read(_prepare_crops(pieces, images))
+    if not len(texts) == len(flags) == len(levels) == len(pieces):
+        raise ValueError("번호 조각과 재판독 수가 다릅니다.")
+    result = []
+    for i, original in enumerate(kept):
+        if i not in groups:
+            result.append(original)
+            continue
+        start, parts, exact = groups[i]
+        accepted = []
+        for j, (expected, box) in enumerate(parts, start):
+            actual = (texts[j] or "").strip()
+            if i in panels and (actual != expected or flags[j] or _unsure_reading(
+                    levels[j], flags[j], pieces[j].get("score", 1.0), unsure_below)):
+                break
+            if exact and (flags[j] or _unsure_reading(levels[j], flags[j], pieces[j].get("score", 1.0), unsure_below)
+                          or _exact_label_reading(actual) != _exact_label_reading(expected)):
+                break
+            if numeric_label(expected):
+                number = re.sub(r"(?<=\d)ー(?=\d)", "-", actual)
+                if not numeric_label(number) or any(c.isalpha() for c in number):
+                    break
+                continue
+            if (not _is_valid_text(actual, box) or numeric_label(actual) or _is_long_mark_only(actual)
+                    or _is_probably_artwork(pieces[j]["crop"])
+                    or re.findall(r"\d+", actual) != re.findall(r"\d+", expected)):
+                break
+            score = pieces[j].get("score", 1.0)
+            if (not flags[j] and not _unsure_reading(levels[j], flags[j], score, unsure_below)
+                    and len(actual) == len(expected) and len(actual) >= 3
+                    and sum(a != b for a, b in zip(actual, expected)) <= 1):
+                accepted.append((pieces[j], actual, flags[j], levels[j]))
+            else:
+                accepted.append((pieces[j], expected, original[2], original[3]))
+        else:
+            # 검증에 통과한 묶음만 보존한다. 숫자 칸은 대사로 만들지 않는다.
+            if accepted:
+                target = accepted[0][0]
+                if i in panels:
+                    # 제목의 크기와 굵기는 분리 전 한 줄에서 잰다.
+                    target["parent_crop"] = original[0]["crop"]
+                key = "panel_boxes" if i in panels else "label_boxes"
+                target[key] = [b.tolist() for s, b in parts if numeric_label(s)]
+                # 모든 조각의 판독이 일치하면 마지막 본문과 앞쪽 머리말을 구분한다.
+                if exact:
+                    accepted[-1][0]["split_size_body"] = True
+                    for child, _, _, _ in accepted[:-1]:
+                        child["split_size_aux"] = True
+            result.extend(accepted)
+            continue
+        result.append(original)
+    return result
 
 
 def extract_text_properties(models, batch_images_rgb, text_items, stats=None, clock=None):
@@ -68,6 +158,8 @@ def extract_text_properties(models, batch_images_rgb, text_items, stats=None, cl
             dropped["ocr_empty"] += 1
             continue
         if not _is_valid_text(ocr_text, item["box"]):
+            if item.get("line_box") is not None:
+                item["marks_only"] = bool(_MARKS_ONLY.fullmatch(ocr_text.strip())) or numeric_label(ocr_text)
             dropped["ocr_invalid"] += 1
             continue
         if item.get("class_name") == "free_text" and _is_long_mark_only(ocr_text):
@@ -87,43 +179,54 @@ def extract_text_properties(models, batch_images_rgb, text_items, stats=None, cl
             logger.info(f"탐지 점수 {item['score']:.2f}에 판독이 모두 엇갈린 상자를 그림으로 보고 뺍니다: '{ocr_text[:12]}'")
             dropped["artwork"] += 1
             continue
-        kept.append(i)
+        kept.append((item, ocr_text, split[i], confidence[i]))
+
+    if read is not None:
+        kept = _read_label_pieces(kept, batch_images_rgb, read, unsure_below)
 
     started = time.perf_counter()
     if kept:
         manga_ocr = getattr(models["ocr"], "manga", models["ocr"])
         ruby = read_furigana(
             getattr(models["ocr"], "hayai", manga_ocr), manga_ocr,
-            [crops_for_ocr[i] for i in kept], [all_ocr_results[i] for i in kept],
+            [item["crop"] for item, _, _, _ in kept], [text for _, text, _, _ in kept],
         )
     if clock is not None:
         clock.add("글자 읽기", ocr_elapsed + (time.perf_counter() - started))
 
     started = time.perf_counter()
     if kept:
-        props = measure_font_properties([text_items[i] for i in kept], models.get("size"))
+        props = measure_font_properties([_line_item(item, batch_images_rgb) for item, _, _, _ in kept], models.get("size"))
     if clock is not None:
         clock.add("글자 크기 재기", time.perf_counter() - started)
 
     for reason, count in dropped.items():
         stats[reason] = stats.get(reason, 0) + count
     processed_text_elements = []
-    for j, i in enumerate(kept):
-        item = text_items[i]
-        ocr_text = all_ocr_results[i]
+    for j, (item, ocr_text, disputed, level) in enumerate(kept):
+        # 로마자만 든 조각은 소문자의 키가 낮아 작은 글씨로 재진다 — 크기 비를 쓰지 않는다
+        small = (item.get("piece_scale") or 1.0) < 1.0 and not ocr_text.isascii()
         element = TextElement(
             text_box=item["box"].tolist(),
             original_text=ocr_text,
             furigana=ruby[j],
             detection_score=round(float(item["score"]), 3) if "score" in item else None,
+            line_box=[float(v) for v in item["line_box"][:4]] if item.get("line_box") is not None else None,
+            line_ink=item.get("line_ink"),
+            line_mid=item.get("piece_mid" if small else "line_mid"),
+            piece_scale=item["piece_scale"] if small else None,
+            split_size_aux=item.get("split_size_aux") is True,
+            split_size_body=item.get("split_size_body") is True,
             **props[j],
         )
         # 어떤 조각을 글로 치지 않을지는 말풍선 안팎이 정해진 뒤에 가린다 (page_structure)
-        element.unsure_reading = _unsure_reading(confidence[i], split[i], item.get("score", 1.0), unsure_below)
+        element.unsure_reading = _unsure_reading(level, disputed, item.get("score", 1.0), unsure_below)
         processed_text_elements.append({
             "element": element,
             "page_idx": item["page_idx"],
             "class_name": item["class_name"],
+            "panel_boxes": item.get("panel_boxes", []),
+            "label_boxes": item.get("label_boxes", []),
         })
 
     filtered_count = dropped["ocr_invalid"] + dropped["artwork"]
@@ -163,7 +266,7 @@ def _is_valid_text(text, box):
     text = text.strip()
     if len(text) == 0:
         return False
-    if re.fullmatch(r"[\d\s\.\-\+\*/=@#%&:;,!?\(\)\[\]{}<>\"\'`~^|\\/_]+", text):
+    if _MARKS_ONLY.fullmatch(text):
         return False
     if len(text) == 1 and not _is_cjk_or_kana(text[0]):
         return False

@@ -5,6 +5,8 @@
 번역 요청에 '읽기'로 함께 싣는다.
 
 - 세로쓰기: 본문 열 오른쪽에 붙은 좁은 열 / 가로쓰기: 본문 줄 위에 붙은 좁은 줄
+- 띠로 나눠 못 찾으면(배경 선까지 잉크로 잡혀 단이 뭉쳤거나, 읽기가 본문보다 훨씬 작거나, 방향을 거꾸로 본 글) 따로 떨어진
+  작은 글자가 고르게 한 줄로 선 곳을 찾아 바로 옆 큰 글자와 짝짓는다 (_pairs_by_letters)
 - 후리가나 덩어리마다 옆 본문 글자 칸을 골라 둘 다 읽는다 (조각 여러 개를 한꺼번에) — 좁고 작은 조각이라 조각을 제
   가로세로 비율대로 보는 모델(Supernova)로
 - 읽기가 가나만이고 본문이 한자(또는 로마자 약어 — 약어 위 가타카나는 뜻풀이 말장난이 많다)일 때만 남긴다
@@ -16,6 +18,7 @@ import logging
 import re
 from typing import List, Optional, Sequence, Tuple
 
+import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
@@ -41,6 +44,27 @@ _BASE_REACH = 0.3          # 후리가나 덩어리 양 끝에서 본문 글자 
 _LINE_GAP_MIN = 0.25
 _CHAR_GAP_MAX = 0.2
 _MIN_CROP = 24
+# 글자 조각으로 찾기 — 흰 바탕이나 흰 테두리로 둘레가 비어 있는 조각만 글자로 본다 (배경 선은 서로 이어지거나 붙어 있다)
+_LETTER_MIN_SIDE = 4       # px
+_LETTER_RING_INK = 0.12    # 조각 둘레 띠의 잉크 비율 상한
+_ROW_MIN_SIZE = 6          # 읽기 글자 크기 하한 (px)
+_ROW_MIN_CELLS = 3         # 한 줄로 볼 글자 칸 수
+_ROW_SPREAD = 0.2          # 칸 가운데가 한 줄에서 벗어나는 폭 (글자 크기 대비 표준편차)
+_ROW_GAP = 2.5             # 이어진 칸 사이 틈 상한 (글자 크기 대비)
+_ROW_WORD_GAP = 1.2        # 보통 크기 읽기는 이만큼 비면 다른 낱말의 읽기
+_ROW_SPARSE_RATIO = 0.3    # 본문의 이 배보다 작은 읽기는 글자 사이를 넓게 벌려 쓴다 — 낱말을 _ROW_WORD_GAP으로 나누지 않는다
+_ROW_END_BLANK = 0.8       # 읽기의 위아래 끝은 이만큼 비어 있어야 한다 (글자 크기 대비)
+_ROW_CUT_RATIO = 0.15      # 끝이 다른 잉크로 길게 이어진 읽기는 줄 폭이 본문의 이 배보다 좁을 때만 둔다 (큰 글자 옆 배경 선에 닿은 읽기)
+_BASE_MISSED = 0.15        # 읽기 옆 본문 잉크가 읽기 길이의 이만큼 넘게 본문 상자 밖에 있으면 상자를 그 글자까지 넓힌다
+_ROW_END_MORE = 1.5        # 끝에 붙은 잉크가 이 안에서 끝나면 떼인 글자로 보고 넣고, 더 길게 이어지면 읽기가 아니라 다른 글줄이다
+_CELL_MIN_SIDE = 0.45      # 글자 칸의 긴 변 하한 (글자 크기 대비)
+_CELL_MIN_PART = 0.35      # 칸 안 가장 큰 조각의 하한 (글자 크기 대비) — 이보다 작은 것만 있으면 점·부스러기
+_CELL_MAX_PARTS = 5
+_CELL_OWN_INK = 0.8        # 칸 상자 안 잉크 가운데 칸 조각의 몫 하한 — 배경 선이 지나가는 칸을 가린다
+_SIDE_MIN_RATIO = 0.07     # 본문 대비 읽기 크기
+_SIDE_MAX_RATIO = 0.55
+_BASE_PART_GAP = 0.45      # 한 본문 단의 글자 조각(변과 방) 사이 빈틈 상한 (읽기 글자 크기 대비)
+_SIDE_BASE_MIN = 1.6       # 본문 조각의 긴 변 하한 (읽기 글자 크기 대비)
 _SECOND_READ_SCALE = 3     # 둘째 판독(CPT)에 넣기 전 읽기 조각을 키우는 배수 — 작은 가나가 정사각 입력에서 뭉개지지 않게
 
 Box = Tuple[int, int, int, int]
@@ -126,12 +150,224 @@ def _pairs_along(ink: np.ndarray, ruby_after: bool) -> List[Tuple[Box, Box]]:
     return pairs
 
 
+def _letters(gray: np.ndarray):
+    """둘레가 비어 있는 글자 조각 (x1, y1, x2, y2, 잉크 넓이) 목록과 잉크 누적합."""
+    _, ink = cv2.threshold(gray, 0, 1, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
+    h, w = ink.shape
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    near, far = np.ones((3, 3), np.uint8), np.ones((5, 5), np.uint8)
+    letters = []
+    for i in range(1, num):
+        x, y, comp_w, comp_h, area = (int(v) for v in stats[i])
+        side = max(comp_w, comp_h)
+        if side < _LETTER_MIN_SIDE or area < _LETTER_MIN_SIDE:
+            continue
+        if (x <= 0 or y <= 0 or x + comp_w >= w or y + comp_h >= h) and side > 0.5 * max(h, w):
+            continue  # 조각 가장자리에서 들어온 배경
+        top, left = max(0, y - 3), max(0, x - 3)
+        window = np.s_[top:y + comp_h + 3, left:x + comp_w + 3]
+        shape = (labels[window] == i).astype(np.uint8)
+        ring = (cv2.dilate(shape, far) > 0) & (cv2.dilate(shape, near) == 0)
+        if ring.any() and ink[window][ring].mean() <= _LETTER_RING_INK:
+            letters.append((x, y, x + comp_w, y + comp_h, area))
+    return letters, cv2.integral(ink)
+
+
+def _side(box) -> int:
+    return max(box[2] - box[0], box[3] - box[1])
+
+
+def _row_cells(parts, size: float) -> List[list]:
+    """위아래로 이어진 조각을 한 글자 크기까지 묶은 칸 [x1, y1, x2, y2, 잉크 넓이, 조각 수, 가장 큰 조각의 긴 변]."""
+    cells = []
+    for part in sorted(parts, key=lambda p: p[1]):
+        last = cells[-1] if cells else None
+        if last and max(part[3], last[3]) - last[1] <= 1.2 * size:
+            cells[-1] = [min(last[0], part[0]), last[1], max(last[2], part[2]), max(last[3], part[3]),
+                         last[4] + part[4], last[5] + 1, max(last[6], _side(part))]
+        else:
+            cells.append([*part, 1, _side(part)])
+    return cells
+
+
+def _letter_rows(letters, total: np.ndarray, width: int):
+    """크기가 고른 작은 글자가 세로로 한 줄로 선 곳 (칸 목록, 글자 크기) — 칸이 많고 반듯한 순."""
+    small = [p for p in letters if _ROW_MIN_SIZE <= _side(p) <= 0.3 * width]
+    rows = []
+    for seed in small:
+        size, centre = _side(seed), (seed[0] + seed[2]) / 2
+        column = [p for p in small if abs(p[0] - centre) <= 0.75 * size and abs(p[2] - centre) <= 0.75 * size
+                  and _side(p) <= 1.25 * size]
+        best, row, end = [], [], None
+        for cell in _row_cells(column, size):
+            x1, y1, x2, y2, area, parts, largest = cell
+            if largest < _CELL_MIN_PART * size or _side(cell) < _CELL_MIN_SIDE * size:
+                continue
+            if row and y1 - end > _ROW_GAP * size:
+                row = []
+            end = y2
+            inked = int(total[y2, x2]) - int(total[y1, x2]) - int(total[y2, x1]) + int(total[y1, x1])
+            if parts <= _CELL_MAX_PARTS and area >= _CELL_OWN_INK * inked:
+                row.append(cell)
+            if len(row) > len(best):
+                best = list(row)
+        if len(best) < _ROW_MIN_CELLS:
+            continue
+        spread = float(np.std([(c[0] + c[2]) / 2 for c in best])) / size
+        if spread <= _ROW_SPREAD and 0.7 <= float(np.median([_side(c) for c in best])) / size <= 1.2:
+            rows.append((best, size, spread))
+    rows.sort(key=lambda r: (-len(r[0]), r[2]))
+    return [(row, size) for row, size, _ in rows]
+
+
+def _is_dot(cell) -> bool:
+    """꽉 찬 작은 덩어리 하나 — 말줄임표의 점."""
+    w, h = cell[2] - cell[0], cell[3] - cell[1]
+    return cell[5] == 1 and min(w, h) >= 0.6 * max(w, h) and cell[4] >= 0.6 * w * h
+
+
+def _bounds(boxes) -> Box:
+    return (int(min(b[0] for b in boxes)), int(min(b[1] for b in boxes)),
+            int(max(b[2] for b in boxes)), int(max(b[3] for b in boxes)))
+
+
+def _overlaps(a, b, axis: int) -> float:
+    return min(a[axis + 2], b[axis + 2]) - max(a[axis], b[axis])
+
+
+def _base_beside(letters, row_box: Box, size: float, width: int, ruby_after: bool):
+    """읽기 줄 바로 옆 본문 단의 글자 조각들 — 없으면 빈 목록. 맞은편 가장자리에 닿은 조각은 배경으로 보고 뺀다."""
+    beside = [p for p in letters if _side(p) >= _SIDE_BASE_MIN * size
+              and p[4] >= 0.2 * (p[2] - p[0]) * (p[3] - p[1])
+              and _overlaps(p, row_box, 1) >= 0.3 * (p[3] - p[1])
+              and (0 < p[0] and p[2] <= row_box[0] + 0.35 * size if ruby_after
+                   else p[2] < width and p[0] >= row_box[2] - 0.35 * size)]
+    beside.sort(key=lambda p: -p[2] if ruby_after else p[0])
+    column = []
+    for part in beside:  # 가까운 쪽부터 이어지는 조각만 — 빈틈을 건너면 그 옆 단이다
+        if column and ((min(p[0] for p in column) - part[2]) if ruby_after
+                       else (part[0] - max(p[2] for p in column))) > _BASE_PART_GAP * size:
+            break
+        column.append(part)
+    return column
+
+
+def _words(row, em: float, size: float):
+    """한 줄을 낱말마다 나눈다 — 본문보다 훨씬 작거나 글자 사이를 고르게 벌려 쓴 읽기는 나누지 않는다."""
+    closest = min(b[1] - a[3] for a, b in zip(row, row[1:]))
+    if size < _ROW_SPARSE_RATIO * em or closest > 0.5 * _ROW_WORD_GAP * size:
+        return [row]
+    words = [[row[0]]]
+    for cell in row[1:]:
+        if cell[1] - words[-1][-1][3] > _ROW_WORD_GAP * size:
+            words.append([])
+        words[-1].append(cell)
+    return [word for word in words if len(word) >= 2]
+
+
+def _whole_word(box: Box, total: np.ndarray, size: float) -> Optional[Box]:
+    """읽기 상자를 위아래로 이어진 잉크까지 넓힌다 — 잉크가 길게 이어지면 None (잘린 읽기는 틀린 읽기가 된다)."""
+    x1, y1, x2, y2 = box
+    inked = np.diff(total[:, x2].astype(np.int64) - total[:, x1].astype(np.int64)) > 0
+    blank, more = max(1, round(_ROW_END_BLANK * size)), round(_ROW_END_MORE * size)
+
+    def reach(rows):
+        last = 0
+        for i, filled in enumerate(rows, start=1):
+            if filled:
+                last = i
+                if last > more:
+                    return None
+            elif i - last >= blank:
+                break
+        return last
+
+    up, down = reach(inked[:y1][::-1]), reach(inked[y2:])
+    return None if up is None or down is None else (x1, y1 - up, x2, y2 + down)
+
+
+def _full_base(total: np.ndarray, left: int, right: int, top: int, bottom: int, ruby: Box) -> Tuple[int, int]:
+    """본문 상자의 위아래 — 읽기 옆에 글자로 못 고른 본문 잉크가 남아 있으면 그 글자까지 넓힌다."""
+    inked = np.diff(total[:, right].astype(np.int64) - total[:, left].astype(np.int64)) > 0
+    beside = np.flatnonzero(inked[ruby[1]:ruby[3]]) + ruby[1]
+    missed = beside[(beside < top) | (beside >= bottom)]
+    if len(missed) <= _BASE_MISSED * (ruby[3] - ruby[1]):
+        return top, bottom
+    for start, end in _runs(inked, 1):
+        if min(end, ruby[3]) - max(start, ruby[1]) >= 0.3 * (end - start):
+            top, bottom = min(top, start), max(bottom, end)
+    return top, bottom
+
+
+def _pairs_by_letters(gray: np.ndarray, ruby_after: bool) -> Tuple[List[Tuple[Box, Box]], bool]:
+    """띠로 나누지 않고 글자 조각으로 찾은 (후리가나 상자, 본문 상자) 쌍 — 세로쓰기 기준 (_pairs_along과 같은 좌표).
+    끝이 다른 잉크로 이어져 버린 읽기가 있었는지도 함께 돌려준다."""
+    letters, total = _letters(gray)
+    pairs, taken, cut = [], [], False
+    for row, size in _letter_rows(letters, total, gray.shape[1]):
+        box = _bounds(row)
+        if any(_overlaps(box, other, 0) > 0 and _overlaps(box, other, 1) > 0 for other in taken):
+            continue
+        column = _base_beside(letters, box, size, gray.shape[1], ruby_after)
+        if not column:
+            continue
+        left, _, right, _ = _bounds(column)
+        em = right - left
+        gap = box[0] - right if ruby_after else left - box[2]
+        if not _SIDE_MIN_RATIO * em <= size <= _SIDE_MAX_RATIO * em or gap > _RUBY_MAX_GAP * em:
+            continue
+        # 본문만 한 글자가 읽기 줄에 걸치면 본문 글자의 일부를 모은 줄이다
+        if any(max(1.2 * size, 0.45 * em) <= _side(p) <= 1.3 * em and (p[0] < box[0] or p[2] > box[2])
+               and _overlaps(p, box, 0) > 0.3 * size and _overlaps(p, box, 1) > 0.15 * size for p in letters):
+            continue
+        if 2 * sum(map(_is_dot, row)) >= len(row):
+            continue
+        cells = _row_cells(column, em)
+        if sum(c[3] - c[1] for c in cells) < 0.5 * (box[3] - box[1]):
+            continue
+        taken.append(box)
+        for word in _words(row, em, size):
+            ruby = _bounds(word)
+            whole = _whole_word(ruby, total, size)
+            if whole is None and ruby[2] - ruby[0] >= _ROW_CUT_RATIO * em:
+                cut = True
+                continue
+            ruby = whole or ruby  # 본문보다 훨씬 작은 읽기는 끝이 배경에 닿아 있어도 찾은 글자까지로 둔다
+            chosen = [c for c in cells if _overlaps(c, ruby, 1) >= 0.3 * (c[3] - c[1])]
+            if chosen:
+                top, bottom = _full_base(total, left, right, int(chosen[0][1]), int(max(c[3] for c in chosen)), ruby)
+                pairs.append((ruby, (left, top, right, bottom)))
+    return pairs, cut
+
+
+def _swapped(box: Box) -> Box:
+    return box[1], box[0], box[3], box[2]
+
+
 def find_ruby(crop: Image.Image) -> List[Tuple[Box, Box]]:
     """조각 안의 (후리가나 상자, 본문 상자) 목록 — 조각 좌표."""
     gray = np.asarray(crop.convert("L"), dtype=np.uint8)
     h, w = gray.shape
     if h < _MIN_CROP or w < _MIN_CROP:
         return []
+    found, vertical = _ruby_by_bands(gray)
+    if found:
+        # 정사각형에 가까운 글을 가로로 보았는데 세로로 선 읽기가 있으면 세로 글이다 — 가로로 낸 쌍은 본문의 한 글자 줄이다
+        beside = _pairs_by_letters(gray, ruby_after=True)[0] if not vertical and w <= h * 1.6 else []
+        return beside or found
+    # 정사각형에 가까운 조각은 방향을 잘못 보았을 수 있어 세로·가로를 차례로 본다
+    cut = False
+    if w <= h * 1.6:
+        found, cut = _pairs_by_letters(gray, ruby_after=True)
+    if not found and not cut and h <= w * 1.6:
+        across, _ = _pairs_by_letters(np.ascontiguousarray(gray.T), ruby_after=False)
+        found = [(_swapped(ruby), _swapped(base)) for ruby, base in across]
+    return found
+
+
+def _ruby_by_bands(gray: np.ndarray) -> Tuple[List[Tuple[Box, Box]], bool]:
+    """단(줄) 띠로 나눠 찾은 (후리가나 상자, 본문 상자) 목록과 세로쓰기로 보았는지."""
+    h, w = gray.shape
     ink = ink_mask(gray)
     if h > w * 1.6:
         vertical = True
@@ -150,10 +386,9 @@ def find_ruby(crop: Image.Image) -> List[Tuple[Box, Box]]:
         else:
             vertical = band_score(columns, h) >= band_score(rows, w)
     if vertical:
-        return [(ruby, base) for ruby, base in _pairs_along(ink, ruby_after=True)]
+        return _pairs_along(ink, ruby_after=True), True
     # 가로쓰기: 뒤집어 같은 방법으로 찾고 상자 좌표를 되돌린다 (후리가나는 본문 줄 위 = 작은 좌표)
-    swap = lambda box: (box[1], box[0], box[3], box[2])  # noqa: E731
-    return [(swap(ruby), swap(base)) for ruby, base in _pairs_along(ink.T, ruby_after=False)]
+    return [(_swapped(ruby), _swapped(base)) for ruby, base in _pairs_along(ink.T, ruby_after=False)], False
 
 
 def _line_gap(profile: np.ndarray, cross_len: int) -> float:
@@ -220,7 +455,7 @@ def read_furigana(reader, second_reader, crops: Sequence[Image.Image],
             logger.debug(f"후리가나 찾기 실패: {exc}")
             continue
         for ruby, base in found:
-            pad = max(2, (ruby[2] - ruby[0]) // 4)
+            pad = max(2, min(ruby[2] - ruby[0], ruby[3] - ruby[1]) // 4)  # 읽기 글자 크기에 맞춘 여백
             jobs.append((index, _crop(crop, ruby, pad).convert("RGB"), _crop(crop, base, pad).convert("RGB")))
     results: List[Optional[List[str]]] = [None] * len(crops)
     if not jobs:

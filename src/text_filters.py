@@ -41,9 +41,17 @@ def dialogue_size(bubbles, fallback: Optional[float] = None) -> Optional[float]:
     return median_size((b.text_element.font_size for b in bubbles), fallback)
 
 
+def numeric_label(text: str) -> bool:
+    """숫자가 있고 나머지는 공백·부호·로마자뿐인 표기인지 확인한다."""
+    norm = unicodedata.normalize("NFKC", text)
+    return any(ch.isdecimal() for ch in norm) and all(
+        ch.isdecimal() or ch.isspace() or unicodedata.category(ch)[0] in "PS"
+        or (ch.isalpha() and "LATIN" in unicodedata.name(ch, "")) for ch in norm)
+
+
 def exclusion_reason(text: str, in_bubble: bool, size_ratio: Optional[float] = None,
                      keep_sfx: bool = False) -> Optional[str]:
-    """번역하지 않을 글자면 그 이유("기호"/"부속물"/"영문"/"효과음"), 아니면 None.
+    """번역하지 않을 글자면 그 이유("기호"/"부속물"/"숫자"/"영문"/"효과음"), 아니면 None.
 
     size_ratio = 이 글자 크기 ÷ 쪽 말풍선 대사 크기(dialogue_size). 모르면 효과음으로 보지 않는다.
     keep_sfx면 효과음도 번역하므로 "효과음"은 돌려주지 않는다.
@@ -57,6 +65,8 @@ def exclusion_reason(text: str, in_bubble: bool, size_ratio: Optional[float] = N
         return "부속물"
     if "".join(ch for ch in lower if ch.isalnum()) in _MAGAZINE_TITLES:
         return "부속물"
+    if numeric_label(norm):
+        return "숫자"
     # 글자가 모두 로마자인 글(로고·간판·상표·영어 대사)은 원본 글씨 그대로 둔다
     letters = [ch for ch in norm if ch.isalpha()]
     if letters and all("LATIN" in unicodedata.name(ch, "") for ch in letters):
@@ -108,7 +118,7 @@ def split_logo_parts(page, dialogue_size_px):
         return set()
     big = [t for t in page.freeform_texts if t.font_size and t.font_size >= LOGO_MIN_SIZE_RATIO * dialogue_size_px]
     excluded = [t for t in big if t.translation_status == TranslationStatus.EXCLUDED
-                and exclusion_reason(t.original_text or "", False) != "영문"]
+                and exclusion_reason(t.original_text or "", False) not in ("영문", "숫자")]
     keep = set()
     for text in big:
         if text.translation_status != TranslationStatus.TRANSLATED:

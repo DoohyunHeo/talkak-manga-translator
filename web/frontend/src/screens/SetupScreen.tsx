@@ -54,7 +54,7 @@ export function SetupScreen({ onSkip }: { onSkip: () => void }) {
         <h1>번역에 쓸 AI를 연결하세요</h1>
         <p><Prose>
           번역은 구글의 Antigravity CLI가 맡습니다. 한 번만 설치하고 로그인해 두면, 그다음부터는 폴더만 고르면 됩니다. API 키는
-          필요 없습니다. Claude Code나 Codex CLI를 이미 쓰고 있다면 그것으로도 번역할 수 있습니다. 로그인한 뒤 ‘다시 확인’을 누르세요.
+          필요 없습니다. Claude Code나 Codex CLI를 이미 쓰고 있다면 그것으로도 번역할 수 있습니다. 설치하고 로그인한 뒤 ‘설치 확인’을 누르세요.
         </Prose></p>
       </div>
       <section className="panel" aria-label="연결 순서">
@@ -83,12 +83,15 @@ export function SetupScreen({ onSkip }: { onSkip: () => void }) {
         <div className="setting-row">
           <span className="step-num num">3</span>
           <div className="text">
-            <b>설치와 로그인을 마쳤으면 다시 확인하세요</b>
-            <span><Prose>{system?.translation_found ? `${system.translation_label}를 찾았습니다.` : '아직 찾지 못했습니다.'}</Prose></span>
+            <b>둘 다 마쳤으면 설치를 확인하세요</b>
+            <span><Prose>
+              {system?.translation_found ? `${system.translation_label}를 찾았습니다.` : '아직 찾지 못했습니다.'} 로그인 상태는
+              설정에서 확인할 수 있습니다.
+            </Prose></span>
           </div>
           <button className="btn primary" onClick={recheck} aria-disabled={checking}>
             {checking && <span className="spinner" aria-hidden="true" />}
-            다시 확인
+            설치 확인
           </button>
         </div>
       </section>

@@ -57,17 +57,46 @@ def load_detection_ocr_models():
     }
 
 
+def free_unused_memory():
+    """내린 모델이 쓰던 그래픽카드 메모리를 돌려준다."""
+    import gc
+
+    import torch
+    from src.font_model import clear_book_models
+    from src.ocr_ensemble import VlMangaOcr
+    VlMangaOcr.release_idle()
+    clear_book_models()
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _load_with_vl_release(loader, *args):
+    """지우기 모델을 올리다 메모리가 모자라면 대기 중인 VL을 내리고 한 번만 다시 시도한다."""
+    import torch
+    from src.ocr_ensemble import VlMangaOcr
+
+    try:
+        return loader(*args)
+    except torch.OutOfMemoryError:
+        if not VlMangaOcr.release_idle():
+            raise
+    return loader(*args)
+
+
 def load_inpainting_model():
     """원문 글자를 지울 모델을 불러온다.
 
     만화/애니메이션 파인튜닝 LaMa를 쓰고, 읽지 못하면 범용 big-lama (SimpleLama)로 대신한다.
     말풍선 밖 글자를 글자 모양대로 지울 마스크 모델도 함께 읽는다 (실패하면 박스로 지운다).
     """
+    from src.ocr_ensemble import VlMangaOcr
+    VlMangaOcr.release_idle(force=False)
     text_mask_model = _load_text_mask_model()
     models = {"text_mask": text_mask_model} if text_mask_model is not None else {}
     try:
         from src.lama_ffc import load_manga_lama
-        manga_model = load_manga_lama(config.INPAINT_MANGA_MODEL_PATH, config.DEVICE)
+        manga_model = _load_with_vl_release(load_manga_lama, config.INPAINT_MANGA_MODEL_PATH, config.DEVICE)
         logger.info("Manga-specialized LaMa model loaded.")
         return {"inpainting": manga_model, **models}
     except Exception as e:
@@ -81,7 +110,7 @@ def load_inpainting_model():
 def _load_text_mask_model():
     try:
         from src.text_mask import TextMaskModel
-        model = TextMaskModel(config.DEVICE)
+        model = _load_with_vl_release(TextMaskModel, config.DEVICE)
         logger.info("글자 모양 마스크 모델 로드 완료.")
         return model
     except Exception as e:

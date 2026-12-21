@@ -113,6 +113,9 @@ class MangaTranslationPipeline:
         """
         try:
             return self._run(mode)
+        except torch.OutOfMemoryError:
+            model_loader.free_unused_memory()
+            raise
         finally:
             # 다음 책이나 새 실행에 이전 판정·원고를 남기지 않는다.
             self._early_styles = None
@@ -257,7 +260,7 @@ class MangaTranslationPipeline:
         all_page_data = self.pass1_stage.sort_page_data_by_input_order(ckpt.load_pass1_data(), image_paths)
         if not all_page_data:
             message = (f"저장된 번역이 없어 {'줄바꿈을 다듬을' if rebreak else '식자만 다시 할'} 수 없습니다 — "
-                       "'이어하기'나 '새로 번역'으로 먼저 번역하세요")
+                       "‘번역 시작’이나 ‘이어서 번역’으로 먼저 번역하세요")
             logger.warning(message)
             self.callback(ProgressEvent(PipelinePhase.COMPLETE, 0, 0, message, level=EventLevel.ERROR))
             return None
@@ -273,7 +276,7 @@ class MangaTranslationPipeline:
         if missing:
             self.callback(ProgressEvent(
                 PipelinePhase.TRANSLATION, 0, len(image_paths),
-                f"번역이 저장되지 않은 {missing}페이지는 건너뜁니다 — '이어하기'로 번역할 수 있습니다",
+                f"번역이 저장되지 않은 {missing}페이지는 건너뜁니다 — ‘이어서 번역’으로 번역할 수 있습니다",
                 level=EventLevel.WARNING,
             ))
         return all_page_data, book_pages
@@ -289,19 +292,19 @@ class MangaTranslationPipeline:
             return False
         asked, answered = result["asked"], result["answered"]
         if asked and not answered:
-            message = "끊어 읽을 자리를 받지 못했습니다 — 번역 연결을 확인하고 잠시 뒤 다시 해 보세요"
+            message = "줄바꿈 위치를 받지 못했습니다. 설정의 ‘연결 확인’으로 번역 연결을 확인하고 다시 해 보세요."
             logger.warning(message)
             self.callback(ProgressEvent(PipelinePhase.COMPLETE, 0, 0, message, level=EventLevel.ERROR))
             return False
         if answered < asked:
             self.callback(ProgressEvent(
                 PipelinePhase.TRANSLATION, answered, asked,
-                f"끊어 읽을 자리를 받지 못한 대사 {asked - answered}개는 그대로 둡니다 — "
+                f"줄바꿈 위치를 받지 못한 대사 {asked - answered}개는 그대로 둡니다 — "
                 "'줄바꿈 다듬기'를 다시 하면 그 대사만 묻습니다",
                 level=EventLevel.WARNING, extras={"break_missed": asked - answered},
             ))
-        message = (f"대사 {answered}개 가운데 {result['marked']}개에서 끊어 읽을 자리를 받았습니다" if asked
-                   else "새로 물을 대사가 없어 받아 둔 자리로 글자만 다시 씁니다")
+        message = (f"대사 {answered}개 가운데 {result['marked']}개에서 줄바꿈 위치를 받았습니다" if asked
+                   else "새로 물을 대사가 없어 받아 둔 위치로 글자만 다시 씁니다")
         logger.info(message)
         self.callback(ProgressEvent(PipelinePhase.TRANSLATION, answered, asked, message,
                                     extras={"break_answered": answered, "break_marked": result["marked"]}))
@@ -349,7 +352,7 @@ class MangaTranslationPipeline:
         else:
             self.callback(ProgressEvent(
                 PipelinePhase.COMPLETE, 1, 1,
-                "끝나지 않은 페이지가 있습니다 — '이어하기'로 다시 실행하면 남은 것만 처리합니다",
+                "끝나지 않은 페이지가 있습니다 — ‘이어서 번역’을 누르면 남은 것만 처리합니다",
                 level=EventLevel.WARNING,
             ))
             logger.info("일부 페이지 미완료로 종료 (다음 실행에서 이어서 처리).")
@@ -581,14 +584,14 @@ class MangaTranslationPipeline:
             blocked = self._early_styles.unreadable
             if self.only_pages:
                 self.callback(ProgressEvent(PipelinePhase.PASS2_PAGE, done_before, total,
-                                            "책 기준을 읽을 수 없어 선택한 쪽의 기존 결과를 유지합니다.",
+                                            "글씨체를 정하지 못해 고른 쪽을 다시 쓰지 못했습니다. 전에 만든 그림 파일은 그대로 있습니다.",
                                             level=EventLevel.WARNING))
                 return [p.source_page for p in pages_to_process]
             withheld = [p.source_page for p in pages_to_process if p.source_page in blocked]
             if withheld:
                 pages_to_process = [p for p in pages_to_process if p.source_page not in blocked]
                 self.callback(ProgressEvent(PipelinePhase.PASS2_PAGE, done_before, total,
-                                            f"글씨체 판독 실패 {len(withheld)}쪽은 재개 시 다시 처리합니다",
+                                            f"글씨체를 정하지 못한 {len(withheld)}쪽은 건너뜁니다. ‘이어서 번역’을 누르면 다시 시도합니다.",
                                             level=EventLevel.WARNING, extras={"failed_count": len(withheld)}))
                 if not pages_to_process:
                     return withheld
@@ -596,7 +599,7 @@ class MangaTranslationPipeline:
                 # 쪽마다 측정값이 같아도 책 전체의 상대 굵기·크기가 달라질 수 있다.
                 ckpt.defer_style_pages(p.source_page for p in pages_to_process)
                 self.callback(ProgressEvent(PipelinePhase.PASS2_PAGE, done_before, total,
-                                            "책 기준이 불완전해 이번 식자는 임시 결과입니다. 이어하기에서 다시 판정합니다.",
+                                            "글씨체를 정하지 못한 쪽이 있어 이번 결과는 임시입니다. ‘이어서 번역’을 누르면 글씨체를 다시 정합니다.",
                                             level=EventLevel.WARNING))
         # 첫 쪽이 끝나기까지(모델 준비 + 첫 묶음 지우기) 시간이 걸리므로 시작을 먼저 알린다
         self.callback(ProgressEvent(PipelinePhase.PASS2_PAGE, done_before, total,

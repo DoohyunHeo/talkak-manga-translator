@@ -5,7 +5,8 @@ import math
 import cv2
 import numpy as np
 
-from src.reading_order import find_panels, panel_of
+from src.page_block_geometry import area as _box_area
+from src.reading_order import find_panels, find_panels_gray, panel_of
 
 # 이어진 말풍선(탐지가 한 말풍선을 맞닿은 두 상자로 나눈 것)은 한 사람의 말이다 — 굵기는 한 조각이라도 굵으면 모두
 # 굵게(보통·굵은 대사끼리), 가로·세로는 글자 상자가 가장 큰 조각을 따른다
@@ -45,6 +46,9 @@ def _one_interior(page_gray, a, b):
         return None
     return la == lb
 
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+one_interior = _one_interior
+
 
 def _same_bubble(a, b, page_gray):
     if page_gray is not None:
@@ -72,13 +76,16 @@ def joined_bubble_groups(bubbles, page_gray=None):
 
 
 def box_area(box):
-    return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+    return _box_area(box)
 
 
 def _page_panels(page_data, page_gray):
     """글 자리를 지우고 나눈 쪽의 칸들 (reading_order.find_panels)."""
     erase = ([bubble.bubble_box for bubble in page_data.speech_bubbles]
              + [text.text_box for text in page_data.freeform_texts])
+    if type(page_gray) is np.ndarray and page_gray.dtype == np.uint8 and page_gray.ndim == 2 and page_gray.size:
+        # uint8 R=G=B의 회색조는 원래 값과 같다.
+        return find_panels_gray(page_gray, erase)
     return find_panels(np.dstack([page_gray] * 3), erase)
 
 

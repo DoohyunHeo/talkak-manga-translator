@@ -39,8 +39,9 @@ from src.kana_hangul import KANA
 from src.phrase_rules import attach_auxiliaries
 from src.progress import EventLevel, PipelinePhase, ProgressEvent
 from src.reading_order import reading_order
-from src.text_filters import dialogue_size, exclusion_reason
+from src.text_filters import dialogue_size, exclusion_reason, numeric_label
 from src.translation_cli import TranslationSession, TranslationTimeout, TranslationUnavailable
+from src.utils import nfkc_without_whitespace as _nfkc_without_whitespace
 from src.word_readings import is_own_reading, loose_sound
 
 logger = logging.getLogger(__name__)
@@ -394,6 +395,28 @@ class KeyedItems(dict):
         super().__init__(*args, **kwargs)
         self.free = set(free)
         self.look = dict(look or {})
+        self.groups = []
+
+    def join_parts(self, changed=None):
+        """조각이 모두 끝난 글만 합치고, 빠진 답이 있으면 원래 글을 재시도 대상으로 둔다."""
+        for element, parts in self.groups:
+            if _has_manual_answer(element):
+                continue
+            requested = [p for p in parts if not isinstance(p, str)]
+            if changed is not None and not any(id(p) in changed for p in requested):
+                continue
+            if any(p.needs_translation or (p.translation_status == TranslationStatus.TRANSLATED
+                                          and not p.translated_text) for p in requested):
+                element.translated_text = None
+                element.translation_status = TranslationStatus.FAILED
+            elif not requested or any(p.translation_status == TranslationStatus.EXCLUDED for p in requested):
+                # 제외된 조각만 원문으로 다시 그리지 않고, 해당 글 전체의 원래 그림을 남긴다.
+                element.translated_text = None
+                element.translation_status = TranslationStatus.EXCLUDED
+            else:
+                element.translated_text = " ".join(
+                    p if isinstance(p, str) else p.translated_text for p in parts)
+                element.translation_status = TranslationStatus.TRANSLATED
 
     def subset(self, keys) -> "KeyedItems":
         keys = set(keys)
@@ -450,41 +473,81 @@ def _build_prompt(session: TranslationSession, keyed_items: Dict[str, TextElemen
     return "\n\n".join(parts)
 
 
-_JAPANESE_LETTER = re.compile("[ぁ-ゖァ-ヺー㐀-䶿一-鿿々]")
+def _echo_text(value: str) -> str:
+    return _nfkc_without_whitespace(value)
+
+
+def _has_japanese(text: str) -> bool:
+    return any(unicodedata.name(ch, "").startswith(
+        ("HIRAGANA LETTER ", "KATAKANA LETTER ", "CJK UNIFIED IDEOGRAPH-", "CJK COMPATIBILITY IDEOGRAPH-"))
+        for ch in text)
+
+
+def _has_manual_answer(element: TextElement) -> bool:
+    # 번역 전 글꼴만 지정한 글은 옮길 수 있고, 이미 사람이 정한 글·원문 복원은 덮지 않는다.
+    return element.auto_text is not None or (element.user_edited and element.translated_text is not None)
+
+
+def _japanese_echo(original: str, raw, cleaned: str) -> bool:
+    """일본어 원문 전체가 그대로 돌아온 답만 골라, 번역 안의 이름이나 일부 표기는 건드리지 않는다."""
+    source = _echo_text(original)
+    if not _has_japanese(source) or any(unicodedata.name(ch, "").startswith("HANGUL ") for ch in source):
+        return False
+    return ((isinstance(raw, str) and _echo_text(raw) == source) or _echo_text(cleaned) == source)
+
+
+def _keeps_dictionary_original(original: str, dictionary) -> bool:
+    # 사전이 글 전체의 원문 표기를 명시했을 때는 같은 글을 새로 그리지 않는다.
+    source = _echo_text(original)
+    return any(source == _echo_text(key) == _echo_text(target)
+               for key, target in dictionary_terms(dictionary, [request_text(original)]))
 
 
 def _echoes_original(original: str, text: str) -> bool:
-    """가나·한자 없는 원문(영문 로고·표어·약어)을 번역이 그대로 옮겨 적었는지 — 지우고 같은 글을 다시 쓰면 원본
-    글씨만 잃고, 글자 인식이 잘못 읽은 글자까지 그대로 옮겨 쓰게 된다.
-    일본어 줄을 그대로 돌려준 실패는 의심 대사 확인이 다시 묻도록 남긴다."""
-    if not original or _JAPANESE_LETTER.search(original):
-        return False
-    squash = lambda s: re.sub(r"\s+", "", unicodedata.normalize("NFKC", s or "")).casefold()  # noqa: E731
-    return bool(squash(original)) and squash(original) == squash(text)
+    """가나·한자 없는 원문을 그대로 옮긴 답은 글자를 다시 그리지 않고 원본을 남긴다."""
+    source = _echo_text(original)
+    return bool(source) and not _has_japanese(source) and source.casefold() == _echo_text(text).casefold()
 
 
-def _apply_translations(structured: dict, keyed_items: Dict[str, TextElement]) -> List[str]:
-    """응답을 대사에 채우고 답이 온 id 목록을 돌려준다. 원문을 그대로 옮겨 적은 답은 번역 제외(원본 그대로)로 둔다."""
+def _apply_translations(structured: dict, keyed_items: Dict[str, TextElement], dictionary=None) -> List[str]:
+    """채택한 답의 번호만 돌려준다. 일본어 원문을 그대로 보낸 답은 기존의 누락 재요청에 맡긴다."""
     answered = []
-    unknown = []
+    accepted = set()
+    unknown = 0
     for item in (structured or {}).get("translations", []) or []:
         if not isinstance(item, dict):
             continue
         key = str(item.get("id", "")).strip()
         element = keyed_items.get(key)
         if element is None:
-            unknown.append(key)
+            unknown += 1
             continue
-        text = clean_translation(element.original_text, item.get("text"), element.furigana or ())
-        if item.get("skip") or not text or text in _UNTRANSLATABLE_ANSWERS or _echoes_original(element.original_text, text):
+        if key in accepted:
+            continue
+        if _has_manual_answer(element):
+            answered.append(key)
+            accepted.add(key)
+            continue
+        raw = item.get("text")
+        text = clean_translation(element.original_text, raw, element.furigana or ())
+        excluded = (item.get("skip") or not text or text in _UNTRANSLATABLE_ANSWERS
+                    or _echoes_original(element.original_text, text))
+        if not excluded and _japanese_echo(element.original_text, raw, text):
+            if not _keeps_dictionary_original(element.original_text, dictionary):
+                continue
+            excluded = True
+        if excluded:
             element.translated_text = None
             element.translation_status = TranslationStatus.EXCLUDED
         else:
             element.translated_text = text
             element.translation_status = TranslationStatus.TRANSLATED
+            element.breaks_choice = None
+            element.auto_text = None
         answered.append(key)
+        accepted.add(key)
     if unknown:
-        logger.warning(f"번역 응답에 알 수 없는 번호 {len(unknown)}개: {unknown[:5]}")
+        logger.warning(f"번역 응답에 알 수 없는 번호 {unknown}개가 있습니다")
     return answered
 
 
@@ -516,7 +579,7 @@ def prepare_items(pages: List[PageData], page_numbers: Optional[Sequence[int]] =
         looks = look_cues.page_looks(page_data, reference, common)
         # 탐지 순서가 아니라 읽는 순서로 보낸다 — 앞뒤 대사가 이어져야 문맥이 산다
         for text_idx, element in enumerate(reading_order(page_data), start=1):
-            if not element.needs_translation:
+            if not element.needs_translation or _has_manual_answer(element):
                 continue
             if not (element.original_text or "").strip():
                 element.translation_status = TranslationStatus.EXCLUDED  # 읽힌 글자가 없음
@@ -529,6 +592,23 @@ def prepare_items(pages: List[PageData], page_numbers: Optional[Sequence[int]] =
                 skipped[reason] += 1
                 continue
             key = f"{page_number}.{text_idx}"
+            if id(element) in freeform and any(c.isdecimal() for c in element.original_text):
+                from src.numeric_parts_geometry import numeric_parts
+                parts = numeric_parts(page_data.image_rgb, element)
+                if parts:
+                    group = []
+                    for index, part in enumerate(parts):
+                        if numeric_label(part):
+                            group.append(part)
+                            continue
+                        child = f"{key}.{index}"
+                        keyed_items[child] = element.copy_with(original_text=part)
+                        keyed_items.free.add(child)
+                        if id(element) in looks:
+                            keyed_items.look[child] = looks[id(element)]
+                        group.append(keyed_items[child])
+                    keyed_items.groups.append((element, group))
+                    continue
             keyed_items[key] = element
             if id(element) in freeform:
                 keyed_items.free.add(key)
@@ -557,20 +637,21 @@ def translate_items(session: TranslationSession, keyed_items: Dict[str, TextElem
     def ask(items, note):
         structured = _request_with_retry(session, lambda: _build_prompt(session, items, note(), dictionary),
                                          callback, should_stop)
-        got = set(_apply_translations(structured, items))
+        got = set(_apply_translations(structured, items, dictionary))
         if items and not got:
-            # 원인 확인용 — 이벤트 종류와 응답 본문 앞부분만 (대화 ID·오류 출력은 적지 않는다)
-            logger.warning(f"번역 응답에 쓸 수 있는 번역이 없습니다 ({session.key or '대화'}) — 받은 이벤트: "
-                           f"{', '.join(session.last_events) or '없음'} · 응답 키: {sorted((structured or {}).keys())}"
-                           f" · 응답 앞부분: {session.last_response!r}")
+            logger.warning(f"번역 응답 {len(items)}개에 채택할 답이 없습니다")
         return got
 
     if not isinstance(keyed_items, KeyedItems):
         keyed_items = KeyedItems(keyed_items)
+    waiting = keyed_items.subset(key for key, element in keyed_items.items() if not _has_manual_answer(element))
+    if not waiting:
+        return
     answered = set()
     try:
-        answered |= ask(keyed_items, batch_note)
-        missing = keyed_items.subset(key for key in keyed_items if key not in answered)
+        answered |= ask(waiting, batch_note)
+        missing = waiting.subset(key for key, element in waiting.items()
+                                 if key not in answered and not _has_manual_answer(element))
         if missing:
             if should_stop and should_stop():
                 return
@@ -591,9 +672,10 @@ def translate_items(session: TranslationSession, keyed_items: Dict[str, TextElem
         # 첫 응답을 받은 뒤 빠진 항목 요청만 실패했으면 받은 번역은 그대로 둔다
         logger.error(f"번역 요청 실패 ({MAX_ATTEMPTS}회 시도): {e}")
 
-    failed = [key for key in keyed_items if key not in answered]
+    failed = [key for key, element in waiting.items() if key not in answered and not _has_manual_answer(element)]
     for key in failed:
         keyed_items[key].translation_status = TranslationStatus.FAILED
+    keyed_items.join_parts()
     if failed and callback:
         callback(ProgressEvent(
             PipelinePhase.TRANSLATION, len(keyed_items) - len(failed), len(keyed_items),
@@ -603,9 +685,8 @@ def translate_items(session: TranslationSession, keyed_items: Dict[str, TextElem
 
 
 def _key_order(key: str):
-    page, _, index = key.partition(".")
     try:
-        return int(page), int(index)
+        return tuple(map(int, key.split(".")))
     except ValueError:
         return 0, 0
 
@@ -858,12 +939,13 @@ def apply_review(structured: dict, keyed_items: KeyedItems, dictionary=None, may
             continue
         key = str(item.get("id", "")).strip()
         element = keyed_items.get(key)
-        if element is None or element.translation_status not in (TranslationStatus.TRANSLATED,
-                                                                  TranslationStatus.EXCLUDED):
+        if (element is None or _has_manual_answer(element) or
+                element.translation_status not in (TranslationStatus.TRANSLATED, TranslationStatus.EXCLUDED)):
             continue
         before = element.translated_text if element.translation_status == TranslationStatus.TRANSLATED else None
         reason = " ".join(str(item.get("reason") or "").split())
-        text = clean_translation(element.original_text, item.get("text"), element.furigana or ())
+        raw = item.get("text")
+        text = clean_translation(element.original_text, raw, element.furigana or ())
         # 새로 번역하는 글자는 원문 길이로, 고치는 번역은 원래 번역 길이로 잰다
         limit = (len(before) * 1.6 + 6) if before is not None else (len(element.original_text or "") * 2 + 6)
         if item.get("skip") or text in _UNTRANSLATABLE_ANSWERS or _echoes_original(element.original_text, text):
@@ -873,6 +955,8 @@ def apply_review(structured: dict, keyed_items: KeyedItems, dictionary=None, may
             element.translation_status = TranslationStatus.EXCLUDED
             changes.append((key, before, None, reason))
         elif text and text != before and len(text) <= limit:
+            if _japanese_echo(element.original_text, raw, text):
+                continue
             if before is not None and _adds_content(element.original_text or "", before, text):
                 logger.info(f"{label} {key}:원문에 없는 말을 더한 고침은 받지 않습니다 — {before} → {text}")
                 continue
@@ -890,6 +974,8 @@ def apply_review(structured: dict, keyed_items: KeyedItems, dictionary=None, may
                 continue
             element.translated_text = text
             element.translation_status = TranslationStatus.TRANSLATED
+            element.breaks_choice = None
+            element.auto_text = None
             changes.append((key, before, text, reason))
     return changes
 
@@ -929,6 +1015,7 @@ def polish_items(session: TranslationSession, keyed_items: KeyedItems, dictionar
         logger.warning(f"번역 다듬기를 받지 못해 받은 번역을 그대로 씁니다: {e}")
         return []
     changes = apply_review(structured, done, dictionary, may_exclude=False, label="번역 다듬기")
+    keyed_items.join_parts()
     for key, old, new, reason in changes:
         logger.info(f"번역 다듬기 {key}: {old} → {new} ({reason})")
     return changes
@@ -1285,6 +1372,7 @@ class TranslationPool:
                 continue
             if not structured:
                 continue
+            subset = subset.subset(key for key, element in subset.items() if not _has_manual_answer(element))
             later = {key: (element.translated_text, element.translation_status) for key, element in subset.items()
                      if (element.translated_text, element.translation_status) != sent[key]}
             for key in later:

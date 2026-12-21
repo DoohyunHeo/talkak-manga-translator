@@ -6,9 +6,9 @@ import numpy as np
 from src import config, page_consistency, typeset_qa
 from src.text_layout import (
     plan_freeform_text, is_light_text, rewrap_horizontal_at_size, seam_wrap_at_size, short_word_split,
-    horizontal_candidate,
+    horizontal_candidate, piece_line_end, PIECE_GAP_RATIO,
 )
-from src.text_renderer import measure_text, measure_vertical_text
+from src.text_renderer import compose_text_layer, measure_text, measure_vertical_text
 from src.text_fitting import SEAM_WORD_GAIN, count_determiner_breaks, count_glued_breaks, worsens_phrasing
 from src.text_wrapping import (
     count_inside_breaks, count_lone_middle_lines, count_midword_breaks, count_name_breaks, worsens_line_breaks,
@@ -18,12 +18,17 @@ from src.speech_groups import (
     same_size_source, size_clusters, source_px, speech_px,
 )
 from src.freeform_groups import freeform_panels
+from src.font_attributes import distinct_tints, is_grayscale
 from src.bubble_jobs import (
     OUTLINE_MARGIN_RATIO, TextJob, ref_cap, rewrap_allowed, text_extent, is_emphasis, logger,
     page_dialogue_px,
 )
 from src.freeform_jobs import freeform_neighbors, freeform_setup, multi_column_caption
 from src.job_finalize import finalize_job
+from src.screen_line_geometry import (
+    SCREEN_SIZE_RATIO as _SCREEN_SIZE_RATIO,
+    filter_screen_groups, screen_pair_geometry,
+)
 
 # 방향을 맞추느라 지금 크기의 이 배보다 작아지면 제 방향 그대로 둔다 (가로→세로·세로→가로 모두)
 _JOINED_SWITCH_MIN = 0.9
@@ -177,46 +182,54 @@ def grow_emphasis_at_seams(page_data, page_gray, jobs, dialogue_px, skip=()):
 # 화면 글줄 묶음 — 채팅 목록·LINE 창처럼 가로 글자 상자들이 세로로 가지런히 쌓였거나 한 줄에 나란하면 한 화면으로 보고
 # 글자 크기(가장 작은 것)·글씨체(가장 많은 것)를 맞춘다 — 줄마다 따로 맞추면 크기와 굵기가 들쭉날쭉하다
 _SCREEN_MIN_ASPECT = 1.8    # 가로 ÷ 세로 이 값 이상인 상자만 글줄로 본다
-_SCREEN_SIZE_RATIO = 1.5    # 묶음 안 원문 글자 크기가 이 배 안으로 고르다
-_SCREEN_MIN_LINES = 3
-_SCREEN_GAP = 1.2           # 위아래 틈이 상자 높이의 이 배 이하
-_SCREEN_ALIGN = 1.0         # 왼쪽·가운데·오른쪽 끝 가운데 하나가 상자 높이의 이 배 안으로 맞아야 쌓인 것
-_SCREEN_ROW_GAP = 1.0       # 한 줄에 나란한 두 상자의 옆 틈 (상자 높이 배)
+
+
+# 한 줄에서 갈라 낸 조각의 글자 크기는 원문 줄 높이(TextElement.line_ink — 잉크가 짙은 가로줄들의 높이)의 이 배를 넘지 못한다
+_PIECE_INK_SLACK = 1.3
+
+
+def _piece_size_cap(element):
+    """한 줄에서 갈라 낸 조각이 쓸 수 있는 가장 큰 글자 크기 — 조각이 아니면 None."""
+    return max(config.MIN_FONT_SIZE, int(_PIECE_INK_SLACK * element.line_ink)) if element.line_ink else None
+
+
+def _judged_size(element):
+    """글줄끼리 견줄 원문 글자 크기 — 조각은 _piece_size_cap을 넘지 않는다."""
+    return min(element.font_size, _piece_size_cap(element) or element.font_size)
 
 
 def screen_line_groups(page_data):
-    """[(("bubble"|"freeform", 번호), ...), ...] — 둘 이상 묶인 화면 글줄 무리."""
+    """[(("bubble"|"freeform", 번호), ...), ...] — 둘 이상 묶인 화면 글줄 무리. 한 줄에서 갈라 낸 조각들(TextElement.line_box)은
+    그 줄 상자로 견주고 한 줄로 센다."""
     items = [(("bubble", i), b.text_element) for i, b in enumerate(page_data.speech_bubbles)]
     items += [(("freeform", i), t) for i, t in enumerate(page_data.freeform_texts)]
-    lines = []
+    lines, boxes = [], {}
     for key, element in items:
-        x1, y1, x2, y2 = element.text_box[:4]
+        # 보조 머리말이 서로 다른 화면 글줄을 한 묶음으로 잇지 않게 한다.
+        if getattr(element, "split_size_aux", False):
+            continue
+        x1, y1, x2, y2 = (element.line_box or element.text_box)[:4]
         if element.translated_text and element.font_size and (x2 - x1) >= _SCREEN_MIN_ASPECT * (y2 - y1):
             lines.append((key, element))
+            boxes[key] = (x1, y1, x2, y2)
     elements = dict(lines)
 
     def same_screen(key_a, key_b):
         a, b = elements[key_a], elements[key_b]
-        if max(a.font_size, b.font_size) > _SCREEN_SIZE_RATIO * min(a.font_size, b.font_size):
+        if boxes[key_a] == boxes[key_b]:
+            return True
+        if max(_judged_size(a), _judged_size(b)) > _SCREEN_SIZE_RATIO * min(_judged_size(a), _judged_size(b)):
             return False
-        ax1, ay1, ax2, ay2 = a.text_box[:4]
-        bx1, by1, bx2, by2 = b.text_box[:4]
-        h = max(ay2 - ay1, by2 - by1)
-        v_gap = max(ay1, by1) - min(ay2, by2)
-        h_gap = max(ax1, bx1) - min(ax2, bx2)
-        stacked = (0 <= v_gap <= _SCREEN_GAP * h and h_gap < 0
-                   and min(abs(ax1 - bx1), abs(ax2 - bx2), abs((ax1 + ax2 - bx1 - bx2) / 2)) <= _SCREEN_ALIGN * h)
-        row = -v_gap >= 0.5 * min(ay2 - ay1, by2 - by1) and 0 <= h_gap <= _SCREEN_ROW_GAP * h
-        return stacked or row
+        return screen_pair_geometry(boxes[key_a], boxes[key_b])
 
     groups = linked_groups([key for key, _ in lines], same_screen)
-    sizes = {key: element.font_size for key, element in lines}
+    sizes = {key: _judged_size(element) for key, element in lines}
     # 셋 이상 쌓이고 크기가 고른 것만 — 표지·예고의 제목·부제·안내(크기 1.5배 넘게 차이)를 묶어 줄이지 않게.
-    # 둘뿐인 묶음은 둘 다 어두운 바탕의 흰 글자(채팅 화면 줄)일 때만
+    # 둘뿐인 묶음은 둘 다 어두운 바탕의 흰 글자이거나 번호가 분리된 줄이 이어질 때만
     light = {key for key, element in lines if is_light_text(element)}
-    return [tuple(g) for g in groups
-            if (len(g) >= _SCREEN_MIN_LINES or (len(g) == 2 and all(k in light for k in g)))
-            and max(sizes[k] for k in g) <= _SCREEN_SIZE_RATIO * min(sizes[k] for k in g)]
+    heights = {key: boxes[key][3] - boxes[key][1] for key, element in lines}
+
+    return filter_screen_groups(groups, boxes, sizes, heights, light, page_data)
 
 
 def unify_screen_styles(page_data, groups):
@@ -237,8 +250,9 @@ def unify_screen_styles(page_data, groups):
                 element.font_style, element.font_style_reason = style, "screen_group"
 
 
-def screen_group_sizes(img_pil, page_data, groups, bubble_jobs, *, page_gray=None):
-    """묶음마다 가장 작은 식자 크기로 맞춘다 — 말풍선 계획은 바로 줄이고, 말풍선 밖 글자는 {번호: 크기}로 돌려준다."""
+def screen_group_sizes(img_pil, page_data, groups, bubble_jobs, *, page_gray=None, line_flow=None):
+    """묶음마다 가장 작은 식자 크기로 맞춘다 — 말풍선 계획은 바로 줄이고, 말풍선 밖 글자는 {번호: 크기}로 돌려준다.
+    한 줄에서 갈라 낸 조각은 줄 단위로 정한 크기(line_flow — line_piece_flow)로 견준다."""
     if not groups:
         return {}
     by_index = {job.index: job for job in bubble_jobs}
@@ -253,6 +267,8 @@ def screen_group_sizes(img_pil, page_data, groups, bubble_jobs, *, page_gray=Non
             if kind == "bubble":
                 if i in by_index and not by_index[i].plan.vertical and not by_index[i].fixed_size:
                     planned[(kind, i)] = int(by_index[i].plan.font_size)
+            elif i in (line_flow or {}):
+                planned[(kind, i)] = line_flow[i][3]
             elif page_data.freeform_texts[i].translated_text and not page_data.freeform_texts[i].size_choice:
                 element, font_path, style = freeform_setup(img_pil, page_data.freeform_texts[i], dialogue_px)
                 plan, _ = plan_freeform_text(element, [], img_size, font_path, style, page_gray=page_gray,
@@ -271,6 +287,99 @@ def screen_group_sizes(img_pil, page_data, groups, bubble_jobs, *, page_gray=Non
             job = by_index[i]
             job.plan = _resized(job, size) or replace(job.plan, font_size=size)
     return sizes
+
+
+# 한 줄에서 갈라 낸 조각들을 한 줄에 흘려 놓을 때 처음 크기의 이 배 밑으로는 줄이지 않는다
+_PIECE_FLOW_FLOOR = 0.6
+
+
+def line_piece_flow(img_pil, page_data, forced):
+    """{말풍선 밖 글 번호: (시작 x, 폭, 크기, 줄 크기)} — 한 줄에서 갈라 낸 조각들(TextElement.line_box)을 한 줄 크기로,
+    저마다 원문 자리에서 시작하되 앞 조각이 길어 닿으면 뒤 조각을 그만큼 밀어 놓는다. 작은 글씨로 쓴 조각
+    (TextElement.piece_scale)의 크기는 줄 크기의 그 배. 처음 줄 크기는 판정 크기와 원문 줄 높이로 본
+    상한(_piece_size_cap) 가운데 작은 쪽. 마지막 조각이 줄 끝(piece_line_end)이나 쪽 끝을
+    넘으면 넘지 않을 때까지 함께 줄인다 (_PIECE_FLOW_FLOOR까지). 번역하지 않는 조각은 원문 그대로 제자리를 차지한다.
+    뒤 조각이 글로 남지 않은 줄(원문 그대로 둔 수)은 남은 조각의 상자 끝을 넘지 않는다.
+    forced는 다른 묶음이 정한 {번호: 크기} — 더 작게 정해진 조각이 있으면 그 크기에서 시작한다. 사용자가 크기나 줄바꿈을
+    정한 조각이 든 줄과, 줄여도 한 줄에 못 놓는 줄은 넣지 않는다."""
+    lines = {}
+    for i, text in enumerate(page_data.freeform_texts):
+        if text.line_box:
+            lines.setdefault(tuple(text.line_box), []).append(i)
+    dialogue_px = page_dialogue_px(page_data)
+    flow = {}
+    for line, members in lines.items():
+        texts = page_data.freeform_texts
+        written = [i for i in members if (texts[i].translated_text or "").strip()]
+        if not written or any(texts[i].size_choice or "\n" in texts[i].translated_text for i in written):
+            continue
+        setups = {i: freeform_setup(img_pil, texts[i], dialogue_px) for i in written}
+        top = min(min(int(min(setups[i][0].font_size, config.MAX_FONT_SIZE)), forced.get(i, config.MAX_FONT_SIZE))
+                  for i in written)
+        top = min([top] + [cap for cap in (_piece_size_cap(texts[i]) for i in members) if cap])
+        end = min(piece_line_end(line), img_pil.width - 1)
+        last = max(texts[i].text_box[2] for i in members)
+        if line[2] - last > line[3] - line[1]:
+            end = min(end, last)
+        for size in range(top, max(config.MIN_FONT_SIZE, math.ceil(top * _PIECE_FLOW_FLOOR)) - 1, -1):
+            placed, cursor = {}, None
+            for i in sorted(members, key=lambda i: texts[i].text_box[0]):
+                x1, _, x2, _ = texts[i].text_box[:4]
+                gap = PIECE_GAP_RATIO * size
+                if i not in setups:
+                    if cursor is not None and cursor + gap > x1:
+                        break
+                    cursor = x2
+                    continue
+                element, font_path, style = setups[i]
+                own = max(config.MIN_FONT_SIZE, round(size * (texts[i].piece_scale or 1.0)))
+                width = measure_text(element.translated_text, font_path, own, style)[0]
+                start = x1 if cursor is None else max(x1, cursor + gap)
+                placed[i] = (start, width, own, size)
+                cursor = start + width
+            else:
+                if cursor <= end:
+                    flow.update(placed)
+                    break
+    return flow
+
+
+def match_piece_colors(page_data):
+    """한 줄에서 갈라 낸 조각끼리 글자의 밝고 어두움(look의 polarity)이나 외곽선이 있고 없음이 갈리면 원문이 가장 긴 조각의
+    글자 모양을 따른다. 원고에서 몸통색이나 테두리색이 다르게 재진 조각은 그대로 둔다."""
+    lines = {}
+    for text in page_data.freeform_texts:
+        if text.line_box and (text.look or {}).get("polarity"):
+            lines.setdefault(tuple(text.line_box), []).append(text)
+    original = getattr(page_data, "image_rgb", None)
+    color = bool(lines) and original is not None and not is_grayscale(original)
+    for pieces in lines.values():
+        lead = max(pieces, key=lambda text: len(text.original_text or ""))
+        for text in pieces:
+            if (text.look["polarity"], bool(text.look.get("outline"))) != (lead.look["polarity"], bool(lead.look.get("outline"))):
+                if color and (text.look.get("row_looks") or lead.look.get("row_looks")
+                              or distinct_tints(text.look, lead.look)):
+                    continue
+                text.look = dict(lead.look)
+
+
+def settle_piece_height(plan, element):
+    """한 줄에서 갈라 낸 조각의 계획을, 그린 글자의 가운데가 원문 글자의 가운데 높이(TextElement.line_mid)에 오게 옮긴다 —
+    글꼴의 줄 가운데와 글자가 실제로 찍히는 가운데는 다르다. 옮기는 거리는 글자 크기의 _PIECE_SETTLE_REACH배까지."""
+    if element.line_mid is None or plan.vertical or abs(plan.angle) > config.MIN_ROTATION_ANGLE:
+        return plan
+    layer, _, top, _ = compose_text_layer(plan.text, plan.center_x, plan.center_y, plan.font_path, int(plan.font_size),
+                                          plan.style, plan.align, plan.anchor)
+    painted = layer.getchannel("A").getbbox()
+    if painted is None:
+        return plan
+    reach = _PIECE_SETTLE_REACH * plan.font_size
+    shift = min(reach, max(-reach, element.line_mid - (top + (painted[1] + painted[3]) / 2)))
+    x1, y1, x2, y2 = plan.initial_bbox
+    return replace(plan, center_y=plan.center_y + shift, initial_bbox=(x1, y1 + shift, x2, y2 + shift))
+
+
+_PIECE_SETTLE_REACH = 0.3
 
 
 _ATTACHED_SHRINK_FLOOR = 0.75  # 맞닿은 무리를 한 크기로 맞출 때 그 크기는 가장 큰 말풍선의 이 배 밑으로 내리지 않는다
@@ -375,6 +484,10 @@ def _plan_at(job, size):
     return _resized(job, size) or replace(job.plan, font_size=size)
 
 
+def plan_at(job, size):
+    return _plan_at(job, size)
+
+
 def unify_attached_sizes(page_data, jobs, img_size, joined=()):
     """맞닿은 말풍선 무리마다 크기 하나로 — 쪽 보통 대사 크기 쪽으로, 모두 들어가는 가장 큰 크기. 무리(말풍선 번호들)를 돌려준다.
 
@@ -393,6 +506,11 @@ def unify_attached_sizes(page_data, jobs, img_size, joined=()):
 
     groups = size_clusters(linked_groups(sorted(by_index), linked),
                             lambda i: speech_px(page_data.speech_bubbles[i].text_element))
+    used = {i for group in groups for i in group}
+    for group in page_data.speech_size_groups:
+        if all(i in by_index and i not in used and not by_index[i].fixed_size for i in group):
+            groups.append(group)
+            used.update(group)
     if not groups:
         return groups
     usual = [int(job.plan.font_size) for job in jobs
@@ -477,7 +595,7 @@ def _leaning_column(element, angle):
 def tilt_bubble_plans(jobs):
     """원문 글이 기울어 있던 말풍선은 계획을 그 각도로 돌려 그린다 — 세로로 쓰는 계획과 세로 예비 일감(upright)도.
 
-    각도는 번역 고치기에서 정한 값, 없으면 원문에서 잰 기울기. 잰 기울기가 살짝 기운 짧은 세로 줄의 것이면(_leaning_column)
+    각도는 번역 고치기에서 정한 값(작아도 그대로), 없으면 원문에서 잰 기울기. 잰 기울기가 살짝 기운 짧은 세로 줄의 것이면(_leaning_column)
     가로 계획은 똑바로 둔다. 돌린 글은 글 덩어리 가운데를 축으로 그리므로 (compose_rotated_text_layer) 벽 쪽으로 정렬한
     계획의 기준점을 덩어리 가운데로 옮긴다. 테두리를 넘는지는 식자 검수가 돌린 그림으로 본다. 이름을 가르는 예비 계획
     (name_cut_plan·halved_name_plan)도 같은 각도로 돌려 내게 한다 — 검수가 예비 계획을 고른 말풍선만 똑바로 서지 않게.
@@ -485,7 +603,7 @@ def tilt_bubble_plans(jobs):
     for job in jobs:
         element = job.element
         angle = element.angle_choice if element.angle_choice is not None else element.angle
-        if not angle or abs(angle) <= config.MIN_ROTATION_ANGLE:
+        if not angle or (element.angle_choice is None and abs(angle) <= config.MIN_ROTATION_ANGLE):
             continue
         flat_across = element.angle_choice is None and _leaning_column(element, angle)
         if flat_across and not job.plan.vertical and getattr(job, "upright", None) is None:
@@ -569,14 +687,21 @@ def match_attached_finals(jobs, finalized, groups, img_size, report):
                 break
 
 
-def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=(), *, page_gray=None):
+def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=(), *, page_gray=None, line_flow=None):
     """같은 칸 말풍선 밖 평문 무리와 한 글씨로 쓴 큰 글씨 무리(lettering — unify_panel_lettering)마다 가장 작은 식자 크기로 —
-    {번호: 크기}. 가로 글은 가로 글끼리, 세로 글은 세로 글끼리."""
+    {번호: 크기}. 가로 글은 가로 글끼리, 세로 글은 세로 글끼리. 한 줄에서 갈라 낸 조각은 줄 단위로 정한 크기(line_flow)로
+    견준다. 세로획까지 보아 굵게 올린 글(raise_by_stem)은 올리기 전 글씨체가 평문이면 평문처럼 맞춘다 — 굵기만 바뀌고
+    나란히 놓인 글의 크기가 벌어지지 않게."""
     texts = page_data.freeform_texts
-    groups = [members for members in ([i for i in group if not texts[i].size_choice] for group in lettering)
+    # 같은 칸의 글씨와 평문 모두 보조 머리말을 빼고 최소 크기를 정한다.
+    def eligible(i):
+        return not texts[i].size_choice and not getattr(texts[i], "split_size_aux", False)
+
+    groups = [members for members in ([i for i in group if eligible(i)] for group in lettering)
               if len(members) > 1]
     keys = [i for i, text in enumerate(texts)
-            if text.translated_text and text.font_style in ("standard", "narration") and not text.size_choice]
+            if text.translated_text and (text.plain_style or text.font_style) in ("standard", "narration")
+            and eligible(i)]
     if len(keys) > 1:
         panel = freeform_panels(img_pil, page_data, keys)
         groups += size_clusters(
@@ -591,6 +716,9 @@ def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=(), *, page_
     for group in groups:
         planned = {False: {}, True: {}}
         for i in group:
+            if i in (line_flow or {}):
+                planned[False][i] = line_flow[i][3]
+                continue
             element, font_path, style = freeform_setup(img_pil, texts[i], dialogue_px)
             plan, _ = plan_freeform_text(element, [], img_size, font_path, style, page_gray=page_gray,
                                          **freeform_neighbors(page_data, i))
@@ -667,3 +795,7 @@ def apply_dialogue_consistency(jobs: List[TextJob], img_size, report):
         report.consistency.append(adjustment)
     for job in jobs:
         job.rendered = renders[job.index]
+
+
+PIECE_FLOW_FLOOR = _PIECE_FLOW_FLOOR
+piece_size_cap = _piece_size_cap

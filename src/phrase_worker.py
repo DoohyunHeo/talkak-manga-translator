@@ -1,4 +1,4 @@
-"""Prepare the single CPU tokenizer without blocking the Python inference thread."""
+"""파이썬 추론 스레드를 막지 않고 CPU 토큰 분석기 하나를 준비한다."""
 
 import atexit
 import importlib.util
@@ -15,7 +15,7 @@ _Token = namedtuple("_Token", ("form", "tag", "start", "len", "oov"))
 
 
 def _serve():
-    # Private anonymous pipes only. Never write the input, diagnostics, or tokens to disk.
+    # 비공개 익명 파이프만 쓴다. 입력·진단·토큰을 디스크에 쓰지 않는다.
     from kiwipiepy import Kiwi
 
     model = Kiwi()
@@ -30,7 +30,7 @@ def _serve():
 
 
 class _Analyzer:
-    """Called only while holding the existing phrase_rules lock."""
+    """기존 phrase_rules 잠금이 잡혀 있을 때만 호출한다."""
 
     def __init__(self, origin):
         self._origin = os.path.realpath(origin)
@@ -51,8 +51,8 @@ class _Analyzer:
             raise
 
     def _guard(self, child):
-        # Never acquire the caller's tokenizer lock. Termination unblocks both
-        # pipe directions, so a stuck startup, write or read can fall back.
+        # 호출자가 쓰는 토큰 분석 잠금을 얻지 않는다. 종료하면 파이프 양쪽이 열려
+        # 시작·쓰기·읽기가 막혀도 다음 경로로 넘어갈 수 있다.
         while not self._stop.wait(0.25):
             deadline = self._deadline
             if deadline is not None and time.monotonic() >= deadline:
@@ -110,7 +110,7 @@ class _Analyzer:
             try:
                 return [_Token(*row) for row in self._exchange(text)]
             except (OSError, TypeError, ValueError):
-                # Re-run the original local path, including any tokenizer error.
+                # 토큰 분석 오류까지 포함해 원래 로컬 경로를 다시 수행한다.
                 self.close()
         if self._local is None:
             from kiwipiepy import Kiwi

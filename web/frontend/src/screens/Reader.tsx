@@ -67,7 +67,16 @@ const isTyping = (target: EventTarget | null) =>
   target instanceof HTMLElement && ['TEXTAREA', 'INPUT', 'SELECT'].includes(target.tagName)
 
 /** 고치기 칸에 적는 값 — 크기·각도는 적은 글 그대로(빈 값 = 자동), 기울여 쓰기는 자동·켬·끔. */
-type Draft = { translation: string; font: string; size: string; style: string; slant: 'auto' | 'on' | 'off'; angle: string }
+type Draft = {
+  translation: string
+  font: string
+  size: string
+  style: string
+  weight: string
+  slant: 'auto' | 'on' | 'off'
+  angle: string
+  offset: [number, number] | null
+}
 
 /** 사전에 넣을 항목 — old는 이 책에서 그 원문을 옮긴 표기(빈 값이면 책 대사는 그대로 둔다). */
 type TermEntry = { source: string; target: string; old: string }
@@ -80,6 +89,13 @@ const STATUS_TEXT: Record<string, string> = { excluded: '번역 안 함', failed
 const slantKey = (value: boolean | null | undefined): Draft['slant'] => (value == null ? 'auto' : value ? 'on' : 'off')
 const slantValue = (key: Draft['slant']) => (key === 'auto' ? null : key === 'on')
 
+const sameOffset = (a: [number, number] | null, b: [number, number] | null) =>
+  (a?.[0] ?? 0) === (b?.[0] ?? 0) && (a?.[1] ?? 0) === (b?.[1] ?? 0)
+
+/** 글 상자를 옮긴 만큼 민 상자. */
+const shifted = (box: Line['box'], offset: [number, number] | null): Line['box'] =>
+  offset ? [box[0] + offset[0], box[1] + offset[1], box[2] + offset[0], box[3] + offset[1]] : box
+
 /** 대사의 저장된 값에 아직 저장하지 않은 고침을 얹은 칸 값. */
 function draftOf(line: Line, edit: LineEdit = {}): Draft {
   const size = 'size' in edit ? edit.size : line.size
@@ -89,8 +105,10 @@ function draftOf(line: Line, edit: LineEdit = {}): Draft {
     font: edit.font ?? line.font,
     size: size == null ? '' : String(size),
     style: edit.style ?? line.style,
+    weight: edit.weight ?? line.weight,
     slant: slantKey('slant' in edit ? edit.slant : line.slant),
     angle: angle == null ? '' : String(angle),
+    offset: 'offset' in edit ? (edit.offset ?? null) : line.offset,
   }
 }
 
@@ -110,16 +128,16 @@ function editOf(line: Line, draft: Draft, page: PageLines): LineEdit | string {
   if (text !== line.translation.trim()) edit.translation = text
   if (draft.font !== line.font) edit.font = draft.font
   if (draft.style !== line.style) edit.style = draft.style
+  if (draft.weight !== line.weight) edit.weight = draft.weight
   const slant = slantValue(draft.slant)
   if (slant !== line.slant) edit.slant = slant
   const size = readNumber(draft.size, page.size_range, '글자 크기', 'px')
   if (typeof size === 'string') return size
   if (size !== line.size) edit.size = size === null ? null : Math.round(size)
-  if (line.kind === 'freeform') {
-    const angle = readNumber(draft.angle, page.angle_range, '회전 각도', '°')
-    if (typeof angle === 'string') return angle
-    if (angle !== line.angle) edit.angle = angle
-  }
+  const angle = readNumber(draft.angle, page.angle_range, '회전 각도', '°')
+  if (typeof angle === 'string') return angle
+  if (angle !== line.angle) edit.angle = angle
+  if (!sameOffset(draft.offset, line.offset)) edit.offset = draft.offset
   return edit
 }
 
@@ -178,7 +196,8 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
       setLines(data)
       fitRatio(data.size[0], data.size[1])
     } catch {
-      if (shownName.current === name) setLines(null)
+      // 다시 받지 못했으면 이 쪽에서 받아 둔 대사는 그대로 둔다 — 저장하지 않은 고침을 계속 보고 다시 저장할 수 있게
+      if (shownName.current === name) setLines((current) => (current?.page === name ? current : null))
     }
   }, [book.id, name, fitRatio])
 
@@ -220,6 +239,8 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
 
   // 저장하지 않은 고침 전부 — 확인한 고침에, 열어 둔 대사에 적은 것을 얹는다. 적은 값이 올바르지 않으면 오류 글
   const openLine = pageLines?.lines.find((line) => line.id === openId) ?? null
+  // 열어 둔 대사를 끌어 옮기는 중인가 — 쪽 위 미리 보기가 따라 움직인다
+  const dragged = !!(openLine && draft && !sameOffset(draft.offset, openLine.offset))
   const all = ((): Record<string, LineEdit> | string => {
     if (!openLine || !draft || !pageLines) return edits
     const edit = editOf(openLine, draft, pageLines)
@@ -311,7 +332,7 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
   const skipped = pageLines?.lines.filter((line) => line.status !== 'translated').length ?? 0
 
   const badgeOf = (line: Line) =>
-    !(line.id in edits) ? null : edits[line.id].translation === '' && line.status === 'translated' ? '삭제' : '수정'
+    !(line.id in edits) ? null : edits[line.id].translation === '' && line.status === 'translated' ? '원문' : '수정'
 
   // 다른 대사로 옮겨 가면 적던 것은 확인한 것으로 올린다 — 적은 값이 올바르지 않으면 그 대사에 머문다
   const open = (line: Line) => {
@@ -369,14 +390,14 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
     close()
   }
 
-  // 번역 삭제 — 번역을 비워 '번역 제외'로 저장한다. 다시 쓰면 그 자리는 지우지 않아 원문 그림이 그대로 남는다
+  // 원문으로 두기 — 번역을 비워 '번역 제외'로 저장한다. 다시 쓰면 그 자리는 지우지 않아 원문 그림이 그대로 남는다
   const deleteLine = () => {
     if (!openLine) return
     setEdits({ ...edits, [openLine.id]: { translation: '' } })
     close()
   }
 
-  // 되돌리기 — 확인한 고침을 모두 버리고, 열어 둔 대사에 적던 것도 저장된 값으로 돌린다
+  // 고친 내용 버리기 — 확인한 고침을 모두 버리고, 열어 둔 대사에 적던 것도 저장된 값으로 돌린다
   const revert = () => {
     setEdits({})
     if (openLine) setDraft(draftOf(openLine))
@@ -384,8 +405,12 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
   }
 
   // 저장하고 이 쪽 다시 쓰기 — 열어 둔 대사에 적던 것도 함께 저장한다
-  const saveLines = (edits: Record<string, LineEdit>, version: string) =>
-    put<Pick<PageLines, 'version'>>(`/api/books/${book.id}/lines/${encodeURIComponent(name)}`, { edits, version, compact: true })
+  const saveLines = async (edits: Record<string, LineEdit>, version: string) => {
+    const saved = await put<Pick<PageLines, 'version'> | null>(
+      `/api/books/${book.id}/lines/${encodeURIComponent(name)}`, { edits, version, compact: true })
+    if (!saved?.version) throw new Error('저장됐는지 확인하지 못했습니다. 고친 내용은 그대로 있으니 다시 저장하세요.')
+    return saved
+  }
 
   const saveAndRender = async () => {
     if (!pageLines) return
@@ -474,14 +499,14 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
       <span className="num">
         {unsaved
           ? typing
-            ? `고친 대사 ${unsaved}개(입력 중인 대사 포함)를 저장하면 이 쪽만 다시 씁니다. 몇 초면 끝납니다.`
-            : `고친 대사 ${unsaved}개를 쪽 위에 미리 보여 주고 있습니다. 저장하면 이 쪽만 다시 씁니다. 몇 초면 끝납니다.`
+            ? `고친 대사 ${unsaved}개(입력 중인 대사 포함)를 저장하면 이 쪽만 다시 씁니다. 보통 몇 초 걸립니다.`
+            : `고친 대사 ${unsaved}개를 쪽 위에 미리 보여 주고 있습니다. 저장하면 이 쪽만 다시 씁니다. 보통 몇 초 걸립니다.`
           : '번역은 저장했습니다. 이 쪽을 다시 써야 그림에 반영됩니다.'}
       </span>
       <div className="editbar-actions">
         {unsaved > 0 && (
           <button className="btn small" onClick={revert}>
-            되돌리기
+            고친 내용 버리기
           </button>
         )}
         <button className="btn small primary" onClick={saveAndRender} aria-disabled={bookBusy}>
@@ -511,7 +536,7 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
             ))}
           </div>
         ) : (
-          <span className="note">아직 번역 전 — 원본만 보입니다</span>
+          <span className="note">번역본이 아직 없어 원본만 보입니다</span>
         )}
         {canEdit && (
           <button className="btn" aria-pressed={panel} aria-label="고치기" onClick={() => (panel ? closePanel() : setPanel(true))}>
@@ -550,12 +575,16 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
                 {view !== 'original' && pageLines && (
                   <div className="previews" aria-hidden="true">
                     {pageLines.lines
-                      .filter((line) => line.id in edits || line.id in applying)
+                      .filter((line) => line.id in edits || line.id in applying || (line.id === openId && dragged))
                       .map((line) => (
                         <Preview
                           key={line.id}
                           line={line}
-                          edit={edits[line.id] ?? applying[line.id]}
+                          edit={
+                            line.id === openId && draft && dragged
+                              ? { ...edits[line.id], translation: draft.translation, offset: draft.offset }
+                              : (edits[line.id] ?? applying[line.id])
+                          }
                           size={pageLines.size}
                           original={original}
                         />
@@ -578,6 +607,23 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
                         badge={badgeOf(line)}
                         shown={panel}
                         active={line.id === openId}
+                        offset={
+                          view === 'original'
+                            ? null // 원본에서는 원문 글자가 있는 자리
+                            : line.id === openId && draft
+                              ? draft.offset
+                              : edits[line.id] && 'offset' in edits[line.id]
+                                ? (edits[line.id].offset ?? null)
+                                : line.offset
+                        }
+                        onMove={
+                          view !== 'original' && line.id === openId && draft && line.status === 'translated'
+                            ? (offset) => {
+                                setDraft((current) => (current ? { ...current, offset } : current))
+                                setDraftError('')
+                              }
+                            : undefined
+                        }
                         onOpen={() => open(line)}
                       />
                     ))}
@@ -601,7 +647,7 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
           </button>
           {!panel && editBar && <div className="stage-foot">{editBar}</div>}
           {bookBusy && typeset && !busy && (
-            <p className="stage-foot note">이 책을 번역하는 동안에는 고칠 수 없습니다. 끝난 뒤에 고치세요.</p>
+            <p className="stage-foot note">이 책을 작업하는 동안에는 고칠 수 없습니다. 끝난 뒤에 고치세요.</p>
           )}
         </div>
 
@@ -630,6 +676,7 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
                         page={pageLines}
                         draft={draft}
                         error={draftError}
+                        movable={view !== 'original'}
                         otherEdits={Object.keys(edits).filter((id) => id !== line.id).length}
                         onDraft={(patch) => {
                           setDraft((current) => (current ? { ...current, ...patch } : current))
@@ -670,7 +717,7 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
                 key={p.name}
                 className={`film${done ? '' : ' pending'}`}
                 aria-current={i === index ? 'page' : undefined}
-                aria-label={`${i + 1}쪽${done ? '' : ' (번역 전)'}`}
+                aria-label={`${i + 1}쪽${done ? '' : ' (번역본 없음)'}`}
                 onClick={() => i !== index && guard(() => onIndex(i))}
               >
                 <img
@@ -714,7 +761,7 @@ function boxStyle(box: Line['box'], size: [number, number]) {
   return { left: `${(x1 / w) * 100}%`, top: `${(y1 / h) * 100}%`, width: `${((x2 - x1) / w) * 100}%`, height: `${((y2 - y1) / h) * 100}%` }
 }
 
-/** 쪽 위 대사 자리 — 고치기 칸을 열면 번호와 점선이 드러난다. badge는 저장하지 않은 고침 ('고침' 또는 번역을 지운 '삭제'). */
+/** 쪽 위 대사 자리 — 고치기 칸을 열면 번호와 점선이 드러난다. badge는 저장하지 않은 고침 ('수정' 또는 번역을 지운 '원문'). */
 function Spot(props: {
   line: Line
   number: number
@@ -722,19 +769,66 @@ function Spot(props: {
   badge: string | null
   shown: boolean
   active: boolean
+  offset: [number, number] | null
+  onMove?: (offset: [number, number] | null) => void // 있으면 끌거나 화살표 키로 글 자리를 옮긴다
   onOpen: () => void
 }) {
-  const { line, number, size, badge, shown, active, onOpen } = props
+  const { line, number, size, badge, shown, active, offset, onMove, onOpen } = props
+  const drag = useRef<{ x: number; y: number; from: [number, number]; moved: boolean } | null>(null)
+  const [dx, dy] = offset ?? [0, 0]
+  // 글 상자가 쪽 밖으로 나가지 않게 막고, 제자리면 null
+  const within = (x: number, y: number): [number, number] | null => {
+    const nx = Math.round(Math.min(Math.max(x, -line.box[0]), size[0] - line.box[2]))
+    const ny = Math.round(Math.min(Math.max(y, -line.box[1]), size[1] - line.box[3]))
+    return nx || ny ? [nx, ny] : null
+  }
   const where = line.kind === 'bubble' ? '말풍선' : '말풍선 밖 글자'
   const label = line.status === 'translated' ? line.translation : `번역하지 않은 글자: ${line.original}`
-  const classes = ['spot', line.status, badge && 'edited', active && 'active', shown && 'shown'].filter(Boolean).join(' ')
+  const classes = ['spot', line.status, badge && 'edited', active && 'active', shown && 'shown', onMove && 'movable']
+    .filter(Boolean)
+    .join(' ')
   return (
     <button
       className={classes}
-      style={boxStyle(line.box, size)}
-      onClick={onOpen}
+      style={boxStyle(shifted(line.box, offset), size)}
+      onClick={() => {
+        const wasDrag = drag.current?.moved
+        drag.current = null
+        if (!wasDrag) onOpen()
+      }}
+      onPointerDown={(e) => {
+        if (!onMove || e.button !== 0) return
+        e.currentTarget.setPointerCapture(e.pointerId)
+        drag.current = { x: e.clientX, y: e.clientY, from: [dx, dy], moved: false }
+      }}
+      onPointerMove={(e) => {
+        const start = drag.current
+        const frame = e.currentTarget.offsetParent
+        if (!start || !onMove || !frame) return
+        if (!(e.buttons & 1)) {
+          drag.current = null
+          return
+        }
+        if (!start.moved && Math.hypot(e.clientX - start.x, e.clientY - start.y) < 4) return
+        start.moved = true
+        const scale = size[0] / frame.getBoundingClientRect().width
+        onMove(within(start.from[0] + (e.clientX - start.x) * scale, start.from[1] + (e.clientY - start.y) * scale))
+      }}
+      onKeyDown={(e) => {
+        const step = e.shiftKey ? 10 : 1
+        const by = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, -step], ArrowDown: [0, step] }[e.key]
+        if (!onMove || !by) return
+        e.preventDefault()
+        e.stopPropagation()
+        e.nativeEvent.stopPropagation()
+        onMove(within(dx + by[0], dy + by[1]))
+      }}
       data-line={line.id}
-      aria-label={`${number}번 ${where} 고치기 — ${label}`}
+      aria-label={
+        onMove
+          ? `${number}번 ${where} — 끌거나 화살표 키로 글 자리를 옮깁니다`
+          : `${number}번 ${where} 고치기 — ${label}`
+      }
     >
       {shown && (
         <span className="spot-no num" aria-hidden="true">
@@ -781,7 +875,7 @@ function Preview({ line, edit, size, original }: { line: Line; edit: LineEdit; s
     return <img className="preview-original" src={original} alt="" style={{ clipPath: clip }} draggable={false} />
   }
   // 말풍선은 테두리가 보이게 상자 안쪽에만 깐다
-  const [x1, y1, x2, y2] = line.box
+  const [x1, y1, x2, y2] = shifted(line.box, 'offset' in edit ? (edit.offset ?? null) : line.offset)
   const inset = line.kind === 'bubble' ? 0.12 : 0
   const box: Line['box'] = [x1 + (x2 - x1) * inset, y1 + (y2 - y1) * inset, x2 - (x2 - x1) * inset, y2 - (y2 - y1) * inset]
   const chosen = edit.size !== undefined ? edit.size : line.size // null = 자동
@@ -805,6 +899,7 @@ function LineEditor(props: {
   page: PageLines
   draft: Draft
   error: string
+  movable: boolean // 쪽 위에서 글 자리를 옮길 수 있는 보기인가 (원본만 볼 때는 아니다)
   otherEdits: number // 이 쪽에서 이 대사 말고 고쳐 둔 대사 수
   onDraft: (patch: Partial<Draft>) => void
   onCancel: () => void
@@ -812,7 +907,7 @@ function LineEditor(props: {
   onDelete: () => void
   onAddTerm: (entry: TermEntry) => Promise<string | null>
 }) {
-  const { bookId, line, number, page, draft, error, otherEdits, onDraft, onCancel, onCommit, onDelete, onAddTerm } = props
+  const { bookId, line, number, page, draft, error, movable, otherEdits, onDraft, onCancel, onCommit, onDelete, onAddTerm } = props
   const textRef = useRef<HTMLTextAreaElement>(null)
   const originalRef = useRef<HTMLParagraphElement>(null)
   // 원문에서 드래그해 고른 글자, 사전에 넣는 칸을 연 원문 (null = 대사 고치기)
@@ -845,6 +940,25 @@ function LineEditor(props: {
 
   const excluded = line.status !== 'translated'
   const styleName = (id: string) => page.styles.find((s) => s.id === id)?.label ?? id
+  const lookStyle = draft.style || line.style_auto
+  const weightFixed = lookStyle === 'narration' // 해설 글씨는 굵기를 따로 고르지 않는다
+  const weightAuto = page.weights.find((w) => lookStyle === 'standard' && w.id === line.weight_auto)?.label
+  // 글꼴을 자동으로 두면 쓰는 글꼴 — 지금 고른 글씨체와 굵기를 따른다 (대사의 굵기를 모르면 이름을 적지 않는다)
+  const autoFont = page.style_fonts[lookStyle === 'standard' ? draft.weight || line.weight_auto : lookStyle]
+  const allAuto =
+    !draft.font && !draft.size && !draft.style && !draft.weight && draft.slant === 'auto' && !draft.angle &&
+    !draft.offset && line.translation_auto == null
+  const resetToAuto = () =>
+    onDraft({
+      font: '',
+      size: '',
+      style: '',
+      weight: '',
+      slant: 'auto',
+      angle: '',
+      offset: null,
+      ...(line.translation_auto != null ? { translation: line.translation_auto } : {}),
+    })
   const keys = (e: ReactKeyboardEvent) => {
     if (e.key === 'Escape') {
       e.preventDefault()
@@ -912,7 +1026,7 @@ function LineEditor(props: {
           aria-describedby="line-text-hint"
         />
         <span className="le-hint" id="line-text-hint">
-          Enter를 누른 자리에서 줄을 바꿉니다. 나머지는 자동으로 나눕니다.
+          Enter나 Shift+Enter로 줄을 나누면 나눈 그대로 씁니다. 나누지 않으면 자동으로 나눕니다.
         </span>
       </div>
       <section className="le-look" aria-labelledby="line-look-label">
@@ -931,10 +1045,26 @@ function LineEditor(props: {
               ))}
             </select>
           </label>
+          <label title={weightFixed ? '해설 글씨는 굵기를 따로 고르지 않습니다' : undefined}>
+            굵기
+            <select
+              name="line-weight"
+              value={weightFixed ? '' : draft.weight}
+              disabled={weightFixed}
+              onChange={(e) => onDraft({ weight: e.target.value })}
+            >
+              <option value="">{weightAuto ? `자동 (${weightAuto})` : '자동'}</option>
+              {page.weights.map((w) => (
+                <option key={w.id} value={w.id}>
+                  {w.label}
+                </option>
+              ))}
+            </select>
+          </label>
           <label>
             글꼴
             <select name="line-font" value={draft.font} onChange={(e) => onDraft({ font: e.target.value })}>
-              <option value="">자동 ({page.font_labels?.[line.font_auto] ?? line.font_auto})</option>
+              <option value="">{autoFont ? `자동 (${page.font_labels?.[autoFont] ?? autoFont})` : '자동'}</option>
               {page.fonts.map((f) => (
                 <option key={f} value={f}>
                   {page.font_labels?.[f] ? `${page.font_labels[f]} (윈도우 글꼴)` : f}
@@ -976,6 +1106,20 @@ function LineEditor(props: {
           </label>
         </div>
       </section>
+      <p className="le-hint le-move">
+        {draft.offset
+          ? `글 자리를 옮겼습니다 (가로 ${draft.offset[0]}, 세로 ${draft.offset[1]}).`
+          : excluded
+            ? '번역을 넣어 저장하면 글 자리도 옮길 수 있습니다.'
+            : movable
+              ? '쪽 위의 파란 상자를 끌면 글 자리를 옮깁니다. 화살표 키로 조금씩 옮길 수도 있습니다.'
+              : '글 자리는 ‘번역’이나 ‘나란히’ 보기에서 옮길 수 있습니다.'}
+        {draft.offset && (
+          <button type="button" className="le-link" onClick={() => onDraft({ offset: null })}>
+            제자리로
+          </button>
+        )}
+      </p>
       {error && (
         <p className="le-error" role="alert">
           {error}
@@ -984,9 +1128,17 @@ function LineEditor(props: {
       <div className="le-foot">
         {!excluded && (
           <button className="btn small ghost le-delete" onClick={onDelete} title="번역을 지우고, 다시 쓸 때 이 자리를 원문 그림 그대로 둡니다">
-            번역 삭제
+            원문으로 두기
           </button>
         )}
+        <button
+          className="btn small ghost"
+          onClick={resetToAuto}
+          disabled={allAuto}
+          title="글자 모양을 모두 자동으로 돌리고, 고친 번역문은 처음 번역으로 되돌립니다"
+        >
+          자동으로 되돌리기
+        </button>
         <span className="grow" />
         <button className="btn small ghost" onClick={onCancel}>
           취소

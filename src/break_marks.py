@@ -13,9 +13,53 @@ from src import phrase_rules
 BREAK_MARK = "|"
 _MARK_OR_SPACE = re.compile(r"(\s*\|[\s|]*|\s+)")
 # 이 부호로 끝난 말 뒤의 띄어쓰기는 표시가 없어도 끊어 읽는 자리로 둔다
-_PHRASE_END_MARKS = ",.!?…⋯~〜—！？"
+_PHRASE_END_MARKS = phrase_rules.PHRASE_END_MARKS
 _TIGHT_SPOTS_LIMIT = 20000
 _tight_spots = {}
+
+
+class _Marks(dict):
+    """이 쪽에서 직접 정하기 전에 조회한 글과 변경 순서를 따로 둔다."""
+
+    def __init__(self):
+        super().__init__()
+        self.reads = set()
+        self.written = set()
+        self.changes = []
+
+    def get(self, key, default=None):
+        if key not in self.written:
+            self.reads.add(key)
+        return super().get(key, default)
+
+    def pop(self, key, default=None):
+        self.written.add(key)
+        self.changes.append((key, None))
+        return super().pop(key, default)
+
+    def __setitem__(self, key, value):
+        self.changes.append((key, value))
+        super().__setitem__(key, value)
+
+
+def track_typeset_marks():
+    """독립 식자 작업자에서 한 쪽에 대한 조회·변경 기록을 새로 시작한다."""
+    global _tight_spots
+    _tight_spots = _Marks()
+    return _tight_spots
+
+
+def commit_typeset_marks(reads, changes):
+    # 앞 쪽의 표시를 참조했거나 오래된 항목을 덜어낼 수 있으면 원래 함수로 다시 그린다.
+    table = _tight_spots
+    if not reads.isdisjoint(table) or len(table) + len(changes) >= _TIGHT_SPOTS_LIMIT:
+        return False
+    for key, value in changes:
+        if value is None:
+            table.pop(key, None)
+        else:
+            table[key] = value
+    return True
 
 
 def split_break_marks(text):

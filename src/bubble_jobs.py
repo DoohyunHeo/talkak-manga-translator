@@ -1,4 +1,4 @@
-"""말풍선 대사의 식자 일감을 만든다 — 목표 영역과 글자 모양을 정하고 가로·세로 계획을 세워 고른다."""
+"""말풍선 대사의 첫 식자 계획을 고른다. 뒤 검수에서 크기나 방향이 달라질 수 있다."""
 import functools
 import logging
 import math
@@ -15,7 +15,7 @@ from src.text_layout import (
     resolve_bubble_style, rewrap_horizontal_at_size, largest_fitting_size, short_word_forced_break,
     short_word_split,
 )
-from src.font_strokes import hollow_font
+from src.font_strokes import hollow_font, with_stroke_floor
 from src.text_filters import dialogue_size
 from src.text_renderer import (
     full_cell_marks, has_corner_marks, measure_text, measure_vertical_text, replace_unsupported_chars,
@@ -27,6 +27,11 @@ from src.text_wrapping import (
 )
 from src.speech_groups import attached_boxes, bubble_panels, panel_sides, same_size_px, speech_px
 from src.speech_weights import unify_speech_styles
+from src.bubble_geometry import (
+    bubble_anchor as _bubble_anchor, outward_rect as _outward_rect, bubble_target_rect as _bubble_target_rect, TARGET_MIN_WIDTH as _TARGET_MIN_WIDTH,
+    paper_interior as _paper_interior, TONED_PAPER_LUMA as _TONED_PAPER_LUMA, box_around_text as _box_around_text,
+    flat_ends as _flat_ends,
+)
 
 logger = logging.getLogger(__name__)
 # 설정 '외침은 기울여 쓰기'가 적용될 때 글리프에 주는 가로 기울임: 10도의 탄젠트.
@@ -37,20 +42,6 @@ def page_dialogue_px(page_data):
     """쪽 대사 중앙 크기 — 말풍선이 적은 쪽은 책 전체 대사 중앙(글씨체 판정 때 붙임)으로 (말풍선이 하나뿐인 쪽은
     크기 맞추기·키우기의 기준이 없다)."""
     return dialogue_size(page_data.speech_bubbles, getattr(page_data, "book_dialogue_px", None))
-
-
-def _bubble_anchor(bubble_box, interior):
-    """말풍선 안 글자를 가운데 정렬로 놓을 기준점 (x, y).
-
-    안쪽 흰 영역(interior)을 잴 수 있으면 그 무게중심 — 칸 벽·모서리에 잘린 말풍선은 보이는 부분의 가운데가 탐지 상자
-    가운데보다 벽 쪽에 있다. 원문 글자 상자는 따르지 않는다 (일본어 세로 글은 말풍선 한쪽에 치우친 일이 많아, 그 가운데를
-    따르면 한국어 가로 식자가 위·옆으로 떠 보인다). 잴 수 없으면(검은·톤 말풍선) 상자 가운데.
-    """
-    if interior is not None:
-        center_x, center_y = bubble_shape.interior_center(interior)
-        return int(round(center_x)), int(round(center_y))
-    x1, y1, x2, y2 = bubble_box[:4]
-    return (x1 + x2) // 2, (y1 + y2) // 2
 
 
 @dataclass
@@ -153,14 +144,10 @@ def rewrap_allowed(element) -> bool:
     """줄바꿈 대안을 만들어도 되는 텍스트인지.
 
     기존 줄바꿈 전략은 연속 공백/탭을 한 칸으로 정리하므로, 원문 번역에 의도된
-    연속 공백·탭이 있으면 보존을 증명할 수 없어 줄바꿈 대안을 만들지 않는다.
+    연속 공백·탭이 있으면 보존을 증명할 수 없어 줄바꿈 대안을 만들지 않는다. 사용자가 줄을 나눠 적은 글도 만들지 않는다.
     """
     text = element.translated_text or ""
-    return "\t" not in text and "  " not in text
-
-
-def _outward_rect(x1, y1, x2, y2):
-    return (int(math.floor(x1)), int(math.floor(y1)), int(math.ceil(x2)), int(math.ceil(y2)))
+    return "\t" not in text and "  " not in text and not element.keeps_breaks
 
 
 def _bubble_safe_rect(bubble_box, target_width, target_height):
@@ -179,16 +166,6 @@ def _bubble_safe_rect(bubble_box, target_width, target_height):
     if rect[2] <= rect[0] or rect[3] <= rect[1]:
         return _outward_rect(x1, y1, x2, y2)
     return rect
-
-
-def _bubble_target_rect(bubble_box, target_width, target_height, center=None):
-    """글자 덩어리가 놓일 사각 영역 — 기준점(center) 둘레, 없으면 상자 가운데 둘레."""
-    if center is not None:
-        cx, cy = center
-    else:
-        cx = (bubble_box[0] + bubble_box[2]) / 2
-        cy = (bubble_box[1] + bubble_box[3]) / 2
-    return _outward_rect(cx - target_width / 2, cy - target_height / 2, cx + target_width / 2, cy + target_height / 2)
 
 
 # 식자 검수는 글자 잉크를 말풍선 안쪽 흰 모양(bubble_shape.bubble_interior)의 테두리에서 글자 크기의 이 배 안쪽에 둔다 —
@@ -289,24 +266,18 @@ def _final_bubble_plan(element, anchor, target_width, target_height, font_path, 
     return (grown[0], grown[1], True) if grown is not None else (element, plan, False)
 
 
-# 안쪽 흰 폭으로 줄인 목표 폭의 바닥 — 말풍선 상자 폭의 이 배. 잰 폭이 이 바닥에 걸리면 말풍선 속의 톤·무늬·비치는 그림 틈을
-# 잰 것일 수 있어, 구멍을 메운 안쪽 흰 영역의 폭(bubble_shape.interior_width)으로 다시 본다. 그 폭도 바닥을 못 넘고 말풍선
-# 가운데가 흰 종이가 아니면 안쪽 폭을 잴 수 없는 말풍선으로 보고 상자 기준 폭을 쓴다 — 톤 틈의 폭으로 맞추면 넓은 말풍선에
-# 두세 글자짜리 줄이 여럿 쌓인다
-_TARGET_MIN_WIDTH = 0.4
-
-
-def _bubble_target_size(bubble, element, page_gray):
+def _bubble_target_size(bubble, element, page_gray, *, raw_interior=None, inner_width=None):
     """(목표 폭, 목표 높이, 다시 맞춰 볼 넓은 줄 폭) — 말풍선 상자에서 여백을 빼고, 안쪽 흰 폭을 잴 수 있으면 그 안으로 줄인다."""
     bubble_width = bubble.bubble_box[2] - bubble.bubble_box[0]
     bubble_height = bubble.bubble_box[3] - bubble.bubble_box[1]
     target_width = bubble_width * (1.0 - (config.BUBBLE_PADDING_RATIO * 2))
     target_height = bubble_height * (1.0 - (config.BUBBLE_PADDING_RATIO * 2))
     wide_width = target_width
-    inner = bubble_shape.inner_width(page_gray, bubble.bubble_box)
+    inner = (inner_width or bubble_shape.inner_width)(page_gray, bubble.bubble_box)
     margin = 2 * _TEXT_MARGIN_RATIO * float(element.font_size or 0)
     if inner is not None and inner - margin < _TARGET_MIN_WIDTH * bubble_width:
-        filled = bubble_shape.interior_width(bubble_shape.bubble_interior(page_gray, bubble.bubble_box, element.text_box))
+        get_interior = raw_interior or bubble_shape.bubble_interior
+        filled = bubble_shape.interior_width(get_interior(page_gray, bubble.bubble_box, element.text_box, bridged=True))
         if filled is not None and filled - margin >= _TARGET_MIN_WIDTH * bubble_width:
             inner = max(inner, filled)
         elif not bubble_shape.is_paper_middle(page_gray, bubble.bubble_box):
@@ -421,7 +392,6 @@ def _panel_shouts(page_data, page_gray, slanted, heavy):
 # 화소가 _TONED_SHARE 이상이고 어두운 화소가 _TONED_MAX_DARK 미만이면(먹칠 바탕은 글자색을 따로 정한다) 흰 테두리를 두른다.
 # 원문 글자 모양을 재서 테두리나 흰 글자색을 이미 정한 글, 속 빈 글꼴은 그대로 둔다. 테두리 전체 두께는 원문 글자 크기의
 # _TONED_RIM_RATIO배(_TONED_RIM_PX 사이) — 글자 밖으로 보이는 폭은 그 절반
-_TONED_PAPER_LUMA = 200  # 이 밝기 미만이면 흰 종이가 아니다
 _TONED_SHARE = 0.2
 _TONED_MAX_DARK = 0.5
 _TONED_RIM_RATIO = 0.14
@@ -435,57 +405,110 @@ def _toned_bubble_rim(page_gray, element, style, font_path):
     region = page_gray[y1:y2, x1:x2]
     if region.size == 0:
         return style
-    if (float((region < _TONED_PAPER_LUMA).mean()) < _TONED_SHARE
-            or float((region < DARK_BACKGROUND_LUMA).mean()) >= _TONED_MAX_DARK):
+    band = (element.look or {}).get("white_band")
+    if band is False or (band is None and (
+            float((region < _TONED_PAPER_LUMA).mean()) < _TONED_SHARE
+            or float((region < DARK_BACKGROUND_LUMA).mean()) >= _TONED_MAX_DARK)):
         return style
     width = min(_TONED_RIM_PX[1], max(_TONED_RIM_PX[0], _TONED_RIM_RATIO * float(element.font_size or 0)))
     return replace(style, stroke_width=width, stroke_color=(255, 255, 255))
 
 
-# 글 상자가 말풍선 상자 옆으로 크게 나가 있으면 탐지 상자가 말풍선의 일부만 잡은 것이다 — 쪽을 가로지르는 넓은 해설 띠, 괘선으로
-# 나뉜 상자. 글 상자가 상자 폭의 _STRETCH_MIN배 넘게 옆으로 나가 있고, 글 상자의 좌우 끝까지 넓힌 상자에서 새로 든 곳이 지운
-# 그림에서 흰 종이(밝기 _TONED_PAPER_LUMA 이상인 화소가 _STRETCH_PAPER 이상)이면 넓힌 상자를 그 말풍선의 상자로 쓴다. 말풍선에
-# 걸친 효과음이나 그림이 글 상자에 딸려 온 곳은 흰 종이가 아니라 탐지 상자 그대로 둔다. 넓힌 상자는 안쪽 흰 영역과 안쪽 흰 폭에
-# 맞추지 않고 상자 기준으로 식자한다 — 괘선으로 나뉜 상자에서는 그 값들이 괘선 사이의 띠 하나를 가리킨다
-_STRETCH_MIN = 1 / 3
-_STRETCH_PAPER = 0.9
+# 흰 종이가 아닌 바탕에서 흰 테두리를 두르는 검은 말풍선 글은 테두리를 원문 폭에 맞춘다. 원문 폭은 글마다 잰 값이고
+# (_source_rim), 못 잰 글은 같은 칸의 비슷한 크기 글에서 잰 값을 따른다 — 한 칸 안에서 테두리 굵기가 갈리지 않게.
+# 잰 폭은 1px 남짓 두껍게 나와 _RIM_BIAS_PX를 빼고, 글자 크기의 _RIM_MAX_RATIO배와 _RIM_MAX_PX를 넘지 않게 한다.
+# 가는 글꼴의 획은 두꺼운 테두리에 묻히므로 획 폭을 테두리 폭의 _RIM_STROKE_SHARE배까지 받쳐 준다
+_RIM_BIAS_PX = 1.0
+_RIM_MAX_RATIO = 0.18
+_RIM_MAX_PX = 8.0
+_RIM_STROKE_SHARE = 0.6
 
 
-def _box_around_text(page_gray, bubble):
-    """식자에 쓸 말풍선 상자 — 넓힐 까닭이 없으면 탐지 상자 그대로(같은 객체)."""
-    box, text = bubble.bubble_box, bubble.text_element.text_box
-    if page_gray is None:
-        return box
-    out_x = max(0.0, box[0] - text[0]) + max(0.0, text[2] - box[2])
-    if out_x <= _STRETCH_MIN * (box[2] - box[0]):
-        return box
-    height, width = page_gray.shape
-    x1, y1 = max(0, int(min(box[0], text[0]))), max(0, int(box[1]))
-    x2, y2 = min(width, int(np.ceil(max(box[2], text[2])))), min(height, int(np.ceil(box[3])))
-    if x2 <= x1 or y2 <= y1:  # 쪽 밖에 놓인 상자
-        return box
-    added = np.ones((y2 - y1, x2 - x1), dtype=bool)
-    added[max(0, int(box[1]) - y1):max(0, int(box[3]) - y1), max(0, int(box[0]) - x1):max(0, int(box[2]) - x1)] = False
-    if not added.any() or float((page_gray[y1:y2, x1:x2][added] >= _TONED_PAPER_LUMA).mean()) < _STRETCH_PAPER:
-        return box
-    return [x1, y1, x2, y2]
+def _source_rim(look):
+    """검은 글자에 두른 원문 흰 테두리의 잰 폭 px — 못 쟀거나 테두리 없이 쓴 것이 확인됐으면 0."""
+    if not look or "dark" in (look.get("bare") or ()):
+        return 0.0
+    if look.get("rim_px") and look.get("rim_polarity") == "dark":
+        return float(look["rim_px"])
+    return float(look.get("outline_px") or 0.0) if look.get("outline") and look.get("polarity") == "dark" else 0.0
+
+
+def _bubble_rims(page_data, page_gray):
+    """{말풍선 번호: 맞출 원문 테두리 폭 px} — 테두리 없이 쓴 것이 확인된 글(look["bare"])과 흰 글자는 이웃을 따르지 않는다."""
+    texts = {i: bubble.text_element for i, bubble in enumerate(page_data.speech_bubbles) if bubble.text_element.translated_text}
+    rims = {i: px for i, px in ((i, _source_rim(text.look)) for i, text in texts.items()) if px > 0}
+    followers = [i for i, text in texts.items() if i not in rims and (text.look or {}).get("polarity") != "light"
+                 and "dark" not in ((text.look or {}).get("bare") or ())]
+    if not rims or not followers:
+        return rims
+    panels = bubble_panels(page_data, page_gray, [*rims, *followers])
+    followed = {}
+    for i in followers:
+        near = [px for j, px in rims.items() if panels.get(i) is not None and panels.get(j) == panels[i]
+                and same_size_px(texts[j], texts[i], source=speech_px)]
+        if near:
+            followed[i] = float(np.median(near))
+    return {**rims, **followed}
+
+
+def _follow_bubble_rim(element, style, font_path, rim_px):
+    if (not rim_px or not element.font_size or style.stroke_width <= 0 or sum(style.color[:3]) > 3 * 128
+            or min(style.stroke_color[:3]) < 200 or hollow_font(font_path)[0]):
+        return style
+    visible = min(_RIM_MAX_PX, _RIM_MAX_RATIO * float(element.font_size), float(rim_px) - _RIM_BIAS_PX)
+    if 2.0 * visible <= style.stroke_width:
+        return style
+    return with_stroke_floor(replace(style, stroke_width=2.0 * visible),
+                             max(style.min_stroke_px, _RIM_STROKE_SHARE * visible))
+
+
+def _speech_geometry_cache(page_gray):
+    # 같은 지운 바탕과 상자로 잰 내부·폭만 이 쪽에서 다시 쓴다.
+    raw_shapes, widths = {}, {}
+
+    def raw_interior(gray, box, text_box, *, bridged):
+        if gray is not page_gray or gray is None:
+            return bubble_shape.bubble_interior(gray, box, text_box, bridged=bridged)
+        key = (tuple(box[:4]), tuple(text_box[:4]), bridged)
+        if key not in raw_shapes:
+            raw_shapes[key] = bubble_shape.bubble_interior(gray, box, text_box, bridged=bridged)
+        return raw_shapes[key]
+
+    def inner_width(gray, box):
+        if gray is not page_gray or gray is None:
+            return bubble_shape.inner_width(gray, box)
+        key = tuple(box[:4])
+        if key not in widths:
+            widths[key] = bubble_shape.inner_width(gray, box)
+        return widths[key]
+
+    return raw_interior, inner_width
+
+
+def _page_speech_geometry(page_data, page_gray):
+    boxes = {index: _box_around_text(page_gray, bubble)
+             for index, bubble in enumerate(page_data.speech_bubbles) if bubble.text_element.translated_text}
+    raw_interior, inner_width = _speech_geometry_cache(page_gray)
+
+    interiors = {}
+    for index, box in boxes.items():
+        detected = page_data.speech_bubbles[index]
+        interiors[index] = (_paper_interior(page_gray, box, detected.text_element.text_box,
+                                             raw_interior=raw_interior, inner_width=inner_width)
+                            if box is detected.bubble_box else None)
+    return boxes, interiors, raw_interior, inner_width
 
 
 def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, joined=None) -> List[TextJob]:
-    """쪽 말풍선마다 글씨체·목표 영역·방향을 정한 식자 계획 — 맞닿은 말풍선의 글씨체도 여기서 맞춘다.
+    """쪽 말풍선마다 글씨체와 목표 영역을 정해 초기 방향을 고른다. 맞닿은 말풍선의 글씨체도 맞춘다.
     skip_steps·trace는 글씨 모양·굵기 맞추기 단계를 끄고 지켜볼 때 쓴다 (unify_speech_styles). joined는 이 쪽에서 이미 잰
     붙은 말풍선 무리 — 주지 않으면 글씨체를 맞출 때 잰다."""
     jobs = []
     dialogue_px = page_dialogue_px(page_data)
     unify_speech_styles(page_data, page_gray, skip_steps, trace, joined)
-    boxes = {index: _box_around_text(page_gray, bubble)
-             for index, bubble in enumerate(page_data.speech_bubbles) if bubble.text_element.translated_text}
-    interiors = {}
-    for index, box in boxes.items():
-        detected = page_data.speech_bubbles[index]
-        interiors[index] = (bubble_shape.bubble_interior(page_gray, box, detected.text_element.text_box)
-                            if box is detected.bubble_box else None)
+    boxes, interiors, raw_interior, inner_width = _page_speech_geometry(page_data, page_gray)
     slanted_bubbles = _slanted_bubbles(page_data, interiors, page_gray)
+    bubble_rims = _bubble_rims(page_data, page_gray)
     for index, bubble in enumerate(page_data.speech_bubbles):
         element = bubble.text_element
         if not element.translated_text:
@@ -504,7 +527,8 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
             bubble = replace(bubble, bubble_box=bubble_shape.dark_box(page_gray, bubble.bubble_box) or bubble.bubble_box)
         anchor = _bubble_anchor(bubble.bubble_box, interior)
         center = anchor if interior is not None else None
-        target_width, target_height, wide_width = _bubble_target_size(bubble, element, None if stretched else page_gray)
+        target_width, target_height, wide_width = _bubble_target_size(
+            bubble, element, None if stretched else page_gray, raw_interior=raw_interior, inner_width=inner_width)
         logger.debug(
             f"[bubble] '{element.translated_text[:15]}...' "
             f"bubble=({bubble.bubble_box[2] - bubble.bubble_box[0]}x{bubble.bubble_box[3] - bubble.bubble_box[1]}) "
@@ -516,6 +540,7 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
         style = apply_text_look(style, look_for_font(element.look, font_path, element.font_size), freeform=False,
                                 font_size=element.font_size) or style
         style = _toned_bubble_rim(page_gray, element, style, font_path)
+        style = _follow_bubble_rim(element, style, font_path, bubble_rims.get(index))
         # 기울여 쓰기 — 번역 고치기에서 정했으면 그대로, 아니면 설정 '외침은 기울여 쓰기'가 고른 말풍선만
         # (_slanted_bubbles). 가로 계획만 기울인다 (세로 후보는 똑바로)
         slanted = element.slant_choice if element.slant_choice is not None else index in slanted_bubbles
@@ -777,27 +802,8 @@ def _stand_single_words(page_data, jobs, page_gray=None):
 # 칸 벽이나 쪽 가장자리에 잘린 말풍선 —보이는 흰 자리의 가운데에 놓은 글 덩어리가 원문 글 자리보다 벽에서 한참 멀면 벽 쪽으로
 # 옮긴다 (원문은 잘린 말풍선의 글을 벽 가까이에 두는 일이 많다). 원문 글 상자의 가운데와 벽 쪽 끝은 넘지 않고, 벽에서는
 # 테두리 검수 여백(OUTLINE_MARGIN_RATIO)을 지킨다. 조금 옮겨지는 글은 그대로 둔다 — 원문보다 넓은 번역이 테두리에 붙는다
-_WALL_FLAT_SHARE = 0.6  # 안쪽 흰 영역의 한쪽 끝이 1화소 안으로 곧게 이어져야 하는 몫 (영역 높이의)
 _WALL_NEAR_PX = 6       # 그 곧은 끝과 칸의 변·쪽 가장자리 사이로 허용하는 거리
 _WALL_PULL_MIN = 0.5    # 글자 크기의 이 배 이상 옮겨질 때만
-
-
-def _flat_ends(interior):
-    """안쪽 흰 영역의 (왼쪽 끝이 곧은가, 오른쪽 끝이 곧은가, 왼쪽 끝 x, 오른쪽 끝 다음 x) — x는 쪽 좌표. 영역이 너무
-    작으면 None. 잘라 본 그림의 가장자리에 닿은 끝은 곧다고 보지 않는다 (그 너머를 모른다)."""
-    region = interior[0] > 0
-    rows, columns = np.nonzero(region.any(axis=1))[0], np.nonzero(region.any(axis=0))[0]
-    if len(rows) < 8 or len(columns) < 8:
-        return None
-    top, bottom, left, right = int(rows[0]), int(rows[-1]), int(columns[0]), int(columns[-1])
-    part = region[top:bottom + 1]
-    filled = part.any(axis=1)
-    firsts = np.where(filled, part.argmax(axis=1), part.shape[1])
-    lasts = np.where(filled, part.shape[1] - 1 - part[:, ::-1].argmax(axis=1), -1)
-    enough = _WALL_FLAT_SHARE * len(part)
-    flat_left = left > 0 and int((firsts <= left + 1).sum()) >= enough
-    flat_right = right < region.shape[1] - 1 and int((lasts >= right - 1).sum()) >= enough
-    return flat_left, flat_right, interior[1] + left, interior[1] + right + 1
 
 
 def _wall_pull(job, sides, page_width):
@@ -878,9 +884,9 @@ DARK_BACKGROUND_LUMA = 100  # 이보다 어두운 픽셀을 먹칠로 본다
 def look_for_font(look, font_path, font_size):
     """그 글꼴로 그릴 때 따를 원문 글자 모양. 속 빈(외곽선) 글꼴은 테두리가 글자 몸통을 채우므로, 외곽선을 확인한 글이면
     글자색과 테두리색을 맞바꾸고 테두리 폭을 획 속을 메울 만큼으로 둔다 — 몸통과 외곽선의 색이 원문과 같아진다.
-    속 빈 글꼴은 원문 글자색(tint)을 따르지 않는다. 그 밖의 글꼴·모양은 그대로."""
-    if look and look.get("tint") and hollow_font(font_path)[0]:
-        look = {key: value for key, value in look.items() if key != "tint"}
+    속 빈 글꼴은 원문 글자색(tint)과 색 테두리(rim_tint)를 따르지 않는다. 그 밖의 글꼴·모양은 그대로."""
+    if look and (look.get("tint") or look.get("rim_tint")) and hollow_font(font_path)[0]:
+        look = {key: value for key, value in look.items() if key not in ("tint", "rim_tint")}
     if not look or not look.get("outline") or not look.get("polarity"):
         return look
     hollow, half_width = hollow_font(font_path)

@@ -1,0 +1,442 @@
+"""배치를 검사한 뒤 같은 칸의 말풍선 밖 팝 글꼴을 함께 조정한다."""
+from dataclasses import replace
+
+import cv2
+import numpy as np
+
+from src import config, typeset_qa as qa
+from src.body_size import letter_heights as _letter_heights
+from src.font_attributes import is_hollow_lettering_wide
+from src.font_relative import SHAPE_MIN_PROB
+from src.font_strokes import hollow_font, synthetic_bold_amount, with_font_stroke_floor
+from src.freeform_rows import inside as _inside, replay as _replay
+from src.reading_order import find_panels
+from src.text_renderer import render_text_layer as _render_text_layer
+
+
+def _cell(box, panels):
+    if box is None or len(panels) < 2:
+        return None
+    hits = [p.cell for p in panels if _inside(box[:4], p.cell)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _same_cut(a, b):
+    if not a or not b:
+        return False
+    x, y, r, s = a
+    u, v, w, z = b
+    common = max(0, min(r, w) - max(x, u)) * max(0, min(s, z) - max(y, v))
+    return common > 0 and common >= .9 * ((r - x) * (s - y) + (w - u) * (z - v) - common)
+
+
+def _decorated(original, members):
+    lines = {tuple(round(x) for x in (e.line_box or e.text_box)[:4]) for e in members}
+    return len(lines) >= 2 and all(
+        e.font_style_raw == "pop" and (e.font_style_scores or {}).get("pop", 0) >= SHAPE_MIN_PROB["pop"]
+        and is_hollow_lettering_wide(original, e.text_box, round(e.visible_size or e.font_size))
+        for e in members)
+
+
+def _groups(page, ground, screen_groups, indices):
+    texts = page.freeform_texts
+    boxes = [e.text_box for e in page.text_elements() if e.text_box is not None]
+    before, after = (find_panels(image, boxes) for image in (page.image_rgb, ground))
+    groups = {}
+    for i in indices:
+        box = texts[i].text_box
+        a, b = _cell(box, before), _cell(box, after)
+        if not _same_cut(a, b):
+            return
+        groups.setdefault((a, b), set()).add(i)
+    for cells, group in groups.items():
+        if any(texts[i].user_edited for i in group):
+            continue
+        for screen in screen_groups:
+            ids = {i for kind, i in screen if kind == "freeform"}
+            if not group.intersection(ids):
+                continue
+            if len(ids) != len(screen) or not ids <= group or _decorated(page.image_rgb, [texts[i] for i in ids]):
+                break
+        else:
+            yield cells, sorted(group)
+
+
+def _hollow_centers(gray, size):
+    """검은 테로 둘러싸인 흰 획을 낱자마다 하나씩 센다."""
+    contours, tree = cv2.findContours((gray < 128).astype(np.uint8), cv2.RETR_CCOMP,
+                                      cv2.CHAIN_APPROX_SIMPLE)
+    if tree is None:
+        return []
+    centers = []
+    for i, (_, _, child, parent) in enumerate(tree[0]):
+        if parent >= 0 or child < 0:
+            continue
+        x, y, w, h = cv2.boundingRect(contours[i])
+        if not (.5 * size <= min(w, h) and max(w, h) <= 1.5 * size):
+            continue
+        if not x or not y or x + w >= gray.shape[1] or y + h >= gray.shape[0]:
+            continue
+        while child >= 0:
+            hole = contours[child]
+            _, _, a, b = cv2.boundingRect(hole)
+            area = cv2.contourArea(hole)
+            # 작은 글자 구멍과 단순한 네모·동그라미를 거른다.
+            if (max(a, b) >= .75 * max(w, h) and area >= .15 * w * h
+                    and area < .75 * a * b):
+                centers.append((x + w / 2, y + h / 2))
+                break
+            child = tree[0, child, 0]
+    return centers
+
+
+def _repeated(gray, size):
+    """나란한 두 열이나 두 줄에 속 빈 낱자가 두 개씩 이어지는지 본다."""
+    centers = _hollow_centers(gray, size)
+    if len(centers) < 4:
+        return False
+    for points in (centers, [(y, x) for x, y in centers]):
+        pairs = [(x, y, u, v) for x, y in points for u, v in points
+                 if abs(x - u) <= .5 * size and .7 * size <= v - y <= 1.6 * size]
+        for x, y, u, v in pairs:
+            for a, b, c, d in pairs:
+                if (.8 * size <= a - x <= 2 * size and abs(y - b) <= .5 * size
+                        and abs((c - u) - (a - x)) <= .4 * size and abs(v - d) <= .5 * size):
+                    return True
+    return False
+
+
+def _sections(gray, paper, size):
+    """어두운 본획 양옆에 지움판보다 밝은 가는 테가 보이는 단면을 센다."""
+    rows, cuts = np.where(np.diff(gray >= 128, axis=1))
+    if len(cuts) < 4:
+        return 0
+    edges = np.lib.stride_tricks.sliding_window_view(cuts + 1, 4)
+    left, width, right = np.diff(edges, axis=1).T
+    rim = np.maximum(left, right)
+    keep = ((rows[:-3] == rows[3:]) & (width >= .08 * size) & (width <= .5 * size)
+            & (rim < width) & (rim <= .2 * size))
+    y = rows[:-3][keep, None]
+    x = (edges[keep, :-1] + edges[keep, 1:]) // 2
+    bands = gray[y, x].astype(np.int16)
+    gain = bands - paper[y, x]
+    return int(((bands[:, 1] <= 64) & (bands[:, ::2].min(axis=1) >= 180)
+                & (gain[:, ::2].min(axis=1) > 32)).sum())
+
+
+def _solid_style(old, element, original, ground):
+    """원문 단면과 속 빈 글꼴의 실제 채움을 대조해 굵은 글자의 색을 정한다."""
+    plan = old.plan
+    style = plan.style
+    size = plan.font_size
+    x, y, r, b = (max(0, int(v)) for v in element.text_box[:4])
+    if r <= x or b <= y or x >= original.shape[1] or y >= original.shape[0]:
+        return None
+    gray, paper = (cv2.cvtColor(im[y:b, x:r], cv2.COLOR_RGB2GRAY) for im in (original, ground))
+    if _repeated(gray, size) or hollow_font(config.FONT_MAP["shouting"])[0]:
+        return None
+    if not hollow_font(plan.font_path)[0]:
+        return None
+    if style.hollow_body:
+        # 분리테와 바깥테는 이미 채운 몸통을 기준으로 그린다.
+        return style
+    look = element.look or {}
+    if (style.outer_color is not None or style.stroke_width <= 0 or look.get("tint") or look.get("rim_tint")
+            or any(max(c) - min(c) > 24 for c in (style.color, style.stroke_color))):
+        return None
+    dark = max(style.stroke_color) < 128
+    if dark == (max(style.color) < 128):
+        return None
+    if look.get("polarity") and (look["polarity"] == "dark") != dark:
+        return None
+    if not dark:
+        gray, paper = 255 - gray, 255 - paper
+    agree = _sections(gray, paper, size) + _sections(gray.T, paper.T, size)
+    other = _sections(255 - gray, 255 - paper, size) + _sections(255 - gray.T, 255 - paper.T, size)
+    if agree < size or agree <= 2 * other:
+        return None
+    pixels = np.asarray(old.layer)
+    body = (pixels[:, :, 0] < 128) == dark
+    # 외곽선을 통과하지 않고 가장자리로 나갈 수 없는 채움만 본획으로 센다.
+    free = body | (pixels[:, :, 3] < 128)
+    _, labels = cv2.connectedComponents(free.astype(np.uint8), connectivity=4)
+    inside = body & (pixels[:, :, 3] >= 192) & (labels != labels[0, 0])
+    if int(inside.sum()) < size:
+        return None
+    return replace(style, color=style.stroke_color, stroke_color=style.color)
+
+
+def _bold_plans(plan):
+    """한글 낱자의 본획 높이가 유지되는 굵은 대사체 계획을 만든다."""
+    chars = tuple(dict.fromkeys(c for c in plan.text if "가" <= c <= "힣"))
+    if not chars or plan.vertical or plan.opening or plan.style.item_colors:
+        return
+    target = _letter_heights(plan, chars)
+    if len(target) != len(chars):
+        return
+    path = config.FONT_MAP["shouting"]
+    amount = synthetic_bold_amount("shouting") or 0
+    rim = plan.style.stroke_width
+    if plan.style.hollow_body and plan.style.outer_color is not None:
+        amount = max(amount, 1.)
+        rim = max(0., rim - 1.)
+    style = with_font_stroke_floor(replace(
+        plan.style, horizontal_scale=config.DIALOGUE_WIDTH / 100, hollow_body=False,
+        embolden=amount > 0, embolden_amount=amount or 1., stroke_width=rim), path)
+    step = plan.font_size * style.line_spacing
+    first = None
+    for size in range(plan.font_size, min(config.MAX_FONT_SIZE, int(1.3 * plan.font_size)) + 1):
+        trial = replace(plan, font_path=path, font_size=size, initial_bbox=None,
+                        style=replace(style, line_spacing=step / size))
+        heights = _letter_heights(trial, chars)
+        if len(heights) == len(target) and all(h >= old for h, old in zip(heights, target)):
+            if first is None:
+                first = size
+            yield trial
+            if size >= first + 1:
+                break
+
+
+def _body(plan):
+    """회전 전 줄별 본획 높이와 전체 평균 획 폭을 잰다."""
+    layer = _render_text_layer(plan.text, plan.font_path, plan.font_size, plan.style,
+                               align=plan.align, passes=("fill",), lead_offset=plan.lead_offset)[0]
+    alpha = np.asarray(layer.getchannel("A"))
+    mask = (alpha >= 128).astype(np.uint8)
+    edge = mask - cv2.erode(mask, cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3)))
+    heights = []
+    breaks = plan.text.count("\n")
+    for threshold in (250, 255):
+        rows = np.flatnonzero((alpha >= threshold).any(axis=1))
+        gaps = np.flatnonzero(np.diff(rows) >= 4) + 1
+        if not rows.size or (breaks and len(gaps) != breaks):
+            return ()
+        for run in np.split(rows, gaps if breaks else []):
+            heights.append(int(run[-1] - run[0] + 1))
+    return (*heights, 2 * int(mask.sum()) / max(1, int(edge.sum())))
+
+
+def _bounds(old, cells, box):
+    """원문과 기존 잉크에 인접하고 두 컷에 모두 속하는 범위만 탐색한다."""
+    x, y, r, b = old.ink_bbox
+    size = old.plan.font_size
+    margin = max(2, round(size / 20))
+    reach = round(.6 * size) if "\n" in old.plan.text else 0
+    return (max(x - reach, max(c[0] for c in cells) + margin),
+            max(y - size, int(box[1]) - reach, max(c[1] for c in cells) + margin),
+            min(r + reach, min(c[2] for c in cells) - margin),
+            min(b + size, int(box[3]) + reach, min(c[3] for c in cells) - margin))
+
+
+def _lines(original, ground, old, rect):
+    """원고와 지움판에 공통인 선과 강한 명암점을 망점에서 분리한다."""
+    x, y, r, b = rect
+    u, v, w, z = old.ink_bbox
+    left, top = max(0, x - 8), max(0, y - 8)
+    region = np.s_[top:b + 8, left:r + 8]
+    crop = np.s_[y - top:b - top, x - left:r - left]
+    a, g = (cv2.cvtColor(im[region], cv2.COLOR_RGB2GRAY) for im in (original, ground))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    contrast = np.maximum(cv2.morphologyEx(g, cv2.MORPH_BLACKHAT, kernel),
+                          cv2.morphologyEx(g, cv2.MORPH_TOPHAT, kernel))
+    thin = (contrast >= 28) & (cv2.absdiff(a, g) <= 8)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(thin.astype(np.uint8))
+    extended = stats[:, 2:4].max(axis=1)[labels] >= 12
+    art = thin & (extended | (contrast >= 64))
+    covered = np.zeros_like(thin[crop])
+    covered[v-y:z-y, u-x:w-x] = old.ink_mask
+    edges = cv2.morphologyEx(g, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    return art[crop], thin[crop], covered, edges[crop] >= 64
+
+
+def _crosses_outline(original, ground, element, style, size):
+    """테가 있는 원문을 지운 자리에 뚜렷한 윤곽이 이어지는지 확인한다."""
+    if not (element.look or {}).get("outline") or style.stroke_width <= 0:
+        return False
+    if abs(sum(style.color) - sum(style.stroke_color)) < 3 * 128:
+        return False
+    x, y, r, b = (max(0, int(v)) for v in element.text_box[:4])
+    if r <= x or b <= y or x >= original.shape[1] or y >= original.shape[0]:
+        return False
+    a, g = (cv2.cvtColor(im[y:b, x:r], cv2.COLOR_RGB2GRAY) for im in (original, ground))
+    edges = cv2.morphologyEx(g, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+    changed = (edges >= 64) & (cv2.absdiff(a, g) >= 28)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(changed.astype(np.uint8))
+    return np.any(stats[1:, 2:4] >= max(12, size / 4))
+
+
+def _row_gap(layer):
+    """테를 포함한 수평 글줄 사이의 최소 공백을 잰다."""
+    if layer.plan.angle or layer.layer is None:
+        return 0
+    alpha = np.asarray(layer.layer.getchannel("A"))
+    rows = np.flatnonzero((alpha >= 128).any(axis=1))
+    gaps = np.diff(rows) - 1
+    gaps = gaps[gaps > 0]
+    return int(gaps.min()) if gaps.size and gaps.size == layer.plan.text.count("\n") else 0
+
+
+def _at_source(layer, ctx, box):
+    """안전 범위 안에서 잉크 중심을 원문 상자 중심에 맞춘다."""
+    x, y, r, b = layer.ink_bbox
+    left, top, right, bottom = ctx.safe_rect
+    dx = min(right - r, max(left - x, round((box[0] + box[2] - x - r) / 2)))
+    dy = min(bottom - b, max(top - y, round((box[1] + box[3] - y - b) / 2)))
+    moved = layer.shifted(dx, dy)
+    return (0, moved) if qa.evaluate(moved, ctx).ok else None
+
+
+def _offset(layer, lines, ctx, split):
+    """선에 새로 닿지 않는 이동 중 잔점과 겹치는 면적과 이동 거리를 줄인다."""
+    art, thin, covered, edges = lines
+    mask = layer.ink_mask.astype(np.uint8)
+
+    def hits(area):
+        return cv2.matchTemplate(area.astype(np.uint8), mask, cv2.TM_CCORR).round()
+
+    blocked = art if split else thin & ~covered
+    keep = hits(blocked) == 0
+    if not keep.any():
+        return None
+    keep &= hits(thin) <= int((thin & covered).sum())
+    iy, ix = np.where(keep)
+    if not ix.size:
+        return None
+    dx = ix + ctx.safe_rect[0] - layer.ink_bbox[0]
+    dy = iy + ctx.safe_rect[1] - layer.ink_bbox[1]
+    added = hits(thin & ~covered)[iy, ix]
+    cost = dx * dx + dy * dy + (dy - layer.plan.lead_offset[1]) ** 2
+    if split:
+        cost += hits(edges)[iy, ix].astype(int) * layer.plan.font_size ** 2
+    for i in np.argsort(cost + added * layer.plan.font_size, kind="stable")[:32]:
+        moved = layer.shifted(int(dx[i]), int(dy[i]))
+        if qa.evaluate(moved, ctx).ok:
+            return float(cost[i] + added[i] * layer.plan.font_size), moved
+    return None
+
+
+def _fit(plan, old, lines, ctx, row, geometry, source=None):
+    """본획 크기와 목표 폭을 지키면서 필요한 경우 첫 줄과 나머지 줄 사이에 그림선을 둔다."""
+    x, _, r, _ = old.ink_bbox
+    original = _body(old.plan)
+    if not original:
+        return None
+    split = "\n" in plan.text
+    size = plan.font_size
+    width = min(r - x, geometry.target_width)
+    height = min(ctx.safe_rect[3] - ctx.safe_rect[1], geometry.target_height)
+    choices = [(0, 0), (.5, 0), (-.5, 0), (1, 0), (-1, 0)]
+    if source is None and split and not plan.angle and plan.lead_offset == (0, 0):
+        choices.extend((extra, round(size * gap)) for gap in (.5, .75, 1.)
+                       for extra in (0, 1, -1, -size / 8))
+    gap = _row_gap(old) if split and source is not None else 0
+    best = result = None
+    chars = tuple(dict.fromkeys(c for c in plan.text if "가" <= c <= "힣"))
+    target = _letter_heights(old.plan, chars)
+    trims = range(7) if plan.text.count("\n") > 1 else (0,)
+    for extra, up, trim in ((a, h, t) for a, h in choices for t in (trims if h else (0,))):
+        if trim and plan.style.line_spacing * size - trim < .95 * size:
+            continue
+        style = replace(plan.style, letter_spacing=plan.style.letter_spacing + extra,
+                        line_spacing=plan.style.line_spacing - trim / size)
+        if extra < -1:
+            if any(not ("가" <= c <= "힣" or c in ".,!?\n") for c in plan.text):
+                continue
+            # 줄 폭을 더 줄일 때는 실제로 마주 보는 낱자 획 사이에 틈을 남긴다.
+            style = replace(style, ink_gap=max(1.25, size / 40))
+        if up and style.outer_color is None:
+            style = replace(style, stroke_width=min(style.stroke_width, max(3., .065 * size)))
+        layer = qa.render_plan(replace(plan, style=style, lead_offset=(plan.lead_offset[0], plan.lead_offset[1] + up)))
+        row.renders += 1
+        if gap:
+            # 굵은 테로 줄어든 공백만 모든 줄에 고르게 돌려준다.
+            actual = _row_gap(layer)
+            if 0 < actual < gap:
+                style = replace(style, line_spacing=style.line_spacing + (gap - actual) / size)
+                layer = qa.render_plan(replace(plan, style=style))
+                row.renders += 1
+        if not layer.ink_bbox:
+            continue
+        u, v, w, z = layer.ink_bbox
+        if w - u > width or z - v > height:
+            continue
+        placement = _at_source(layer, ctx, source) if source is not None else _offset(layer, lines, ctx, split)
+        if placement is None:
+            continue
+        cost, moved = placement
+        score = (extra < -1, cost + up * up + abs(extra) * size)
+        if best is not None and score >= best:
+            continue
+        current = _body(layer.plan)
+        if len(current) != len(original) or any(a < b for a, b in zip(current, original)):
+            continue
+        # 행간에 따라 글자 기준선의 반올림도 달라져 최종 계획으로 다시 잰다.
+        heights = _letter_heights(moved.plan, chars)
+        if len(heights) != len(target) or any(h < t for h, t in zip(heights, target)):
+            continue
+        best, result = score, moved
+    return result
+
+
+def settle_outside_pop(ground, image, report, drawn, screen_groups, geometries):
+    page = report.page
+    texts = page.freeform_texts
+    positions = {i: at for at, (kind, i, _) in enumerate(drawn)
+                 if kind == "freeform" and texts[i].font_style == "pop"}
+    if (not positions or "pop" in config.PLAIN_STYLES or page.image_rgb is None
+            or page.image_rgb.shape != ground.shape):
+        return image, drawn
+    rows = {row.index: row for row in report.elements if row.kind == "freeform"}
+    result = drawn.copy()
+    changes = {}
+    for cells, group in _groups(page, ground, screen_groups, positions):
+        if any(kind == "bubble" and layer.plan.font_path == config.FONT_MAP["pop"]
+               and any(_inside(page.speech_bubbles[i].text_element.text_box, cell) for cell in cells)
+               for kind, i, layer in drawn):
+            continue
+        pending = {}
+        for i in group:
+            at = positions[i]
+            old = drawn[at][2]
+            if (i not in geometries or geometries[i].frame or rows[i].unresolved or not old.ink_bbox
+                    or texts[i].size_choice or old.plan.font_path != config.FONT_MAP["pop"]
+                    or page.line_keys[id(texts[i])] in report.pieces
+                    or not all(_inside(old.ink_bbox, cell) for cell in cells)):
+                break
+            others = tuple(pending.get(j, layer) for j, (_, _, layer) in enumerate(result) if j != at)
+            bounds = _bounds(old, cells, texts[i].text_box)
+            if not _inside(old.ink_bbox, bounds):
+                break
+            ctx = qa.QAContext(image.size, bounds, occupied=others, full_ink=True)
+            style = _solid_style(old, texts[i], page.image_rgb, ground)
+            if style is None:
+                break
+            source = None
+            if (old.plan.lead_offset == (0, 0)
+                    and _crosses_outline(page.image_rgb, ground, texts[i], style, old.plan.font_size)):
+                source = texts[i].text_box
+            lines = None if source is not None else _lines(page.image_rgb, ground, old, bounds)
+            new = None
+            for plan in _bold_plans(replace(old.plan, style=style)):
+                new = _fit(plan, old, lines, ctx, rows[i], geometries[i], source)
+                if new is not None:
+                    break
+            if new is None:
+                break
+            pending[at] = new
+        else:
+            for at, layer in pending.items():
+                result[at] = (*drawn[at][:2], layer)
+            changes.update({at: (layer, cells) for at, layer in pending.items()})
+    if not changes or not np.array_equal(np.asarray(_replay(ground, drawn)), np.asarray(image)):
+        return image, drawn
+    for at, (layer, cells) in changes.items():
+        i = drawn[at][1]
+        texts[i].font_style, texts[i].font_style_reason = "shouting", "pop_without_group_shape"
+        report.auto_styles[page.line_keys[id(texts[i])]] = "shouting"
+        rows[i].plan_after, rows[i].strategy = layer.plan, "outside_pop"
+        others = tuple(r for j, (_, _, r) in enumerate(result) if j != at)
+        bounds = _bounds(drawn[at][2], cells, texts[i].text_box)
+        ctx = qa.QAContext(image.size, bounds, occupied=others, full_ink=True)
+        rows[i].final = qa.evaluate(layer, ctx)
+    return _replay(ground, result), result

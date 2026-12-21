@@ -1,7 +1,8 @@
 """번역 고치기 — 쪽 하나의 대사를 그림 위 자리와 함께 내주고, 고친 번역·글자 모양을 대사집(translation_data.json)에
 저장한다.
 
-대사 번호는 쪽 안의 자리로 고정된다: 말풍선은 b<순서>, 말풍선 밖 글자는 f<순서> (대사집의 목록 순서).
+대사 번호는 쪽 안의 자리로 고정된다: 말풍선은 b<순서>, 말풍선 밖 글자는 f<순서> (대사집의 목록 순서 — 겹친 글이라
+화면에 나오지 않는 글의 순서는 건너뛴다).
 - 번역을 새로 적으면 '번역됨' — 효과음처럼 건너뛴 글자도 이렇게 번역할 수 있다
 - 번역을 비우면 '번역 제외' — 원문을 지우지 않고 그대로 둔다
 - 글꼴(글꼴 폴더의 파일 이름)·글자 크기(px)·글씨체 칸·기울여 쓰기·회전 각도를 정하면 식자가 그대로 쓴다 — 비우면
@@ -19,10 +20,10 @@ from typing import Dict, List, Optional, Union
 from PIL import Image
 
 from src import config, font_relative, system_fonts
-from src.data_models import TranslationStatus
+from src.data_models import AUTO_WEIGHT, TranslationStatus
 from src.glossary import (clean_entry, guess_rendering, load_dictionary, normalize_source, rename, save_dictionary,
                           term_appears)
-from src.pass2_stage import SIZES_FILE
+from src.pass2_stage import SIZES_FILE, STYLES_FILE
 from src.serialization import load_page_data_json, save_page_data_json
 from src.text_filters import dialogue_size, exclusion_reason
 
@@ -43,7 +44,37 @@ _SKIP_NOTES = {
 STYLE_LABELS = {"standard": "평범한 대사", "semibold": "중간 굵기 대사", "shouting": "굵은 대사", "narration": "해설·내레이션",
                 "handwriting": "손글씨", "pop": "팝 글씨", "angry": "각진 글씨", "scared": "호러 글씨",
                 "round": "둥근 글씨", "brush": "붓글씨"}
-ANGLE_CHOICE_RANGE = (-45, 45)  # 말풍선 밖 글자 회전 각도로 정할 수 있는 범위 (°)
+ANGLE_CHOICE_RANGE = (-45, 45)  # 회전 각도로 정할 수 있는 범위 (°)
+OFFSET_CHOICE_MAX = 20000       # 글을 옮길 수 있는 가장 먼 거리 (쪽 화소)
+# 굵기 칸 — 대사는 굵기마다 글씨체 칸이 따로 있고, 손글씨·장식 글씨는 획 굵기를 키운다. 해설 글씨는 굵기를 고르지 않는다
+WEIGHT_LABELS = {"standard": "보통", "semibold": "중간", "shouting": "굵게"}
+FAMILY_LABELS = {"standard": "대사", **{k: v for k, v in STYLE_LABELS.items() if k not in WEIGHT_LABELS}}
+
+
+def _family(style: Optional[str]) -> str:
+    """글씨체 칸 → 화면의 글씨체(대사는 굵기와 상관없이 '대사' 하나)."""
+    return "standard" if style in WEIGHT_LABELS else (style or "")
+
+
+def _weight(element) -> str:
+    """사용자가 정한 굵기 — 글씨체까지 정한 대사는 고른 글씨체 칸, 그 밖에는 굵기 칸. 안 정했으면 빈 값."""
+    if element.weight_choice == AUTO_WEIGHT:
+        return ""
+    return element.style_choice if element.style_choice in WEIGHT_LABELS else (element.weight_choice or "")
+
+
+def _store_family_weight(element, family: str, weight: str, auto: str) -> bool:
+    """화면의 글씨체·굵기를 대사의 글씨체 칸·굵기 칸으로 옮겨 적고 바뀌었는지 돌려준다. auto는 자동일 때의 글씨체 칸.
+    글씨체와 굵기 가운데 하나만 정하면 나머지는 자동으로 남는다 — 글씨체만 '대사'로 정하면 굵기는 원문을 따르고(AUTO_WEIGHT),
+    굵기만 정하면 글씨체 칸은 비워 둔다."""
+    if family == "standard":
+        style, weight_choice = weight or "standard", None if weight else AUTO_WEIGHT
+    else:
+        style = family or None
+        weight_choice = (weight or None) if (family or auto) != "narration" else None
+    changed = (style, weight_choice) != (element.style_choice, element.weight_choice)
+    element.style_choice, element.weight_choice = style, weight_choice
+    return changed
 
 
 def _json_path(output_dir: str) -> str:
@@ -57,9 +88,9 @@ def version(output_dir: str) -> str:
 
 
 def _places(page):
-    for index, bubble in enumerate(page.speech_bubbles):
+    for index, bubble in page.numbered("speech_bubbles"):
         yield f"b{index}", "bubble", bubble.bubble_box, bubble.text_element
-    for index, element in enumerate(page.freeform_texts):
+    for index, element in page.numbered("freeform_texts"):
         yield f"f{index}", "freeform", element.text_box, element
 
 
@@ -96,39 +127,68 @@ def font_path(name: str) -> str:
     return system_fonts.resolve(config.FONT_DIR, name)
 
 
-def _drawn_sizes(output_dir: str, name: str) -> Dict[str, int]:
-    """그 쪽에 지난번 식자가 실제로 그린 글자 크기 {대사 번호: px} (식자 전이면 빈 dict)."""
+def _drawn(output_dir: str, record: str, name: str) -> dict:
+    """그 쪽에 지난번 식자가 남긴 기록 {대사 번호: 값} (식자 전이거나 읽지 못하면 빈 dict) — record는 기록 파일 이름."""
     try:
-        with open(os.path.join(output_dir, SIZES_FILE), encoding="utf-8") as f:
-            return dict(json.load(f).get(name) or {})
+        with open(os.path.join(output_dir, record), encoding="utf-8") as f:
+            rows = json.load(f).get(name)
     except (OSError, ValueError, AttributeError):
         return {}
+    return rows if isinstance(rows, dict) else {}
+
+
+def _known_looks(book: dict, pages, page) -> Dict[str, tuple]:
+    """그 쪽 대사의 {대사 번호: (자동일 때 그리는 글씨체 칸, 대사로 쓸 때의 칸(모르면 빈 값), 지난번에 그린 크기(모르면 None))} —
+    지난번 식자의 기록에서, 없으면 책의 글씨체 판정 기록에서, 그것도 없으면 대사집의 값. 식자의 기록은 원문 글 상자로 찾는다
+    (대사집을 읽을 때 겹친 글이 빠지면 번호가 기록할 때와 다를 수 있다)."""
+    rows = _drawn(book["output_dir"], STYLES_FILE, page.source_page)
+    drawn = {(key[:1], str(row.get("box"))): row for key, row in rows.items()
+             if isinstance(row, dict) and str(row.get("style")) in STYLE_LABELS}
+    sizes = {} if drawn else _drawn(book["output_dir"], SIZES_FILE, page.source_page)  # 크기만 남긴 책
+    looks, missing = {}, []
+    for key, _, _, element in _places(page):
+        row = drawn.get((key[:1], str([int(v) for v in element.text_box])))
+        if row is None:
+            missing.append((key, element))
+            row = {"style": element.font_style, "size": sizes.get(key)}
+        speech, size = str(row.get("speech")), row.get("size")
+        looks[key] = (row["style"], speech if speech in WEIGHT_LABELS else "", size if isinstance(size, int) else None)
+    if any(element.translation_status == TranslationStatus.TRANSLATED for _, element in missing):
+        judged = font_relative.recorded_styles(pages, page, book["output_dir"], book["input_dir"])
+        for key, element in missing:
+            if id(element) in judged:
+                style, speech = judged[id(element)]
+                looks[key] = (style, speech or "", looks[key][2])
+    return looks
 
 
 def page_lines(book: dict, name: str) -> Optional[dict]:
     """쪽 하나의 대사 목록 (그림 크기·자리·원문·번역·상태·글자 모양·탐지 점수). 대사집이 없으면 None.
 
-    font = 고른 글꼴 파일 이름(빈 값 = 자동), font_auto = 자동일 때 쓰는 글꼴(글씨체 칸), size = 정한 크기(없으면
+    font = 고른 글꼴 파일 이름(빈 값 = 자동 — 글씨체 칸의 글꼴, 쪽의 style_fonts), size = 정한 크기(없으면
     null = 자동), size_drawn = 지난번 식자가 그린 크기(아직 안 그렸으면 null), size_source = 원문에서 잰 크기,
-    style = 고른 글씨체 칸(빈 값 = 자동), style_auto = 책 단위 판정이 정한 칸, slant = 기울여 쓰기(true·false, null =
-    자동), angle = 정한 회전 각도(null = 자동), angle_auto = 원문에서 잰 기울기(책 단위 판정 기록, 없으면 대사집의 값),
+    style = 고른 글씨체(빈 값 = 자동), style_auto = 자동일 때 그리는 글씨체, weight = 고른 굵기(빈 값 = 자동), weight_auto =
+    대사로 쓸 때의 자동 굵기(모르면 빈 값), slant = 기울여 쓰기(true·false, null = 자동), angle = 정한 회전 각도(null = 자동), angle_auto = 원문에서 잰 기울기(책 단위 판정 기록, 없으면 대사집의 값),
     score = 글자 탐지 점수(없으면 null).
-    쪽에는 고를 수 있는 글씨체 칸(styles)·글꼴 파일(fonts)·크기 범위(size_range)·회전 각도 범위(angle_range)를 함께 준다.
+    쪽에는 고를 수 있는 글씨체 칸(styles)·칸마다 쓰는 글꼴 파일(style_fonts)·고를 수 있는 글꼴 파일(fonts)·크기 범위(size_range)·
+    회전 각도 범위(angle_range)를 함께 준다.
     """
     path = _json_path(book["output_dir"])
     if not os.path.exists(path):
         return None
-    page = next((p for p in load_page_data_json(path) if p.source_page == name), None)
+    pages = load_page_data_json(path)
+    page = next((p for p in pages if p.source_page == name), None)
     with Image.open(os.path.join(book["input_dir"], name)) as image:
         size = list(image.size)
     lines = []
     if page is not None:
         reference = dialogue_size(page.speech_bubbles)
-        drawn = _drawn_sizes(book["output_dir"], name)
+        looks = _known_looks(book, pages, page)
         tilts = font_relative.read_tilts(book["output_dir"])
         for key, kind, box, element in _places(page):
             translated = element.translation_status == TranslationStatus.TRANSLATED
             tilt = font_relative.tilt_of(tilts, name, element)
+            auto, speech, size_drawn = looks[key]
             lines.append({
                 "id": key,
                 "kind": kind,
@@ -138,35 +198,41 @@ def page_lines(book: dict, name: str) -> Optional[dict]:
                 "status": element.translation_status.value,
                 "note": _note(element, kind == "bubble", reference),
                 "font": element.font_choice or "",
-                "font_auto": os.path.basename(config.FONT_MAP.get(element.font_style, config.DEFAULT_FONT_PATH)),
                 "size": element.size_choice,
-                "size_drawn": drawn.get(key),
+                "size_drawn": size_drawn,
                 "size_source": int(element.font_size or 0),
-                "style": element.style_choice or "",
-                "style_auto": element.font_style,
+                "style": _family(element.style_choice),
+                "style_auto": _family(auto),
+                "weight": _weight(element),
+                "weight_auto": auto if auto in WEIGHT_LABELS else speech,
+                "translation_auto": element.auto_text,
                 "slant": element.slant_choice,
                 "angle": element.angle_choice,
+                "offset": element.offset_choice,
                 "angle_auto": element.angle if tilt is None else tilt,
                 "score": element.detection_score,
             })
     return {"page": name, "size": size, "version": version(book["output_dir"]),
             "has_page": page is not None, "lines": lines,
-            "styles": [{"id": k, "label": v} for k, v in STYLE_LABELS.items()], "fonts": font_files(),
+            "styles": [{"id": k, "label": v} for k, v in FAMILY_LABELS.items()],
+            "weights": [{"id": k, "label": v} for k, v in WEIGHT_LABELS.items()], "fonts": font_files(),
+            "style_fonts": {k: os.path.basename(config.FONT_MAP.get(k, config.DEFAULT_FONT_PATH)) for k in STYLE_LABELS},
             "font_labels": font_labels(),
             "size_range": [config.MIN_FONT_SIZE, config.MAX_FONT_SIZE], "angle_range": list(ANGLE_CHOICE_RANGE)}
 
 
-def _apply_look_edit(element, edit: dict) -> bool:
-    """글꼴·글자 크기·글씨체·기울여 쓰기·회전 각도 고침을 대사에 넣고 바뀌었는지 돌려준다. 값이 올바르지 않으면
-    ValueError."""
+def _apply_look_edit(element, edit: dict, auto: str) -> bool:
+    """글꼴·글자 크기·글씨체·기울여 쓰기·회전 각도 고침을 대사에 넣고 바뀌었는지 돌려준다. auto는 그 대사의 자동 글씨체 칸
+    (_known_looks). 값이 올바르지 않으면 ValueError."""
     changed = False
-    if "style" in edit:
-        style = str(edit["style"] or "")
-        if style and style not in STYLE_LABELS:
-            raise ValueError(f"고를 수 없는 글씨체입니다: {style}")
-        if (style or None) != element.style_choice:
-            element.style_choice = style or None
-            changed = True
+    if "style" in edit or "weight" in edit:
+        family = str(edit["style"] or "") if "style" in edit else _family(element.style_choice)
+        if family and family not in FAMILY_LABELS:
+            raise ValueError(f"고를 수 없는 글씨체입니다: {family}")
+        weight = str(edit["weight"] or "") if "weight" in edit else _weight(element)
+        if weight and weight not in WEIGHT_LABELS:
+            raise ValueError(f"고를 수 없는 굵기입니다: {weight}")
+        changed = _store_family_weight(element, family, weight, auto)
     if "slant" in edit:
         slant = edit["slant"]
         if slant is not None and not isinstance(slant, bool):
@@ -183,6 +249,17 @@ def _apply_look_edit(element, edit: dict) -> bool:
             angle = round(float(angle), 1)
         if angle != element.angle_choice:
             element.angle_choice = angle
+            changed = True
+    if "offset" in edit:
+        offset = edit["offset"]
+        if offset is not None:
+            if not isinstance(offset, (list, tuple)) or len(offset) != 2 or any(
+                    isinstance(v, bool) or not isinstance(v, (int, float)) or abs(v) > OFFSET_CHOICE_MAX for v in offset):
+                raise ValueError("글 자리 값이 올바르지 않습니다.")
+            offset = [int(round(v)) for v in offset]
+            offset = offset if any(offset) else None
+        if offset != element.offset_choice:
+            element.offset_choice = offset
             changed = True
     if "font" in edit:
         font = str(edit["font"] or "").strip()
@@ -209,7 +286,7 @@ def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], e
     올바르지 않으면 ValueError.
 
     edits = {대사 번호: 번역 글} 또는 {대사 번호: {"translation"?: 글, "font"?: 파일 이름|빈 값, "size"?: px|null,
-    "style"?: 글씨체 칸|빈 값, "slant"?: true|false|null, "angle"?: °|null}}."""
+    "style"?: 글씨체|빈 값, "weight"?: 굵기|빈 값, "offset"?: [가로, 세로]|null, "slant"?: true|false|null, "angle"?: °|null}}."""
     path = _json_path(book["output_dir"])
     if not os.path.exists(path):
         raise KeyError("이 책의 번역 내용을 찾을 수 없습니다")
@@ -220,6 +297,7 @@ def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], e
     if page is None:
         raise KeyError("번역 내용에 없는 쪽입니다")
     elements = {key: element for key, _, _, element in _places(page)}
+    looks = _known_looks(book, pages, page)
     changed = 0
     for key, edit in edits.items():
         element = elements.get(key)
@@ -227,13 +305,18 @@ def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], e
             raise KeyError(f"대사를 찾을 수 없습니다: {key}")
         if not isinstance(edit, dict):
             edit = {"translation": edit}
-        touched = _apply_look_edit(element, edit)
+        touched = _apply_look_edit(element, edit, looks[key][0])
         if "translation" in edit:
-            text = str(edit["translation"] or "").strip()
+            text = "\n".join(line.strip() for line in str(edit["translation"] or "").splitlines()).strip()
             current = (element.translated_text or "").strip() \
                 if element.translation_status == TranslationStatus.TRANSLATED else ""
             if text != current:
+                if element.auto_text is not None and text == element.auto_text.strip():
+                    element.auto_text = None  # 자동 번역문으로 되돌렸다
+                elif element.auto_text is None:
+                    element.auto_text = current  # 번역이 없던 글은 빈 글 — 비우면 처음으로 돌아간다
                 element.translated_text = text or None
+                element.breaks_choice = True if "\n" in text else None  # 줄을 나눠 적었으면 그 줄 그대로 식자한다
                 element.translation_status = TranslationStatus.TRANSLATED if text else TranslationStatus.EXCLUDED
                 touched = True
         changed += touched

@@ -9,11 +9,12 @@ import os
 import sys
 from typing import Dict, List, Optional
 
+from src.font_extensions import FONT_EXTENSIONS
+
 logger = logging.getLogger(__name__)
 # 글꼴 파일의 만든 날짜가 이상하다는 경고는 글꼴마다 나와 실행 창을 덮는다 — 그리는 데는 상관없어 끈다
 logging.getLogger("fontTools.ttLib.tables._h_e_a_d").setLevel(logging.ERROR)
 
-FONT_EXTENSIONS = (".ttf", ".otf", ".ttc")
 _KOREAN_CODE_PAGES = (1 << 19) | (1 << 21)   # OS/2 ulCodePageRange1의 완성형·조합형
 _KOREAN_LANGUAGE = 0x412                     # 이름표의 Windows 한국어
 _NAME_FULL, _NAME_FAMILY = 4, 1

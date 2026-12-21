@@ -20,9 +20,10 @@ import tempfile
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
+from src.font_extensions import FONT_EXTENSIONS
+
 logger = logging.getLogger(__name__)
 
-FONT_EXTENSIONS = (".ttf", ".otf", ".ttc")
 # 굵은 대사 목표는 보통 굵기에 _BOLD_STEP을 더한 값과 _BOLD_WEIGHT 중 큰 값이다.
 # 합성 굵기는 BOLD_EMBOLDEN을 따르고, 자동이면 font_strokes.needs_synthetic_bold가 정한다.
 _BOLD_WEIGHT = 600     # 굵은 대사 목표 굵기의 하한

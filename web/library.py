@@ -260,7 +260,7 @@ def _bring(folder_dir: str, src: str, src_out: str) -> str:
     has_out = os.path.isdir(src_out)
     if has_out and os.path.exists(dest_out):
         raise LibraryError("같은 이름의 번역 결과 폴더가 이미 들어 있습니다.")
-    busy = "옮기지 못했습니다. 그 폴더의 파일을 다른 프로그램에서 열고 있지 않은지 확인하세요."
+    busy = "옮기지 못했습니다. 다른 프로그램에서 열어 둔 파일이 없는지, 폴더 권한과 남은 공간은 충분한지 확인하세요."
     try:
         _move_dir(src, dest)
     except OSError:

@@ -22,6 +22,10 @@
 """
 import cv2
 import numpy as np
+from src.color_stats import (
+    TINT_AB_RADIUS as _TINT_AB_RADIUS, TINT_CHROMA_FLOOR as _TINT_CHROMA_FLOOR, TINT_SAME_LIGHTNESS as _TINT_SAME_LIGHTNESS, is_grayscale, lab_planes as _lab_planes,
+    TINT_RIM_SAME_LIGHTNESS as _TINT_RIM_SAME_LIGHTNESS, near_color as _near_color, distinct_tints,
+)
 
 _DARK = 90                 # 이 밝기 이하 = 검은 픽셀
 _LIGHT = 170               # 이 밝기 이상 = 흰 픽셀
@@ -29,6 +33,10 @@ _MIN_FILL_PX = 30          # 둘러싸인 채움 픽셀이 이보다 적으면 �
 _MIN_FILL_COMPONENT_RATIO = 0.06  # 채움 덩어리 최소 크기 (글자 크기 대비 한 변) — 스크린톤 점 제외
 _MIN_OUTLINE_PX = 2        # 이보다 얇은 띠는 외곽선으로 보지 않음 (안티에일리어싱·톤 틈)
 _BAND_COVERAGE = 0.7       # 글자 영역 안 테두리 색 픽셀 중 채움에 붙은 비율이 이 이상이어야 외곽선
+# 어두운 바탕에서 '검은 채움+흰 외곽선' 가설의 같은 비율 — 요미가나처럼 채움으로 잡히지 않는 작은 글자의 흰 외곽선이 섞여 비율이 낮아진다.
+# 어두운 바탕 위 흰 글자는 속 빈 곳(口·の)에 붙은 흰 픽셀이 적어 이보다 훨씬 낮다
+_DARK_GROUND_COVERAGE = 0.5
+_DARK_GROUND = 0.65        # 바탕 픽셀 중 검은 픽셀이 이 비율 이상이면 어두운 바탕
 _FILL_BAND_RATIO_MAX = 2.2 # 둘러싸인 채움 두께가 띠 두께의 이 배수를 넘으면 채움이 아니라 글자의 속 빈 곳(口·の) — 흰 채움 가설에서만 본다
 _MIN_OUTSIDE_PX = 50       # 바탕 표본이 이보다 적으면 판정하지 않는다
 _MIN_OUTSIDE_SHARE = 0.15  # 바탕 표본이 조각 넓이의 이 비율에 못 미쳐도 판정하지 않는다
@@ -48,6 +56,10 @@ _LIGHT_BAND_FIRST_RING_MIN = 0.3  # 검은 채움을 두른 굵은 흰 외곽선
 # 검은 채움을 두른 흰 외곽선은 자리마다 폭이 달라 띠 끝이 한두 줄에 걸쳐 흐려진다 — 이 가설은 _BAND_SOLID로 띠를
 # 찾지 못하면 이어진다고 보는 비율을 이만큼 낮춰 한 번 더 본다 (흐려지는 줄을 띠 바깥의 바탕으로 세지 않게)
 _LIGHT_BAND_SOLID = 0.65
+# 말풍선 밖의 검은 외곽선 두른 흰 글자는 채움 옆 첫 줄과 띠의 끝 줄에 중간 밝기가 더 섞여도 받아들인다. 검은 글자의 속 빈 곳(口·の)을
+# 채움으로 보지 않게, 채움이 글자 영역의 검은 픽셀의 이 배 이상일 때만이다
+_FREE_LIGHT_FILL_TEST = {"first_ring_min": 0.4, "band_solid": (_BAND_SOLID, _LIGHT_BAND_SOLID)}
+_FREE_LIGHT_MIN_FILL = 0.27
 _DARK_FILL_TEST = {"first_ring_min": _LIGHT_BAND_FIRST_RING_MIN, "max_solidity": _FILL_MAX_SOLIDITY,
                    "band_solid": (_BAND_SOLID, _LIGHT_BAND_SOLID)}
 _VIEW_MAX_LONE_LIGHT = 0.15  # 채움만 남긴 그림을 만들 때: 흰 픽셀 가운데 채움에 닿지 않는 덩어리의 몫이 이보다 크면 만들지 않는다
@@ -96,7 +108,7 @@ def _band_width(fractions, band_solid, max_px, band_drop=_BAND_DROP):
     return width
 
 
-def _band_hugs_fill(enclosed, stroke_cls, region, width, stroke_shaped=False):
+def _band_hugs_fill(enclosed, stroke_cls, region, width, stroke_shaped=False, coverage=_BAND_COVERAGE):
     """그 폭의 띠가 채움을 두른 외곽선인가 — 채움이 띠에 견줘 두껍지 않고, 테두리 색이 채움 가까이에 몰려 있다.
 
     stroke_shaped는 채움이 글자 획 모양임을 이미 확인했다는 뜻 — 그때는 채움 두께를 보지 않는다 (굵은 글씨의 획은
@@ -113,18 +125,18 @@ def _band_hugs_fill(enclosed, stroke_cls, region, width, stroke_shaped=False):
     solid_stroke = cv2.morphologyEx(stroke_cls.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) > 0
     stroke_in_region = solid_stroke & region
     near = cv2.distanceTransform((~enclosed).astype(np.uint8), cv2.DIST_L2, 3) <= width + 1.5
-    return bool((stroke_in_region & near).sum() >= _BAND_COVERAGE * max(1, stroke_in_region.sum()))
+    return bool((stroke_in_region & near).sum() >= coverage * max(1, stroke_in_region.sum()))
 
 
 def _outline_test(fill_cls, stroke_cls, region, font_size, max_px, first_ring_min=_FIRST_RING_MIN, max_solidity=None,
-                  band_solid=(_BAND_SOLID,), band_drop=_BAND_DROP):
+                  band_solid=(_BAND_SOLID,), band_drop=_BAND_DROP, coverage=_BAND_COVERAGE):
     """fill_cls 채움을 stroke_cls 테두리가 둘러싼 글자인가 → (두께 px 또는 None, 둘러싸인 채움 픽셀 수, 통과했을 때의
     둘러싸인 채움 마스크).
 
     max_solidity를 주면 둘러싸인 채움이 그보다 볼록할 때(글자 획이 아니라 속 빈 곳) 외곽선으로 보지 않는다. 이 검사를
     통과한 채움은 획 모양이므로 띠보다 두꺼워도 채움으로 본다.
     band_solid는 채움 둘레 한 줄을 띠가 이어진 줄로 보는 테두리 색 비율들 — 앞에서부터 보고 처음 통과한 폭을 쓴다.
-    band_drop은 띠 바깥에서 테두리 색 비율이 떨어져야 하는 폭."""
+    band_drop은 띠 바깥에서 테두리 색 비율이 떨어져야 하는 폭, coverage는 테두리 색 픽셀 중 채움에 붙어 있어야 하는 비율."""
     # 테두리 색을 지나지 않고 조각 가장자리에서 닿는 픽셀
     num, labels = cv2.connectedComponents((~stroke_cls).astype(np.uint8), connectivity=4)
     border_labels = np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))
@@ -151,7 +163,7 @@ def _outline_test(fill_cls, stroke_cls, region, font_size, max_px, first_ring_mi
         if width is None or width in tried:
             continue
         tried.add(width)
-        if _band_hugs_fill(enclosed, stroke_cls, region, width, stroke_shaped=max_solidity is not None):
+        if _band_hugs_fill(enclosed, stroke_cls, region, width, stroke_shaped=max_solidity is not None, coverage=coverage):
             return float(width), enclosed_px, enclosed
     return None, enclosed_px, None
 
@@ -266,12 +278,46 @@ def is_hollow_lettering_wide(image_rgb, text_box, font_size):
     return bool(ring.any()) and float(light[ring].mean()) >= _HOLLOW_MIN_PAPER
 
 
+# 톤·그림 바탕 위의 테두리 없는 흰 글자 — 글자 영역에 흰색이 많다는 것만으로는 흰 띠를 두른 검은 글자와 가릴 수 없어,
+# 글자 안에 어두운 것이 거의 없을 때만 흰 글자로 믿는다
+_TONE_GROUND_MAX_LIGHT = 0.4   # 글자 둘레 띠의 흰 픽셀이 이보다 많으면 종이에 가까운 바탕 — 보지 않는다
+_TONE_GROUND_MAX_DARK = 0.6    # 둘레 띠의 검은 픽셀이 이 이상이면 검은 면에 가까운 바탕 — 보지 않는다
+_TONE_LIGHT_GAIN = 0.15        # 글자 안의 흰 픽셀 비율이 둘레보다 이만큼 높아야 한다
+_TONE_CORE_MAX_DARK = 0.10     # 글자 안의 검은 픽셀 비율 상한
+_TONE_MAX_ENCLOSED = 0.05      # 흰색에 갇힌 검은 픽셀 ÷ 글자 영역의 흰 픽셀 상한
+_TONE_RING_PX = (5, 15)        # 둘레 띠의 안쪽·바깥쪽 경계 (글자 마스크를 넓히는 크기)
+_TONE_FAR_PX = 9               # 이만큼 넓힌 글자 마스크 바깥에 닿는 덩어리는 갇힌 것이 아니다
+
+
+def _light_on_tone(gray, glyph_mask, region, light, dark):
+    """톤·그림 바탕 위에 테두리 없이 쓴 흰 글자인가."""
+    mask = glyph_mask.astype(np.uint8)
+    core = cv2.erode(mask, np.ones((3, 3), np.uint8)) > 0
+    inner, outer = _TONE_RING_PX
+    ring = ((cv2.dilate(mask, np.ones((outer, outer), np.uint8)) > 0)
+            & ~(cv2.dilate(mask, np.ones((inner, inner), np.uint8)) > 0))
+    if not core.any() or not ring.any():
+        return False
+    ground_light = float(light[ring].mean())
+    if ground_light > _TONE_GROUND_MAX_LIGHT or float(dark[ring].mean()) >= _TONE_GROUND_MAX_DARK:
+        return False
+    if float(light[core].mean()) - ground_light < _TONE_LIGHT_GAIN or np.median(gray[core]) <= np.median(gray[ring]):
+        return False
+    if float(dark[core].mean()) > _TONE_CORE_MAX_DARK:
+        return False
+    far = ~(cv2.dilate(mask, np.ones((_TONE_FAR_PX, _TONE_FAR_PX), np.uint8)) > 0)
+    _, parts = cv2.connectedComponents((~light).astype(np.uint8), connectivity=4)
+    enclosed = ~light & ~np.isin(parts, np.unique(parts[far & ~light])) & region
+    return float((enclosed & dark).sum()) <= _TONE_MAX_ENCLOSED * max(1, int((light & region).sum()))
+
+
 def measure_text_look(crop_rgb, glyph_mask, font_size, freeform=False):
     """원문 글자 모양 {polarity, outline, outline_px, basis} — 모르면 None. 외곽선을 확인한 글은 채움의 획 두께
     fill_px도 함께 준다 (식자가 테두리와 획의 비율을 본다).
 
     basis는 극성을 정한 근거: "plain"(한 가지 색 바탕의 반대색) / "outline"(외곽선 확인) / "halo"(흰 띠에 둘러싸인 검은
-    채움 — 띠가 외곽선인지는 모른다) / "ink"(글자 영역에 많은 색 — 덜 믿을 만해 식자에는 쓰지 않는다) / None.
+    채움 — 띠가 외곽선인지는 모른다) / "tone"(톤·그림 바탕 위의 테두리 없는 흰 글자, 말풍선 밖 글자만) /
+    "ink"(글자 영역에 많은 색 — 덜 믿을 만해 식자에는 쓰지 않는다) / None. 지우기 뒤에 흰 글자로 확인되면 "erased"(read_white_text).
     freeform=True(말풍선 밖 글자)면 흰 종이 바탕에서도 '흰 채움+검은 외곽선' 가설을 한 번 본다. 말풍선 속 글자는 이 가설을 보지 않는다.
     """
     look = {"polarity": None, "outline": None, "outline_px": 0.0, "basis": None}
@@ -282,13 +328,19 @@ def measure_text_look(crop_rgb, glyph_mask, font_size, freeform=False):
     outside = ~cv2.dilate(region.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))).astype(bool)
     dark, light = gray <= _DARK, gray >= _LIGHT
     max_px = max(3, int(round(_MAX_OUTLINE_RATIO * max(1, int(font_size)))))
+    on_dark = bool(outside.sum() >= _MIN_OUTSIDE_PX) and float(dark[outside].mean()) >= _DARK_GROUND
 
     def outlined(polarity):
         """그 극성의 외곽선 가설이 통과하면 글자 모양, 아니면 None — 둘러싸인 채움 픽셀 수와 함께."""
         if polarity == "dark":
-            width, enclosed_px, enclosed = _outline_test(dark, light, region, font_size, max_px, **_DARK_FILL_TEST)
+            width, enclosed_px, enclosed = _outline_test(dark, light, region, font_size, max_px, **_DARK_FILL_TEST,
+                                                         coverage=_DARK_GROUND_COVERAGE if on_dark else _BAND_COVERAGE)
         else:
             width, enclosed_px, enclosed = _outline_test(light, dark, region, font_size, max_px)
+            if width is None and freeform:
+                width, enclosed_px, enclosed = _outline_test(light, dark, region, font_size, max_px, **_FREE_LIGHT_FILL_TEST)
+                if width is not None and enclosed_px < _FREE_LIGHT_MIN_FILL * int((dark & region).sum()):
+                    width = None
         if width is None:
             return None, enclosed_px
         return {"polarity": polarity, "outline": True, "outline_px": width, "basis": "outline",
@@ -357,6 +409,8 @@ def measure_text_look(crop_rgb, glyph_mask, font_size, freeform=False):
         return look
     look["polarity"] = polarity
     look["basis"] = "ink"  # 외곽선은 '못 찾음'이지 '없음'이 아니므로 None으로 둔다
+    if freeform and polarity == "light" and _light_on_tone(gray, glyph_mask, region, light, dark):
+        look["basis"] = "tone"
     return look
 
 
@@ -371,6 +425,10 @@ _RIM_COVER = 0.5              # 띠 덮임이 이 아래로 떨어지는 거리 
 _RIM_BEYOND = 0.35            # 테두리 바깥 세 줄은 이 아래여야 — 흰 여백이 바탕으로 이어지면 테두리가 아니다
 _RIM_SEARCH_RATIO = 0.35      # 채움에서 이 거리(글자 크기 대비)까지 본다
 _RIM_POLARITY_MARGIN = 0.15   # 두 가설이 다 맞으면 띠 덮임이 이만큼 더 큰 쪽을 믿는다
+_RIM_BARE_COVER = 0.2         # 채움 바로 옆 띠들의 덮임이 모두 이 아래면 그 채움에는 테두리가 없다
+_RIM_BARE_DRIFT = 0.1         # 원문이 지운 바탕보다 거꾸로(검은 글자는 어둡게) 벗어난 몫도 이 아래여야 — 지운 바탕을 믿을 수 있다
+_RIM_DRIFT_RINGS = 6          # 벗어난 몫은 채움 옆 둘째 띠부터 이 띠까지 본다 (첫 띠는 글자 가장자리의 중간 밝기로 흔들린다)
+_RIM_BARE_RINGS = 4           # 테두리가 없다고 보려면 채움 옆 이만큼의 띠가 재어져야 한다
 
 
 def rim_window_px(font_size):
@@ -397,15 +455,28 @@ def _rim_width(cover, max_px):
     return width, float(np.mean(cover[start:end + 1]))
 
 
+def _rim_bare(cover, drift):
+    """채움 옆 띠들이 모두 재어졌고 원문이 지운 바탕과 같은가 — 테두리 없이 쓴 글. drift는 띠마다 원문이 테두리와 반대쪽으로
+    지운 바탕에서 벗어난 몫 (지우기가 글자 둘레의 그림 선을 되살리지 못하면 크다 — 그 바탕으로는 테두리가 없다고 못 본다)."""
+    near = cover[:_RIM_BARE_RINGS]
+    return (len(near) == _RIM_BARE_RINGS and all(c is not None and c < _RIM_BARE_COVER for c in near)
+            and all(d < _RIM_BARE_DRIFT for d in drift[1:_RIM_DRIFT_RINGS]))
+
+
 def measure_rim(orig_rgb, erased_rgb, glyph_mask, font_size):
-    """원문 테두리 (글자 밖으로 보이는 폭 px, 글자 극성 "dark"/"light") — 잴 수 없으면 None.
+    """원문 테두리 (글자 밖으로 보이는 폭 px, 글자 극성 "dark"/"light") — 잴 수 없으면 None."""
+    return read_rim(orig_rgb, erased_rgb, glyph_mask, font_size)[0]
+
+
+def read_rim(orig_rgb, erased_rgb, glyph_mask, font_size):
+    """(원문 테두리 (글자 밖으로 보이는 폭 px, 글자 극성 "dark"/"light") 또는 None, 테두리 없이 쓴 것이 확인된 글자 극성들).
 
     세 조각은 같은 자리·크기(원문, 지운 그림, 글자 마스크). 채움(검은 글자: 원문 128 이하이고 지운 바탕보다 어두움) 둘레를
     1px 거리 띠로 나눠, 지운 자리 안에서 띠마다 '원문 평균 밝기가 지운 바탕 평균보다 밝아진 몫 ÷ 더 밝아질 수 있던 몫'을
     덮임으로 본다(흰 글자는 거울). 평균이라 원문과 지운 그림의 톤 점 위치가 달라도 흔들리지 않는다.
     """
     if orig_rgb is None or erased_rgb is None or glyph_mask is None or not glyph_mask.any():
-        return None
+        return None, ()
     orig = cv2.cvtColor(orig_rgb, cv2.COLOR_RGB2GRAY).astype(np.int16)
     erased_gray = cv2.cvtColor(erased_rgb, cv2.COLOR_RGB2GRAY)
     back = cv2.blur(erased_gray, (5, 5)).astype(np.int16)
@@ -415,7 +486,7 @@ def measure_rim(orig_rgb, erased_rgb, glyph_mask, font_size):
     region = cv2.dilate(glyph_mask.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
     changed = orig != erased_gray  # 지운 자리 — 그 밖은 원문 그대로라 뒤 바탕을 모른다
     min_area = max(12, int((_MIN_FILL_COMPONENT_RATIO * size) ** 2))
-    found = {}
+    found, bare = {}, []
     for polarity in ("dark", "light"):
         if polarity == "dark":
             fill = (orig <= _RIM_FILL_LUMA) & (back - orig >= _RIM_FILL_CONTRAST) & region
@@ -428,26 +499,108 @@ def measure_rim(orig_rgb, erased_rgb, glyph_mask, font_size):
         if fill.sum() < _MIN_FILL_PX:
             continue
         dist = cv2.distanceTransform((~fill).astype(np.uint8), cv2.DIST_L2, 5)
-        cover = []
+        cover, drift = [], []
         for k in range(1, max_px + 5):
             ring = (dist > k - 1) & (dist <= k) & changed
             if ring.sum() < 15:
                 break
             o, e = float(orig[ring].mean()), float(erased_gray[ring].mean())
             room = 255.0 - e if polarity == "dark" else e
-            cover.append(None if room < _RIM_MIN_ROOM else max(0.0, ((o - e) if polarity == "dark" else (e - o)) / room))
+            rise = (o - e) if polarity == "dark" else (e - o)
+            cover.append(None if room < _RIM_MIN_ROOM else max(0.0, rise / room))
+            drift.append(max(0.0, -rise) / max(1.0, 255.0 - room))
         width = _rim_width(cover, max_px)
         if width is not None:
             found[polarity] = width
+        elif _rim_bare(cover, drift):
+            bare.append(polarity)
+    bare = tuple(bare)
     if len(found) == 2:
         if abs(found["dark"][1] - found["light"][1]) < _RIM_POLARITY_MARGIN:
-            return None  # 어느 쪽이 채움인지 모른다
+            return None, bare  # 어느 쪽이 채움인지 모른다
         polarity = max(found, key=lambda p: found[p][1])
     elif found:
         polarity = next(iter(found))
     else:
+        return None, bare
+    return (round(found[polarity][0], 2), polarity), bare
+
+
+# 글자색을 모르는 테두리 없는 글 — 지운 그림보다 밝은 흰 화소가 글자 마스크의 _WHITE_MIN_SHARE 이상이고 지운 그림보다 어두운
+# 화소가 _WHITE_MAX_DARK 이하일 때만 흰 글자로 본다 (흰 테두리를 두른 검은 글, 흰 판 위의 글 제외)
+_WHITE_MIN_SHARE = 0.3
+_WHITE_MAX_DARK = 0.08
+_WHITE_LIGHTNESS = 80.0
+_WHITE_LIFT = 15.0              # 흰 글자는 지운 바탕보다 밝기(L)가 이만큼 높다
+_WHITE_APART = (15.0, 10.0)     # 어두운 화소: 지운 바탕과의 색 거리(Lab), 어두워진 밝기
+_WHITE_SURROUND = (2, 6)        # 글자 둘레의 색은 흰 화소에서 이만큼(px) 떨어진 띠에서 읽는다
+
+
+def read_white_text(orig_rgb, erased_rgb, glyph_mask, font_size):
+    """지운 그림을 글자 뒤 바탕으로 볼 때 원문 글자가 흰색뿐이면 {"stroke_em": 획 폭 ÷ 글자 크기, "surround": 글자 둘레의 색}, 아니면
+    None."""
+    total = int(glyph_mask.sum())
+    if total < _MIN_FILL_PX or not font_size:
         return None
-    return round(found[polarity][0], 2), polarity
+    L, a, b = _lab_planes(orig_rgb)
+    back_l, back_a, back_b = _lab_planes(cv2.blur(erased_rgb, (5, 5)))
+    region = cv2.dilate(glyph_mask.astype(np.uint8), _ellipse(5)) > 0
+    white = region & (L >= _WHITE_LIGHTNESS) & (np.hypot(a, b) < _TINT_RIM_FILL_CHROMA) & (L - back_l >= _WHITE_LIFT)
+    if int(white.sum()) < _WHITE_MIN_SHARE * total:
+        return None
+    apart = np.sqrt((L - back_l) ** 2 + (a - back_a) ** 2 + (b - back_b) ** 2) >= _WHITE_APART[0]
+    if int((region & apart & (back_l - L >= _WHITE_APART[1])).sum()) > _WHITE_MAX_DARK * total:
+        return None
+    ink = white.astype(np.uint8)
+    edge = int(white.sum()) - int(cv2.erode(ink, cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))).sum())
+    near, far = (cv2.dilate(ink, _ellipse(2 * px + 1)) > 0 for px in _WHITE_SURROUND)
+    ring = far & ~near
+    return {"stroke_em": round(2.0 * float(white.sum()) / max(1, edge) / float(font_size), 4),   # 획 폭 = 넓이 × 2 ÷ 가장자리 (_fill_thickness와 같은 셈)
+            "surround": tuple(int(v) for v in np.median(orig_rgb[ring], axis=0)) if ring.any() else None}
+
+
+# 가로 글의 줄 — 글자 마스크를 가로로 훑어 글자가 이어진 띠를 줄로 본다
+_MAX_ROWS = 8
+_MIN_ROW_PX = 4
+_MAIN_ROW_SHARE = 0.55   # 가장 높은 띠의 이 배보다 낮은 띠는 후리가나·장식
+_MIN_ROW_ASPECT = 2.5    # 줄 폭 ÷ 줄 높이가 이보다 작으면 줄로 보지 않는다
+_RULE_LENGTHS = (24, 40, 80)  # 이보다 길고 얇은 가로 선은 밑줄·테두리 선이라 글자에서 뺀다
+_RULE_THICK = 7
+
+
+def _bands(line):
+    """참인 칸이 이어진 구간들 [(시작, 끝)]."""
+    on = np.flatnonzero(line)
+    if not len(on):
+        return []
+    cut = np.flatnonzero(np.diff(on) > 1)
+    return list(zip(on[np.r_[0, cut + 1]], on[np.r_[cut, len(on) - 1]] + 1))
+
+
+def text_rows(glyph_mask):
+    """글자 마스크에서 찾은 가로 줄들 [(x1, y1, x2, y2)] (조각 좌표) — 두 줄 이상인 가로 글이 아니면 빈 목록."""
+    mask = glyph_mask.astype(np.uint8)
+    width = mask.shape[1]
+    thick = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((_RULE_THICK, 3), np.uint8))
+    bands, ink = [], None
+    for length in _RULE_LENGTHS:
+        rules = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((1, length), np.uint8))
+        left = (mask > 0) & ~((rules > 0) & (thick == 0))
+        found = [band for band in _bands(left.sum(axis=1) >= max(2, 0.02 * width)) if band[1] - band[0] >= _MIN_ROW_PX]
+        if len(found) > len(bands):
+            bands, ink = found, left
+    if len(bands) < 2:
+        return []
+    tallest = max(bottom - top for top, bottom in bands)
+    rows = []
+    for top, bottom in bands:
+        if bottom - top >= _MAIN_ROW_SHARE * tallest:
+            columns = np.flatnonzero(ink[top:bottom].any(axis=0))
+            rows.append((int(columns[0]), int(top), int(columns[-1]) + 1, int(bottom)))
+    if not 2 <= len(rows) <= _MAX_ROWS:
+        return []
+    height = float(np.median([row[3] - row[1] for row in rows]))
+    return [] if any(row[2] - row[0] < _MIN_ROW_ASPECT * height for row in rows) else rows
 
 
 # ── 원문 글자색 ──────────────────────────────────────────────────────────────
@@ -463,9 +616,6 @@ _TINT_DISTANCE_SHARE = 0.35     # 가장 먼 쪽(95%) 거리의 이 몫에 못 �
 _TINT_CORE_DEPTH = 0.45         # 마스크 속 깊이가 가장 깊은 쪽(95%)의 이 몫 이상인 화소만 본다
 _TINT_SEED_CHROMA = 20.0        # 으뜸 색조를 정할 때 보는 화소의 최소 채도
 _TINT_HUE_WINDOW = 35.0         # 으뜸 색조에서 이 각도 안의 화소로 몸통색을 정한다
-_TINT_AB_RADIUS = (18.0, 0.5)   # 몸통색으로 치는 (a, b) 거리 — 최소값, 몸통 채도 대비 몫
-_TINT_CHROMA_FLOOR = (10.0, 0.4)  # 몸통색으로 치는 최소 채도 — 최소값, 몸통 채도 대비 몫
-_TINT_SAME_LIGHTNESS = 40.0     # 마스크에서 몸통색 영역으로 치는 밝기 차
 _TINT_MIN_CHROMA = 20.0
 _TINT_MIN_APART = 20.0
 _TINT_MIN_SHARE = 0.645
@@ -479,11 +629,6 @@ _TINT_PLATE_SOLID = (0.9, 0.7)  # 넓이가 볼록 껍질의 앞 값·둘러싼 
 _TINT_PURE_PERCENTILE = 60
 # 글자 둘레의 밝기는 글자에 닿은 고리(글자 크기의 이 배 폭)에서 잰다 — 좁은 띠 위의 글은 상자 바깥 그림이 아니라 띠가 바탕이다
 _TINT_RING_RATIO = 0.12
-
-
-def _lab_planes(crop_rgb):
-    lab = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-    return lab[..., 0] * (100.0 / 255.0), lab[..., 1] - 128.0, lab[..., 2] - 128.0
 
 
 def _ellipse(size):
@@ -583,3 +728,91 @@ def measure_text_tint(crop_rgb, glyph_mask, font_size):
     lab = np.clip([[[paint[0] * 2.55, paint[1] + 128.0, paint[2] + 128.0]]], 0, 255).astype(np.uint8)
     rgb = tuple(int(v) for v in cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)[0, 0])
     return {"rgb": rgb, "lightness": round(paint[0], 1), "ground": round(around, 1)}
+
+
+# ── 원문 색 테두리 ────────────────────────────────────────────────────────────
+# 흰·검은·색 글자에 두른 색 테두리(흰 글자의 하늘색·분홍 테두리, 검은 글자의 금색 테두리)는 채움 둘레의 띠가 지운 바탕과 다른
+# 한 가지 색인지로 찾는다. 아래를 모두 만족할 때만 따른다:
+#   · 채움이 글자 마스크의 _TINT_RIM_MIN_FILL 이상 (색 글자의 속 빈 자리, 여러 색 글 제외)
+#   · 채움 바로 밖 두 띠 가운데 하나에서 그 색의 몫이 _TINT_RIM_SHARE 이상 (한쪽만 색인 그림·이웃 글 제외)
+#   · 그 몫이 절반 아래로 떨어지는 폭이 글자 크기의 _TINT_RIM_MAX_WIDTH배 이하 (색 판·띠 위의 글 제외)
+#   · 채움과 밝기 차가 _TINT_RIM_CONTRAST 이상 (글자 가장자리의 번짐 제외)
+_TINT_RIM_MIN_FILL = 0.15
+_TINT_RIM_SHARE = 0.7
+_TINT_RIM_MAX_WIDTH = 0.2
+_TINT_RIM_CONTRAST = 30.0
+_TINT_RIM_MIN_CHROMA = 20.0
+_TINT_RIM_APART = 15.0            # 지운 바탕과의 색 거리(Lab)가 이보다 작은 화소는 글자가 아니다
+_TINT_RIM_FILL_CHROMA = 15.0      # 흰·검은 채움의 최대 채도
+_TINT_RIM_FILL_LIGHTNESS = (25.0, 80.0)   # 검은 채움의 최대 밝기, 흰 채움의 최소 밝기
+
+
+def color_row_looks(page_data, look):
+    """컬러 원고에서 줄마다 잰 모양을 줄 수가 맞을 때만 돌려준다."""
+    rows = look.get("row_looks")
+    if not rows or len(rows) != len(look["rows"]):
+        return ()
+    original = page_data.image_rgb
+    return rows if original is not None and not is_grayscale(original) else ()
+
+
+def measure_tint_rim(orig_rgb, erased_rgb, glyph_mask, font_size, tint_rgb=None):
+    """원문 글자의 색 테두리 {"rgb": 테두리 색, "px": 글자 밖으로 보이는 폭, "fill": "light"/"dark"/"tint"} — 없으면 None.
+
+    세 조각은 같은 자리·크기(원문, 지운 그림, 글자 마스크). tint_rgb는 글자색을 이미 쟀을 때 그 색(채움을 그 색으로 본다).
+    """
+    if orig_rgb is None or erased_rgb is None or glyph_mask is None or not glyph_mask.any():
+        return None
+    L, a, b = _lab_planes(orig_rgb)
+    back_l, back_a, back_b = _lab_planes(cv2.blur(erased_rgb, (5, 5)))
+    chroma = np.hypot(a, b)
+    own = np.sqrt((L - back_l) ** 2 + (a - back_a) ** 2 + (b - back_b) ** 2) >= _TINT_RIM_APART
+    changed = (orig_rgb != erased_rgb).any(axis=2)
+    region = cv2.dilate(glyph_mask.astype(np.uint8), _ellipse(5)) > 0
+    if tint_rgb is not None:
+        color = tuple(float(plane[0, 0]) for plane in _lab_planes(np.array([[tint_rgb]], np.uint8)))
+        fills = {"tint": _near_color(L, a, b, chroma, color, _TINT_SAME_LIGHTNESS)}
+    else:
+        plain = chroma < _TINT_RIM_FILL_CHROMA
+        fills = {"light": plain & (L >= _TINT_RIM_FILL_LIGHTNESS[1]), "dark": plain & (L <= _TINT_RIM_FILL_LIGHTNESS[0])}
+    size = float(font_size or 20)
+    min_area = max(12, int((_MIN_FILL_COMPONENT_RATIO * size) ** 2))
+    best, best_score = None, 0.0
+    for name, fill in fills.items():
+        num, labels, stats, _ = cv2.connectedComponentsWithStats((fill & region & own).astype(np.uint8), connectivity=8)
+        keep = np.zeros(num, bool)
+        keep[1:] = stats[1:, cv2.CC_STAT_AREA] >= min_area
+        fill = keep[labels]
+        filled = float(fill.sum()) / float(glyph_mask.sum())
+        if fill.sum() < _MIN_FILL_PX or filled < _TINT_RIM_MIN_FILL:
+            continue
+        dist = cv2.distanceTransform((~fill).astype(np.uint8), cv2.DIST_L2, 5)
+        beside = (dist > 1) & (dist <= 3) & changed
+        seed = beside & own & (chroma >= _TINT_RIM_MIN_CHROMA)
+        if beside.sum() < 30 or seed.sum() < 0.5 * beside.sum():
+            continue
+        same = own & _near_color(L, a, b, chroma, [float(np.median(plane[seed])) for plane in (L, a, b)], _TINT_RIM_SAME_LIGHTNESS)
+        share = []
+        for k in range(2, int(round(_RIM_SEARCH_RATIO * size)) + 5):
+            ring = (dist > k - 1) & (dist <= k) & changed
+            if ring.sum() < 15:
+                break
+            share.append(float(same[ring].mean()))
+        width = next((i for i, value in enumerate(share) if value < _RIM_COVER), None)
+        if not width or max(share[:2]) < _TINT_RIM_SHARE or width + 1 > _TINT_RIM_MAX_WIDTH * size:
+            continue
+        band = same & (dist > 1) & (dist <= width + 1)
+        if int(band.sum()) < 20:
+            continue
+        rim = [float(np.median(plane[band])) for plane in (L, a, b)]
+        score = max(share[:2]) * filled
+        if (np.hypot(rim[1], rim[2]) < _TINT_RIM_MIN_CHROMA or score <= best_score
+                or abs(rim[0] - float(np.median(L[fill]))) < _TINT_RIM_CONTRAST):
+            continue
+        lab = np.clip([[[rim[0] * 2.55, rim[1] + 128.0, rim[2] + 128.0]]], 0, 255).astype(np.uint8)
+        best = {"rgb": tuple(int(v) for v in cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)[0, 0]), "px": float(width + 1), "fill": name}
+        best_score = score
+    return best
+
+
+RULE_LENGTHS = _RULE_LENGTHS

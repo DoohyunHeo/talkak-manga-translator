@@ -107,7 +107,7 @@ async def only_this_computer(request: Request, call_next):
     host = urlparse("//" + (request.headers.get("host") or "")).hostname or ""
     origin = request.headers.get("origin")
     if host not in _LOCAL_HOSTS or (origin and urlparse(origin).hostname not in _LOCAL_HOSTS):
-        return PlainTextResponse("이 컴퓨터에서만 열 수 있습니다.", status_code=403)
+        return PlainTextResponse("딸깍을 실행한 컴퓨터에서만 열 수 있습니다.", status_code=403)
     return await call_next(request)
 
 

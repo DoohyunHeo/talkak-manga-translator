@@ -45,7 +45,13 @@ export function FolderScreen({ id }: { id: string }) {
         book_ids: todo.map((book) => book.id),
         mode: 'resume',
       })
-      toast(running ? `${result.added}권을 대기열에 추가했습니다.` : `${result.added}권을 차례로 번역합니다.`)
+      toast(
+        !result.added
+          ? '새로 추가한 책이 없습니다. 이미 작업 중이거나 대기 중입니다.'
+          : running
+            ? `${result.added}권을 대기열에 추가했습니다.`
+            : `${result.added}권을 차례로 번역합니다.`,
+      )
       if (!running && result.job?.status === 'running') go(`book/${result.job.book_id}`)
     } catch (e) {
       toast((e as Error).message, 'error')
@@ -137,7 +143,7 @@ export function FolderScreen({ id }: { id: string }) {
               <button role="menuitem" onClick={openInExplorer}>
                 탐색기에서 폴더 열기
               </button>
-              <button role="menuitem" className="danger" onClick={() => setOpen('remove')} disabled={working} title={working ? '번역 중인 책이 있습니다' : undefined}>
+              <button role="menuitem" className="danger" onClick={() => setOpen('remove')} disabled={working} title={working ? '작업 중인 책이 있습니다' : undefined}>
                 책장에서 빼기…
               </button>
             </MoreMenu>

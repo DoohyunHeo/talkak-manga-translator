@@ -5,9 +5,11 @@ build_wrap_candidates는 텍스트의 길이·문장 부호와 말풍선 종횡�
 """
 import re
 from functools import lru_cache
+from itertools import chain
 
 from src import phrase_rules
 from src.break_marks import carries_phrases, tight_boundaries
+from src.kana_hangul import is_hangul_syllable
 # 한국어 조판 금칙은 세로쓰기(단 나눔)에서도 쓰이므로 렌더러에 정의되어 있다.
 from src.text_renderer import LINE_HEAD_FORBIDDEN, LINE_TAIL_FORBIDDEN, measure_line
 
@@ -40,6 +42,9 @@ def is_layout_equivalent(source, candidate):
     """
     s = source or ""
     c = candidate or ""
+    # 한 글자도 바뀌지 않은 경우는 공백과 원래 줄바꿈도 그대로다.
+    if s == c:
+        return True
     i = j = 0
     while i < len(s) or j < len(c):
         if i < len(s) and s[i].isspace():
@@ -142,6 +147,19 @@ def whole_word_rewraps(source_text, wrapped_text):
             moved[i + 1] = moved[i + 1][1:]
             out.append(_join_lines(moved))
     return [text for text in dict.fromkeys(out) if text != wrapped_text]
+
+
+def join_predicate_end(source, wrapped):
+    """부호를 빼면 한 음절인 용언 끝줄을 앞줄에 붙인다. 원래 띄어쓰기와 지정 개행은 지킨다."""
+    head, _, tail = wrapped.rpartition("\n")
+    if not head or "\n" in source or head[-1] in PHRASE_END_MARKS:
+        return None
+    if _letter_count(tail) != 1 or not _is_hangul(tail[0]):
+        return None
+    at = len(source) - len(tail)
+    if at <= 0 or not source.endswith(tail) or not phrase_rules.is_predicate_end(source, at):
+        return None
+    return head + (" " if source[at - 1].isspace() else "") + tail
 
 
 def subject_down_rewraps(source_text, wrapped_text):
@@ -485,7 +503,7 @@ _KO_ENDING_UNIT_SET = frozenset(_KO_ENDING_UNITS)
 
 
 def _is_hangul(ch):
-    return '가' <= ch <= '힣'
+    return is_hangul_syllable(ch)
 
 
 # ── 어절 안 활용 꼬리 ────────────────────────────────────────────────────────
@@ -725,22 +743,60 @@ _BRACKET_PAIRS = {
 _QUOTED_CLUSTER_MAX_CHARS = 8
 
 
+# 한 수로 읽는 글자들 — 자릿수 쉼표와 소수점까지
+_NUMBER = re.compile(r"[0-9]+(?:[.,][0-9]+)*")
+
+
 @lru_cache(maxsize=4096)
-def _cached_wrap_clusters(paragraph, verb_tails, names=None):
+def _paragraph_numbers(paragraph):
+    """폭에 무관한 숫자 후보만 기억한다. 실제 맞춤은 매번 현재 글꼴과 폭에서 잰다."""
+    return tuple(value for value in (m.group() for m in _NUMBER.finditer(paragraph)) if len(value) > 1)
+
+
+def _wide_numbers(paragraph, font_path, font_size, style, max_width):
+    """한 줄 폭보다 넓어 한 덩어리로 둘 수 없는 수들."""
+    return frozenset(value for value in _paragraph_numbers(paragraph)
+                     if measure_line(value, font_path, font_size, style) > max_width)
+
+
+def _stretch_clusters(paragraph):
+    """모음을 거듭 늘인 어절에서 같은 소리의 연속을 묶는다. 한 음절만 남는 앞뒤 조각도 붙인다."""
+    lengths = {}
+    for match in re.finditer(r"[가-힣]+", paragraph):
+        word = match.group()
+        links = {i for i in range(1, len(word))
+                 if not _final_consonant(word[i - 1]) and _prolongs(word[i - 1], word[i])}
+        if len(links) < 2:
+            continue  # 한 번뿐인 모음 일치는 보통 낱말에서도 흔하다
+        if min(links) == 2:  # 첫 늘임 앞에 한 음절
+            links.add(1)
+        if max(links) == len(word) - 2:  # 마지막 늘임 뒤에 한 음절
+            links.add(len(word) - 1)
+        cuts = [0, *(i for i in range(1, len(word)) if i not in links), len(word)]
+        for start, end in zip(cuts, cuts[1:]):
+            if end - start > 1:
+                lengths[match.start() + start] = end - start
+    return lengths
+
+
+@lru_cache(maxsize=4096)
+def _cached_wrap_clusters(paragraph, verb_tails, names=None, wide=frozenset()):
     """강제 개행 시에도 쪼개면 안 되는 최소 단위(클러스터)의 튜플로 분해합니다.
 
-    - 활용 꼬리(수고/했어, 귀여워/졌네)는 한 덩어리 — 단어 중간 줄바꿈이 꼬리 앞에서 난다
+    - 활용 꼬리(수고/했어, 귀여워/졌네)와 거듭 늘인 소리의 같은 모음은 각각 한 덩어리
       (verb_tails=False면 묶지 않는다)
     - 한국어 어미 단위(인가/이야/라고/십시오 등)+뒤따르는 기호는 한 덩어리
     - 기호 연속(~~!! 등)은 직전 클러스터에 붙는다 (기호가 줄에 걸쳐 갈라지지 않게)
     - 여는 괄호는 다음 클러스터에 붙는다 (행말 금칙)
+    - 수(1,000·3.5)는 한 덩어리 — 줄이 갈리면 다른 수로 읽힌다. 한 줄 폭보다 넓은 수(wide)는 글자마다 가른다
     - names가 "whole"이면 이름·지명(_name_spans)도 한 덩어리 — 그 안에서는 줄을 바꾸지 않는다. "halves"면
       반으로 가를 수 있는 이름(_halvable)만 반씩 두 덩어리로 둔다
     공백은 별도 토큰으로 남겨 어절 경계 정보를 보존한다.
     """
     # 피팅이 같은 문단을 폭·크기별로 수십 번 줄바꿈하므로 분해 결과를 재사용한다.
     n = len(paragraph)
-    tails = _verb_tail_clusters(paragraph) if verb_tails else {}
+    # 느슨한 후보는 긴 늘임이 한 줄에 도저히 안 들어갈 때를 위해 남긴다.
+    tails = _verb_tail_clusters(paragraph) | _stretch_clusters(paragraph) if verb_tails else {}
     name_ends = dict(_name_spans(paragraph)) if names else {}
     units = []
     i = 0
@@ -762,6 +818,11 @@ def _cached_wrap_clusters(paragraph, verb_tails, names=None):
         if i in tails:
             units.append(paragraph[i:i + tails[i]])
             i += tails[i]
+            continue
+        number = _NUMBER.match(paragraph, i)
+        if number:
+            units.extend(list(number.group()) if number.group() in wide else [number.group()])
+            i = number.end()
             continue
         matched = None
         if _is_hangul(ch):
@@ -865,14 +926,17 @@ def _wrap_by_clusters(text, font_path, font_size, style, max_width, verb_tails, 
             continue
         cur = []  # 줄 누적을 클러스터 리스트로 유지 (문자열이면 클러스터
                   # 내부 공백을 lookback이 잘라버린다)
-        for cluster in _cached_wrap_clusters(paragraph, verb_tails, names):
+        joined = ""  # 실측에만 쓰는 같은 줄의 누적 문자열
+        wide = _wide_numbers(paragraph, font_path, font_size, style, max_width)
+        for cluster in _cached_wrap_clusters(paragraph, verb_tails, names, wide):
             if cluster == ' ' and not cur:
                 continue
-            candidate = ''.join(cur) + cluster
+            candidate = joined + cluster
             if not cur or measure_line(candidate.rstrip(), font_path, font_size, style) <= max_width:
                 cur.append(cluster)
+                joined = candidate
                 continue
-            text_now = ''.join(cur)
+            text_now = joined
             stripped = text_now.rstrip()
             # 줄 끝에 공백을 단 채 넘어왔으면 cluster는 새 단어의 시작 — carry와
             # cluster 사이의 공백을 복원해야 단어 사이가 붙지 않는다.
@@ -900,7 +964,8 @@ def _wrap_by_clusters(text, font_path, font_size, style, max_width, verb_tails, 
                 lines.append(line)
             sep = [' '] if (carry and had_trailing_space and cluster != ' ') else []
             cur = carry + sep + ([] if cluster == ' ' else [cluster])
-        tail = ''.join(cur).strip()
+            joined = ''.join(cur)
+        tail = joined.strip()
         if tail:
             lines.append(tail)
     return "\n".join(lines)
@@ -1063,7 +1128,7 @@ def _join_placed(placed):
 
 
 # 문장 부호로 끝난 어절 — 그 뒤에서 줄을 바꾼다
-PHRASE_END_MARKS = ",.!?…⋯~〜—！？"
+PHRASE_END_MARKS = phrase_rules.PHRASE_END_MARKS
 # 띄어쓰기 없이 문장 부호 바로 뒤에 한글이 이어진 자리('아⋯그래'·'뭐?정말') — 띄어쓰기처럼 줄을 바꿀 수 있는 어절
 # 경계로 본다. 어절 첫머리 부호('⋯그래') 뒤와 숫자 사이 부호('3.5배')는 아니다
 _MARKS_CLASS = re.escape(PHRASE_END_MARKS)
@@ -1122,16 +1187,21 @@ def _inner_breaks(word):
     return tuple(sorted({*_mark_break_ends(word), *phrase_rules.auxiliary_seams(word)}))
 
 
-def _breakable_pieces(word):
-    """어절을 안쪽의 줄 바꿀 수 있는 자리에서 나눈 조각들 ('아⋯그래⋯' → '아⋯', '그래⋯' · '해줘' → '해', '줘')."""
-    cuts = _inner_breaks(word)
-    return [word[a:b] for a, b in zip((0,) + cuts, cuts + (len(word),))]
+@lru_cache(maxsize=8192)
+def _piece_tuple(word, cuts):
+    return tuple(word[a:b] for a, b in zip((0,) + cuts, cuts + (len(word),))) if cuts else (word,)
+
+
+@lru_cache(maxsize=8192)
+def _break_word_tokens(word, cuts):
+    return tuple(("" if k else " ", piece) for k, piece in enumerate(_piece_tuple(word, cuts)))
 
 
 def break_tokens(words):
     """어절들을 줄을 바꿀 수 있는 조각으로 나눈 (앞 조각과 잇는 문자열, 조각) 목록 — 어절 사이는 ' ', 어절 안의 줄 바꿀 수
     있는 자리(문장 부호 뒤·붙여 쓴 보조용언 앞)는 ''로 잇는다."""
-    return [("" if k else " ", piece) for word in words if word for k, piece in enumerate(_breakable_pieces(word))]
+    # 현재 어절의 실제 내부 경계가 같은 경우만 불변 토큰을 재사용한다. 호출자가 받는 목록은 새 목록이다.
+    return list(chain.from_iterable(_break_word_tokens(word, _inner_breaks(word)) for word in words if word))
 
 
 def join_tokens(tokens):

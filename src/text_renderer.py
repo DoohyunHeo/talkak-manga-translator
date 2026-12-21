@@ -17,9 +17,10 @@ import functools
 import logging
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Tuple
 
+import cv2
 import numpy as np
 import skia
 from PIL import Image
@@ -60,6 +61,17 @@ _VERTICAL_MARK_ADVANCE = 0.5
 _VERTICAL_MARK_TOP = 0.10
 _VERTICAL_MARK_SHIFT = 0.30
 _FULL_CELL_MARKS = contextvars.ContextVar("full_cell_marks", default=False)
+_VERTICAL_WORK = contextvars.ContextVar("vertical_work", default=None)
+
+
+@contextlib.contextmanager
+def page_vertical_work():
+    """한 쪽의 세로 토큰과 글자 치수만 재사용한다."""
+    hold = _VERTICAL_WORK.set(({}, {}))
+    try:
+        yield
+    finally:
+        _VERTICAL_WORK.reset(hold)
 
 # 세로쓰기에서 공백 한 칸이 차지하는 높이 (글자 크기 대비)
 _VERTICAL_SPACE_RATIO = 0.35
@@ -91,6 +103,11 @@ class TextStyle:
     # 덧칠한다. stroke_per_em은 그 글꼴의 획 폭 ÷ 글자 크기 (0이면 하한을 쓰지 않는다)
     min_stroke_px: float = 0.0
     stroke_per_em: float = 0.0
+    item_colors: Tuple = ()  # 항목마다 원래 번역 줄과 글자색, 테두리색
+    outer_color: Optional[Tuple[int, int, int]] = None
+    inner_share: float = 1.0
+    hollow_body: bool = False
+    ink_gap: float = 0.0  # 이웃한 글자 본획 사이에 확보할 최소 간격
 
 
 # 스타일별 프리셋 (만화 식자 표준)
@@ -211,6 +228,7 @@ def _style_cache_key(style: TextStyle) -> Tuple:
         style.embolden_amount,
         style.min_stroke_px,
         style.stroke_per_em,
+        style.ink_gap,
     )
 
 
@@ -228,6 +246,7 @@ def _style_from_cache_key(style_key: Tuple) -> TextStyle:
         embolden_amount=style_key[9],
         min_stroke_px=style_key[10],
         stroke_per_em=style_key[11],
+        ink_gap=style_key[12],
     )
 
 
@@ -354,6 +373,30 @@ def _side_trim(font_path: str, font_size: int, style_key: Tuple, char: str) -> T
     return (cut, 0.0) if opening else (0.0, cut)
 
 
+@functools.lru_cache(maxsize=512)
+def _profiles(font_path, font_size, style_key, char):
+    """본획을 같은 기준선에 그려 높이별 좌우 빈 폭을 잰다."""
+    font = _make_font_cached(font_path, font_size, style_key)
+    glyphs = font.textToGlyphs(char)
+    if not glyphs or not glyphs[0]:
+        return None
+    style = _style_from_cache_key(style_key)
+    side = math.ceil(font_size)
+    surface = skia.Surface(2 * side, 2 * side)
+    canvas = surface.getCanvas()
+    canvas.clear(skia.ColorTRANSPARENT)
+    origin = side // 2
+    _paint_line_runs(canvas, [(font_path, glyphs, [0])], origin, font_size, font_size, style_key, style, "fill")
+    mask = surface.makeImageSnapshot().toarray()[:, :, 3] >= 128
+    if not mask.any():
+        return None
+    left = np.argmax(mask, axis=1) - origin
+    right = font.getWidths(glyphs)[0] + origin - mask.shape[1] + np.argmax(mask[:, ::-1], axis=1)
+    empty = ~mask.any(axis=1)
+    left[empty] = right[empty] = font_size
+    return left, right
+
+
 @functools.lru_cache(maxsize=8192)
 def _compute_line_runs_cached(line: str, primary_font_path: str, font_size: int, style_key: Tuple, hung: bool = True,
                               trim: bool = False):
@@ -383,6 +426,7 @@ def _compute_line_runs_cached(line: str, primary_font_path: str, font_size: int,
     x = 0.0
     glyph_count = 0
     previous = ""
+    last_side = None
     hang, hang_from = 0.0, 0.0  # 줄 끝 부호들 앞에 더 둔 간격과 그 부호들이 시작하는 자리 — 뒤에 부호 아닌 글자가 오면 0으로
     for font_path, chars in segments:
         seg_text = "".join(chars)
@@ -396,6 +440,12 @@ def _compute_line_runs_cached(line: str, primary_font_path: str, font_size: int,
         for at, w in enumerate(widths):
             lead = trail = 0.0
             if paired:
+                if style.ink_gap:
+                    sides = _profiles(font_path, font_size, style_key, chars[at])
+                    if sides and last_side is not None:
+                        clearance = float(np.min(last_side + sides[0])) + style.letter_spacing
+                        x += max(0., style.ink_gap - clearance)
+                    last_side = sides[1] if sides else None
                 gap = _mark_gap(previous, chars[at], primary_font_path, font_size, style_key)
                 if gap:
                     x += gap
@@ -410,6 +460,7 @@ def _compute_line_runs_cached(line: str, primary_font_path: str, font_size: int,
             x += w - trail + style.letter_spacing
         if not paired:
             previous, hang = "", 0.0
+            last_side = None
         glyph_count += len(glyphs)
         runs.append((font_path, tuple(glyphs), tuple(x_positions)))
 
@@ -594,6 +645,58 @@ def _paint_line_runs(canvas: skia.Canvas, runs, x_offset: float, baseline_y: flo
         canvas.drawTextBlob(builder.make(), 0, 0, paint)
 
 
+def _item_line_colors(text, items):
+    """항목 안에서 더 감긴 줄도 같은 색을 쓰고, 항목 경계가 섞였으면 원래 색을 쓴다."""
+    colors = []
+    index, used = 0, 0
+    for line in text.split("\n"):
+        if index >= len(items):
+            return ()
+        item, fill, rim = items[index]
+        source, part = "".join(item.split()), "".join(line.split())
+        if not part or not source.startswith(part, used):
+            return ()
+        colors.append((fill, rim))
+        used += len(part)
+        if used == len(source):
+            index, used = index + 1, 0
+    return colors if index == len(items) else ()
+
+
+def _body_mask(alpha):
+    """속 빈 글꼴에서 윤곽 안의 획을 채우고 닫힌 획의 가운데는 비워 둔다."""
+    contours, tree = cv2.findContours((alpha >= 128).astype(np.uint8), cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+    if tree is None:
+        return alpha
+    mask = np.zeros_like(alpha)
+    for i, (_, _, child, parent) in enumerate(tree[0]):
+        if parent < 0:
+            if child < 0:
+                cv2.drawContours(mask, contours, i, 255, cv2.FILLED)
+        elif tree[0, parent, 3] < 0:
+            cv2.drawContours(mask, contours, i, 255, cv2.FILLED)
+        elif tree[0, tree[0, parent, 3], 3] < 0:
+            cv2.drawContours(mask, contours, i, 0, cv2.FILLED)
+    return mask
+
+
+def _layered_ink(snapshot, style, passes, scale):
+    """확대된 획에서 바깥 테, 안쪽 테, 채움 순으로 합성한다."""
+    alpha = np.asarray(snapshot.getchannel("A"))
+    body = _body_mask(alpha) if style.hollow_body else alpha
+    image = Image.new("RGBA", snapshot.size)
+    if style.stroke_width and (passes is None or "stroke" in passes or "outer" in passes):
+        distance = cv2.distanceTransform((body < 128).astype(np.uint8), cv2.DIST_L2, 5)
+        radius = style.stroke_width * scale / 2
+        if style.outer_color is not None and (passes is None or "outer" in passes):
+            image.paste((*style.outer_color, 255), mask=Image.fromarray(distance <= radius))
+        if passes is None or "stroke" in passes:
+            image.paste((*style.stroke_color, 255), mask=Image.fromarray(distance <= radius * style.inner_share))
+    if passes is None or "fill" in passes:
+        image.paste((*style.color, 255), mask=Image.fromarray(body))
+    return image
+
+
 def _render_text_layer(
     text: str,
     font_path: str,
@@ -602,6 +705,7 @@ def _render_text_layer(
     align: str = "center",
     hung: bool = True,
     passes: Optional[Tuple[str, ...]] = None,
+    lead_offset=(0, 0),
 ):
     """텍스트만 들어간 투명 레이어를 생성합니다.
 
@@ -624,6 +728,7 @@ def _render_text_layer(
         slant=style.slant,
         min_stroke_px=style.min_stroke_px * oversample,
         stroke_per_em=style.stroke_per_em,
+        ink_gap=style.ink_gap * oversample,
     )
     oversampled_key = _style_cache_key(oversampled_style)
     oversampled_size = font_size * oversample
@@ -633,6 +738,9 @@ def _render_text_layer(
     layer_width = max(1, int(np.ceil(layout["text_width"] / oversample)) + padding * 2)
     layer_height = max(1, int(np.ceil(layout["text_height"] / oversample)) + padding * 2)
 
+    right, up = lead_offset
+    layer_width += right
+    layer_height += up
     surface = skia.Surface(layer_width * oversample, layer_height * oversample)
     canvas = surface.getCanvas()
     canvas.clear(skia.ColorTRANSPARENT)
@@ -641,7 +749,11 @@ def _render_text_layer(
     start_y = padding * oversample
     max_width = layout["text_width"]
 
+    colors = _item_line_colors(text, style.item_colors) if style.item_colors else ()
     paint_passes = passes or (("stroke", "fill") if oversampled_style.stroke_width > 0 else ("fill",))
+    layered = style.hollow_body or style.outer_color is not None
+    if layered:
+        paint_passes = ("fill",)
     for kind in paint_passes:
         for line_index, (runs, line_width) in enumerate(layout["lines_data"]):
             if not runs:
@@ -654,17 +766,48 @@ def _render_text_layer(
                 x_offset = start_x + (max_width - line_width) / 2
 
             baseline_y = start_y + layout["line_height"] * (line_index + 0.82)
+            if line_index == 0:
+                x_offset += right * oversample
+            else:
+                baseline_y += up * oversample
+            paint_style = oversampled_style
+            if colors and colors[line_index][0] is not None:
+                fill, rim = colors[line_index]
+                paint_style = replace(paint_style, color=fill, stroke_color=rim)
             _paint_line_runs(
                 canvas, runs, x_offset, baseline_y,
-                layout["font_size"], layout["style_key"], oversampled_style, kind,
+                layout["font_size"], layout["style_key"], paint_style, kind,
             )
 
     # 글자 층의 기본 채널 차례는 기기마다 다르다 — 빨강·파랑이 바뀌지 않게 차례를 정해서 받는다
+    if (oversample > 1 and not layered and not style.item_colors
+            and oversampled_style.color == (0, 0, 0)
+            and ("stroke" not in paint_passes or oversampled_style.stroke_color == (0, 0, 0))):
+        snap_width, snap_height = layer_width * oversample, layer_height * oversample
+        if snap_width * snap_height >= 4096:
+            # 검정으로 부탁해도 컬러 글꼴이 색을 그릴 수 있다. 투명 픽셀까지 실제 RGB 0을 확인한다.
+            info = skia.ImageInfo.Make(snap_width, snap_height, skia.kRGBA_8888_ColorType, skia.kPremul_AlphaType)
+            pixels = np.empty((snap_height, snap_width, 4), dtype=np.uint8)
+            if surface.readPixels(info, pixels, pixels.strides[0], 0, 0):
+                packed = pixels.view("<u4").reshape(-1)
+                if not (np.bitwise_or.reduce(packed) & 0x00FFFFFF):
+                    # RGB 0인 확대판에서는 기존 사전곱 RGBA 축소와 같은 창으로 알파만 줄인다.
+                    alpha = Image.fromarray(pixels[:, :, 3]).resize((layer_width, layer_height),
+                                                                   resample=Image.Resampling.LANCZOS)
+                    snapshot = Image.new("RGBA", (layer_width, layer_height), (0, 0, 0, 0))
+                    snapshot.putalpha(alpha)
+                    return snapshot, layer_width, layer_height, padding
+
     snapshot = Image.fromarray(surface.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType), mode="RGBA")
+    if layered:
+        snapshot = _layered_ink(snapshot, style, passes, oversample)
     if oversample > 1:
         snapshot = snapshot.resize((layer_width, layer_height), resample=Image.Resampling.LANCZOS)
 
     return snapshot, layer_width, layer_height, padding
+
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+render_text_layer = _render_text_layer
 
 
 def compose_text_layer(
@@ -677,6 +820,7 @@ def compose_text_layer(
     align: str = 'center',
     anchor: str = 'mm',
     hung: bool = True,
+    lead_offset=(0, 0),
 ):
     """가로쓰기 텍스트를 투명 레이어로 그린다. 페이지 이미지에는 합성하지 않는다.
 
@@ -705,10 +849,12 @@ def compose_text_layer(
         start_y = center_y - text_height
     else:  # 'm'
         start_y = center_y - text_height / 2
-    text_layer, _, _, padding = _render_text_layer(text, font_path, font_size, style, align, hung)
+    text_layer, _, _, padding = _render_text_layer(text, font_path, font_size, style, align, hung,
+                                                   lead_offset=lead_offset)
+    right, up = lead_offset
     paste_x = int(round(start_x)) - padding
-    paste_y = int(round(start_y)) - padding
-    bbox = (int(start_x), int(start_y), int(start_x + text_width), int(start_y + text_height))
+    paste_y = int(round(start_y)) - padding - up
+    bbox = (int(start_x), int(start_y) - up, int(start_x + text_width) + right, int(start_y + text_height))
     return text_layer, paste_x, paste_y, bbox
 
 
@@ -744,6 +890,53 @@ def full_cell_marks():
         _FULL_CELL_MARKS.reset(token)
 
 
+_VERTICAL_CENTERED_ELLIPSES = frozenset("…⋯⋮︙‥")
+
+
+def _vertical_ellipsis_slots(column):
+    """단 안의 말줄임 기호와 연속된 세 개 이상 점의 슬롯만 찾는다."""
+    found = set()
+    start = 0
+    while start < len(column):
+        token = column[start][0]
+        if token in _VERTICAL_CENTERED_ELLIPSES:
+            found.add(start)
+        if token != ".":
+            start += 1
+            continue
+        end = start + 1
+        while end < len(column) and column[end][0] == ".":
+            end += 1
+        if end - start >= 3:
+            found.update(range(start, end))
+        start = end
+    return found
+
+
+def _center_vertical_ellipsis_x(layers, col_center_x, col_w, paste_x):
+    """회전한 본획의 중심을 열에 맞추고 본획과 테를 한 번에 움직인다."""
+    alpha = layers[-1].getchannel("A")
+    painted = alpha.getbbox()
+    strong = alpha.point(lambda a: 255 if a >= 128 else 0).getbbox()
+    if not painted or not strong:
+        return paste_x
+    middle = (painted[0] + painted[2]) / 2.0
+    strong_middle = (strong[0] + strong[2]) / 2.0
+    if abs(middle - strong_middle) > 1.0:
+        return paste_x
+    moved = int(round(col_center_x - middle))
+    if abs(moved + middle - col_center_x) >= abs(paste_x + middle - col_center_x):
+        return paste_x
+    # 원래 열 폭을 넘어가는 테는 건드리지 않는다.
+    left = int(math.floor(col_center_x - col_w / 2.0))
+    right = int(math.ceil(col_center_x + col_w / 2.0))
+    for layer in layers:
+        bounds = layer.getchannel("A").getbbox()
+        if bounds and (moved + bounds[0] < left or moved + bounds[2] > right):
+            return paste_x
+    return moved
+
+
 def _should_rotate_token(token: str) -> bool:
     return len(token) == 1 and token in VERTICAL_ROTATE_CHARS
 
@@ -760,6 +953,61 @@ def _vertical_token_size(token: str, font_path: str, font_size: int, style: Text
         return 0.0, font_size * (_VERTICAL_ADVANCE if _FULL_CELL_MARKS.get() else _VERTICAL_MARK_ADVANCE), False
     # 세로 글자 한 칸은 행간(line_spacing)이 아니라 글자 크기의 _VERTICAL_ADVANCE배 — 행간을 쓰면 글자 사이가 벌어진다
     return w, min(h, font_size * _VERTICAL_ADVANCE), False
+
+
+def _vertical_inputs(text, font_path, font_size, style):
+    local = _VERTICAL_WORK.get()
+    if local is None:
+        return (_tokenize_vertical_text(_vertical_forms(p)) for p in text.split('\n')), None
+    words, sizes = local
+    if type(text) is str and len(text) <= 1024:
+        paragraphs = words.get(text)
+        if paragraphs is None:
+            paragraphs = tuple(tuple(_tokenize_vertical_text(_vertical_forms(p))) for p in text.split('\n'))
+            if len(words) < 192:
+                words[text] = paragraphs
+    else:
+        paragraphs = (_tokenize_vertical_text(_vertical_forms(p)) for p in text.split('\n'))
+    slots = None
+    if type(font_path) is str and type(font_size) is int and type(style) is TextStyle:
+        key = font_path, font_size, _style_cache_key(style), _FULL_CELL_MARKS.get()
+        try:
+            slots = sizes.get(key)
+            if slots is None and len(sizes) < 192:
+                slots = sizes.setdefault(key, {})
+        except TypeError:
+            pass
+    return paragraphs, slots
+
+
+def _vertical_slot(token, font_path, font_size, style, slots):
+    if slots is None:
+        return _vertical_token_size(token, font_path, font_size, style)
+    value = slots.get(token)
+    if value is None:
+        value = _vertical_token_size(token, font_path, font_size, style)
+        if len(slots) < 96:
+            slots[token] = value
+    return value
+
+
+def _single_column_measurement(text, font_path, font_size, style, max_column_height, max_columns):
+    # 문단 하나·한 단 상한·탈락할 공백 없음이면, 분할하더라도 맨 끝에서 같은 순서의 단 하나로 합쳐진다.
+    if (_VERTICAL_WORK.get() is None or type(max_columns) is not int or max_columns != 1
+            or type(text) is not str or '\n' in text or type(font_size) is not int
+            or (max_column_height is not None and
+                (type(max_column_height) not in (int, float)
+                 or (type(max_column_height) is float and not math.isfinite(max_column_height))))):
+        return None
+    paragraphs, slots = _vertical_inputs(text, font_path, font_size, style)
+    tokens = next(iter(paragraphs))
+    if not tokens:
+        return 0.0, 0.0, 0
+    if any(token.isspace() for token in tokens):
+        return None
+    measured = [_vertical_slot(token, font_path, font_size, style, slots) for token in tokens]
+    width = max((w for w, _, _ in measured if w > 0), default=font_size)
+    return sum((width,)) + (font_size * _VERTICAL_COLUMN_GAP_RATIO) * 0, sum(h for _, h, _ in measured), 1
 
 
 def _layout_vertical_columns(
@@ -783,15 +1031,15 @@ def _layout_vertical_columns(
     columns: List[List[Tuple[str, float, float, bool]]] = []
     forced = 0  # '\n'으로 나뉜 단 수
 
-    for paragraph in text.split('\n'):
-        tokens = _tokenize_vertical_text(_vertical_forms(paragraph))
+    paragraphs, slots = _vertical_inputs(text, font_path, font_size, style)
+    for tokens in paragraphs:
         if not tokens:
             continue
         forced += 1
         current: List[Tuple[str, float, float, bool]] = []
         current_h = 0.0
         for token in tokens:
-            w, h, rotate = _vertical_token_size(token, font_path, font_size, style)
+            w, h, rotate = _vertical_slot(token, font_path, font_size, style, slots)
             overflows = (
                 max_column_height is not None
                 and current
@@ -830,6 +1078,9 @@ def _layout_vertical_columns(
     col_heights = [sum(h for _, _, h, _ in col) for col in columns]
     return columns, col_widths, col_heights, gap
 
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+layout_vertical_columns = _layout_vertical_columns
+
 
 def measure_vertical_block(
     text: str,
@@ -842,6 +1093,9 @@ def measure_vertical_block(
     """세로쓰기 블록의 (총너비, 최대단높이, 단 수)를 계산합니다."""
     if style is None:
         style = DEFAULT_STYLES["standard"]
+    measured = _single_column_measurement(text, font_path, font_size, style, max_column_height, max_columns)
+    if measured is not None:
+        return measured
     columns, col_widths, col_heights, gap = _layout_vertical_columns(
         text, font_path, font_size, style, max_column_height, max_columns
     )
@@ -903,11 +1157,14 @@ def compose_vertical_text_layer(
     cursor_right = center_x + total_w / 2.0
 
     kinds = (("stroke",), ("fill",)) if style.stroke_width > 0 else (("fill",),)
-    rims, bodies = [], []
+    if style.outer_color is not None and style.stroke_width > 0:
+        kinds = (("outer",), *kinds)
+    pieces_by_pass = [[] for _ in kinds]
     for col, col_w in zip(columns, col_widths):
         col_center_x = cursor_right - col_w / 2.0
         cur_y = top_y
-        for token, slot_w, slot_h, rotate in col:
+        centered = _vertical_ellipsis_slots(col) if not angle and not style.hollow_body else set()
+        for slot_index, (token, slot_w, slot_h, rotate) in enumerate(col):
             if token.isspace():
                 cur_y += slot_h
                 continue
@@ -924,12 +1181,13 @@ def compose_vertical_text_layer(
                 # 본체가 칠해진 범위로 맞춘다 — 부호 글리프가 제 칸 어디에 그려져 있든, 외곽선이 얼마나 두껍든 같은 자리에 온다
                 paste_x = int(round(col_center_x + _VERTICAL_MARK_SHIFT * col_w - (painted[0] + painted[2]) / 2))
                 paste_y = int(round(cur_y + _VERTICAL_MARK_TOP * font_size - painted[1]))
-            bodies.append((body, paste_x, paste_y))
-            if len(layers) > 1:
-                rims.append((layers[0], paste_x, paste_y))
+            elif slot_index in centered:
+                paste_x = _center_vertical_ellipsis_x(layers, col_center_x, col_w, paste_x)
+            for pieces, layer in zip(pieces_by_pass, layers, strict=True):
+                pieces.append((layer, paste_x, paste_y))
             cur_y += slot_h
         cursor_right -= col_w + gap
-    pieces = rims + bodies
+    pieces = [piece for group in pieces_by_pass for piece in group]
 
     x1 = int(round(center_x - total_w / 2))
     y1 = int(round(top_y))

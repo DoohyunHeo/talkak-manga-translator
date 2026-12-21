@@ -4,22 +4,25 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from threading import Event
 from typing import Callable, List, Optional, Sequence, Tuple
 
 import cv2
 
-from src import config, inpainter, page_drawer
+from src import config, inpainter, typeset_pool
 from src.data_models import PageData
+from src.artwork_guard import protected_artwork_view
 from src.progress import EventLevel, PipelinePhase, ProgressCallback, ProgressEvent, StageClock, noop_callback
 from src.utils import read_image_bgr, replace_file, write_image_bgr
 
 logger = logging.getLogger(__name__)
 
 SIZES_FILE = "typeset_sizes.json"  # 쪽마다 실제로 그린 글자 크기 — 번역 고치기 화면이 지금 크기로 보여 준다
+STYLES_FILE = "typeset_styles.json"  # 쪽마다 대사를 자동으로 그린 모양 — 번역 고치기 화면이 '자동'의 모양으로 보여 준다
 
 
 def _read_image_rgb(path, *, fingerprints=None):
-    """Decode and convert in one worker, so the batch retains only RGB images."""
+    """한 작업자에서 읽고 변환하여 묶음에는 RGB 그림만 남긴다."""
     expected = fingerprints.get(os.path.basename(path)) if fingerprints else None
     bgr = read_image_bgr(path, expected_sha1=expected) if expected else read_image_bgr(path)
     return None if bgr is None else cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
@@ -64,7 +67,7 @@ class Pass2Stage:
             logger.warning("Pass 2에서 처리 가능한 페이지가 없습니다.")
             return failed
 
-        # Wait for the first successful load: stopped and unreadable batches need no model.
+        # 첫 읽기에 성공할 때까지 기다린다. 멈췄거나 읽을 수 없는 묶음에는 모델이 필요 없다.
         ensure_model = self.ensure_inpainting_model
 
         microbatch_size = max(1, int(config.PASS2_MICROBATCH_SIZE))
@@ -79,105 +82,197 @@ class Pass2Stage:
             microbatch_size,
         )
 
-        for batch_index, start in enumerate(range(0, batch_pages_total, microbatch_size), start=1):
-            if self.should_stop():
-                logger.info("중단 요청: Pass 2를 배치 경계에서 멈춥니다 (%d/%d 페이지 완료).",
-                            completed_pages, total_pages)
-                self.callback(ProgressEvent(
-                    PipelinePhase.PASS2_PAGE, completed_pages, total_pages,
-                    "중단 요청 — 완성된 페이지까지는 저장되었습니다",
-                    level=EventLevel.WARNING,
-                ))
-                break
-            batch_pages = processable_pages[start:start + microbatch_size]
-            logger.info("Pass 2 batch %d/%d: %d pages", batch_index, total_batches, len(batch_pages))
-            loaded_pages, load_failed = self._load_page_batch(batch_pages, path_map)
-            failed += load_failed
-            if not loaded_pages:
-                continue
+        # 같은 객체가 다시 들어오면 앞 묶음이 원본을 놓을 때까지 기다린다.
+        unique = len({id(p) for p in processable_pages}) == batch_pages_total
+        parallel = total_batches > 1 and unique
+        abort = Event()
+        pending = None
 
-            if ensure_model:
-                with self.clock.measure("모델 준비"):
-                    ensure_model()
-                ensure_model = None
+        def finish_previous():
+            nonlocal pending
+            if pending is not None:
+                pending.result()
+                pending = None
 
-            inpaint_started_at = time.perf_counter()
-            inpainted_images = inpainter.inpaint_pages_in_batch(self.models, loaded_pages)
-            inpaint_elapsed = time.perf_counter() - inpaint_started_at
-            self.clock.add("지우기", inpaint_elapsed)
-            inpaint_share = inpaint_elapsed / len(loaded_pages)  # 쪽마다 걸린 시간에 지우기 몫도 넣는다
+        def draw(loaded_pages, inpainted_images, inpaint_share, tickets):
+            nonlocal completed_pages
+            try:
+                jobs = None
+                for page_data, inpainted_image in zip(loaded_pages, inpainted_images):
+                    if abort.is_set() or self.should_stop():
+                        break
+                    page_started_at = time.perf_counter()
+                    with self.clock.measure("식자"):
+                        if jobs is None:
+                            if tickets:
+                                jobs = {}
+                                for ticket in tickets:
+                                    jobs.update(ticket.result())
+                                tickets.clear()
+                            else:
+                                jobs = pool.submit(loaded_pages, inpainted_images)
+                        final_image_rgb, report = pool.result(jobs, page_data, inpainted_image)
 
-            for page_data, inpainted_image in zip(loaded_pages, inpainted_images):
-                page_started_at = time.perf_counter()
-                with self.clock.measure("식자"):
-                    final_image_rgb, report = page_drawer.render_page_text(inpainted_image, page_data)
+                    if abort.is_set() or self.should_stop():
+                        break
+                    output_path = os.path.join(self.output_dir, page_data.source_page)
+                    final_image_bgr = cv2.cvtColor(final_image_rgb, cv2.COLOR_RGB2BGR)
+                    with self.clock.measure("저장"):
+                        saved = write_image_bgr(output_path, final_image_bgr)
+                    if not saved:
+                        failed.append(page_data.source_page)
+                        logger.error("결과 이미지 저장 실패: %s", output_path)
+                        self.callback(ProgressEvent(
+                            PipelinePhase.PASS2_PAGE, completed_pages, total_pages,
+                            f"{page_data.source_page} 저장 실패 — 다음 실행에서 다시 만듭니다",
+                            level=EventLevel.WARNING,
+                        ))
+                        page_data.image_rgb = None
+                        continue  # 완료 알림·진행 수·완료 기록은 저장된 쪽만
 
-                output_path = os.path.join(self.output_dir, page_data.source_page)
-                final_image_bgr = cv2.cvtColor(final_image_rgb, cv2.COLOR_RGB2BGR)
-                with self.clock.measure("저장"):
-                    saved = write_image_bgr(output_path, final_image_bgr)
-                if not saved:
-                    failed.append(page_data.source_page)
-                    logger.error("결과 이미지 저장 실패: %s", output_path)
-                    self.callback(ProgressEvent(
-                        PipelinePhase.PASS2_PAGE, completed_pages, total_pages,
-                        f"{page_data.source_page} 저장 실패 — 다음 실행에서 다시 만듭니다",
-                        level=EventLevel.WARNING,
-                    ))
-                    page_data.image_rgb = None
-                    continue  # 완료 알림·진행 수·완료 기록은 저장된 쪽만
-
-                completed_pages += 1
-                self._record_sizes(page_data, report)
-                page_elapsed = time.perf_counter() - page_started_at + inpaint_share
-                self.callback(
-                    ProgressEvent(
-                        PipelinePhase.PASS2_PAGE,
-                        completed_pages,
-                        total_pages,
-                        f"{page_data.source_page} 완료 ({page_elapsed:.1f}초)",
-                        page_name=page_data.source_page,
-                        elapsed_sec=page_elapsed,
+                    completed_pages += 1
+                    self._record_drawn(page_data, report)
+                    if ckpt:
+                        ckpt.mark_pass2_page_complete(page_data.source_page)
+                    page_elapsed = time.perf_counter() - page_started_at + inpaint_share
+                    self.callback(
+                        ProgressEvent(
+                            PipelinePhase.PASS2_PAGE,
+                            completed_pages,
+                            total_pages,
+                            f"{page_data.source_page} 완료 ({page_elapsed:.1f}초)",
+                            page_name=page_data.source_page,
+                            elapsed_sec=page_elapsed,
+                        )
                     )
-                )
 
-                if ckpt:
-                    ckpt.mark_pass2_page_complete(page_data.source_page)
+                    page_data.image_rgb = None
+            finally:
+                self._release_batch(loaded_pages)
 
-                page_data.image_rgb = None
+        # 호출 스레드는 다음 묶음 하나만 지운다. 앞 묶음의 저장이 끝나면 준비된 쪽부터 넘긴다.
+        # 첫 지우기와 동시에 작업자를 준비하고, 조정자가 끝난 뒤에만 풀을 닫는다.
+        count = typeset_pool.worker_count(min(microbatch_size, batch_pages_total))
+        if not unique:
+            count = 0
+        with typeset_pool.TypesetPool() as pool, ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="pass2-draw") as worker:
+            try:
+                for batch_index, start in enumerate(range(0, batch_pages_total, microbatch_size), start=1):
+                    if self.should_stop():
+                        break
+                    batch_pages = processable_pages[start:start + microbatch_size]
+                    logger.info("Pass 2 batch %d/%d: %d pages", batch_index, total_batches, len(batch_pages))
+                    loaded_pages, load_failed = self._load_page_batch(batch_pages, path_map)
+                    try:
+                        if load_failed:
+                            finish_previous()
+                            failed.extend(load_failed)
+                            self._notify_load_failure(load_failed)
+                        if not loaded_pages:
+                            continue
+                        if pending is not None and pending.done():
+                            finish_previous()
+                        if self.should_stop():
+                            break
 
-            self._release_batch(loaded_pages)
+                        for index, page in enumerate(loaded_pages):
+                            view = protected_artwork_view(page)
+                            if view is not page:
+                                page.image_rgb = None
+                                loaded_pages[index] = view
 
+                        if len(loaded_pages) > 1:
+                            pool.start(count)
+                        if ensure_model:
+                            with self.clock.measure("모델 준비"):
+                                ensure_model()
+                            ensure_model = None
+
+                        started = time.perf_counter()
+                        tickets = []
+
+                        def ready(page, image, batch=tickets):
+                            # 앞 묶음의 저장·예외 처리와 풀 접근은 같은 조정자에서 직렬화한다.
+                            # 식자만 미리 맡긴다. 결과 확정과 취소 확인은 원래 쪽 순서 그대로다.
+                            batch.append(worker.submit(pool.submit, [page], [image], single=True))
+
+                        if count and len(loaded_pages) > 1:
+                            images = inpainter.inpaint_pages_in_batch(self.models, loaded_pages, on_ready=ready)
+                        else:
+                            images = inpainter.inpaint_pages_in_batch(self.models, loaded_pages)
+                        elapsed = time.perf_counter() - started
+                        finish_previous()
+                        self.clock.add("지우기", elapsed)
+                        share = elapsed / len(loaded_pages)
+                        if parallel:
+                            pending = worker.submit(draw, loaded_pages, images, share, tickets)
+                        else:
+                            draw(loaded_pages, images, share, tickets)
+                        loaded_pages = []  # 원본 해제는 식자 작업이 맡는다.
+                        del images
+                    finally:
+                        if loaded_pages:
+                            self._release_batch(loaded_pages)
+                finish_previous()
+            finally:
+                abort.set()
+
+        if self.should_stop():
+            self.callback(ProgressEvent(
+                PipelinePhase.PASS2_PAGE, completed_pages, total_pages,
+                "중단 요청 — 완성된 페이지까지는 저장되었습니다",
+                level=EventLevel.WARNING,
+            ))
         return failed
 
-    def _record_sizes(self, page_data: PageData, report) -> None:
-        """그 쪽에 실제로 그린 글자 크기를 결과 폴더의 SIZES_FILE에 남긴다 — {쪽: {대사 번호: px}}, 대사 번호는 원래 쪽에서의
-        말풍선 b<순서>·말풍선 밖 f<순서>(번역 고치기 화면과 같은 번호 — 식자용 사본의 line_keys). 남기지 못해도 식자 결과는
-        그대로 둔다. 보고서 항목의 번호는 식자한 쪽 자료(report.page)의 목록을 가리킨다."""
+    def _record_drawn(self, page_data: PageData, report) -> None:
+        """그 쪽에 실제로 그린 글자 크기(SIZES_FILE, px)와 대사마다의 모양(STYLES_FILE)을 결과 폴더에 남긴다 — {쪽: {대사 번호:
+        값}}, 대사 번호는 원래 쪽에서의 말풍선 b<순서>·말풍선 밖 f<순서>(번역 고치기 화면과 같은 번호 — 식자용 사본의
+        line_keys). 보고서 항목의 번호는 식자한 쪽 자료(report.page)의 목록을 가리킨다.
+        모양은 {"style": 자동으로 고른 글씨체 칸, "speech": 대사로 쓸 때의 칸, "size": 그린 크기, "box": 원문 글 상자} — 화면은
+        번호가 밀려도 맞는 글을 찾도록 상자로 찾는다."""
+        received = page_data
         page_data = report.page or page_data
-        path = os.path.join(self.output_dir, SIZES_FILE)
-        try:
-            with open(path, encoding="utf-8") as f:
-                sizes = json.load(f)
-        except (FileNotFoundError, ValueError):  # 아직 없거나 깨진 기록 — 새로 쓴다
-            sizes = {}
-        except OSError as e:  # 지금 읽을 수 없는 기록 — 새로 쓰면 다른 쪽의 기록까지 잃는다
-            logger.warning("그린 글자 크기 기록을 읽지 못해 이 쪽은 남기지 않습니다: %s", e)
-            return
         keys = getattr(page_data, "line_keys", {})
         drawn = {}
         for e in report.elements:
             element = (page_data.speech_bubbles[e.index].text_element if e.kind == "bubble"
                        else page_data.freeform_texts[e.index])
-            drawn[keys.get(id(element), ("b" if e.kind == "bubble" else "f") + str(e.index))] = int(
-                round(e.plan_after.font_size))
-        sizes[page_data.source_page] = drawn
+            key = keys.get(id(element), ("b" if e.kind == "bubble" else "f") + str(e.index))
+            if key not in report.pieces:
+                drawn[key] = int(round(e.plan_after.font_size))
+        # 여러 자리의 부모 크기는 가장 크게 그린 조각의 크기다.
+        for key, parts in report.pieces.items():
+            drawn[key] = max(part["size"] for part in parts)
+        self._record_page(SIZES_FILE, page_data.source_page, drawn)
+        numbers = received.line_numbers()
+        self._record_page(STYLES_FILE, page_data.source_page, {
+            key: {"style": report.auto_styles[key], "speech": element.speech_style, "size": drawn.get(key),
+                  "box": [int(v) for v in element.text_box],
+                  **({"pieces": report.pieces[key]} if key in report.pieces else {})}
+            for element in received.text_elements() if (key := numbers[id(element)]) in report.auto_styles})
+
+    def _record_page(self, name: str, page_name: str, values: dict) -> None:
+        """결과 폴더의 기록 파일(name)에 쪽 하나의 값을 적는다. 남기지 못해도 식자 결과는 그대로 둔다."""
+        path = os.path.join(self.output_dir, name)
+        try:
+            with open(path, encoding="utf-8") as f:
+                pages = json.load(f)
+        except (FileNotFoundError, ValueError):
+            pages = None
+        except OSError as e:  # 지금 읽을 수 없는 기록 — 새로 쓰면 다른 쪽의 기록까지 잃는다
+            logger.warning("식자 기록 %s을(를) 읽지 못해 이 쪽은 남기지 않습니다: %s", name, e)
+            return
+        if not isinstance(pages, dict):  # 아직 없거나 깨진 기록 — 새로 쓴다
+            pages = {}
+        pages[page_name] = values
         try:
             with open(path + ".tmp", "w", encoding="utf-8") as f:
-                json.dump(sizes, f, ensure_ascii=False)
+                json.dump(pages, f, ensure_ascii=False)
             replace_file(path + ".tmp", path)
         except OSError as e:
-            logger.warning("그린 글자 크기를 남기지 못했습니다: %s", e)
+            logger.warning("식자 기록 %s을(를) 남기지 못했습니다: %s", name, e)
 
     def _load_page_batch(self, batch_pages: Sequence[PageData], path_map) -> Tuple[List[PageData], List[str]]:
         """원본을 읽어 붙인 페이지와 읽지 못한 페이지 이름."""
@@ -213,17 +308,17 @@ class Pass2Stage:
             page_data.image_rgb = image_rgb
             loaded_pages.append(page_data)
 
-        if failed_names:
-            logger.warning("%d개의 페이지 로딩에 실패했습니다: %s", len(failed_names), failed_names)
-            self.callback(ProgressEvent(
-                PipelinePhase.PASS2_PAGE, 0, 0,
-                f"식자 단계 이미지 로딩 실패: {', '.join(failed_names[:3])}"
-                f"{'…' if len(failed_names) > 3 else ''}",
-                level=EventLevel.WARNING,
-                extras={"failed_count": len(failed_names), "failed_pages": failed_names},
-            ))
-
         return loaded_pages, missing + failed_names
+
+    def _notify_load_failure(self, failed_names):
+        logger.warning("%d개의 페이지 로딩에 실패했습니다: %s", len(failed_names), failed_names)
+        self.callback(ProgressEvent(
+            PipelinePhase.PASS2_PAGE, 0, 0,
+            f"식자 단계 이미지 로딩 실패: {', '.join(failed_names[:3])}"
+            f"{'…' if len(failed_names) > 3 else ''}",
+            level=EventLevel.WARNING,
+            extras={"failed_count": len(failed_names), "failed_pages": failed_names},
+        ))
 
     @staticmethod
     def _release_batch(loaded_pages: Sequence[PageData]) -> None:

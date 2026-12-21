@@ -56,11 +56,6 @@ class Panel(NamedTuple):
     box: Box  # 칸 안 컷의 먹 범위
 
 
-def _masks(image_rgb: np.ndarray, erase_boxes: Sequence[Sequence[float]]) -> Optional[Masks]:
-    """먹 마스크와 지운 자리 마스크 (종이가 너무 어두우면 None)."""
-    return _gray_masks(cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY), erase_boxes)
-
-
 def _gray_masks(gray, erase_boxes):
     paper = float(np.percentile(gray[::4, ::4], 95))
     if paper < _MIN_PAPER_LEVEL:
@@ -217,18 +212,23 @@ def panel_frame():
 
 def find_panels(image_rgb: np.ndarray, erase_boxes: Sequence[Sequence[float]] = ()) -> List[Panel]:
     """페이지를 컷들로 나눠 읽는 순서대로 돌려준다 (나눌 수 없으면 빈 목록)."""
+    gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
+    return find_panels_gray(gray, erase_boxes, _already_owned=True)
+
+
+def find_panels_gray(gray, erase_boxes=(), *, _already_owned=False):
+    """이미 만든 회색판이면 RGB 복제·재변환을 생략한다. 보관하는 회색판만 사본으로 둔다."""
     recent = _panel_frame.get()
     if recent is None:
-        return _panels_from_masks(_masks(image_rgb, erase_boxes))
+        return _panels_from_masks(_gray_masks(gray, erase_boxes))
 
     # 글을 옮기면 지울 곳이, 글을 합성하면 같은 그림의 화소가 달라진다. 둘 다 확인한다.
-    gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
     boxes = tuple(tuple(int(v) for v in box[:4]) for box in erase_boxes)
     for old_gray, old_boxes, panels in reversed(recent):
         if boxes == old_boxes and gray.dtype == old_gray.dtype and np.array_equal(gray, old_gray):
             return list(panels)
     found = _panels_from_masks(_gray_masks(gray, boxes))
-    recent.append((gray, boxes, tuple(found)))
+    recent.append((gray if _already_owned else gray.copy(), boxes, tuple(found)))
     return found
 
 

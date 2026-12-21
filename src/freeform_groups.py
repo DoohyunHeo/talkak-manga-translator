@@ -2,7 +2,7 @@
 import numpy as np
 
 from src import bubble_shape
-from src.font_relative import text_letters
+from src.font_relative import narration_gain, plain_source_px, rimless_px, text_letters
 from src.reading_order import find_panels, panel_of
 from src.speech_groups import (
     CHAIN_REASONS, MEASURED_BOLD, PAGE_BOLD_REASONS, SAME_SIZE_STYLES, WEIGHT_STYLES, linked_groups,
@@ -20,17 +20,44 @@ def freeform_panels(img_pil, page_data, keys):
 # 같은 칸에서 글자색이 같고 원문 글자 크기가 _SAME_SIZE_RATIO배 안인 말풍선 밖 글은 한 글씨로 쓴 것으로 보고, 굵은 글씨체가 낀
 # 무리의 덜 굵은 글을 그 무리의 가장 굵은 칸으로 올린다 — 같은 글씨도 조각마다 굵기 점수가 흔들려 문턱 양쪽으로 갈린다. 획 굵기를
 # 믿을 만한 글(stroke_weight 있음) 가운데 굵기 점수가 _VOICE_LIGHT_SCORE 이하인 글은 뚜렷이 가는 다른 글씨로 보아 올리지 않고,
-# 굵기를 못 잰 글·짧은 글은 올린다. 굵은 글을 내리지는 않는다 (굵게 쓴 글이 가늘게 나오면 원고의 힘이 빠진다). 글씨 모양으로 굵게
-# 본 글(_SHAPE_BOLD — 굵기 점수로 고른 것이 아니다)은 획 굵기를 믿을 만한 글이 없는 무리에서만 올릴 칸의 근거가 된다
+# 굵기를 못 잰 글·짧은 글은 올린다. 외곽선 두른 흰 글자는 획 굵기에 검은 외곽선이 섞여 재지므로 못 잰 글로 본다. 굵은 글을
+# 내리지는 않는다 (굵게 쓴 글이 가늘게 나오면 원고의 힘이 빠진다). 글씨 모양으로 굵게 본 글(_SHAPE_BOLD — 굵기 점수로 고른 것이
+# 아니다)은 획 굵기를 믿을 만한 글이 없는 무리에서만 올릴 칸의 근거가 된다
 _VOICE_LIGHT_SCORE = 1.05
 _SHAPE_BOLD = "shape_threshold_bold"
+
+
+def _trusted_score(text):
+    """획 굵기를 믿을 만한 글의 굵기 점수 — 못 잰 글·짧은 글·외곽선 두른 흰 글자는 None."""
+    look = text.look or {}
+    if text.stroke_weight is None or (look.get("polarity") == "light" and look.get("outline")):
+        return None
+    return text.weight_score
+
+
+def _style_rank(text):
+    return WEIGHT_STYLES.index(text.font_style) if text.font_style in WEIGHT_STYLES else 0
+
+
+def _voice_keys(texts, skip=()):
+    """굵기 칸을 맞출 말풍선 밖 글 번호 — 번역 고치기에서 글씨체를 정한 글과 skip은 뺀다."""
+    return [i for i, text in enumerate(texts)
+            if text.translated_text and text.font_style in SAME_SIZE_STYLES and text.font_size
+            and not text.style_choice and i not in skip]
+
+
+def _same_place(img_pil, page_data, keys):
+    """두 글이 같은 칸에 같은 글자색(모르면 어느 색과도)으로 쓰였는지 보는 함수."""
+    texts, panel = page_data.freeform_texts, freeform_panels(img_pil, page_data, keys)
+    color = {i: (texts[i].look or {}).get("polarity") for i in keys}
+    return lambda i, j: panel[i] == panel[j] and (color[i] == color[j] or None in (color[i], color[j]))
 
 
 def _voice_tier(texts, group):
     """(무리의 가장 굵은 글씨체 — 올릴 근거가 없으면 None, 한 글씨로 본 글 번호들)."""
     bold = {i for i in group if texts[i].font_style in WEIGHT_STYLES[1:]}
-    score = {i: getattr(texts[i], "weight_score", None) for i in group}
-    trusted = {i for i in group if score[i] is not None and getattr(texts[i], "stroke_weight", None) is not None}
+    score = {i: _trusted_score(texts[i]) for i in group}
+    trusted = {i for i in group if score[i] is not None}
     same = [i for i in group if i in bold or i not in trusted or score[i] > _VOICE_LIGHT_SCORE]
     seeds = [i for i in same if i in bold and texts[i].font_style_reason != _SHAPE_BOLD]
     if not seeds and not trusted.intersection(same):
@@ -46,25 +73,51 @@ def unify_freeform_voices(img_pil, page_data, skip=()):
     글자색을 모르는 글은 어느 색의 글과도 묶인다. 번역 고치기에서 글씨체를 정한 글과 skip(화면 글줄로 묶인 글 번호)은 묶지
     않는다."""
     texts = page_data.freeform_texts
-    keys = [i for i, text in enumerate(texts)
-            if text.translated_text and text.font_style in SAME_SIZE_STYLES and text.font_size
-            and not text.style_choice and i not in skip]
+    keys = _voice_keys(texts, skip)
     if len(keys) < 2 or not any(texts[i].font_style in WEIGHT_STYLES[1:] for i in keys):
         return
-    panel = freeform_panels(img_pil, page_data, keys)
-    color = {i: (texts[i].look or {}).get("polarity") for i in keys}
-
-    def linked(i, j):
-        return panel[i] == panel[j] and (color[i] == color[j] or None in (color[i], color[j]))
-
-    def rank(i):
-        return WEIGHT_STYLES.index(texts[i].font_style) if texts[i].font_style in WEIGHT_STYLES else 0
-
-    for group in size_clusters(linked_groups(keys, linked), lambda i: source_px(texts[i])):
+    for group in size_clusters(linked_groups(keys, _same_place(img_pil, page_data, keys)), lambda i: rimless_px(texts[i])):
         tier, same = _voice_tier(texts, group)
         for i in same:
-            if tier and rank(i) < WEIGHT_STYLES.index(tier):
+            if tier and _style_rank(texts[i]) < WEIGHT_STYLES.index(tier):
                 texts[i].font_style, texts[i].font_style_reason = tier, CHAIN_REASONS[tier]
+
+
+def raise_by_stem(img_pil, page_data, skip=()):
+    """세로획까지 보아 더 굵은 말풍선 밖 글(stem_tier)을 그 굵기 칸으로 올린다 — 같은 칸에서 한 글씨로 쓴 무리가 모두 함께 올라갈
+    수 있을 때만. 획 굵기를 믿을 만한데 굵지 않은 글이나 굵기를 맞추지 않는 글(skip)이 무리에 남으면 한 글씨가 둘로 갈리므로 그
+    무리는 그대로 둔다.
+
+    한 글씨로 보는 기준은 unify_freeform_voices와 같되, 크기는 보이는 크기와 1단계 크기 가운데 하나만 비슷해도 묶는다."""
+    texts = page_data.freeform_texts
+    keys = _voice_keys(texts)
+    wanted = {i: WEIGHT_STYLES.index(texts[i].stem_tier) for i in keys if texts[i].stem_tier and i not in skip}
+    if not any(rank > _style_rank(texts[i]) for i, rank in wanted.items()):
+        return
+    same_place = _same_place(img_pil, page_data, keys)
+
+    def linked(i, j):
+        a, b = texts[i], texts[j]
+        return same_place(i, j) and (same_size_px(a, b, source=plain_source_px)
+                                     or same_size_px(a, b, source=lambda text: text.judged_size or 0))
+
+    groups = linked_groups(keys, linked)
+    alone = set(keys).difference(*groups)
+    for group in groups + [[i] for i in alone]:
+        tier = max(wanted.get(i, 0) for i in group)
+        lighter = [i for i in group if _style_rank(texts[i]) < tier]
+        scores = [_trusted_score(texts[i]) for i in lighter if not wanted.get(i)]
+        if any(i in skip for i in lighter) or any(s is not None and s <= _VOICE_LIGHT_SCORE for s in scores):
+            continue
+        for i in lighter:
+            style = WEIGHT_STYLES[tier]
+            texts[i].plain_style = texts[i].font_style
+            if i in alone and style == "semibold" and texts[i].font_style == "narration" and not texts[i].weight_choice:
+                gain = narration_gain(texts[i], page_data.image_rgb)
+                if gain is not None:
+                    texts[i].stroke_gain = gain
+                    continue
+            texts[i].font_style, texts[i].font_style_reason = style, CHAIN_REASONS[style]
 
 
 # 탐지기가 말풍선 밖 글자로 본 말풍선 대사(outside_score — 닫힌 흰 자리에 놓여 말풍선 대사로 남긴 글) 가운데, 같은 칸에 한

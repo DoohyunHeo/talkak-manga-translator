@@ -3,9 +3,9 @@ import os
 import re
 import shutil
 from dataclasses import dataclass, field, fields
+from enum import Enum
+from threading import RLock
 from typing import Dict, List, Optional, Tuple
-
-import torch
 
 from src import system_fonts
 from src.font_family import BoldFont, bold_partner, chosen_bold, chosen_middle, standard_bold
@@ -109,6 +109,52 @@ _BATCH_SIZES = {
 BATCH_SCALES = (100, 75, 50, 25)
 
 
+_CONFIG_LOCK = RLock()
+
+
+class _DeviceDefault(Enum):
+    DEFERRED = 1
+
+
+def _default_device():
+    """실제 장치 기본값이 필요할 때만 Torch로 확인한다."""
+    import torch
+
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+class _DeviceField:
+    """설정 싱글톤의 장치 기본값만 지연한다. 명시 장치와 일반 필드는 그대로 둔다."""
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            raise AttributeError("type object 'PipelineConfig' has no attribute 'DEVICE'")
+        values = vars(instance)
+        if "DEVICE" not in values:
+            raise AttributeError("'PipelineConfig' object has no attribute 'DEVICE'")
+        current = values["DEVICE"]
+        if current is _DeviceDefault.DEFERRED:
+            with _CONFIG_LOCK:
+                if "DEVICE" not in values:
+                    raise AttributeError("'PipelineConfig' object has no attribute 'DEVICE'")
+                current = values["DEVICE"]
+                if current is _DeviceDefault.DEFERRED:
+                    current = _default_device()
+                    values["DEVICE"] = current
+        return current
+
+    def __set__(self, instance, value):
+        with _CONFIG_LOCK:
+            vars(instance)["DEVICE"] = value
+
+    def __delete__(self, instance):
+        with _CONFIG_LOCK:
+            try:
+                del vars(instance)["DEVICE"]
+            except KeyError:
+                raise AttributeError("'PipelineConfig' object has no attribute 'DEVICE'") from None
+
+
 @dataclass
 class PipelineConfig:
     """파이프라인 전체 설정을 관리하는 데이터 클래스"""
@@ -158,7 +204,7 @@ class PipelineConfig:
     FONT_WEIGHT_MODEL_PATH: str = "data/models/font_weight.pth"
 
     # ── 디바이스 (런타임, JSON 제외) ──
-    DEVICE: str = field(default_factory=lambda: "cuda" if torch.cuda.is_available() else "cpu")
+    DEVICE: str = field(default_factory=_default_device)
 
     # ── 탐지 설정 ──
     # 점수가 이보다 낮은 상자는 버린다 — 말풍선 밖 손글씨 목소리는 점수가 낮게 나오는 일이 많아 낮게 둔다
@@ -414,6 +460,10 @@ class PipelineConfig:
         self.normalize_settings()
 
 
+# dataclass의 공개 필드·생성자 기본 팩토리는 유지하고 장치를 읽는 순간만 구분한다.
+PipelineConfig.DEVICE = _DeviceField()
+
+
 # 사용자 설정이 아닌 필드 전부 — 저장하지도 읽지도 않는다
 _EXCLUDED_FIELDS = {f.name for f in fields(PipelineConfig)} - USER_SETTINGS
 # 글꼴 칸 — 기본 FONT_MAP의 키 (shouting·semibold는 normalize_settings가 고른 글꼴이나 standard에서 정한다)
@@ -445,7 +495,7 @@ def _backup_full_config(path: str):
 
 def _load_config() -> PipelineConfig:
     """config.json이 있으면 사용자 설정을 읽고, 없으면 기본값으로 만든다. 기본 번역 지침은 늘 prompt.txt."""
-    cfg = PipelineConfig()
+    cfg = PipelineConfig(DEVICE=_DeviceDefault.DEFERRED)
     if os.path.exists(CONFIG_PATH):
         with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
             data = json.load(f)
@@ -458,23 +508,67 @@ def _load_config() -> PipelineConfig:
     return cfg
 
 
+# reload 때 예전 설정 객체를 유지하지 않고 다음 명시 사용에서 다시 읽는다.
+globals().pop("_config", None)
+
+
+def _get_config() -> PipelineConfig:
+    """설정을 처음 실제 사용하는 시점에만 원래 로더로 싱글톤을 생성한다."""
+    global _config
+    try:
+        return _config
+    except NameError:
+        with _CONFIG_LOCK:
+            if "_config" not in globals():
+                _config = _load_config()
+            return _config
+
+
+def typeset_settings():
+    """식자에 필요한 현재 설정과 모듈에 직접 지정한 값을 복사한다. 번역 지침과 CLI 설정은 제외한다."""
+    from copy import copy
+
+    cfg = copy(_get_config())
+    for key in list(vars(cfg)):
+        if key.startswith(("TRANSLATION_", "AGY_", "DEFAULT_TRANSLATION_")):
+            delattr(cfg, key)
+    return cfg, {key: globals()[key] for key in vars(cfg) if key in globals()}
+
+
+def install_typeset_settings(cfg, overrides):
+    """독립 식자 작업자 전용. 다른 모듈이 설정을 조회하기 전에 부모의 값을 설치한다."""
+    global _config
+    _config = cfg
+    globals().update(overrides)
+
+
 def translation_guide() -> str:
     """번역에 쓸 지침 — 화면에서 고친 지침, 없으면 기본 지침(prompt.txt)."""
-    return _config.TRANSLATION_GUIDE or _config.DEFAULT_TRANSLATION_GUIDE
-
-
-# 싱글톤 인스턴스
-_config = _load_config()
+    cfg = _get_config()
+    return cfg.TRANSLATION_GUIDE or cfg.DEFAULT_TRANSLATION_GUIDE
 
 
 def save():
     """현재 설정을 JSON 파일로 저장합니다."""
-    _config.save()
+    _get_config().save()
 
 
 def __getattr__(name):
-    """모듈 레벨에서 config.CONSTANT_NAME 접근을 지원합니다."""
+    """모듈의 설정 위임과 기존 싱글톤 직접 접근을 유지한다."""
+    if name == "_config":
+        return _get_config()
+    if name == "torch":
+        import torch
+
+        return torch
     try:
-        return getattr(_config, name)
+        current = _config
+    except NameError:
+        if (name.startswith("__") or (name not in PipelineConfig.__dataclass_fields__
+                                     and not hasattr(PipelineConfig, name))):
+            raise AttributeError(f"module 'src.config' has no attribute '{name}'")
+        current = _get_config()
+    try:
+        return getattr(current, name)
     except AttributeError:
         raise AttributeError(f"module 'src.config' has no attribute '{name}'")

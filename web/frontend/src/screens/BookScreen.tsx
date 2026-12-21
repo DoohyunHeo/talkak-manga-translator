@@ -283,8 +283,8 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
           <AlertIcon />
           <span className="grow">
             {queuedAt >= 0
-              ? `대기 중입니다 (${queuedAt + 1}번째). ‘${job?.title}’ 번역${queuedAt ? `과 앞서 대기 중인 ${queuedAt}권` : ''}이 끝나면 자동으로 시작합니다.`
-              : `지금은 ‘${job?.title}’ 번역 중입니다. 번역은 한 번에 한 권씩 합니다.${
+              ? `대기 중입니다 (${queuedAt + 1}번째). ‘${job?.title}’ 작업${queuedAt ? `과 앞서 대기 중인 ${queuedAt}권` : ''}이 끝나면 자동으로 시작합니다.`
+              : `지금은 ‘${job?.title}’ 작업 중입니다. 작업은 한 번에 한 권씩 합니다.${
                   book.status !== 'done' && book.status !== 'missing' ? ' ‘대기열에 추가’를 누르면 그 책이 끝난 뒤 자동으로 시작합니다.' : ''
                 }`}{' '}
             <a className="link" href={`#/book/${job?.book_id}`}>
@@ -355,7 +355,7 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
           title={confirm === 'fresh' ? '처음부터 다시 번역할까요?' : '책장에서 뺄까요?'}
           body={
             confirm === 'fresh'
-              ? '지금 번역은 결과 폴더에 날짜를 붙여 백업해 두고, 글자 찾기부터 번역까지 다시 합니다. 번역 요청을 다시 보내므로 시간이 걸립니다.'
+              ? '지금 번역문은 결과 폴더에 날짜를 붙여 백업합니다. 완성된 그림은 백업하지 않고 새 그림으로 바꿉니다. 글자 찾기부터 번역까지 다시 합니다. 번역 요청을 다시 보내므로 시간이 걸립니다.'
               : '책장 목록에서만 뺍니다. 원고 폴더와 결과 폴더의 파일은 그대로 남습니다.'
           }
           confirmLabel={confirm === 'fresh' ? '처음부터 다시 번역' : '책장에서 빼기'}
@@ -490,7 +490,7 @@ function ProgressPanel({ job, book }: { job: Job; book: Book }) {
       <p className="progress-foot">{job.stopping ? stoppingLine(job) : hint}</p>
       {!!job.queue?.length && !job.stopping && (
         <p className="queue-line">
-          대기 중인 책: {queueNames(job.queue)} — ‘모두 멈추기’를 누르면 대기 중인 책도 시작하지 않습니다.
+          대기 중인 책: {queueNames(job.queue)} — ‘모두 멈추기’를 누르면 대기도 모두 취소됩니다.
         </p>
       )}
       <Notices job={job} />

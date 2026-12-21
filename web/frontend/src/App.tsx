@@ -139,7 +139,7 @@ export function App() {
       </a>
       {!connected && (
         <div className="banner" role="alert">
-          딸깍 프로그램과 연결이 끊겼습니다. 실행한 창(python main.py)이 켜져 있는지 확인하세요. 다시 켜면 자동으로 연결됩니다.
+          딸깍 프로그램과 연결이 끊겼습니다. 딸깍을 실행한 창이 켜져 있는지 확인하세요. 다시 켜면 자동으로 연결됩니다.
         </div>
       )}
       <div className="app">

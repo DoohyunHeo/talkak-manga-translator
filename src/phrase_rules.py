@@ -50,7 +50,7 @@ GUARD_MIN_WEIGHT = 0.8
 # 끊어 읽기 표시를 받은 글에서 표시가 없던 띄어쓰기의 세기 하한 — 품사 규칙이 더 세게 본 자리는 그 세기를 쓴다
 MARKED_TIGHT = 0.4
 
-_PHRASE_END_MARKS = ",.!?…⋯~〜—！？"
+PHRASE_END_MARKS = _PHRASE_END_MARKS = ",.!?…⋯~〜—！？"
 _CLOSERS = "」』)]”’\"'》〉"
 _OPENERS = "「『([“‘\"'《〈"
 _SYMBOL_TAGS = ("SF", "SP", "SS", "SSO", "SSC", "SE", "SO", "SW", "SB")
@@ -76,7 +76,7 @@ _pending = None
 
 
 def start_preparation():
-    """Start the CPU analyzer once, without holding up book-style measurement."""
+    """책의 서체 계측을 막지 않고 CPU 분석기를 한 번 준비한다."""
     global _pending
     try:
         from src import config
@@ -89,7 +89,7 @@ def start_preparation():
                 from src import phrase_worker
                 _pending = phrase_worker.start()
     except Exception:
-        # This is optional: use the same synchronous loader on first demand.
+        # 선택 기능이다. 처음 필요할 때 같은 동기식 로더를 써도 된다.
         return
 
 
@@ -107,6 +107,22 @@ def _kiwi():
             _analyzer_failed = True
             logger.warning(f"형태소 분석기(kiwipiepy)를 읽지 못해 붙여 읽는 자리 규칙 없이 줄을 나눕니다: {e}")
     return _analyzer
+
+
+def install_typeset_analyzer(analyzer):
+    """독립 식자 작업자에서 부모 분석기로 요청을 보내는 대리자를 쓴다."""
+    global _analyzer
+    _analyzer = analyzer
+
+
+def typeset_tokens(text):
+    """같은 분석기와 잠금으로 읽고 프로세스 사이에 필요한 필드만 보낸다."""
+    with _lock:
+        analyzer = _kiwi()
+        if analyzer is None:
+            raise RuntimeError("형태소 분석기를 사용할 수 없음")
+        return [(t.form, t.tag, t.start, t.len, getattr(t, "oov", False))
+                for t in analyzer.tokenize(text)]
 
 
 def preload():
@@ -196,6 +212,10 @@ def _bond(left, right, first_in_segment):
         return "noun_idiom" if stem in _BOUND_PREDICATES else "noun_predicate"
     if last in _NOUN_TAGS and first in ("SN", "NR"):
         return "noun_number"
+    # 고유명사끼리 또는 고유명사와 단독 명사는 띄어 쓴 이름·지명일 수 있다.
+    # 조사가 붙은 일반명사는 앞 이름과 다른 구일 수 있다.
+    if last == "NNP" and (first == "NNP" or (first == "NNG" and len(right) == 1)):
+        return "joined"
     if last in _NOUN_TAGS and first in _NOUN_TAGS + ("NP",):
         return "noun_noun"
     if last == "NP" and (predicate or first in _NOUN_TAGS + ("NP",)):
@@ -431,6 +451,12 @@ def clause_subject_spots(paragraph):
         if left and right and left[-1][1] == "JKS" and right[-1][1] == "ETM" and _is_predicate(right):
             spots.append(count)
     return tuple(spots)
+
+
+def is_predicate_end(paragraph, at):
+    """해당 음절이 보조용언이나 종결어미에 속하는지. 축약형은 한 음절에 두 품사가 겹칠 수 있다."""
+    return any(t.tag.split("-")[0] in ("VX", "EF") and t.start <= at < t.start + t.len
+               for t in _morphs(paragraph))
 
 
 def spans_one_morph(letters, at):

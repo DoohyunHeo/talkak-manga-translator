@@ -64,3 +64,7 @@ def hangul_for_kana(text: str) -> str:
         else:
             out.append(ch)
     return "".join(out)
+
+
+def is_hangul_syllable(ch):
+    return "가" <= ch <= "힣"

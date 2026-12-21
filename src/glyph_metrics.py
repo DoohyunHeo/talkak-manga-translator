@@ -13,141 +13,24 @@ import math
 import cv2
 import numpy as np
 
+from src.glyph_bands import (
+    coarse_bands as _coarse_bands,
+    SPLIT_CROSSING_SHARE as _SPLIT_CROSSING_SHARE,
+    split_cuts_through_glyphs as _split_cuts_through_glyphs,
+    refined_bands as refined_bands,
+    SIDE_PART_WIDTH as _SIDE_PART_WIDTH,
+    SIDE_PART_PEAK as _SIDE_PART_PEAK,
+    SIDE_GROUP_SPREAD as _SIDE_GROUP_SPREAD,
+    split_side_parts as _split_side_parts,
+    band_score as band_score,
+)
+
 
 def ink_mask(gray):
     _, ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
     if ink.mean() > 140:  # 영역 대부분이 잉크 판정 → 흰 글자/어두운 배경 → 극성 반전
         ink = 255 - ink
     return ink
-
-
-def _coarse_bands(profile, threshold, merge_gap=2, min_size=3):
-    flags = profile > threshold
-    bands, start = [], None
-    for i, flag in enumerate(flags):
-        if flag and start is None:
-            start = i
-        elif not flag and start is not None:
-            bands.append([start, i])
-            start = None
-    if start is not None:
-        bands.append([start, len(flags)])
-
-    merged = []
-    for band in bands:
-        if merged and band[0] - merged[-1][1] <= merge_gap:
-            merged[-1][1] = band[1]
-        else:
-            merged.append(band)
-    return [(a, b) for a, b in merged if b - a >= min_size]
-
-
-# 재절단 나눔선을 가로지르는 글자 조각의 잉크가 이 비율 이상이면 글자 안 획 틈으로 보고 나누지 않는다
-_SPLIT_CROSSING_SHARE = 0.35
-
-
-def _split_cuts_through_glyphs(ink, axis, start, end, subs):
-    """밴드 [start, end)를 subs로 나누는 선이 글자를 가로지르는지.
-
-    후리가나 단·붙은 두 줄은 서로 다른 글자 조각이라 나눔선을 넘지 않지만, 'お'의 몸통과 점·'学校'의 위아래
-    획 틈에서 나누면 같은 글자 조각이 선을 넘는다. 읽는 방향으로 밴드 폭의 2.5배 넘게 이어진 덩어리(바탕·선)는
-    글자가 아니라 세지 않고, 그런 덩어리가 잉크 대부분이면 판단하지 않는다(나눈다).
-    axis는 투영이 따라가는 축 — 'x'면 세로 단(열 투영), 'y'면 가로 줄(행 투영).
-    """
-    region = np.ascontiguousarray(ink[:, start:end] if axis == "x" else ink[start:end, :])
-    num, _, stats, _ = cv2.connectedComponentsWithStats(region, connectivity=8)
-    cuts = [(subs[k][1] + subs[k + 1][0]) / 2 for k in range(len(subs) - 1)]
-    counted = crossing = total = 0
-    for i in range(1, num):
-        x, y, comp_w, comp_h, area = (int(v) for v in stats[i])
-        total += area
-        if (comp_h if axis == "x" else comp_w) > 2.5 * (end - start):
-            continue
-        lo, hi = (x, x + comp_w) if axis == "x" else (y, y + comp_h)
-        counted += area
-        if any(lo < cut - 1 and hi > cut + 1 for cut in cuts):
-            crossing += area
-    if counted <= 0 or counted < 0.3 * total:
-        return False
-    return crossing >= _SPLIT_CROSSING_SHARE * counted
-
-
-def refined_bands(profile, cross_len, ink=None, axis=None):
-    """거친 밴드 내부를 자기 피크 40%로 재절단 (후리가나·병합 줄 분리).
-
-    글자 내부 획 틈으로 인한 과분할(최대 하위밴드 < 원래의 42%)이면 원래 밴드 유지.
-    ink·axis가 오면 나눔선이 글자를 가로지르는 재절단도 하지 않는다 (_split_cuts_through_glyphs).
-    재절단하지 않은 밴드는 잉크 없는 틈에 붙은 옅은 조각을 떼어 본다 (_split_side_parts) — 축의 75%를 넘는 밴드는
-    줄 구조가 없는 덩어리라 그대로 둔다.
-    """
-    out = []
-    for a, b in _coarse_bands(profile, max(2.0, 0.03 * cross_len)):
-        segment = profile[a:b]
-        sub = _coarse_bands(segment, max(2.0, 0.40 * segment.max()), merge_gap=1)
-        if len(sub) >= 2 and max(e - s for s, e in sub) >= 0.42 * (b - a) and not (
-                ink is not None and _split_cuts_through_glyphs(ink, axis, a, b, sub)):
-            out.extend((a + s, a + e) for s, e in sub)
-        elif b - a <= 0.75 * cross_len:
-            out.extend((a + s, a + e) for s, e in _split_side_parts(segment))
-        else:
-            out.append((a, b))
-    return out
-
-
-# 거친 밴드는 2px 틈을 이어 붙여 본문 단(줄)에 바짝 붙은 후리가나까지 한 띠로 잡는다. 후리가나가 옅으면 피크 40% 재절단에도
-# 갈리지 않아 띠가 본문 글자보다 30~50% 넓어진다 — 잉크 없는 틈으로 나뉜 조각 가운데 가장 진한 조각보다 폭이 이 배 이하이고
-# 피크가 이 배 이하인 조각은 따로 띠로 뗀다
-_SIDE_PART_WIDTH = 0.62
-_SIDE_PART_PEAK = 0.6
-_SIDE_GROUP_SPREAD = 1.6  # 떼고 남은 본문 띠끼리 폭이 이 배 넘게 다르면 단(줄) 구조가 아니라 보고 떼지 않는다
-
-
-def _split_side_parts(segment):
-    """밴드 하나(segment)를 잉크 없는 틈으로 나눠, 가장 진한 조각보다 좁고 옅은 조각(후리가나·부스러기)을 떼어 낸 밴드 목록.
-
-    뗀 조각도 3px 이상이면 따로 밴드로 남긴다 (후리가나 찾기가 쓴다). 남은 조각은 이어진 것끼리 한 밴드로 묶는다.
-    """
-    whole = [(0, len(segment))]
-    parts = _coarse_bands(segment, 0.0, merge_gap=0, min_size=1)
-    if len(parts) < 2:
-        return whole
-    peaks = [float(segment[s:e].max()) for s, e in parts]
-    main = int(np.argmax(peaks))
-    main_width = parts[main][1] - parts[main][0]
-    side = [e - s <= _SIDE_PART_WIDTH * main_width and peak <= _SIDE_PART_PEAK * peaks[main]
-            for (s, e), peak in zip(parts, peaks)]
-    if not any(side):
-        return whole
-    bands, groups, group = [], [], None
-    for (s, e), is_side in zip(parts, side):
-        if not is_side:
-            group = (group[0], e) if group else (s, e)
-            continue
-        if group:
-            bands.append(group)
-            groups.append(group[1] - group[0])
-            group = None
-        if e - s >= 3:
-            bands.append((s, e))
-    if group:
-        bands.append(group)
-        groups.append(group[1] - group[0])
-    if len(groups) >= 2 and max(groups) > _SIDE_GROUP_SPREAD * min(groups):
-        return whole
-    return bands
-
-
-def band_score(profile, cross_len):
-    """이 축이 '텍스트 줄/컬럼' 축일 그럴듯함: 밴드 수 × 두께 균일성."""
-    sizes = [e - s for s, e in refined_bands(profile, cross_len)]
-    if not sizes:
-        return -1.0
-    main = max(sizes)
-    majors = [s for s in sizes if s >= main * 0.55]
-    if not majors:
-        return -1.0
-    uniformity = 1.0 - min(1.0, float(np.std(majors)) / max(np.mean(majors), 1e-6))
-    return len(majors) * (0.5 + 0.5 * uniformity)
 
 
 # 기울기 측정 문턱
@@ -165,6 +48,14 @@ _COLUMN_MIN_TILT = 5.0
 # 흰 글자라 극성이 반대) 획 방향이 이 각도 이상 기울어 있으면 글자 조각만으로 다시 잰다
 _GLYPH_RETRY_MAX_OVERLAP = 0.9
 _GLYPH_RETRY_MIN_STROKE_TILT = 1.0
+# 글자 조각이 3~5개뿐인 글(두세 글자 이름표·버튼, 글자와 판이 한 덩어리로 잡힌 글)은 옆으로 긴 한 줄일 때만 잰다 —
+# 정사각형에 가까운 한두 글자나 세로로 쓴 짧은 글은 글자 모양만으로도 선명해지는 각도가 생긴다
+_SHORT_ROW_MIN_PIECES = 3
+_SHORT_ROW_MIN_ASPECT = 1.5    # 기울기만큼 되돌린 글자 덩어리의 가로 ÷ 세로
+_SHORT_ROW_MIN_TILT = 5.0
+_SHORT_ROW_MIN_GAIN = 1.10
+_SHORT_ROW_STROKE_AGREE = (0.5, 1.8)
+_SHORT_ROW_MIN_CONCENTRATION = 0.15
 
 
 def _glyph_ink(gray):
@@ -200,6 +91,10 @@ def _glyph_ink(gray):
     return None, 0
 
 
+# 다른 모듈도 쓰는 기존 계산을 정식 이름으로 노출한다.
+glyph_ink = _glyph_ink
+
+
 def _projection_tilt(ink):
     """후보 각도로 돌렸을 때 행·열 투영이 가장 선명해지는(줄·단이 가로·세로로 선) 각도의 부호 반전.
 
@@ -224,13 +119,22 @@ def _projection_tilt(ink):
         todo = [a for a in angles if a not in sharpness]
         rows = np.empty((len(todo), ph), np.int32)
         cols = np.empty((len(todo), pw), np.int32)
+        # uint8 영상 한 장의 누적합에서 마지막 행·열을 차분하면 두 축의 정수 합이 같다.
+        # 원래 최대 320px이므로 CV_32S는 넘치지 않는다. 다른 자료형은 기존 경로로 잰다.
+        integral = (np.empty((ph + 1, pw + 1), dtype=np.int32)
+                    if todo and padded.dtype == np.uint8 and padded.ndim == 2 and max(ph, pw) <= 320 else None)
         for i, angle in enumerate(todo):
             rotated = padded
             if angle:
                 matrix = cv2.getRotationMatrix2D((pw / 2, ph / 2), angle, 1.0)
                 rotated = cv2.warpAffine(padded, matrix, (pw, ph))
-            cv2.reduce(rotated, 1, cv2.REDUCE_SUM, dst=rows[i, :, None], dtype=cv2.CV_32S)
-            cv2.reduce(rotated, 0, cv2.REDUCE_SUM, dst=cols[i, None, :], dtype=cv2.CV_32S)
+            if integral is None:
+                cv2.reduce(rotated, 1, cv2.REDUCE_SUM, dst=rows[i, :, None], dtype=cv2.CV_32S)
+                cv2.reduce(rotated, 0, cv2.REDUCE_SUM, dst=cols[i, None, :], dtype=cv2.CV_32S)
+            else:
+                cv2.integral(rotated, sum=integral, sdepth=cv2.CV_32S)
+                np.subtract(integral[1:, -1], integral[:-1, -1], out=rows[i])
+                np.subtract(integral[-1, 1:], integral[-1, :-1], out=cols[i])
         values = np.var(rows, axis=1) + np.var(cols, axis=1)
         sharpness.update(zip(todo, map(float, values)))
 
@@ -285,13 +189,36 @@ def _overlap(ink, glyphs):
     return float((a & b).sum()) / max(1.0, float((a | b).sum()))
 
 
-def _is_column(glyphs, tilt):
-    """기울기만큼 되돌린 글자 덩어리가 세로로 길면 세로쓰기."""
+def _turned_size(glyphs, tilt):
+    """기울기만큼 되돌린 글자 덩어리의 (가로, 세로)."""
     ys, xs = np.nonzero(glyphs)
     a = math.radians(tilt)
     turned_x = xs * math.cos(a) - ys * math.sin(a)
     turned_y = xs * math.sin(a) + ys * math.cos(a)
-    return (turned_y.max() - turned_y.min() + 1) > (turned_x.max() - turned_x.min() + 1) * 1.15
+    return turned_x.max() - turned_x.min() + 1, turned_y.max() - turned_y.min() + 1
+
+
+def _is_column(glyphs, tilt):
+    """기울기만큼 되돌린 글자 덩어리가 세로로 길면 세로쓰기."""
+    width, height = _turned_size(glyphs, tilt)
+    return height > width * 1.15
+
+
+def _short_row_tilt(gray, glyphs, pieces):
+    """글자 조각이 적은 가로 한 줄의 기울기 — 줄과 획이 함께 기울었을 때만, 아니면 0 (_SHORT_ROW_*)."""
+    if pieces < _SHORT_ROW_MIN_PIECES:
+        return 0.0
+    tilt, gain = _projection_tilt(glyphs)
+    if not _SHORT_ROW_MIN_TILT <= abs(tilt) <= _TILT_MAX or gain < _SHORT_ROW_MIN_GAIN:
+        return 0.0
+    width, height = _turned_size(glyphs, tilt)
+    if width < _SHORT_ROW_MIN_ASPECT * height:
+        return 0.0
+    stroke, concentration = _stroke_tilt(gray, glyphs)
+    if (concentration < _SHORT_ROW_MIN_CONCENTRATION
+            or not _SHORT_ROW_STROKE_AGREE[0] <= stroke / tilt <= _SHORT_ROW_STROKE_AGREE[1]):
+        return 0.0
+    return tilt
 
 
 # 말줄임표의 점 줄 — 크기가 비슷한 둥근 작은 덩어리 셋이 고른 간격으로 한 줄에 선 것. 글을 돌려 그렸으면 점 줄도 같이
@@ -344,6 +271,15 @@ def _ellipsis_lean(ink):
     return lean
 
 
+def _unless_dots_upright(tilt, ink):
+    """잰 기울기 — 말줄임표의 점 줄이 가로·세로로 똑바르면 0 (_ellipsis_lean)."""
+    if tilt:
+        lean = _ellipsis_lean(ink)
+        if lean is not None and lean <= _DOTS_UPRIGHT_MAX and lean < _DOTS_UPRIGHT_SHARE * abs(tilt):
+            return 0.0
+    return tilt
+
+
 def estimate_text_angle(crop_pil) -> float:
     """원문 글의 기울기(°, 렌더러 규약: 양수 = 반시계)를 잰다. 기울지 않았거나 잴 수 없으면 0.
 
@@ -356,7 +292,8 @@ def estimate_text_angle(crop_pil) -> float:
       가로쓰기는 줄 기울기를 따른다 (비스듬한 간판·올라가는 대사).
     - 28도를 넘으면 글이 아니라 그림·효과음의 선을 잡은 것으로 보고 0.
     - 말줄임표의 점 줄이 가로·세로로 똑바르면 0 (_ellipsis_lean) — 돌려 그린 글은 점 줄도 같이 돈다.
-    글자 1~2개짜리 크롭은 기준선이 없어 대개 0이 된다.
+    글자 조각이 3~5개뿐이면 옆으로 긴 한 줄이고 줄과 획이 함께 5도 넘게 기울었을 때만 그 기울기를 쓴다 (_short_row_tilt).
+    글자 1~2개짜리 크롭은 기준선이 없어 0이 된다.
     """
     gray = np.array(crop_pil.convert("L"), dtype=np.uint8)
     h, w = gray.shape
@@ -370,7 +307,7 @@ def estimate_text_angle(crop_pil) -> float:
     # 글자 1~2개(블롭 몇 개)는 어느 각도로 돌려도 '정렬'될 수 있어 선명도 문턱이 무력하다
     by_ink = h >= 24 and w >= 24 and sum(1 for i in range(1, num) if stats[i][4] >= 16) >= 6
     if not by_ink and pieces < _TILT_GLYPH_MIN_PIECES:
-        return 0.0  # 획 방향과 무관하게 채택할 수 없는 조각
+        return _unless_dots_upright(_short_row_tilt(gray, glyphs, pieces), ink)
     tilt, gain = _projection_tilt(ink if by_ink else glyphs)
     if not by_ink and gain < _TILT_GLYPH_MIN_GAIN:
         return 0.0
@@ -384,9 +321,10 @@ def estimate_text_angle(crop_pil) -> float:
                     and concentration >= _STROKE_MIN_CONCENTRATION):
                 return 0.0
     else:
-        if by_ink and (pieces < _TILT_GLYPH_MIN_PIECES
-                       or _overlap(ink, glyphs) >= _GLYPH_RETRY_MAX_OVERLAP):
+        if by_ink and _overlap(ink, glyphs) >= _GLYPH_RETRY_MAX_OVERLAP:
             return 0.0
+        if by_ink and pieces < _TILT_GLYPH_MIN_PIECES:
+            return _unless_dots_upright(_short_row_tilt(gray, glyphs, pieces), ink)
         stroke, concentration = _stroke_tilt(gray, glyphs)
         if by_ink:
             if concentration < _STROKE_MIN_CONCENTRATION or abs(stroke) < _GLYPH_RETRY_MIN_STROKE_TILT:
@@ -397,9 +335,95 @@ def estimate_text_angle(crop_pil) -> float:
         if not (_STROKE_AGREE[0] <= stroke / tilt <= _STROKE_AGREE[1]
                 and concentration >= _STROKE_MIN_CONCENTRATION):
             return 0.0
-    # 남은 예외는 말줄임표의 방향이다.
-    if tilt:
-        lean = _ellipsis_lean(ink)
-        if lean is not None and lean <= _DOTS_UPRIGHT_MAX and lean < _DOTS_UPRIGHT_SHARE * abs(tilt):
-            return 0.0
-    return tilt
+    return _unless_dots_upright(tilt, ink)
+
+
+_BODY_MIN_TILT = 10  # 몸통이 축에서 이 각도 이상 벗어날 때만 보완한다
+
+
+def _row_body_angle(labels, ids, x, y, area):
+    """좌우 잉크 중심을 잇는 선이 양 끝 몸통의 기울기와 맞는지 본다."""
+    h, w = labels.shape
+    bodies = area >= 0.25 * area.max()
+    x, y = x[bodies], y[bodies]
+    if np.ptp(x) < 0.35 * w:
+        return None
+    rows, cols = np.nonzero(np.isin(labels, ids))
+    left = cols < (cols.min() + cols.max()) / 2
+    slope = (rows[~left].mean() - rows[left].mean()) / (cols[~left].mean() - cols[left].mean())
+    angle = math.degrees(math.atan(slope))
+    if not _BODY_MIN_TILT <= abs(angle) <= _TILT_MAX:
+        return None
+    # 여러 줄이 어긋나거나 작은 부호만 치우친 경우를 뺀다.
+    body = math.degrees(math.atan2(y[x.argmax()] - y[x.argmin()], np.ptp(x)))
+    if np.std(rows - slope * cols) > 0.22 * h or not 0.5 <= body / angle <= 1.7:
+        return None
+    return -round(angle)
+
+
+def _column_body_angle(x, y, area, size):
+    """이웃한 몸통이 같은 세로축에 놓이는 정도를 각도별로 합산한다."""
+    # 한 글자 안에서 좌우로 갈라진 두 조각은 중심을 합친다.
+    near = (abs(x[:, None] - x) < 0.8 * size) & (abs(y[:, None] - y) < 0.45 * size)
+    pair = near.sum(axis=1) == 2
+    i, j = np.where(np.triu(near & pair[:, None] & pair, 1))
+    if len(i):
+        keep = np.ones(len(x), bool)
+        keep[i] = keep[j] = False
+        x = np.r_[x[keep], (x[i] + x[j]) / 2]
+        y = np.r_[y[keep], (y[i] + y[j]) / 2]
+        area = np.r_[area[keep], area[i] + area[j]]
+
+    gap = y[:, None] - y
+    i, j = np.where((gap > 0.7 * size) & (gap < 3.5 * size))
+    angles = np.arange(-_TILT_SEARCH_LIMIT, _TILT_SEARCH_LIMIT + 1)
+    # 아래로 갈수록 오른쪽으로 움직이는 열은 가로로 옮기면 오른쪽이 올라간다.
+    drift = x[i] - x[j] - np.tan(np.radians(angles[:, None])) * (y[i] - y[j])
+    support = np.maximum(0, 1 - (drift / (0.4 * size)) ** 2)
+    scores = support @ np.sqrt(np.minimum(area[i], area[j]))
+    best = scores.argmax()
+    if not _BODY_MIN_TILT <= abs(angles[best]) <= _TILT_MAX:
+        return None
+    if scores[best] <= 1.8 * scores[_TILT_SEARCH_LIMIT]:
+        return None
+    aligned = support[best] > 0
+    if np.union1d(i[aligned], j[aligned]).size < 6:
+        return None
+    return int(angles[best])
+
+
+def freeform_body_angle(original, background, box, current):
+    """원고에서 지워진 글자 몸통으로 가로 식자의 회전각을 보완한다."""
+    if abs(current) >= _BODY_MIN_TILT or original.shape != background.shape:
+        return current
+    x1, y1, x2, y2 = (max(0, round(v)) for v in box[:4])
+    crop = original[y1:y2, x1:x2]
+    h, w = crop.shape[:2]
+    if min(h, w) < 16 or (w > h and (w < 1.2 * h or current)):
+        return current
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    clean = cv2.cvtColor(background[y1:y2, x1:x2], cv2.COLOR_RGB2GRAY)
+    ink = ink_mask(gray)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
+    # 그대로 남은 배경선, 상자에 잘린 획, 가느다란 직선을 뺀다.
+    change = np.bincount(labels.ravel(), cv2.absdiff(clean, gray).ravel())
+    x, y, a, b, area = stats.T
+    ids = np.flatnonzero((area >= 6) & (change >= 64 * area) & (x > 0) & (y > 0)
+                         & (x + a < w) & (y + b < h) & (np.minimum(a, b) >= 0.18 * np.maximum(a, b))
+                         & (area >= 0.16 * a * b))
+    if len(ids) < 2:
+        return current
+    ids = ids[area[ids] >= 0.1 * area[ids].max()]
+    if not 2 <= len(ids) <= 64:
+        return current
+    x, y, a, b, area = stats[ids].T
+    cx, cy = x + a / 2, y + b / 2
+    if w > h:
+        angle = _row_body_angle(labels, ids, cx, cy, area)
+    elif len(ids) >= 6:
+        angle = _column_body_angle(cx, cy, area, np.median(np.maximum(a, b)))
+        if angle and current * angle > 0:
+            return current
+    else:
+        return current
+    return _unless_dots_upright(angle, ink) or current

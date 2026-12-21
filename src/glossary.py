@@ -17,7 +17,7 @@ from collections import Counter
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from src.data_models import TranslationStatus
-from src.kana_hangul import hangul_for_kana
+from src.kana_hangul import hangul_for_kana, is_hangul_syllable
 from src.utils import replace_file
 
 logger = logging.getLogger(__name__)
@@ -70,7 +70,7 @@ def _kana_reading(source: str) -> str:
 
 
 def _is_hangul(ch: str) -> bool:
-    return "가" <= ch <= "힣"
+    return is_hangul_syllable(ch)
 
 
 def _has_final(ch: str) -> bool:

@@ -1,18 +1,21 @@
-"""Supernova의 판독을 CPT와 대조하고 불일치하거나 짧은 조각을 VL로 다시 읽는다."""
+"""Supernova의 판독을 CPT와 대조하고 불일치하거나 짧은 조각을 VL로 다시 읽는다 — 두 판독이 함께 읽은 글자는 지킨다."""
 
 import difflib
 import itertools
 import logging
 import os
 import re
+import threading
 import unicodedata
+import weakref
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
 
 import torch
 
-from src import config
 from src.batch_manga_ocr import BatchMangaOcr, CPT_MODEL
+from src.ocr_spaces import preserve_latin_word_spaces
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +62,49 @@ def is_runaway(text):
     return len(text or "") >= _RUNAWAY_MIN_CHARS and len(zlib.compress(data)) < _RUNAWAY_PACKED * len(data)
 
 
+# 두 판독이 이만큼 이어서 같게 읽은 글자만 함께 읽은 글자로 본다 — 한 글자씩 우연히 맞은 것은 세지 않는다
+_AGREED_MIN_CHARS = 2
+_LETTER = re.compile("[0-9A-Za-z%s%s-%s%s-%s%s-%s]" % tuple(
+    chr(code) for code in (0x3005, 0x3041, 0x3096, 0x30A1, 0x30FA, 0x3400, 0x9FFF)))
+
+
+# 앞의 두 판독은 작게 쓴 모음을 큰 글자로 읽는 일이 잦다 — 작은 모음과 큰 모음은 같은 글자로 보고 다시 읽은 값을 따른다
+_SMALL_VOWELS = str.maketrans("ぁぃぅぇぉァィゥェォ", "あいうえおアイウエオ")
+
+
+def _letters(text):
+    """부호와 장음을 뺀 글자들의 (자리, 글자) — 전각과 반각, 작은 모음과 큰 모음은 같게 본다."""
+    pairs = ((i, unicodedata.normalize("NFKC", ch).translate(_SMALL_VOWELS)) for i, ch in enumerate(text or ""))
+    return [(i, ch) for i, ch in pairs if _LETTER.fullmatch(ch)]
+
+
+def keep_agreed(primary, check, reread):
+    """다시 읽은 값에서 두 판독이 함께 읽은 글자를 지킨 판독 — 두 판독이 같거나 함께 읽은 글자를 다시 읽은 값이 건너뛰었으면
+    주 판독, 낱자만 다르게 읽었으면 그 글자만 되돌린 값. 두 판독이 서로 닮지 않으면(_SPLIT_MAX_SIMILARITY) 다시 읽은 값 그대로."""
+    first, second, third = (agreement_key(text).translate(_SMALL_VOWELS) for text in (primary, check, reread))
+    if first == second:
+        return reread if third == first or not primary else primary
+    mine, last = _letters(primary), _letters(reread)
+    a, b, v = ("".join(ch for _, ch in part) for part in (mine, _letters(check), last))
+    shared = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    if not a or not b or shared.ratio() < _SPLIT_MAX_SIMILARITY:
+        return reread
+    agreed = {i for m in shared.get_matching_blocks() if m.size >= _AGREED_MIN_CHARS for i in range(m.a, m.a + m.size)}
+    kept = list(reread)
+    for tag, start, end, v_start, v_end in difflib.SequenceMatcher(None, a, v, autojunk=False).get_opcodes():
+        fewer = (end - start) - (v_end - v_start)
+        if fewer >= _AGREED_MIN_CHARS:
+            for both, run in itertools.groupby(range(start, end), key=agreed.__contains__):
+                word = "".join(a[i] for i in run)
+                if both and len(word) >= _AGREED_MIN_CHARS and word not in v:  # 자리만 옮겨 읽은 글자는 빠진 것이 아니다
+                    return primary
+        elif tag == "replace" and fewer == 0:
+            for i, j in zip(range(start, end), range(v_start, v_end)):
+                if i in agreed:
+                    kept[last[j][0]] = primary[mine[i][0]]
+    return "".join(kept)
+
+
 def _from_pretrained(loader, repo, revision, **kwargs):
     """받아 둔 파일을 먼저 쓰고, 빠진 파일은 같은 판에서 받는다."""
     try:
@@ -97,14 +143,18 @@ class HayaiOcr:
         # 설정을 생략하면 모델 코드가 고정되지 않은 최신 설정을 다시 요청한다.
         config.vision_config = _from_pretrained(Siglip2VisionConfig.from_pretrained, *HAYAI_VISION)
         self.processor = AutoProcessor.from_pretrained(folder, **local)
-        self.model = AutoModel.from_pretrained(folder, config=config, use_safetensors=True, **local).to(device).eval()
+        model = AutoModel.from_pretrained(folder, config=config, use_safetensors=True, **local)
+        if torch.device(device).type == "cuda":
+            # 읽기 엔진이 쓰는 정밀도로 미리 바꿔 두면 가중치 사본이 따로 생기지 않는다.
+            model.half()
+        self.model = model.to(device).eval()
 
     def __call__(self, images):
         if not images:
             return []
         texts = self.model.ocr(images, self.processor, max_patches="auto", batch_size=64,
                                escalate=False, max_new_tokens=128)
-        return [_SPACE.sub("", text) for text in texts]
+        return [preserve_latin_word_spaces(text) for text in texts]
 
 
 class _GreedyConfidence:
@@ -129,11 +179,56 @@ class _GreedyConfidence:
         return [v if n else None for v, n in zip(means.tolist(), counts.tolist())]
 
 
+def _vision_lengths(encoder, args, kwargs):
+    """한 포워드의 경계를 CPU에서 한 번 구해 모든 층의 Q·K·V 분할에 함께 쓴다."""
+    grid = kwargs.get("grid_thw")
+    if ("cu_seqlens" in kwargs or not isinstance(grid, torch.Tensor) or not grid.is_cuda
+            or encoder.config._attn_implementation != "sdpa" or encoder.training):
+        return
+    from transformers.vision_utils import get_vision_cu_seqlens
+
+    # 원래 모듈이 층마다 길이를 목록으로 바꿀 때 CUDA 대기가 생기지 않게 한다.
+    kwargs["cu_seqlens"] = get_vision_cu_seqlens(grid.cpu())
+
+
+def _prepare_vl_metadata(model):
+    """검증한 구현에서만 정수 위치와 분할 경계를 미리 구한다. 다른 구현은 그대로 둔다."""
+    import inspect
+    import transformers
+
+    if transformers.__version__ != "5.26.0":
+        return False
+    try:
+        from transformers.models.paddleocr_vl.modeling_paddleocr_vl import (
+            PaddleOCRVisionEncoder, PaddleOCRVLForConditionalGeneration,
+        )
+        from transformers.vision_utils import get_vision_cu_seqlens
+
+        if type(model) is not PaddleOCRVLForConditionalGeneration:
+            return False
+        encoder = model.model.visual.vision_model.encoder
+        if type(encoder) is not PaddleOCRVisionEncoder or encoder.config._attn_implementation != "sdpa":
+            return False
+        inspect.signature(get_vision_cu_seqlens).bind(None)
+        inspect.signature(encoder.forward).bind(inputs_embeds=None, grid_thw=None, cu_seqlens=None)
+        if tuple(inspect.signature(model._prepare_position_ids_for_generation).parameters) != (
+                "inputs_tensor", "model_kwargs"):
+            return False
+        if "position_ids" not in inspect.signature(model.forward).parameters:
+            return False
+        encoder.register_forward_pre_hook(_vision_lengths, with_kwargs=True)
+        return True
+    except (ImportError, AttributeError, TypeError, ValueError):
+        return False
+
+
 class VlMangaOcr:
     """PaddleOCR-VL 1.8 만화판으로 넓이순으로 묶어 읽은 뒤 원래 순서를 복원한다."""
 
     BATCH = 64
     MAX_NEW_TOKENS = 256
+    _idle = weakref.WeakSet()
+    _idle_lock = threading.Lock()
 
     def __init__(self, device):
         from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -143,8 +238,10 @@ class VlMangaOcr:
         self.model = _from_pretrained(AutoModelForImageTextToText.from_pretrained, *VL_MODEL,
                                       subfolder=VL_SUBFOLDER, dtype=dtype, attn_implementation="sdpa")
         self.model.eval()
-        if not self._save_memory():
-            self.model.to(self.device)
+        self._prepare_metadata = self.device.type == "cuda" and _prepare_vl_metadata(self.model)
+        self._keep_weights = False
+        self._resident = False
+        self.host_weights = [(weight, weight.data) for weight in self.model.parameters()]  # 메모리에 둔 원본
         self.processor = _from_pretrained(AutoProcessor.from_pretrained, *VL_MODEL, subfolder=VL_SUBFOLDER)
         messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "OCR:"}]}]
         self.prompt = self.processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
@@ -154,22 +251,75 @@ class VlMangaOcr:
     def __call__(self, images):
         return [text for text, _ in self.read(images)]
 
-    def _save_memory(self):
-        return self.device.type == "cuda" and config.BATCH_SCALE == 25
+    def _offload(self):
+        self._resident = False
+        for weight, host in self.host_weights:
+            weight.data = host
+        self.model.cpu()
+
+    def _has_room(self, *, between_books=True):
+        # 책 보정과 지우기에 쓸 여유를 남긴다. 할당기가 잡아 둔 캐시는 여유에 더하지 않는다.
+        try:
+            free, _ = torch.cuda.mem_get_info(self.device)
+            required = sum(host.nbytes for _, host in self.host_weights)
+            return free >= (max(3 * 1024**3, required) if between_books else required)
+        except RuntimeError:
+            return False
+
+    @classmethod
+    def release_idle(cls, *, force=True):
+        """메모리 정리 요청이나 다음 작업을 시작할 때 쉬고 있는 모델만 내린다."""
+        released = False
+        with cls._idle_lock:
+            for vl in list(cls._idle):
+                if force or not vl._has_room():
+                    cls._idle.discard(vl)
+                    vl._offload()
+                    released = True
+        return released
+
+    @contextmanager
+    def keep_weights(self):
+        """여러 묶음이 함께 쓴 가중치는 정상 종료하고 여유가 있을 때만 다음 권까지 둔다."""
+        with self._idle_lock:
+            self._idle.discard(self)
+        self._keep_weights = self.device.type == "cuda"
+        keep = False
+        try:
+            if self._resident and not self._has_room():
+                self._offload()
+            yield
+            keep = self._resident and self._has_room()
+        finally:
+            self._keep_weights = False
+            if keep:
+                with self._idle_lock:
+                    self._idle.add(self)
+            elif self._resident:
+                self._offload()
 
     def read(self, images):
         """조각마다 (판독, 선택한 토큰의 평균 로그 확률)."""
         if not images:
             return []
-        # 가장 작은 배치에서는 다시 읽을 때만 그래픽 메모리를 쓴다.
-        offload = self._save_memory()
-        if next(self.model.parameters()).device.type != self.device.type:
-            self.model.to(self.device)
+        if not self._keep_weights:
+            with self._idle_lock:
+                self._idle.discard(self)
+                if self._resident:
+                    self._offload()
         try:
+            if not self._resident:
+                self.model.to(self.device, non_blocking=self.device.type == "cuda")
+                if self._keep_weights:
+                    # 다음 탐지와 판독에도 충분한 여유가 있을 때만 유지한다.
+                    self._resident = self._has_room(between_books=False)
             return self._read_ordered(images)
+        except BaseException:
+            self._resident = False
+            raise
         finally:
-            if offload:
-                self.model.cpu()
+            if not self._resident:
+                self._offload()
 
     @torch.inference_mode()
     def _read_ordered(self, images):
@@ -185,6 +335,12 @@ class VlMangaOcr:
     def _read_batch(self, images):
         inputs = self.processor(text=[self.prompt] * len(images), images=images, padding=True,
                                 padding_side="left", return_tensors="pt", images_kwargs={"size": self.size})
+        if (self._prepare_metadata and "position_ids" not in inputs
+                and {"input_ids", "mm_token_type_ids", "image_grid_thw", "attention_mask"} <= inputs.keys()):
+            # 원래 생성기가 쓰는 정수 위치 계산만 전송 전에 한다. 조각마다 마스크와 격자를 회수하지 않는다.
+            inputs["position_ids"] = self.model._prepare_position_ids_for_generation(inputs["input_ids"], dict(inputs))
+            core = self.model.model
+            core.rope_deltas = core.rope_deltas.to(self.device)
         inputs = inputs.to(self.device)
         confidence = _GreedyConfidence()
         generated = self.model.generate(**inputs, max_new_tokens=self.MAX_NEW_TOKENS, do_sample=False,
@@ -192,11 +348,13 @@ class VlMangaOcr:
         tokens = generated[:, inputs["input_ids"].shape[1]:]
         means = confidence.means(tokens, self.model.generation_config.eos_token_id)
         texts = self.processor.tokenizer.batch_decode(tokens, skip_special_tokens=True)
-        return [(_SPACE.sub("", _RUBY.sub("", text)), mean) for text, mean in zip(texts, means, strict=True)]
+        # 후리가나를 지운 자리는 경계로 취급해 라틴 문자 사이 공백으로 남기지 않는다.
+        return [(preserve_latin_word_spaces(_RUBY.sub("\n", text)), mean)
+                for text, mean in zip(texts, means, strict=True)]
 
 
 class CascadeOcr:
-    """원문 판독, 세 판독의 엇갈림 여부, 채택한 재판독의 확신을 함께 돌려준다."""
+    """원문 판독, 세 판독의 엇갈림 여부, 다시 읽은 값의 확신을 함께 돌려준다."""
 
     def __init__(self, device, batch_size):
         self.hayai = HayaiOcr(device)
@@ -211,12 +369,12 @@ class CascadeOcr:
 
         images = [image.convert("RGB") for image in images]
         results = list(self.hayai(images))
-        checks = self.manga(images)
         split = [False] * len(images)
         confidence = [None] * len(images)
         disputed = []
         if len(results) != len(images):
             raise ValueError("주 판독 결과 수가 그림 수와 다릅니다.")
+        checks = self.manga.ocr_batch(images, hints=results)
         for i, (check, primary) in enumerate(zip(checks, results, strict=True)):
             x, s = agreement_key(check), agreement_key(primary)
             if x != s or short_reading(check) or short_reading(primary):
@@ -225,7 +383,8 @@ class CascadeOcr:
             reread = self.vl.read([images[i] for i in disputed])
             for i, (text, sure) in zip(disputed, reread, strict=True):
                 split[i] = readings_split(checks[i], results[i], text)
-                if text and not is_runaway(text):
-                    results[i], confidence[i] = text, sure
+                if text and not is_runaway(_SPACE.sub("", text)):
+                    reading = keep_agreed(results[i], checks[i], text)
+                    results[i], confidence[i] = preserve_latin_word_spaces(reading), sure
         logger.info("겹쳐 읽기: %d조각 중 %d조각을 한 번 더 읽었습니다.", len(images), len(disputed))
         return results, split, confidence

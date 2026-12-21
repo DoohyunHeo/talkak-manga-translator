@@ -11,9 +11,7 @@
 """
 import logging
 import math
-import re
 from dataclasses import dataclass, field, replace
-from functools import lru_cache
 from typing import NamedTuple, Optional
 
 import numpy as np
@@ -52,6 +50,14 @@ from src.text_wrapping import (
     wrap_text_korean,
     wrap_text_seams,
 )
+from src.fit_boundaries import (
+    count_phrase_joins,
+    count_sentence_joins, breaks_at as _breaks_at,
+    glued_boundaries as _glued_boundaries,
+    count_glued_breaks, count_single_word_breaks, count_determiner_breaks,
+    space_boundaries as _space_boundaries, letters as _letters, lead_stands_alone as _lead_stands_alone,
+    whole_word_lines as _whole_word_lines,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +84,7 @@ class FitRequest:
     # 이름만 한가운데에서 바꿀 수 있으며 그 자리를 활용 꼬리 앞과 같은 급으로 친다. None이면 말풍선 글의 이름을 그 둘로
     # 다시 맞춰 고르고(find_best_fit_font), "cut"이면 다시 맞추지 않는다
     names: Optional[str] = None
+    keep_lines: bool = False  # 글의 줄바꿈을 그대로 둔다 — 줄바꿈 후보를 만들지 않고 크기만 찾는다
 
     @property
     def bubble_ratio(self) -> float:
@@ -199,8 +206,15 @@ def _shape_wrap(req: FitRequest):
     return shape_wrap
 
 
+def kept_lines(text, font_path=None, font_size=None, style=None, max_width=None):
+    """줄바꿈을 그대로 둔 글 — 줄 앞뒤 공백과 빈 줄만 걷어 낸다."""
+    return "\n".join(line.strip() for line in (text or "").split("\n") if line.strip())
+
+
 def _wrap_candidates(req: FitRequest):
-    """줄바꿈 전략들 — 말풍선 모양이 있으면 모양 따라 줄바꿈을 더한다."""
+    """줄바꿈 전략들 — 말풍선 모양이 있으면 모양 따라 줄바꿈을 더한다. 줄바꿈을 그대로 둘 글은 그 글 하나뿐이다."""
+    if req.keep_lines:
+        return [kept_lines]
     candidates = build_wrap_candidates(req.text, req.bubble_ratio, req.names)
     return candidates + [_shape_wrap(req)] if req.room is not None else candidates
 
@@ -328,19 +342,6 @@ TIGHT_BREAK_PENALTY = 10.0
 # 짧은 본용언과 거기 붙여 쓴 보조용언 사이('해/줘')에서 줄을 바꾸면 붙여 읽는 자리 감점에 이만큼 더 깎는다 — 합치면 붙여
 # 두어야 읽히는 짝을 끊은 것(GLUED_BREAK_PENALTY)과 같은 급이다. 사람이 식자한 책은 이 자리에서 줄을 거의 바꾸지 않는다
 ATTACHED_BREAK_PENALTY = 10.0
-# 뒤 어절과 붙여 읽는 한 글자 부사. 그 밖의 한 글자 어절은 일반 어절 경계로 다룬다.
-_CLINGING_ADVERBS = ("안", "못", "잘", "다", "더", "또", "꼭", "좀", "참", "막", "딱", "쭉", "늘", "곧", "꽤", "확", "푹", "싹")
-_UNITS = ("살", "번", "개", "명", "원", "권", "화", "회", "시", "분", "초", "년", "월", "일", "장", "층", "등", "배", "킬로", "미터")
-_NUMBER_WORDS = ("다섯", "여섯", "일곱", "여덟", "아홉", "스무", "서른", "마흔", "예순", "일흔", "여든", "아흔")
-_HONORIFICS = ("짱", "쨩", "씨", "군", "님", "선배", "양", "공")
-# 앞말에 붙어 읽히는 한 글자 명사 — 의존명사와 때를 가리키는 말(하루 전·다음 날). '걸·건·게'는 '거'에
-# 조사가 줄어 붙은 꼴이다 (거를·거는·것이)
-_BOUND_NOUNS = ("거", "것", "걸", "건", "게", "수", "때", "적", "줄", "데", "뿐", "전", "후", "날", "뒤", "쯤", "째")
-# 관형사처럼 뒷말을 꾸미는 한 글자 대명사 (내 꿈·제 일)
-_POSSESSIVES = ("내", "제", "니")
-_EDGE_MARKS = re.compile(r"^[^0-9A-Za-z가-힣]+|[^0-9A-Za-z가-힣]+$")
-_KO_PARTICLE_TAIL = re.compile(r"(이|가|은|는|을|를|의|도|만|야|아|이야|한테|에게|랑|이랑|과|와)?[^0-9A-Za-z가-힣]*$")
-_PHRASE_END = re.compile(r"[^0-9A-Za-z가-힣]$")
 # 말풍선에서 문장 부호로 끝난 어절 뒤에 같은 줄로 뒷말을 이으면 PHRASE_JOIN_PENALTY만큼 감점한다.
 PHRASE_JOIN_PENALTY = 8.0
 # 세 줄 이상인 덩어리에서 SHORT_RUN_CHARS 글자 이하 짧은 줄이 잇따르면 한 쌍마다 깎는다 — 부호 뒤에서 거푸 끊어 짧은 줄이
@@ -352,118 +353,6 @@ SHORT_RUN_PENALTY = 10.0
 ASPECT_MIN = 0.5
 ASPECT_CAP = 1.0
 ASPECT_PENALTY = 15.0
-
-
-def count_phrase_joins(wrapped_text):
-    """문장 부호로 끝난 어절 조각 뒤에서 줄을 바꾸지 않고 같은 줄에 뒷말을 이은 곳의 수 (띄어쓰기 없이 이은 곳도)."""
-    return sum(1 for line in (wrapped_text or "").split("\n") for _, word in break_tokens(line.split())[:-1]
-               if word[-1] in PHRASE_END_MARKS)
-
-
-_SENTENCE_END_MARKS = ".!?！？"
-
-
-def count_sentence_joins(wrapped_text):
-    """문장을 끝내는 부호(.!?)로 끝난 어절 뒤에서 줄을 바꾸지 않고 같은 줄에 다음 문장의 첫말을 이은 곳의 수."""
-    return sum(1 for line in (wrapped_text or "").split("\n") for _, word in break_tokens(line.split())[:-1]
-               if word[-1] in _SENTENCE_END_MARKS)
-
-
-def _clings_forward(word):
-    """한 글자 관형사·부사가 뒤 어절에 붙어 읽히는지('두 분'·'이 거'·'안 되는'). 쉼표·문장 부호로 끝나면('응,'·
-    '어?') 거기서 말이 끊겨 아니다 — 그러지 않으면 부호 뒤에서 바꾼 줄이 붙일 짝 끊김으로 깎인다."""
-    core = _EDGE_MARKS.sub("", word)
-    return len(core) == 1 and not _PHRASE_END.search(word) and (_modifies_next(core) or core in _CLINGING_ADVERBS)
-
-
-def _modifies_next(core):
-    """뒷말을 꾸미는 한 글자 관형사·대명사인지."""
-    return is_determiner(core) or core in _POSSESSIVES
-
-
-def _keep_together(left, right):
-    """공백으로 나뉜 두 어절을 한 줄에 두어야 하는지."""
-    a, b = _EDGE_MARKS.sub("", left), _EDGE_MARKS.sub("", right)
-    if not a or not b:
-        return False
-    if _clings_forward(left):
-        return True
-    if (a[-1].isdigit() or a in _NUMBER_WORDS) and b.startswith(_UNITS):
-        return True
-    core = _KO_PARTICLE_TAIL.sub("", b) or b
-    if core in _HONORIFICS:
-        return True
-    return core in _BOUND_NOUNS
-
-
-def _breaks_at(boundaries, wrapped_text):
-    """줄 경계 가운데 boundaries(공백을 뺀 누적 글자 수)에 든 곳의 수."""
-    count, cum = 0, 0
-    lines = [line for line in (wrapped_text or "").split("\n") if line.strip()]
-    for line in lines[:-1]:
-        cum += len(line.replace(" ", ""))
-        count += cum in boundaries
-    return count
-
-
-# 아래 세 가지 자리는 원문만으로 정해진다 — 줄바꿈 후보마다 다시 묻기 때문에 글마다 한 번만 찾는다
-
-@lru_cache(maxsize=4096)
-def _glued_boundaries(source_text):
-    """붙여 두어야 할 두 어절 사이의 자리들."""
-    boundaries = set()
-    for paragraph_offset, paragraph in _paragraph_offsets(source_text):
-        words = paragraph.split(" ")
-        cum = paragraph_offset
-        for left, right in zip(words, words[1:]):
-            cum += len(left)
-            if left and right and _keep_together(left, right):
-                boundaries.add(cum)
-    return frozenset(boundaries)
-
-
-@lru_cache(maxsize=4096)
-def _single_word_boundaries(source_text):
-    """한 글자 관형사 바로 뒤, 또는 한 글자 의존명사 바로 앞의 자리들."""
-    boundaries = set()
-    for paragraph_offset, paragraph in _paragraph_offsets(source_text):
-        words = paragraph.split(" ")
-        cum = paragraph_offset
-        for left, right in zip(words, words[1:]):
-            cum += len(left)
-            right_core = _KO_PARTICLE_TAIL.sub("", _EDGE_MARKS.sub("", right)) or right
-            if right and ((_clings_forward(left) and _modifies_next(_EDGE_MARKS.sub("", left)))
-                          or right_core in _BOUND_NOUNS):
-                boundaries.add(cum)  # 한 글자 관형사 뒤, 또는 의존명사 앞('먹은 / 거')
-    return frozenset(boundaries)
-
-
-@lru_cache(maxsize=4096)
-def _determiner_boundaries(source_text):
-    """한 글자 관형사와 꾸미는 말 사이, 수와 단위 사이의 자리들."""
-    boundaries = set()
-    for paragraph_offset, paragraph in _paragraph_offsets(source_text):
-        words = paragraph.split(" ")
-        cum = paragraph_offset
-        for left, right in zip(words, words[1:]):
-            cum += len(left)
-            head = _EDGE_MARKS.sub("", right)
-            if not head or not ("가" <= head[0] <= "힣" or head[0].isdigit()):
-                continue
-            core = _EDGE_MARKS.sub("", left)
-            if is_determiner(left) or ((core[-1:].isdigit() or core in _NUMBER_WORDS) and head.startswith(_UNITS)):
-                boundaries.add(cum)
-    return frozenset(boundaries)
-
-
-def count_glued_breaks(source_text, wrapped_text):
-    """줄 경계 가운데 붙여 두어야 할 두 어절 사이에서 끊은 곳의 수."""
-    return _breaks_at(_glued_boundaries(source_text or ""), wrapped_text)
-
-
-def count_single_word_breaks(source_text, wrapped_text):
-    """줄 경계 가운데 한 글자 관형사 바로 뒤, 또는 한 글자 의존명사 바로 앞에서 끊은 곳의 수."""
-    return _breaks_at(_single_word_boundaries(source_text or ""), wrapped_text)
 
 
 def count_attached_breaks(source_text, wrapped_text):
@@ -495,61 +384,6 @@ def worsens_phrasing(source_text, base_text, candidate_text):
     least = phrase_rules.GUARD_MIN_WEIGHT
     return (tight_break_weight(source_text, candidate_text, least) > tight_break_weight(source_text, base_text, least) + 1e-6
             or count_sentence_joins(candidate_text) > count_sentence_joins(base_text))
-
-
-def count_determiner_breaks(source_text, wrapped_text):
-    """줄 경계 가운데 한 글자 관형사와 꾸미는 말 사이, 또는 수와 단위 사이에서 끊은 곳의 수."""
-    return _breaks_at(_determiner_boundaries(source_text or ""), wrapped_text)
-
-
-def _paragraph_offsets(text):
-    offset = 0
-    for paragraph in text.split("\n"):
-        yield offset, paragraph
-        offset += len(paragraph.replace(" ", ""))
-
-
-@lru_cache(maxsize=4096)
-def _word_edges(source_text):
-    """원문의 어절 경계와 글의 처음·끝 자리."""
-    return word_break_offsets(source_text) | {0, len(source_text.replace(" ", "").replace("\n", ""))}
-
-
-@lru_cache(maxsize=4096)
-def _space_boundaries(source_text):
-    """원문의 띄어쓰기·줄바꿈 자리들 — 공백을 뺀 누적 글자 수."""
-    boundaries, count = set(), 0
-    for ch in source_text:
-        if ch in (" ", "\n"):
-            boundaries.add(count)
-        else:
-            count += 1
-    return frozenset(boundaries)
-
-
-def _letters(text):
-    return "".join(ch for ch in text if ch.isalnum())
-
-
-def _lead_stands_alone(source_text, lines):
-    """첫 줄이 그것만으로 한 줄에 서는 말인지 — 문장 부호로 끝난 낱말('아!'·'응,')이고, 낱말 안의 부호 뒤에서 끊긴 것('농~/담')도
-    다음 말의 첫머리를 되풀이한 더듬는 말('그, / 그게')도 아닐 때."""
-    first = lines[0].strip()
-    if first[-1] not in PHRASE_END_MARKS or len(first.replace(" ", "")) not in _space_boundaries(source_text or ""):
-        return False
-    head = _letters(first)
-    return not (head and _letters(lines[1]).startswith(head))
-
-
-def _whole_word_lines(source_text, lines):
-    """원문의 어절을 통째로 담은 줄 번호 — 줄 앞뒤가 모두 원문 어절 경계·끝과 맞는 줄."""
-    boundaries = _word_edges(source_text or "")
-    out, cum = set(), 0
-    for idx, line in enumerate(lines):
-        start, cum = cum, cum + len(line.replace(" ", ""))
-        if start in boundaries and cum in boundaries:
-            out.add(idx)
-    return out
 
 
 def _score_wrapped_candidate(req: FitRequest, wrapped_text, font_size, predicted_size=None):
@@ -782,6 +616,8 @@ def _seam_word_layout(req: FitRequest, candidate: FitCandidate, whole: FitCandid
 def seam_wrap_for_size(req: FitRequest, size) -> Optional[str]:
     """그 크기에서 어절을 형태소 경계에서만 가른 줄바꿈(wrap_text_seams) 가운데, 글자가 하나 이하인 줄이 없고 이름·지명을
     가르지 않으며 목표 영역에 들어가는 것 — 갈라야 하는 어절을 새 줄에서 시작한 배치를 먼저 본다. 없으면 None."""
+    if req.keep_lines:
+        return None
     for fresh in (True, False):
         text = wrap_text_seams(req.text, req.font_path, size, req.style, max(1.0, req.target_width), fresh)
         if not text.strip() or not is_layout_equivalent(req.text, text):
@@ -873,6 +709,33 @@ def _even_lines(req: FitRequest, wrapped_text, font_size):
     return best
 
 
+# 글 전체가 문자·숫자 이만큼 이하면, 낱말 안에서 바뀌었거나 글자 하나짜리 줄이 생긴 배치 대신 같은 크기의 한 줄을 쓴다
+_ONE_LINE_LETTERS = 6
+
+
+def _short_text_whole(req: FitRequest, wrapped_text, font_size):
+    """짧은 글이 나뉘었지만 그 크기에서 한 줄로 들어가면 그 한 줄 (아니면 None). 부호 뒤에서 나뉜 글은 그대로 둔다."""
+    text = (req.text or "").strip()
+    lines = [line for line in (wrapped_text or "").split("\n") if line.strip()]
+    if len(lines) < 2 or "\n" in text or len(_letters(text)) > _ONE_LINE_LETTERS:
+        return None
+    if any(line.strip()[-1] in PHRASE_END_MARKS for line in lines[:-1]):
+        return None
+    inside = any(at not in _space_boundaries(text) for at in _line_ends(lines))
+    if not inside and min(len(_letters(line)) for line in lines) > 1:
+        return None
+    return text if fits_target(req, text, font_size) else None
+
+
+def _line_ends(lines):
+    """줄이 바뀐 자리들 — 공백을 뺀 누적 글자 수."""
+    ends, count = [], 0
+    for line in lines[:-1]:
+        count += len("".join(line.split()))
+        ends.append(count)
+    return ends
+
+
 def _even_fallback(req: FitRequest, candidate: FitCandidate) -> FitCandidate:
     """같은 크기에서 줄마다 글 수가 더 고른 배치가 들어가고 점수도 높으면 그 배치 (아니면 그대로)."""
     text = _even_lines(req, candidate.wrapped_text, candidate.font_size)
@@ -890,7 +753,7 @@ def find_best_fit_font(req: FitRequest):
     if candidate is None:
         return req.text, max(config.MIN_FONT_SIZE, min(req.initial_font_size, config.MAX_FONT_SIZE))
     # 말풍선 밖 글은 상자를 넘겨 쓸 수 있어, 이름을 통째로 둔 배치가 옆 그림을 덮어도 걸러 낼 검수가 없다 — 말풍선만 다시 맞춘다
-    if req.text and req.in_bubble and req.names is None:
+    if req.text and req.in_bubble and req.names is None and not req.keep_lines:
         candidate = _kept_name_fallback(req, candidate)
     logger.debug(
         f"[font-fit] text='{req.text[:20]}...' target=({req.target_width:.0f}x{req.target_height:.0f}) "
@@ -971,6 +834,9 @@ def _best_fit_candidate(req: FitRequest) -> Optional[FitCandidate]:
         predicted_size=req.initial_font_size,
     )
 
+    if best_candidate is None and req.keep_lines and not req.in_bubble:
+        # 말풍선 밖 글은 상자를 넘겨 쓸 수 있다 — 정해 둔 줄이 들어가지 않아도 더 줄이지 않는다
+        best_candidate = relaxed_candidate
     if best_candidate is None:
         best_candidate, fallback_candidate = _evaluate_fit_candidates(
             req,
@@ -984,8 +850,8 @@ def _best_fit_candidate(req: FitRequest) -> Optional[FitCandidate]:
         if best_candidate is None:
             best_candidate = fallback_candidate or relaxed_candidate
 
-    if best_candidate is None:
-        return None
+    if best_candidate is None or req.keep_lines:
+        return best_candidate
 
     if best_candidate.fits and req.text and _midword_breaks(req, best_candidate.wrapped_text):
         best_candidate = _whole_word_fallback(req, best_candidate)
@@ -997,6 +863,11 @@ def _best_fit_candidate(req: FitRequest) -> Optional[FitCandidate]:
         best_candidate = _lone_line_fallback(req, best_candidate, preferred_minimum_size)
     if best_candidate.fits:
         best_candidate = _even_fallback(req, best_candidate)
+        whole = _short_text_whole(req, best_candidate.wrapped_text, best_candidate.font_size)
+        if whole is not None:
+            size = best_candidate.font_size
+            score = _score_wrapped_candidate(req, whole, size, predicted_size=req.initial_font_size)
+            best_candidate = FitCandidate(score, whole, size, "one_line", best_candidate.width_ratio, True)
     return best_candidate
 
 
@@ -1105,11 +976,13 @@ def select_wrap_for_size(req: FitRequest, font_size) -> str:
     if not ranked:
         return req.text
     score, text = ranked[0]
+    if req.keep_lines:
+        return text
     even = _even_lines(req, text, font_size)
     if even is not None and _score_wrapped_candidate(req, even, max(1, int(font_size)),
                                                      predicted_size=req.initial_font_size) > score:
         return even
-    return text
+    return _short_text_whole(req, text, font_size) or text
 
 
 def score_wrap_for_size(req: FitRequest, wrapped_text: str, font_size) -> float:

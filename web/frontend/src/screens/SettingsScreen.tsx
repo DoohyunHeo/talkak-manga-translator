@@ -179,7 +179,8 @@ function FontPreview(props: { file: string; sample: string; weight?: number; emb
   )
 }
 
-type Save = (patch: Record<string, unknown>) => Promise<void>
+/** 설정을 저장하고 저장됐는지 돌려준다 — 실패하면 까닭을 알림으로 보인다. */
+type Save = (patch: Record<string, unknown>) => Promise<boolean>
 
 /** 막대 설정 — 끄는 동안은 값(draft)만 바꿔 미리보기가 따르고, 손을 멈추면 한 번 저장한다.
  *  저장 전에 화면을 떠나도 고른 값은 저장한다. reset은 기다리지 않고 바로 저장한다(자동·기본값으로). */
@@ -683,9 +684,11 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
     async (patch: Record<string, unknown>) => {
       try {
         setSettings(await put<Settings>('/api/settings', patch))
-        toast('저장했습니다. 다음 번역부터 적용됩니다.')
+        toast('저장했습니다. 다음 작업부터 적용됩니다.')
+        return true
       } catch (e) {
         toast((e as Error).message, 'error')
+        return false
       }
     },
     [toast],
@@ -722,7 +725,7 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
 
   const savePath = async (event: FormEvent) => {
     event.preventDefault()
-    await save({ agy_path: path })
+    if (!(await save({ agy_path: path }))) return // 저장하지 못하면 적던 경로가 남게 칸을 열어 둔다
     setEditPath(false)
     refreshSystem()
   }
@@ -772,8 +775,8 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
         <h1>{review ? '처음 설정' : '설정'}</h1>
         <p><Prose>
           {review
-            ? '번역을 시작하기 전에 설정을 한 번씩 확인합니다. 그대로 두고 넘어가도 되고, 나중에 언제든 바꿀 수 있습니다. 바꾸면 바로 저장됩니다.'
-            : '바꾸면 바로 저장되고 다음 번역부터 적용됩니다. 여기에 없는 값은 여러 작품으로 시험해서 정해 두었습니다.'}
+            ? '번역을 시작하기 전에 설정을 한 번씩 확인합니다. 그대로 두고 넘어가도 되고, 나중에 언제든 바꿀 수 있습니다. 바꾸면 바로 저장됩니다. 번역 지침은 ‘저장’을 눌러야 저장됩니다.'
+            : '바꾸면 바로 저장되고 다음 작업부터 적용됩니다. 번역 지침은 ‘저장’을 눌러야 저장됩니다. 여기에 없는 값은 여러 작품으로 시험해서 정해 두었습니다.'}
         </Prose></p>
       </header>
       {review ? (
@@ -808,7 +811,7 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
         {locked && (
           <div className="notice info">
             <AlertIcon />
-            <span className="grow">번역하는 동안에는 설정을 바꿀 수 없습니다. 끝나거나 멈춘 뒤에 바꾸세요.</span>
+            <span className="grow">작업하는 동안에는 설정을 바꿀 수 없습니다. 끝나거나 멈춘 뒤에 바꾸세요.</span>
           </div>
         )}
 
@@ -820,12 +823,18 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
                 {found && login?.ok !== false ? <CheckIcon /> : <AlertIcon />}
               </span>
               <div className="text">
-                <b>{found ? `${system?.translation_label}로 번역합니다` : '번역에 쓸 AI를 찾지 못했습니다'}</b>
+                <b>
+                  {!found
+                    ? '번역에 쓸 AI를 찾지 못했습니다'
+                    : login?.ok
+                      ? `${system?.translation_label}로 번역합니다`
+                      : `${system?.translation_label}${objectParticle(system?.translation_label ?? '')} 찾았습니다`}
+                </b>
                 <span><Prose>
                   {login
                     ? login.message
                     : found
-                      ? '로그인 상태는 ‘연결 확인’으로 확인할 수 있습니다.'
+                      ? '로그인은 아직 확인하지 않았습니다. ‘연결 확인’을 눌러 확인하세요.'
                       : 'Antigravity CLI, Claude Code, Codex CLI 가운데 하나를 설치하고 터미널에서 한 번 실행해 로그인하세요.'}
                 </Prose></span>
               </div>
@@ -1415,7 +1424,7 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
             {last ? (
               <button className="btn primary" onClick={finish} aria-disabled={finishing}>
                 {finishing && <span className="spinner" aria-hidden="true" />}
-                설정 마치고 시작하기
+                설정 마치고 책장 열기
               </button>
             ) : (
               <button className="btn primary" onClick={() => moveTo(step + 1)}>

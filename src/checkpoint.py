@@ -24,6 +24,9 @@ def _file_fingerprint(path: str) -> str:
             digest.update(chunk)
     return digest.hexdigest()
 
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+file_fingerprint = _file_fingerprint
+
 
 class CheckpointManager:
     """파이프라인 체크포인트 관리자. 중단된 작업을 재개할 수 있도록 메타데이터를 관리합니다."""

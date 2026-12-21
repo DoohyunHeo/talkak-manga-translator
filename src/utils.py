@@ -2,6 +2,7 @@ import hashlib
 import os
 import re
 import time
+import unicodedata
 
 import cv2
 import numpy as np
@@ -32,6 +33,11 @@ def natural_key(name: str):
     이름 그대로 견줘 순서가 늘 같다."""
     parts = _DIGIT_RUNS.split(name)
     return [int(part) if index % 2 else part.lower() for index, part in enumerate(parts)], name
+
+
+def nfkc_without_whitespace(value):
+    """호환 문자를 정규화한 뒤 모든 공백을 없앤 비교용 문자열."""
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value or ""))
 
 
 def list_page_images(folder):

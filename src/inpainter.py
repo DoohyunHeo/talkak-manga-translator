@@ -1,5 +1,7 @@
 import logging
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
+from itertools import combinations
 from typing import List
 
 import cv2
@@ -11,20 +13,149 @@ logger = logging.getLogger(__name__)
 
 from src import config
 from src.data_models import PageData
-from src.font_attributes import measure_rim, measure_text_look, measure_text_tint, rim_window_px
+from src.font_attributes import (
+    distinct_tints, is_grayscale as _is_grayscale,
+    measure_text_look, measure_text_tint, measure_tint_rim, read_rim, read_white_text, rim_window_px, text_rows,
+)
+
+from src.erase_geometry import (
+    clip_coords_to_image as _from_clip_coords_to_image,
+    bubble_crop_box as _from_bubble_crop_box,
+    box_overhang as _from_box_overhang,
+    expand_box_within as _from_expand_box_within,
+)
+
+
+def _residue_fill(original, erased, direct, model, bubbles, freeforms):
+    """관련 없는 지우기 결과는 그대로 두고, 바로 칠한 자리의 남은 글 흔적만 고친다."""
+    if not any(g is not None for job in (bubbles, freeforms) for g in job[1]):
+        return
+    before = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY)
+    after = cv2.cvtColor(erased, cv2.COLOR_RGB2GRAY)
+    extra = np.zeros(before.shape, bool)
+
+    def grow(part, radius=1):
+        kernel = np.ones((2 * radius + 1,) * 2, np.uint8)
+        return cv2.dilate(part.astype(np.uint8), kernel) != 0
+
+    def pieces(plane, area_min, area_max, span):
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(plane.astype(np.uint8))
+        for i, (x, y, w, h, size) in enumerate(stats[1:], 1):
+            if (area_min <= size <= area_max and max(w, h) <= span
+                    and min(x, y, plane.shape[1] - x - w, plane.shape[0] - y - h) >= 2):
+                yield labels == i, x, y, w, h
+
+    for (_, box), glyph in zip(*bubbles):
+        if glyph is None or box is None:
+            continue
+        left, top, right, bottom = box
+        s = np.s_[top:bottom, left:right]
+        src, dst = before[s], after[s]
+        white = direct[s] & (dst >= 250)
+        if white.any():
+            for part, x, y, w, h in pieces(src < 230, 8, 64, 12):
+                if (not glyph[part].all() or not .70 <= white[part].mean() < 1
+                        or not (dst[part] <= 128).any()):
+                    continue
+                ring = grow(part) & ~part
+                if (src[ring] >= 240).mean() >= .9 and np.median(dst[ring]) >= 250:
+                    extra[s] |= part & ~direct[s] & (dst == src)
+
+            for core, x, y, w, h in pieces(src <= 80, 18, 60, 22):
+                if (not glyph[core].all() or direct[s][core].any() or not 7 <= w <= h
+                        or not np.array_equal(src[core], dst[core])):
+                    continue
+                widths = [np.ptp(np.where(rows)[1]) + 1
+                          for rows in np.array_split(core[y:y+h], 2)]
+                if min(widths) * 2 > max(widths):
+                    continue
+                halo = grow(core)
+                edge = grow(core, 2) & ~halo
+                if white[edge].mean() < .75 or (src[edge] <= 128).sum() > 5:
+                    continue
+                part = halo & glyph & ~direct[s] & (src < 235) & (src == dst)
+                if (part & ~core & (src <= 80)).any():
+                    continue
+                part &= core | ~grow((src <= 128) & ~part)
+                fringe = grow(part) & ~part & glyph & ~direct[s] & (src == dst) & (src >= 160) & (src < 235)
+                extra[s] |= part | (fringe & ~grow((src < 160) & ~part))
+
+        if bottom + 8 > before.shape[0] or not model[bottom-1, left:right].any():
+            continue
+        s = np.s_[max(top, bottom-40):bottom+8, left:right]
+        src, dst = before[s], after[s]
+        end = src.shape[0] - 8
+        for blob, x, y, w, h in pieces(dst < 225, 6, 52, 10):
+            if not y < end < y+h or not model[s][blob].any():
+                continue
+            dot = blob & (src <= 128) & (dst == src) & ~model[s] & ~direct[s]
+            if not 5 <= dot.sum() <= 24 or (dst[grow(blob) & ~blob] >= 235).mean() <= .8:
+                continue
+            yy, xx = np.nonzero(dot)
+            if yy.min() < end or np.ptp(xx) > 5 or np.ptp(yy) > 5:
+                continue
+            for stem, u, v, sw, sh in pieces(src <= 128, 20, 130, 32):
+                if not (10 <= sh and 1 <= yy.min() - (v + sh - 1) <= 4
+                        and model[s][stem].all() and stem.sum() >= 3 * dot.sum()):
+                    continue
+                sy, sx = np.nonzero(stem)
+                slope, origin = np.polyfit(sy, sx, 1)
+                if (abs(slope) <= .7 and np.std(sx - slope*sy) <= 1.5
+                        and abs(xx.mean() - slope*yy.mean() - origin) <= 1.5):
+                    extra[s] |= blob
+                    break
+
+    for (_, box), glyph in zip(*freeforms):
+        if glyph is None or box is None:
+            continue
+        left, top, right, bottom = box
+        s = np.s_[top:bottom, left:right]
+        src, dst = before[s], after[s]
+        if not model[s].any():
+            continue
+        for part, x, y, w, h in pieces(dst < 225, 10, 64, 18):
+            if (not model[s][part].all() or glyph[part].mean() < .35
+                    or dst[part].min() < 75 or (src[part] >= 235).mean() < .20
+                    or (src[part] <= 128).sum() < 4 or dst[part].min() > 210):
+                continue
+            if np.any(part & (src <= 128) & (dst <= 128) & (np.abs(src.astype(np.int16) - dst) <= 20)):
+                continue
+            halo = grow(part, 4)
+            edge = grow(part, 10) & ~halo
+            if (edge.any() and (dst[edge] >= 245).mean() >= .98
+                    and dst[edge].min() >= 230 and dst[halo].min() == dst[part].min()):
+                extra[s] |= halo & model[s] & (dst < 250) & ((src != dst) | (src >= 235))
+                continue
+
+            if max(src.shape) > 64 or dst[part].min() >= 190:
+                continue
+            for ink, _, _, _, _ in pieces(src < 230, 24, 160, 24):
+                if (not glyph[ink].all() or not model[s][ink].all()
+                        or (ink & part).sum() < .35 * part.sum()
+                        or (src[grow(ink, 2) & ~ink] >= 235).mean() < .98):
+                    continue
+                outer = np.s_[max(0, top-12):bottom+12, max(0, left-12):right+12]
+                g = before[outer]
+                body = np.zeros(g.shape, bool)
+                iy, ix = min(top, 12), min(left, 12)
+                body[iy:iy+src.shape[0], ix:ix+src.shape[1]] = ink
+                wall = ((g < 230) & ~body).astype(np.uint8)
+                closed = cv2.morphologyEx(wall, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+                _, regions = cv2.connectedComponents(1 - closed, connectivity=4)
+                center = regions[body]
+                if not center.min() or center.min() != center.max():
+                    continue
+                paper = regions == center.min()
+                if (paper[[0, -1]].any() or paper[:, [0, -1]].any()
+                        or not 3 * ink.sum() <= paper.sum() <= 12 * ink.sum()):
+                    continue
+                extra[outer] |= paper & model[outer] & (after[outer] < 250) & (body | (g >= 235))
+    erased[extra] = 255
 
 
 def _clip_coords_to_image(image, coords):
     """텍스트 박스를 이미지 경계로 자르고, 유효하지 않으면 None을 반환합니다."""
-    img_h, img_w = image.shape[:2]
-    x1, y1, x2, y2 = coords
-    x1 = max(0, min(img_w, int(np.floor(x1))))
-    y1 = max(0, min(img_h, int(np.floor(y1))))
-    x2 = max(0, min(img_w, int(np.ceil(x2))))
-    y2 = max(0, min(img_h, int(np.ceil(y2))))
-    if x2 <= x1 or y2 <= y1:
-        return None
-    return x1, y1, x2, y2
+    return _from_clip_coords_to_image(image, coords)
 
 
 # 잔여 잉크 흡수 휴리스틱 (내부 상수)
@@ -70,8 +201,8 @@ def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=
     tx2, ty2 = min(bx2 - bx1, int(np.ceil(text_box[2])) - bx1), min(by2 - by1, int(np.ceil(text_box[3])) - by1)
     if tx2 <= tx1 or ty2 <= ty1:
         return
-    # Dilation of one rectangle by a centered OpenCV ellipse: each row
-    # of the kernel expands the nearest top/bottom edge by its exact reach.
+    # 중심이 맞는 OpenCV 타원으로 사각형을 팽창시키면 커널의 각 행은
+    # 가까운 위·아래 경계에서 그 행이 닿는 거리만큼 정확히 넓힌다.
     seed = np.zeros_like(mask_crop)
     radius = _ABSORB_REACH_PX
     seed[ty1:ty2, max(0, tx1 - radius):tx2 + radius] = 255
@@ -86,8 +217,18 @@ def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=
     box_area = max(1.0, float((text_box[2] - text_box[0]) * (text_box[3] - text_box[1])))
     max_component_area = box_area * _ABSORB_MAX_AREA_RATIO
 
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    # 이미 전부 가린 성분은 흰 바탕 연결 검사에서도 후보가 될 수 없다.
+    outside = np.zeros(num_labels, bool)
+    outside[labels[(ink != 0) & (mask_crop == 0)]] = True
     crop_h, crop_w = ink.shape
+    # 성분 번호 순서를 유지하면서 크기와 가장자리 조건을 한 번에 검사한다.
+    x, y, w, h, area = stats.T
+    valid = (outside & (area <= max_component_area) & (x > 1) & (y > 1)
+             & (x + w < crop_w - 1) & (y + h < crop_h - 1)
+             & (w <= _ABSORB_MAX_SPAN_RATIO * crop_w) & (h <= _ABSORB_MAX_SPAN_RATIO * crop_h))
+    if not valid[1:].any():
+        return
     if glyph is not None and glyph.shape == ink.shape:
         glyph = cv2.dilate(glyph.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0  # 가는 획 가장자리까지
     else:
@@ -98,25 +239,21 @@ def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=
     inside = inside[inside > 0]
     interior = int(np.bincount(inside).argmax()) if inside.size else 0
     ring_kernel = np.ones((5, 5), np.uint8)
+    # 촘촘한 망점은 작은 글자 조각처럼 하나씩 주우면 팽창할 때 한 덩이가 된다.
+    # 넓게 본 글자 마스크의 지지가 없는 점 무리만 큰 조각과 같은 검사를 받는다.
+    dot_field = _dense_dots(ink.shape, stats, centroids) if glyph is not None else None
     absorbed = np.zeros_like(ink)
     absorbed_any = False
-    for label in range(1, num_labels):
+    border = None
+    for label in np.flatnonzero(valid[1:]) + 1:
         x, y, w, h, area = stats[label]
-        if area > max_component_area:
-            continue
-        # 말풍선 테두리 선은 크롭 가장자리에 닿으므로 제외
-        if x <= 1 or y <= 1 or x + w >= crop_w - 1 or y + h >= crop_h - 1:
-            continue
-        if w > _ABSORB_MAX_SPAN_RATIO * crop_w or h > _ABSORB_MAX_SPAN_RATIO * crop_h:
-            continue  # 이중 테두리의 안쪽 선
-        # A 5x5 dilation cannot reach past this two-pixel halo.
+        # 5×5 팽창은 두 화소 여유보다 바깥으로 나가지 못한다.
         roi = np.s_[max(0, y - 2):y + h + 2, max(0, x - 2):x + w + 2]
         component = labels[roi] == label
         if not (seed[roi][component] > 0).any():
             continue
-        if (mask_crop[roi][component] > 0).all():
-            continue  # 이미 전부 마스크 안
-        if glyph is not None and area >= _ABSORB_CHECK_MIN_AREA \
+        in_dots = area < _PAPER_DOT_AREA and dot_field is not None and dot_field[roi][component].any()
+        if glyph is not None and (area >= _ABSORB_CHECK_MIN_AREA or in_dots) \
                 and glyph[roi][component].mean() < _ABSORB_MIN_TEXT_RATIO:
             continue  # 글자 곁의 그림 선(열린 말풍선 아래 얼굴의 눈·머리카락)
         if interior:
@@ -125,6 +262,18 @@ def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=
             ring_white = ring_white[ring_white > 0]
             if ring_white.size and (ring_white == interior).mean() < _ABSORB_MIN_INTERIOR_RATIO:
                 continue  # 말풍선 속 흰 바탕에 떠 있지 않은 덩어리 — 테두리 밖 톤·그림
+        if glyph is not None and not glyph[roi][component].any() and (
+                x + w <= tx1 or y + h <= ty1 or x >= tx2 or y >= ty2):
+            if border is None:
+                border = np.zeros_like(ink, dtype=bool)
+                paper = _bubble_paper(image_rgb, text_box, bubble_box)
+                if paper is not None and _paper_closed(paper.interior):
+                    px, py = paper.crop_box[:2]
+                    edge = cv2.dilate(paper.interior, np.ones((3, 3), np.uint8)) > 0
+                    outside = edge & ~paper.hull & ~paper.light
+                    border = outside[by1-py:by2-py, bx1-px:bx2-px]
+            if border[roi][component].all():
+                continue
         absorbed[roi][component] = 255
         absorbed_any = True
 
@@ -154,10 +303,7 @@ _GLYPH_ABSORB_MAX_AREA_RATIO = 0.35  # 박스 넓이의 이 비율을 넘는 덩
 
 def _bubble_crop_box(image_rgb, bubble_box):
     """_absorb_residual_ink가 보는 말풍선 크롭과 같은 (x1, y1, x2, y2), 너무 작으면 None."""
-    img_h, img_w = image_rgb.shape[:2]
-    x1, y1 = max(0, int(bubble_box[0])), max(0, int(bubble_box[1]))
-    x2, y2 = min(img_w, int(bubble_box[2])), min(img_h, int(bubble_box[3]))
-    return (x1, y1, x2, y2) if x2 - x1 >= 8 and y2 - y1 >= 8 else None
+    return _from_bubble_crop_box(image_rgb, bubble_box)
 
 
 def _absorb_freeform_ink(crop, mask):
@@ -173,17 +319,18 @@ def _absorb_freeform_ink(crop, mask):
     seed = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (reach, reach)))
     added = np.zeros_like(mask)
     for candidates in (dark, 255 - dark):
-        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(candidates, connectivity=8)
-        for label in range(1, num_labels):
-            x, y, bw, bh, area = stats[label]
-            if area < _GLYPH_ABSORB_MIN_AREA or area > _GLYPH_ABSORB_MAX_AREA_RATIO * h * w:
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(candidates, connectivity=8)
+        x, y, bw, bh, area = stats.T
+        valid = ((area >= _GLYPH_ABSORB_MIN_AREA) & (area <= _GLYPH_ABSORB_MAX_AREA_RATIO * h * w)
+                 & (x > 0) & (y > 0) & (x + bw < w) & (y + bh < h))
+        for label in np.flatnonzero(valid[1:]) + 1:
+            x, y, bw, bh, _ = stats[label]
+            # 성분은 통계 사각 밖에 없다. 전체 크롭 대신 같은 성분의 사각만 읽고 쓴다.
+            roi = np.s_[y:y + bh, x:x + bw]
+            component = labels[roi] == label
+            if not (seed[roi][component] > 0).any() or (mask[roi][component] > 0).all():
                 continue
-            if x <= 0 or y <= 0 or x + bw >= w or y + bh >= h:
-                continue
-            component = labels == label
-            if not (seed[component] > 0).any() or (mask[component] > 0).all():
-                continue
-            added[component] = 255
+            added[roi][component] = 255
     if not added.any():
         return mask
     contours, _ = cv2.findContours(added, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -318,8 +465,21 @@ _BubblePaper = namedtuple("_BubblePaper", "crop_box own light interior hull text
 
 def _box_overhang(text_box, bubble_box):
     """글자 상자가 말풍선 상자의 네 변을 넘어 나간 길이 가운데 가장 큰 값 (px)."""
-    return max(bubble_box[0] - text_box[0], bubble_box[1] - text_box[1],
-               text_box[2] - bubble_box[2], text_box[3] - bubble_box[3])
+    return _from_box_overhang(text_box, bubble_box)
+
+
+def _paper_contour(light, own):
+    """글자 상자에서 가장 넓게 이어진 흰 바탕과 그 외곽선 안쪽을 구한다."""
+    _, white_labels = cv2.connectedComponents(light.astype(np.uint8), connectivity=4)
+    inside = white_labels[own]
+    inside = inside[inside > 0]
+    if not inside.size:
+        return None, None
+    interior = (white_labels == int(np.bincount(inside).argmax())).astype(np.uint8)
+    contours, _ = cv2.findContours(interior, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    hull = np.zeros_like(interior)
+    cv2.drawContours(hull, contours, -1, 1, thickness=cv2.FILLED)  # 흰 바탕과 그 속 글자
+    return interior, hull > 0
 
 
 def _bubble_paper(image_rgb, text_box, bubble_box, glyph=None, wide=False):
@@ -346,44 +506,81 @@ def _bubble_paper(image_rgb, text_box, bubble_box, glyph=None, wide=False):
     light = gray >= _PAPER_LIGHT
     if light[ty1:ty2, tx1:tx2].mean() < _PAPER_MIN_BOX_LIGHT:
         return None
-    _, white_labels = cv2.connectedComponents(light.astype(np.uint8), connectivity=4)
-    inside = white_labels[ty1:ty2, tx1:tx2]
-    inside = inside[inside > 0]
-    if not inside.size:
+    own = np.zeros(light.shape, dtype=bool)
+    own[ty1:ty2, tx1:tx2] = True
+    interior, hull = _paper_contour(light, own)
+    if hull is None:
         return None
-    interior = (white_labels == int(np.bincount(inside).argmax())).astype(np.uint8)
-    contours, _ = cv2.findContours(interior, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    hull = np.zeros_like(interior)
-    cv2.drawContours(hull, contours, -1, 1, thickness=cv2.FILLED)  # 흰 바탕과 그 속 글자
-    hull = hull > 0
-    area = int(hull.sum())
+    area = np.count_nonzero(hull)
     if area == 0 or light[hull].mean() < _PAPER_MIN_LIGHT:
         return None
-    count, labels, stats, _ = cv2.connectedComponentsWithStats((hull & ~light).astype(np.uint8), connectivity=8)
-    dots = sum(int(stats[k, cv2.CC_STAT_AREA]) for k in range(1, count) if stats[k, cv2.CC_STAT_AREA] < 6)
+    _, _, stats, _ = cv2.connectedComponentsWithStats((hull & ~light).astype(np.uint8), connectivity=8)
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    dots = int(areas[areas < 6].sum(dtype=np.int64))
     if dots > _PAPER_MAX_DOTS * area:
         return None  # 스크린톤 바탕
-    own = np.zeros(hull.shape, dtype=bool)
-    own[ty1:ty2, tx1:tx2] = True
     return _BubblePaper(crop_box, own, light, interior, hull, _glyph_in_crop(image_rgb, text_box, glyph, crop_box, own))
 
 
 def _holds_text(paper):
     """글자의 _PAPER_MIN_TEXT_INSIDE 이상이 흰 바탕 윤곽 안에 있는가 (글자 모양을 모르면 그렇다고 본다)."""
-    return paper.text is None or (paper.text & paper.hull).sum() >= _PAPER_MIN_TEXT_INSIDE * paper.text.sum()
+    return (paper.text is None or np.count_nonzero(paper.text & paper.hull)
+            >= _PAPER_MIN_TEXT_INSIDE * np.count_nonzero(paper.text))
 
 
 def _paper_closed(interior):
     return not (interior[0].any() or interior[-1].any() or interior[:, 0].any() or interior[:, -1].any())
 
 
+_SEAL_PX = (1, 2, 3)  # 테두리 선의 틈을 막아 볼 폭 — 좁은 것부터
+_SEAL_JOIN_PX = 5     # 글자 획으로 갈린 흰 바탕 조각을 이 폭까지 이어 한 윤곽으로 본다
+
+
+def _gap_sealed(paper):
+    """닫히지 않은 흰 바탕에서 테두리 선의 가는 틈으로 새어 나간 바깥쪽을 떼어 낸 흰 바탕. 그래도 닫히지 않으면 None.
+
+    바깥쪽을 떼면 글자 획 사이로 갈리는 조각은 글자 상자에 걸친 것을 모두 모아 한 윤곽으로 메운다.
+    """
+    ys, xs = np.nonzero(paper.own)
+    if not len(ys):
+        return None
+    ty1, ty2, tx1, tx2 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    leaky = paper.interior > 0
+    in_box = np.count_nonzero(leaky[ty1:ty2, tx1:tx2])
+    for px in _SEAL_PX:
+        kernel = np.ones((2 * px + 1, 2 * px + 1), np.uint8)
+        free = cv2.erode(paper.light.astype(np.uint8), kernel)  # 틈이 막힌 흰 곳
+        _, labels = cv2.connectedComponents(free, connectivity=4)
+        edge = np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))
+        outside = cv2.dilate(np.isin(labels, edge[edge > 0]).astype(np.uint8), kernel) > 0
+        _, pieces = cv2.connectedComponents((leaky & ~outside).astype(np.uint8), connectivity=4)
+        # 가는 띠로 가장자리에 닿아 있는 조각도 바깥쪽이다
+        at_edge = np.unique(np.concatenate([pieces[0], pieces[-1], pieces[:, 0], pieces[:, -1]]))
+        inside = pieces[ty1:ty2, tx1:tx2]
+        inside = inside[(inside > 0) & ~np.isin(inside, at_edge)]
+        if inside.size < 0.5 * in_box:
+            continue
+        interior = np.isin(pieces, np.unique(inside)).astype(np.uint8)
+        size = 2 * _SEAL_JOIN_PX + 1
+        joined = cv2.morphologyEx(np.pad(interior, size), cv2.MORPH_CLOSE,
+                                  cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))[size:-size, size:-size]
+        contours, _ = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        hull = np.zeros_like(interior)
+        cv2.drawContours(hull, contours, -1, 1, thickness=cv2.FILLED)
+        hull = (hull > 0) & ~outside
+        if not _paper_closed(hull):
+            continue
+        return paper._replace(interior=interior, hull=hull)
+    return None
+
+
 def _box_covers_paper(paper, box):
-    """Test the non-spill fill without a page-sized trial mask or a color measurement."""
+    """쪽 크기의 시험 마스크나 색 계측 없이 넘침 없는 직접 칠을 확인한다."""
     if paper is None or not _holds_text(paper) or not _paper_closed(paper.interior):
         return False
     bx1, by1, bx2, by2 = paper.crop_box
     x1, y1, x2, y2 = box
-    # create_mask_from_coords uses cv2.rectangle: the lower-right pixel is included.
+    # create_mask_from_coords가 쓰는 cv2.rectangle은 오른쪽 아래 화소까지 포함한다.
     left, top = max(x1, bx1), max(y1, by1)
     right, bottom = min(x2 + 1, bx2), min(y2 + 1, by2)
     if right <= left or bottom <= top:
@@ -393,8 +590,8 @@ def _box_covers_paper(paper, box):
 
 
 def _paper_median(crop, interior):
-    """Exact per-channel median without a packed RGB array for large uint8 regions."""
-    # calcHist uses float32 bins. Every count up to 2**24 is exactly representable.
+    """큰 uint8 영역에서 RGB를 한 배열로 모으지 않고 채널별 중앙값을 정확히 구한다."""
+    # calcHist의 float32 칸은 2**24까지의 정수 개수를 정확히 담는다.
     if crop.dtype == interior.dtype == np.uint8 and 4096 <= interior.size <= 2 ** 24:
         count = cv2.countNonZero(interior)
         if count:
@@ -409,12 +606,83 @@ def _paper_median(crop, interior):
     return np.median(crop[interior > 0], axis=0).astype(np.uint8)
 
 
-def _bubble_paper_fill(image_rgb, full_page_mask, paper, spill=False, absorbed=None, keep_text_outside=False):
+def _neighbour_text(paper, text_boxes):
+    """흰 바탕 크롭 크기(bool) — 이 말풍선의 것이 아닌 글자 상자가 덮는 곳 (상자 가운데가 흰 바탕 윤곽 밖인 글)."""
+    bx1, by1, _, _ = paper.crop_box
+    hull = paper.hull
+    others = np.zeros(hull.shape, dtype=bool)
+    for box in text_boxes:
+        x1, y1, x2, y2 = (int(v) for v in box[:4])
+        cx, cy = (x1 + x2) // 2 - bx1, (y1 + y2) // 2 - by1
+        if 0 <= cx < hull.shape[1] and 0 <= cy < hull.shape[0] and hull[cy, cx]:
+            continue
+        others[max(0, y1 - by1):max(0, y2 - by1), max(0, x1 - bx1):max(0, x2 - bx1)] = True
+    return others
+
+
+def _ruled_paper_fill(image_rgb, full_page_mask, paper, box, other_boxes, element):
+    """열린 흰 판에서 나란한 두 판선과 글 사이가 흰 종이면 판선 안쪽만 종이색으로 메운다."""
+    if paper is None or paper.text is None or _paper_closed(paper.interior):
+        return None
+    x, y, u, v = paper.crop_box
+    crop = image_rgb[y:v, x:u]
+    dark, own, text = ~paper.light, paper.own, paper.text
+    sideways = dark.shape[1] > dark.shape[0]
+    if sideways:
+        dark, own, text = dark.T, own.T, text.T
+    rules = np.flatnonzero(dark.mean(axis=0) >= _PAPER_COVERED)
+    if len(rules) < 2 or not own[:, rules].any():
+        return None
+    mid = dark.shape[1] // 2
+    if rules[0] >= mid or rules[-1] <= mid:
+        return None
+    left, right = rules[rules < mid][-1], rules[rules > mid][0]
+    # 두 선이 함께 이어지는 가장 긴 구간을 잡고 흐린 가장자리 한 화소는 남긴다.
+    paired = dark[:, left] & dark[:, right]
+    runs = np.flatnonzero(np.diff(np.pad(paired, 1))).reshape(-1, 2)
+    if not len(runs):
+        return None
+    start, end = max(runs, key=lambda run: run[1] - run[0])
+    if end - start < _PAPER_COVERED * len(paired) or right - left <= 2 * _PAPER_SEAM_PX + 3:
+        return None
+    inside = np.zeros_like(own)
+    inside[start:end, left + 2:right - 1] = True
+    if not text.any() or (text & inside).sum() < _PAPER_COVERED * text.sum():
+        return None
+    near = cv2.dilate(text.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    if sideways:
+        gray = gray.T
+    for band in (gray[start:end, left + 2:left + 2 + _PAPER_SEAM_PX],
+                 gray[start:end, right - 1 - _PAPER_SEAM_PX:right - 1], gray[inside & ~near]):
+        if band.size < _FLAT_MIN_RING or (band >= _FLAT_LIGHT).mean() < _FLAT_SHARE:
+            return None
+    l, t, r, b = box
+    if any(l < ox2 and ox1 <= r and t < oy2 and oy1 <= b for ox1, oy1, ox2, oy2 in other_boxes):
+        return None
+    fill = np.zeros(full_page_mask.shape, dtype=bool)
+    fill[y:v, x:u] = paper.own & (inside.T if sideways else inside) & (full_page_mask[y:v, x:u] > 0)
+    # 사각 마스크는 오른쪽과 아래 끝 화소도 포함한다.
+    full_page_mask[t:b + 1, l:r + 1] = 0
+    # 이웃 글 상자가 늘린 가면도 두 판선에서는 끊는다.
+    shared = full_page_mask[y:v, x:u]
+    if sideways:
+        shared = shared.T
+    shared[start:end, rules] = 0
+    # 글을 놓을 때도 선이 끝나는 곳에서 멈춰 위아래 장식을 피한다.
+    ix, iy, iw, ih = cv2.boundingRect((inside.T if sideways else inside).astype(np.uint8))
+    element.ruled_box = [x + ix, y + iy, x + ix + iw, y + iy + ih]
+    return fill, _paper_median(crop, paper.interior)
+
+
+def _bubble_paper_fill(image_rgb, full_page_mask, paper, spill=False, absorbed=None, keep_text_outside=False,
+                       text_boxes=()):
     """흰 바탕 말풍선(paper)의 지울 곳을 흰 바탕 안으로 줄이고 (칠할 픽셀 bool, 색)을 돌려준다. 해당하지 않으면 None.
 
     spill=True면 흰 바탕을 거의 다 덮지 않는 말풍선도 다룬다 (글자 모양을 알아야 한다). absorbed는 글자 상자 곁에서 주워
     지울 곳에 더한 조각 (_absorb_residual_ink가 돌려준 값). keep_text_outside=True면 글자의 _PAPER_TEXT_OUT 넘게가
-    흰 바탕 윤곽 밖에 있을 때 닫힌 말풍선이어도 윤곽 밖 글자를 지울 곳에 남긴다.
+    흰 바탕 윤곽 밖에 있을 때 닫힌 말풍선이어도 윤곽 밖 글자를 지울 곳에 남긴다. text_boxes는 쪽의 지울 글자 상자 전부 —
+    크롭 안에 들어온 다른 글의 지울 곳은 줄이지 않는다.
     """
     if paper is None or not _holds_text(paper):
         return None
@@ -425,17 +693,20 @@ def _bubble_paper_fill(image_rgb, full_page_mask, paper, spill=False, absorbed=N
     if not mask.any():
         return None
     interior, hull = paper.interior, paper.hull
+    neighbours = _neighbour_text(paper, text_boxes) & ~hull
     color = _paper_median(crop, interior)
     # 흰 바탕이 말풍선 상자 밖으로 이어지면 닫힌 말풍선이 아니다
     closed = _paper_closed(interior)
     if closed and keep_text_outside and paper.text is not None \
-            and (paper.text & ~hull).sum() > _PAPER_TEXT_OUT * paper.text.sum():
+            and np.count_nonzero(paper.text & ~hull) > _PAPER_TEXT_OUT * np.count_nonzero(paper.text):
         closed = False
-    if closed and (hull & mask).sum() >= _PAPER_COVERED * int(hull.sum()):
-        mask_crop[~hull] = 0  # 테두리와 그 밖은 지우지 않는다
+    if closed and np.count_nonzero(hull & mask) >= _PAPER_COVERED * np.count_nonzero(hull):
+        mask_crop[~hull & ~neighbours] = 0  # 테두리와 그 밖은 지우지 않는다
         fill = hull & mask
     elif spill and paper.text is not None:
+        kept = np.where(neighbours, mask_crop, 0)
         fill = _spilled_paper_fill(crop, mask_crop, paper, color, _in_paper_crop(paper, absorbed))
+        np.maximum(mask_crop, kept, out=mask_crop)
         if fill is None:
             return None
     else:
@@ -494,13 +765,107 @@ def _ink_running_out(paper, stray, mask):
     return (cv2.dilate(running.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & ~paper.text, lines
 
 
+def _border_overlap(crop, paper, active, labels, total, inside, glyph):
+    """흰 바탕 밖으로 넘어간 마스크 중 글자 상자 밖까지 이어지는 가는 선이 있는 부분을 찾는다."""
+    running = (total >= _ABSORB_CHECK_MIN_AREA) & (total - inside >= _RUNNING_OUT_SHARE * total)
+    running[0] = False
+    dark = ~paper.light
+    kernel = np.ones((_PAPER_LINE_PX, _PAPER_LINE_PX), np.uint8)
+    core = cv2.erode(dark.astype(np.uint8), kernel) > 0
+    running[labels[paper.own & core]] = False
+    # 상자 안쪽까지 선이 들어왔을 때만 테두리와 그 연장부를 찾는다.
+    inner = cv2.erode(paper.own.astype(np.uint8), kernel, borderValue=0) > 0
+    if np.count_nonzero(running[labels[active & inner]]) < _PAPER_SPILL_MIN:
+        return None
+
+    # 밝은 종이에서는 흐린 선을 통해 바탕이 밖으로 이어지지 않도록 종이색 가까이에서 다시 가른다.
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    level = int(np.median(gray[paper.interior > 0])) - _PAPER_TONE_GAP
+    hull = paper.hull
+    if level > _PAPER_LIGHT:
+        _, hull = _paper_contour(gray >= level, paper.own)
+    if hull is None or not glyph.any() or (glyph & ~hull).sum() > _PAPER_TEXT_OUT * glyph.sum():
+        return None
+
+    outside = active & ~hull
+    line = outside & running[labels]
+    if not (line & inner).any():
+        return None
+    # 선과 함께 넘어간 여백도 남기되, 별개의 글자 획이 든 조각은 계속 지운다.
+    count, pieces = cv2.connectedComponents(outside.astype(np.uint8), connectivity=8)
+    ink = np.bincount(pieces[outside & dark], minlength=count)
+    strokes = np.bincount(pieces[line], minlength=count)
+    keep = (strokes > 0) & (strokes >= _RUNNING_OUT_SHARE * ink)
+    letters = outside & dark & ~line & glyph & (total[labels] >= _PAPER_DOT_AREA)
+    keep[pieces[letters]] = False
+    protected = keep[pieces]
+    if np.count_nonzero(line & inner & protected) < _PAPER_SPILL_MIN:
+        return None
+    return protected
+
+
+def _keep_crossing_ink(image_rgb, paper, crop_box, glyph, mask, fill, other_boxes, absorbed):
+    """글 상자 밖으로 이어지는 선을 직접 칠과 모델 마스크 양쪽에서 뺀다."""
+    if paper is None or paper.text is None or glyph is None or not _holds_text(paper):
+        return
+    x, y, right, bottom = paper.crop_box
+    region = mask[y:bottom, x:right]
+    # 사각 마스크는 오른쪽과 아래 끝점도 포함한다.
+    own = cv2.dilate(paper.own.astype(np.uint8), np.ones((2, 2), np.uint8),
+                     borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+    dark = ~paper.light
+    active = own & (region > 0)
+    if not (active & dark).any():
+        return
+    wide = np.zeros_like(dark)
+    x1, y1, x2, y2 = crop_box
+    wide[y1 - y:y2 - y, x1 - x:x2 - x] = glyph
+    n, labels = cv2.connectedComponents(dark.astype(np.uint8), connectivity=8)
+    total = np.bincount(labels.ravel(), minlength=n)
+    inside = np.bincount(labels[dark & own], minlength=n)
+    extra = _in_paper_crop(paper, absorbed)
+    if extra is not None:
+        active |= extra & (region > 0)
+    text_mask = paper.text | (wide & own)
+    keep = _border_overlap(image_rgb[y:bottom, x:right], paper, active, labels, total, inside, text_mask)
+    if not _paper_closed(paper.interior):
+        away = np.bincount(labels[dark & ~own & (region == 0)], minlength=n)
+        text = np.bincount(labels[dark & own & text_mask], minlength=n)
+        crossing = (away >= _RUNNING_OUT_SHARE * total) & (text < _ABSORB_MIN_TEXT_RATIO * inside)
+        line = active & own & dark & crossing[labels] & ~wide
+        if line.any():
+            edge = cv2.dilate(line.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+            edge &= own & (line | ~text_mask)
+            keep = edge if keep is None else keep | edge
+    if keep is None:
+        return
+    for box in other_boxes:
+        if box is not None:
+            x1, y1, x2, y2 = box
+            keep[max(0, y1 - y):max(0, y2 - y + 1), max(0, x1 - x):max(0, x2 - x + 1)] = False
+    region[keep] = 0
+    if fill is not None:
+        fill[0][y:bottom, x:right][keep] = False
+
+
+def _dense_dots(shape, stats, centroids):
+    """13×13 안에 작은 먹 점이 모인 자리. 점이 모자라면 None."""
+    dots = np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] < _PAPER_DOT_AREA) + 1
+    if len(dots) < _PAPER_DOT_COUNT:
+        return None
+    centers = np.zeros(shape, np.float32)
+    cx, cy = np.rint(centroids[dots]).astype(int).T
+    centers[cy, cx] = 1
+    return cv2.boxFilter(centers, -1, (13, 13), normalize=False) >= _PAPER_DOT_COUNT
+
+
 def _paper_tone(crop, paper, color, near_text):
     """윤곽 안 글자 상자에서 종이가 아닌 곳(bool, _PAPER_TONE_REACH만큼 넓힘) — 글자 곁은 빼고 본다. 없으면 None.
 
     종이색과 _PAPER_TONE_GAP 넘게 다른 밝은 곳(옅은 톤·회색 글씨)과, 작은 먹 점이 모여 있는 곳(점 톤)."""
     within = paper.hull & paper.own
     if crop.dtype == np.uint8 and color.dtype == np.uint8:
-        # Python integers avoid wrapping the inclusive bounds at 0 or 255.
+        # 파이썬 정수를 사용해 포함 경계가 0과 255에서 넘치지 않게 한다.
         low = tuple(max(0, int(c) - _PAPER_TONE_GAP) for c in color)
         high = tuple(min(255, int(c) + _PAPER_TONE_GAP) for c in color)
         far = cv2.inRange(crop, low, high) == 0
@@ -509,13 +874,13 @@ def _paper_tone(crop, paper, color, near_text):
     off = (within & paper.light & ~near_text & far).astype(np.uint8)
     tone = cv2.morphologyEx(off, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) > 0
     stray = (within & ~paper.light & ~near_text).astype(np.uint8)
-    count, _, stats, centroids = cv2.connectedComponentsWithStats(stray, connectivity=8)
-    dots = np.nonzero(stats[1:, cv2.CC_STAT_AREA] < _PAPER_DOT_AREA)[0] + 1
-    if len(dots) >= _PAPER_DOT_COUNT:
-        centers = np.zeros(stray.shape, np.float32)
-        centers[np.round(centroids[dots, 1]).astype(int), np.round(centroids[dots, 0]).astype(int)] = 1.0
-        tone |= (cv2.boxFilter(centers, -1, (13, 13), normalize=False) >= _PAPER_DOT_COUNT) & within
-    if int(tone.sum()) < _PAPER_TONE_MIN:
+    # 점의 개수가 모자라면 연결 성분을 나눠도 점 무리가 생길 수 없다.
+    if cv2.countNonZero(stray) >= _PAPER_DOT_COUNT:
+        _, _, stats, centroids = cv2.connectedComponentsWithStats(stray, connectivity=8)
+        dots = _dense_dots(stray.shape, stats, centroids)
+        if dots is not None:
+            tone |= dots & within
+    if np.count_nonzero(tone) < _PAPER_TONE_MIN:
         return None
     size = 2 * _PAPER_TONE_REACH + 1
     return cv2.dilate(tone.astype(np.uint8), np.ones((size, size), np.uint8)) > 0
@@ -531,13 +896,13 @@ def _spilled_paper_fill(crop, mask_crop, paper, color, absorbed=None):
     글자만 지운다 — 종이색으로 덮으면 톤 한가운데에 네모난 자국이 난다."""
     own, hull, text = paper.own, paper.hull, paper.text
     mask = mask_crop > 0
-    spilled = int((own & mask & ~hull).sum()) >= _PAPER_SPILL_MIN
+    spilled = np.count_nonzero(own & mask & ~hull) >= _PAPER_SPILL_MIN
     within = hull & own
     near_text = cv2.dilate(text.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
     stray = within & ~paper.light & ~near_text
     kept, lines = (None, None) if spilled else _ink_running_out(paper, stray, mask)
     mixed = stray if lines is None else stray & ~lines
-    if int(mixed.sum()) > _PAPER_MAX_STRAY * int(within.sum()):
+    if np.count_nonzero(mixed) > _PAPER_MAX_STRAY * np.count_nonzero(within):
         return None  # 흰 바탕에 글자가 아닌 먹이 섞였다
     fill = within & mask
     tone = _paper_tone(crop, paper, color, near_text)
@@ -550,7 +915,7 @@ def _spilled_paper_fill(crop, mask_crop, paper, color, absorbed=None):
     deep = cv2.erode(paper.interior, np.ones((5, 5), np.uint8)) > 0  # 글자·테두리 가장자리의 흐린 화소를 뺀 종이
     size = 2 * _PAPER_SEAM_PX + 1
     seam = (cv2.dilate(fill.astype(np.uint8), np.ones((size, size), np.uint8)) > 0) & deep & ~mask
-    if int(seam.sum()) >= _PAPER_SEAM_MIN:
+    if np.count_nonzero(seam) >= _PAPER_SEAM_MIN:
         gap = np.abs(crop[seam].astype(np.int16) - color.astype(np.int16)).max(axis=1)
         if (gap <= _PAPER_SEAM_GAP).mean() < _PAPER_SEAM_SHARE:
             return None  # 고르지 않은 종이 — 한 가지 색으로 칠하면 자국이 난다
@@ -613,6 +978,55 @@ def _dark_box_rim_fill(image_rgb, text_box, bubble_box):
 # 지우기 모델이 바꾼 화소 덩어리의 둘레(바뀌지 않은 화소)가 거의 다 흰 종이이거나 거의 다 먹칠이면 그 덩어리를 둘레 색으로
 # 고르게 칠한다 — 모델은 조각 안의 다른 무늬(톤·그림·칸 선)를 끌어와 흰 해설 칸이나 종이 위 글자 자리에 줄무늬·얼룩을
 # 남기곤 한다. 선이 지나가는 자리는 둘레에 그 선이 걸려 건드리지 않는다
+_GROUND_MIN_LIGHT = 0.5  # 말풍선 상자에서 글자 상자 밖 화소 가운데 흰 화소가 이 비율 이상이어야 밝은 바탕
+
+
+def _light_ground(image_rgb, text_box, bubble_box):
+    """말풍선 상자에서 글자 상자 밖의 바탕이 밝은가 — 볼 화소가 없으면 밝다고 본다."""
+    crop_box = _bubble_crop_box(image_rgb, bubble_box)
+    if crop_box is None:
+        return True
+    bx1, by1, bx2, by2 = crop_box
+    gray = cv2.cvtColor(image_rgb[by1:by2, bx1:bx2], cv2.COLOR_RGB2GRAY)
+    outside = np.ones(gray.shape, dtype=bool)
+    tx1, ty1 = max(0, int(text_box[0]) - bx1), max(0, int(text_box[1]) - by1)
+    tx2, ty2 = int(np.ceil(text_box[2])) - bx1, int(np.ceil(text_box[3])) - by1
+    outside[ty1:max(ty1, ty2), tx1:max(tx1, tx2)] = False
+    return not outside.any() or (gray[outside] >= _PAPER_LIGHT).mean() >= _GROUND_MIN_LIGHT
+
+
+_LINE_PX = 2               # 흰 바탕 바로 밖, 말풍선 선이 놓이는 띠의 폭
+_LINE_BEYOND_FROM = 8      # 선 너머 띠가 시작하는 거리
+_LINE_BEYOND_PX = 5        # 선 너머 띠의 폭
+_LINE_DARK = 80            # 이 밝기 밑 = 검은 화소
+_LINE_MIN_DARK = 0.7       # 선 자리 띠의 검은 화소가 이 비율 이상이어야 말풍선 선
+_LINE_BEYOND_MAX_DARK = 0.3  # 선 너머 띠의 검은 화소가 이 비율 밑이어야 한다 (검은 바탕에 바로 놓인 흰 테두리가 아님)
+
+
+def _lined_paper(image_rgb, text_box, bubble_box):
+    """글자 밑 흰 바탕이 가는 검은 선으로 닫혀 있고 그 선 너머는 검지 않은가 — 어두운 그림 위에 놓인 작은 흰 말풍선."""
+    paper = _bubble_paper(image_rgb, text_box, bubble_box)
+    if paper is None or not _paper_closed(paper.interior):
+        return False
+    bx1, by1, bx2, by2 = paper.crop_box
+    reach = _LINE_BEYOND_FROM + _LINE_BEYOND_PX
+    img_h, img_w = image_rgb.shape[:2]
+    wx1, wy1, wx2, wy2 = max(0, bx1 - reach), max(0, by1 - reach), min(img_w, bx2 + reach), min(img_h, by2 + reach)
+    gray = cv2.cvtColor(image_rgb[wy1:wy2, wx1:wx2], cv2.COLOR_RGB2GRAY)
+    hull = np.zeros(gray.shape, dtype=np.uint8)
+    hull[by1 - wy1:by2 - wy1, bx1 - wx1:bx2 - wx1] = paper.hull
+
+    def grown(px):
+        return cv2.dilate(hull, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * px + 1, 2 * px + 1))) > 0
+
+    line = grown(_LINE_PX) & (hull == 0)
+    beyond = grown(reach) & ~grown(_LINE_BEYOND_FROM)
+    if not line.any() or not beyond.any():
+        return False
+    dark = gray < _LINE_DARK
+    return dark[line].mean() >= _LINE_MIN_DARK and dark[beyond].mean() < _LINE_BEYOND_MAX_DARK
+
+
 _FLAT_CHANGED = 12       # 원본과 이만큼 넘게 달라진 화소 = 모델이 바꾼 화소
 _FLAT_MIN_AREA = 20      # 이보다 작은 덩어리는 두고 본다
 _FLAT_RING_PX = 4        # 덩어리 둘레로 볼 띠의 폭
@@ -623,16 +1037,69 @@ _FLAT_SHARE = 0.985      # 둘레 화소 가운데 이 비율 이상이 한쪽�
 
 
 def _flat_changes(image_rgb, inpainted_rgb, mask):
-    """Only join changed pixels inside the erase mask; keep the output binary."""
+    """지우기 마스크 안의 바뀐 화소만 이어 붙이고 이진 결과를 남긴다."""
     active = (mask > 0).astype(np.uint8)
-    # inRange is inclusive. Inverting keeps pixels with any absolute RGB delta > threshold.
+    # inRange는 양끝을 포함한다. 뒤집으면 어느 RGB 채널이든 절대 차가 문턱을 넘은 화소만 남는다.
     within = cv2.inRange(cv2.absdiff(image_rgb, inpainted_rgb), (0, 0, 0), (_FLAT_CHANGED,) * 3)
     return cv2.morphologyEx(~within & active, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8)) & active
 
 
+def _frame_top_pixels(image, active):
+    """양쪽 세로 테로 이어지고 안팎에 흰 틈이 있는 윗선의 먹만 고른다."""
+    keep = np.zeros(active.shape, bool)
+    pad = _FLAT_RING_PX
+    local_keep = keep
+    if (type(image) is np.ndarray and type(active) is np.ndarray
+            and image.dtype == np.uint8 and active.dtype == np.bool_
+            and image.ndim == 3 and image.shape[2] == 3 and image.shape[:2] == active.shape
+            and active.size):
+        _, first, width, rows = cv2.boundingRect(active.view(np.uint8))
+        if not rows:
+            return keep
+        # 먹선은 좌우 끝이 필요해 가로는 자르지 않는다. 위·아래는 실제 비교가 닿는 최대 깊이만 남긴다.
+        ys = slice(max(0, first - pad), min(len(active), first + rows + max(pad, width)))
+        image, active, local_keep = image[ys], active[ys], keep[ys]
+    gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    ink = gray < 128
+    for y in np.flatnonzero((ink & active).any(axis=1)):
+        edges = np.flatnonzero(np.diff(ink[y], prepend=False, append=False))
+        for left, right in edges.reshape(-1, 2):
+            width = right - left
+            if width <= 2 * pad or left == 0 or right == gray.shape[1]:
+                continue
+            covered = active[y, left:right]
+            if covered.dtype == np.bool_:
+                # 한쪽 끝에만 닿아야 한다. 반대 끝에서 만나는 첫 화소가 기존 가려진 폭을 정한다.
+                first, last = covered[0], covered[-1]
+                if first == last:
+                    continue
+                depth = width - int(np.argmax(covered[::-1] if first else covered))
+            else:
+                hit = np.flatnonzero(covered)
+                if not hit.size or (hit[0] != 0 and hit[-1] != width - 1):
+                    continue
+                depth = hit[-1] - hit[0] + 1
+            # 가려진 폭보다 긴 반대편 가로선과 두 세로선을 확인한다.
+            if depth * 2 >= width or y < pad or y + max(depth, pad) >= len(gray):
+                continue
+            if not (gray[y-pad:y, left:right] >= _FLAT_LIGHT).all(axis=1).any():
+                continue
+            if not (gray[y+1:y+pad+1, left+pad:right-pad] >= _FLAT_LIGHT).all(axis=1).any():
+                continue
+            sides = gray[y:y+depth+1, left:right] < _PAPER_LIGHT
+            anchors = sides.all(axis=0) & ~active[y+depth, left:right]
+            if anchors[:pad].any() and anchors[-pad:].any():
+                local_keep[y, left:right] = True
+    # 쓰는 범위 안에서만 기존 마스크와 교차한다. 반환하는 keep의 크기와 자료형은 항상 원래와 같다.
+    if local_keep is keep:
+        return keep & active
+    local_keep &= active
+    return keep
+
+
 def _flatten_plain_spots(image_rgb, inpainted_rgb, full_page_mask):
     """한 가지 색 바탕에 둘러싸인 지운 자리를 그 색으로 고르게 칠한다 (inpainted_rgb를 고친다). 칠한 덩어리 수를 돌려준다."""
-    # The final mask bounds every component. Keep the full ring and closing halo.
+    # 최종 마스크 안에 각 덩어리가 든다. 둘레와 닫기 연산의 여유까지 남긴다.
     pad = _FLAT_RING_PX + 1
     if full_page_mask.dtype != np.uint8:
         full_page_mask = (full_page_mask > 0).astype(np.uint8)
@@ -640,6 +1107,8 @@ def _flatten_plain_spots(image_rgb, inpainted_rgb, full_page_mask):
     if not w or not h:
         return 0
     roi = np.s_[max(0, y - pad):y + h + pad, max(0, x - pad):x + w + pad]
+    original = image_rgb
+    protected = None
     image_rgb, inpainted_rgb = image_rgb[roi], inpainted_rgb[roi]
     changed = _flat_changes(image_rgb, inpainted_rgb, full_page_mask[roi])
     count, labels, stats, _ = cv2.connectedComponentsWithStats(changed, connectivity=8)
@@ -656,10 +1125,16 @@ def _flatten_plain_spots(image_rgb, inpainted_rgb, full_page_mask):
         y1, y2, x1, x2 = max(0, y - pad), min(height, y + h + pad), max(0, x - pad), min(width, x + w + pad)
         piece = labels[y1:y2, x1:x2] == k
         ring = (cv2.dilate(piece.astype(np.uint8), kernel) > 0) & (changed[y1:y2, x1:x2] == 0)
-        if int(ring.sum()) < _FLAT_MIN_RING:
+        if np.count_nonzero(ring) < _FLAT_MIN_RING:
             continue
         values = gray[y1:y2, x1:x2][ring]
         if (values >= _FLAT_LIGHT).mean() >= _FLAT_SHARE or (values <= _FLAT_DARK).mean() >= _FLAT_SHARE:
+            if protected is None:
+                protected = _frame_top_pixels(original, full_page_mask > 0)[roi]
+                protected &= cv2.cvtColor(inpainted_rgb, cv2.COLOR_RGB2GRAY) < 128
+            piece &= ~protected[y1:y2, x1:x2]
+            if not piece.any():
+                continue
             inpainted_rgb[y1:y2, x1:x2][piece] = np.median(image_rgb[y1:y2, x1:x2][ring], axis=0).astype(np.uint8)
             filled += 1
     return filled
@@ -670,6 +1145,266 @@ def _glyph_masks(text_mask_model, image_rgb, boxes):
     if text_mask_model is None or not boxes:
         return [None] * len(boxes)
     return text_mask_model([image_rgb[y1:y2, x1:x2] for x1, y1, x2, y2 in boxes])
+
+
+def _complete_dots(image, mask, element, box):
+    """세로 말줄임표에서 지우다 만 점이 있으면 같은 간격의 세 점과 밝은 테를 마저 덮는다."""
+    x, y, r, b = box
+    if b - y <= r - x or not any(mark in (element.original_text or '') for mark in ('・・・', '...', '…', '⋯')):
+        return
+    gray = cv2.cvtColor(image[y:b, x:r], cv2.COLOR_RGB2GRAY)
+    region = mask[y:b, x:r]
+    _, labels, stats, centers = cv2.connectedComponentsWithStats((gray < _PAPER_LIGHT).astype(np.uint8))
+    dots = []
+    for i, (u, v, w, h, area) in enumerate(stats):
+        if not i or min(w, h) < 5 or min(w, h) < .8 * max(w, h) or not .62 <= area / (w * h) <= .9:
+            continue
+        if not (0 < u and u + w < r - x and 0 < v and v + h < b - y):
+            continue
+        if (region[labels == i] > 0).mean() >= .5:
+            dots.append(i)
+    if len(dots) > 12:
+        return
+    for ids in combinations(dots, 3):
+        cols, rows = centers[list(ids)].T
+        d = stats[list(ids), 2:4]
+        gaps = np.diff(rows)
+        size = d.mean()
+        if (d.min() < .8 * d.max() or np.ptp(cols) > .2 * size or np.ptp(gaps) > .2 * size
+                or gaps.min() < size or gaps.max() > 3 * size):
+            continue
+        points = np.isin(labels, ids)
+        if (region[points] > 0).all():
+            continue
+        radius = _GLYPH_DILATE_PX
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1,) * 2)
+        near = cv2.dilate(points.astype(np.uint8), kernel) > 0
+        region[points | (near & (gray >= _PAPER_LIGHT))] = 255
+
+
+def _restore_plate(source, result, active, glyph, text):
+    """판의 외곽과 면이 확실할 때 모델이 바꾼 안쪽만 판 색으로 메운다."""
+    gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY)
+    contours, _ = cv2.findContours((gray < 145).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for contour in contours:
+        x, y, w, h = cv2.boundingRect(contour)
+        if min(w, h) < 16:
+            continue
+        # 글과 한 상자로 읽힌 작은 반전 번호판 또는 흰 글을 감싼 긴 검정 이름판.
+        area = cv2.contourArea(contour)
+        rectangle = (any(c.isdecimal() for c in text) and area >= .97 * (w - 1) * (h - 1) and 0 < x and 0 < y
+                     and x + w < gray.shape[1] and y + h < gray.shape[0])
+        banner = (w >= 2 * h and area > .55 * gray.size and area > .65 * w * h)
+        if not (rectangle or banner):
+            continue
+        plate = cv2.drawContours(np.zeros_like(gray), [contour], 0, 1, -1)
+        inside = plate > 0
+        if glyph[inside].mean() < .65 or active[inside].mean() < .9:
+            continue
+        # 바깥으로 열린 흰 틈이나 외곽에 걸친 무늬는 글로 보지 않는다.
+        core = cv2.erode(plate, np.ones((5, 5), np.uint8)) > 0
+        bright = inside & (gray >= 210)
+        if not .05 <= bright.sum() / inside.sum() <= .46 or (bright & ~core).sum() > .02 * bright.sum():
+            continue
+        paper = inside & (gray < 145)
+        color = _paper_median(source, paper)
+        error = np.abs(source[paper].astype(np.int16) - color).max(axis=1)
+        if (error <= 24).mean() < .85 or glyph[bright].mean() < .85:
+            continue
+        if banner and not rectangle:
+            # 이름판 아래쪽에 따로 돌출한 작은 후리가나 테는 되살리지 않는다.
+            width = max(3, h // 4)
+            main = cv2.morphologyEx(plate, cv2.MORPH_OPEN, np.ones((1, width | 1), np.uint8))
+            inside[y + h // 2:, x + width:x + w - width] &= main[y + h // 2:, x + width:x + w - width] > 0
+        result[active & inside] = color
+
+
+def _restore_tone_plate(source, result, active, glyph):
+    """양쪽 끝이 닫힌 가로 회색 판. 가는 테와 판 밖은 원고대로 두고 속의 글을 없앤다."""
+    h, w = active.shape
+    if h < 16 or w < 3 * h:
+        return
+    gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY)
+    tone = (cv2.medianBlur(gray, 3) < 210).astype(np.uint8)
+    tone = cv2.morphologyEx(tone, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    contours, _ = cv2.findContours(tone, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for contour in contours:
+        x, y, cw, ch = cv2.boundingRect(contour)
+        if x < 1 or y < 1 or x + cw >= w or y + ch >= h or cw < .8 * w or ch < .6 * h:
+            continue
+        poly = cv2.approxPolyDP(contour, .015 * cv2.arcLength(contour, True), True)
+        if len(poly) != 4 or cv2.contourArea(contour) < .95 * cv2.contourArea(cv2.convexHull(contour)):
+            continue
+        shape = cv2.fillConvexPoly(np.zeros_like(gray), poly, 1)
+        inner = cv2.erode(shape, np.ones((5, 5), np.uint8)) > 0
+        if not inner.any() or glyph[inner].mean() < .7 or active[inner].mean() < .9:
+            continue
+        rim = (shape > 0) & ~inner
+        if (gray[rim] < 210).mean() < .9 or (gray[rim] < 100).mean() < .15:
+            continue
+        sample = inner & (gray >= 100) & (gray <= 210)
+        if sample.sum() < .5 * inner.sum() or (gray[inner] > 220).mean() < .05:
+            continue
+        result[active] = source[active]
+        result[inner & active] = _paper_median(source, sample)
+
+
+def _restore_slanted_rule(source, result, active, glyph):
+    """사각 마스크를 가로질러 서로 다른 두 변에 닿는 가는 판선만 복구한다."""
+    gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY)
+    h, w = gray.shape
+    _, ids, stats, _ = cv2.connectedComponentsWithStats((gray < 200).astype(np.uint8))
+    for i, (x, y, cw, ch, area) in enumerate(stats):
+        if (not i or max(cw, ch) < .75 * max(w, h) or min(cw, ch) < 5
+                or area > 3 * max(cw, ch) or min(x, w - x - cw) or min(y, h - y - ch)):
+            continue
+        part = ids == i
+        if glyph[part].any() or not active[part].all():
+            continue
+        yy, xx = np.where(part)
+        if abs(np.corrcoef(yy, xx)[0, 1]) < .99:
+            continue
+        edge = cv2.dilate(part.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+        keep = edge & ~glyph & active & (part | (gray >= 200))
+        result[keep] = source[keep]
+
+
+def _restore_banner_mark(source, result, active):
+    """세로 검정 띠의 머리 장식. 단색 구분선 위에 겹테와 독립된 그림이 모두 있어야 한다."""
+    h, w = active.shape
+    if h < 4 * w or w < 32:
+        return
+    ink = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY) < 145
+    if ink.mean() < .4 or not active.any():
+        return
+    # 양쪽 판선이 이어지는 검은 띠만 본다.
+    sides = np.flatnonzero(ink.mean(axis=0) > .85)
+    if len(sides) < 2 or sides[-1] - sides[0] < .65 * w:
+        return
+    runs = np.flatnonzero(np.diff(np.pad(ink.mean(axis=1) > .8, 1))).reshape(-1, 2)
+    for start, end in runs:
+        if not .6 * w <= start <= 1.3 * w or end - start < .08 * w:
+            continue
+        head = ink[:start]
+        _, _, stats, _ = cv2.connectedComponentsWithStats(head.astype(np.uint8))
+        islands = [(x, y, cw, ch) for x, y, cw, ch, area in stats[1:]
+                   if .3 * w < cw < .7 * w and .2 * w < ch < .6 * w
+                   and y + ch < start and area > .05 * w * w]
+        if not islands or (head[:, 1:] != head[:, :-1]).sum(axis=1).max() < 14:
+            continue
+        # 구분선보다 앞쪽의 겹 가로선과 세로선이 한 모서리에서 만난다.
+        length = max(5, w // 5)
+        corner = head[:start // 2, :w // 2].astype(np.uint8)
+        horiz = cv2.morphologyEx(corner, cv2.MORPH_OPEN, np.ones((1, length), np.uint8))
+        vert = cv2.morphologyEx(corner, cv2.MORPH_OPEN, np.ones((length, 1), np.uint8))
+        if cv2.connectedComponents(horiz & vert)[0] < 3:
+            continue
+        stop = (start + end) // 2
+        result[:stop][active[:stop]] = source[:stop][active[:stop]]
+        return
+
+
+def _restore_pins(page, bubble, glyph, box, result, direct=None):
+    """흰 게시물 네 귀의 같은 크기 고정점과 그 곁에서 시작하는 가는 선을 복구한다."""
+    bounds = _clip_coords_to_image(result, bubble.bubble_box)
+    if bounds is None:
+        return
+    x, y, r, b = bounds
+    src = page.image_rgb[y:b, x:r]
+    h, w = src.shape[:2]
+    if min(w, h) < 60 or max(w, h) > 2 * min(w, h):
+        return
+    gray = cv2.cvtColor(src, cv2.COLOR_RGB2GRAY)
+    if (gray > 225).mean() < .65:
+        return
+    _, ids, stats, centers = cv2.connectedComponentsWithStats((gray < 145).astype(np.uint8))
+    corners = {}
+    for i, (u, v, cw, ch, area) in enumerate(stats):
+        if (not i or min(cw, ch) < 4 or min(cw, ch) < .7 * max(cw, ch)
+                or max(cw, ch) > .07 * min(w, h) or area < .35 * cw * ch):
+            continue
+        cx, cy = centers[i]
+        if min(cx, w - cx) < .1 * w and min(cy, h - cy) < .1 * h:
+            corners[cx < w / 2, cy < h / 2] = i
+    if len(corners) != 4:
+        return
+    pins = list(corners.values())
+    sizes = stats[pins, 2:4]
+    if sizes.min() < .65 * sizes.max():
+        return
+    keep = np.isin(ids, pins)
+    for i, (u, v, cw, ch, area) in enumerate(stats):
+        if not i or max(cw, ch) < .2 * min(w, h) or area > 4 * max(cw, ch):
+            continue
+        yy, xx = np.where(ids == i)
+        if not any(np.min((xx - a) ** 2 + (yy - c) ** 2) < (3 * sizes.max()) ** 2
+                   for a, c in centers[pins]):
+            continue
+        if min(cw, ch) > 3 and abs(np.corrcoef(xx, yy)[0, 1]) < .98:
+            continue
+        l, t, _, _ = box
+        gy, gx = yy + y - t, xx + x - l
+        valid = (gy >= 0) & (gy < len(glyph)) & (gx >= 0) & (gx < glyph.shape[1])
+        if glyph[gy[valid], gx[valid]].sum() <= .1 * area:
+            keep[yy, xx] = True
+    edge = cv2.dilate(keep.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    keep |= edge & (gray >= 145)
+    if direct is not None:
+        keep &= direct[y:b, x:r]
+        left, top, right, bottom = box
+        x0, y0, x1, y1 = max(x, left), max(y, top), min(r, right), min(b, bottom)
+        if x0 < x1 and y0 < y1:
+            keep[y0-y:y1-y, x0-x:x1-x] &= ~glyph[y0-top:y1-top, x0-left:x1-left].astype(bool)
+    result[y:b, x:r][keep] = src[keep]
+
+
+def _framed_paper_fill(image_rgb, full_page_mask, box, grown, glyph, keep_out):
+    """글을 감싼 사각 흰 판에서 부풀린 마스크와 곁 조각을 안쪽 테에서 끊는다."""
+    x1, y1, x2, y2 = box
+    pad = 2 * _GLYPH_DILATE_PX
+    l, t = max(0, x1 - pad), max(0, y1 - pad)
+    crop = image_rgb[t:y2 + pad, l:x2 + pad]
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    contours, _ = cv2.findContours((gray < _PAPER_LIGHT).astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    # 먹 테 안쪽의 닫힌 윤곽만 작은 것부터 본다. 겹테는 가장 안쪽 선을 남긴다.
+    minimum = _PAPER_COVERED * int(glyph.sum())
+    for contour in sorted(contours, key=cv2.contourArea):
+        area = cv2.contourArea(contour, oriented=True)
+        if area < minimum:
+            continue
+        x, y, w, h = cv2.boundingRect(contour)
+        if x == 0 or y == 0 or x + w >= gray.shape[1] or y + h >= gray.shape[0]:
+            continue
+        hull = cv2.convexHull(contour)
+        if area < _PAPER_COVERED * cv2.contourArea(hull):
+            continue
+        if len(cv2.approxPolyDP(hull, 0.025 * cv2.arcLength(hull, True), True)) != 4:
+            continue
+        # 글자의 획이 테에 닿아 파인 곳은 이어 붙이고 윤곽에 포함된 먹 한 화소는 뺀다.
+        inside = cv2.fillConvexPoly(np.zeros_like(gray), hull, 1)
+        inside = cv2.erode(inside, np.ones((3, 3), np.uint8)) > 0
+        if (inside[y1-t:y2-t, x1-l:x2-l] & glyph).sum() < minimum:
+            continue
+        white = inside & (gray >= _FLAT_LIGHT)
+        if white.sum() < _PAPER_MIN_LIGHT * inside.sum():
+            continue
+        a, b, c, d = grown
+        if any(min(c, r) > max(a, p) and min(d, s) > max(b, q) for p, q, r, s in keep_out):
+            return None
+        mask = full_page_mask[t:t + gray.shape[0], l:l + gray.shape[1]]
+        own = np.zeros_like(inside)
+        own[max(0, b-t):d-t, max(0, a-l):c-l] = True
+        active = own & (mask > 0)
+        if not (active & ~inside).any():
+            return None
+        fill = inside & active
+        if fill.sum() >= _PAPER_COVERED * inside.sum():
+            fill = inside
+        mask[active] = 0
+        page_fill = np.zeros(full_page_mask.shape, dtype=bool)
+        page_fill[t:t + gray.shape[0], l:l + gray.shape[1]] = fill
+        return page_fill, _paper_median(crop, white.astype(np.uint8))
+    return None
 
 
 def _freeform_erase_masks(image_rgb, boxes, glyphs):
@@ -733,7 +1468,7 @@ def _off_paper_erase_masks(image_rgb, erase_entries, boxes, glyphs, papers):
         paper = papers[index]
         x1, y1, x2, y2 = boxes[index]
         ring = (cv2.dilate(mask, kernel) > 0) & (mask == 0)
-        if int(ring.sum()) < 20 or (gray[y1:y2, x1:x2][ring] >= _OFF_PAPER_LIGHT).mean() >= _OFF_PAPER_SHARE:
+        if np.count_nonzero(ring) < 20 or (gray[y1:y2, x1:x2][ring] >= _OFF_PAPER_LIGHT).mean() >= _OFF_PAPER_SHARE:
             if (paper is None or not _holds_text(paper)) and _glyph_explains_ink(gray[y1:y2, x1:x2], glyph):
                 masks[index] = mask
             continue
@@ -742,14 +1477,31 @@ def _off_paper_erase_masks(image_rgb, erase_entries, boxes, glyphs, papers):
     return masks
 
 
+_OTHER_TEXT_PAD = 3   # 다른 글의 상자를 이만큼 넓혀 뺀다 — 상자 가장자리에 걸친 획이 한두 화소 남아도 줄 끝이 그쪽으로 밀린다
+
+
+def _without_others(glyph, entries, index):
+    """글자 마스크에서 다른 글의 상자에 든 곳을 뺀 사본 — 곁의 세로 글이 겹쳐 들면 위아래 줄이 한 줄로 이어져 보인다."""
+    own, (left, top, _, _) = glyph.copy(), entries[index][1]
+    for at, (other, _) in enumerate(entries):
+        if at != index:
+            x1, y1, x2, y2 = (max(0, int(round(v)) + pad - start) for v, pad, start in zip(
+                other.text_box, (-_OTHER_TEXT_PAD, -_OTHER_TEXT_PAD, _OTHER_TEXT_PAD, _OTHER_TEXT_PAD), (left, top, left, top)))
+            own[y1:y2, x1:x2] = False
+    return own
+
+
 def _measure_looks(image_rgb, entries, glyphs, freeform=False):
     """(대사, 박스)마다 지우기 전 원문 글자 모양을 재서 대사에 붙인다 — 식자가 흰 글자·외곽선을 따른다.
 
     freeform=True는 말풍선 밖 글자 — 흰 종이 위 검은 외곽선 흰 글자 검사를 더 한다 (말풍선 속 글자는 이 검사 없이 잰다).
     """
-    for (element, (x1, y1, x2, y2)), glyph in zip(entries, glyphs):
+    for index, ((element, (x1, y1, x2, y2)), glyph) in enumerate(zip(entries, glyphs)):
         element.look = (measure_text_look(image_rgb[y1:y2, x1:x2], glyph, element.font_size, freeform=freeform)
                         if glyph is not None else None)
+        rows = text_rows(_without_others(glyph, entries, index)) if freeform and element.look is not None else ()
+        if rows:
+            element.look["rows"] = [[x1 + left, y1 + top, x1 + right, y1 + bottom] for left, top, right, bottom in rows]
 
 
 # 원문 글자색은 글 상자를 _TINT_PAD만큼 넓힌 조각에서, 그 조각으로 따로 낸 글자 모양 마스크로 잰다 — 지울 상자는 말풍선
@@ -782,33 +1534,95 @@ def _measure_tints(text_mask_model, image_rgb, elements):
             element.look["tint"] = tint
 
 
-def _measure_rims(all_page_data, inpainted_pages, rim_jobs):
-    """말풍선 밖 글자마다 원문 테두리 폭을 지운 그림을 바탕 삼아 재서 look["rim_px"]·["rim_polarity"]에 붙인다.
+def _rim_crops(original, erased, box, glyph, font_size):
+    """글자 상자를 테두리를 찾을 만큼 넓힌 같은 자리의 (원문, 지운 그림, 글자 마스크)."""
+    img_h, img_w = original.shape[:2]
+    x1, y1, x2, y2 = box
+    pad = rim_window_px(font_size)
+    wx1, wy1, wx2, wy2 = max(0, x1 - pad), max(0, y1 - pad), min(img_w, x2 + pad), min(img_h, y2 + pad)
+    mask = np.zeros((wy2 - wy1, wx2 - wx1), bool)
+    mask[y1 - wy1:y2 - wy1, x1 - wx1:x2 - wx1] = glyph
+    return original[wy1:wy2, wx1:wx2], erased[wy1:wy2, wx1:wx2], mask
+
+
+def _measure_bubble_rims(all_page_data, inpainted_pages, bubble_jobs):
+    """흰 종이·먹칠이 아닌 바탕의 말풍선 글마다 검은 글자에 두른 흰 테두리의 폭을 지운 그림을 바탕 삼아 재서
+    look["rim_px"]·["rim_polarity"]에 붙인다. 테두리 없이 쓴 것이 확인된 글자 극성은 look["bare"]에 붙인다."""
+    for page_idx, entries, glyphs in bubble_jobs:
+        original, erased = all_page_data[page_idx].image_rgb, inpainted_pages[page_idx]
+        for (element, box), glyph in zip(entries, glyphs):
+            look = element.look
+            if glyph is None or not look or look.get("basis") == "plain" or look.get("polarity") == "light":
+                continue
+            rim, bare = read_rim(*_rim_crops(original, erased, box, glyph, element.font_size), element.font_size)
+            if rim is not None and rim[1] == "dark":
+                look["rim_px"], look["rim_polarity"] = rim
+            if bare:
+                look["bare"] = bare
+
+
+def _measure_row_looks(original, erased, element, box, glyph):
+    """이웃 글을 뺀 마스크에서 원문 한 줄의 획만 남겨 채움과 테두리 색을 잰다."""
+    left, top = box[:2]
+    size = element.font_size
+    looks = []
+    for row in element.look["rows"]:
+        x1, y1, x2, y2 = row
+        own = glyph[y1 - top:y2 - top, x1 - left:x2 - left]
+        source, ground, mask = _rim_crops(original, erased, row, own, size)
+        look = measure_text_look(source, mask, size, freeform=True)
+        tint = measure_text_tint(source, mask, size)
+        if tint:
+            look["tint"] = tint
+        rim_tint = measure_tint_rim(source, ground, mask, size, (tint or {}).get("rgb"))
+        if rim_tint:
+            look["rim_tint"] = rim_tint
+        if look.get("basis") != "plain":
+            _measure_plain_rim(look, source, ground, mask, size)
+        looks.append(look)
+    if any(distinct_tints(a, b) for a, b in combinations(looks, 2)):
+        element.look["row_looks"] = looks
+
+
+def _measure_plain_rim(look, source, ground, mask, size):
+    """무채색 테두리와 테두리 없는 흰 글자를 글상자와 각 줄에서 같은 기준으로 잰다."""
+    rim, bare = read_rim(source, ground, mask, size)
+    if rim is not None:
+        look["rim_px"], look["rim_polarity"] = rim
+    if bare:
+        look["bare"] = bare
+    if (bare and rim is None and look.get("basis") in (None, "ink") and look.get("polarity") != "dark"
+            and not look.get("tint") and not look.get("rim_tint")):
+        white = read_white_text(source, ground, mask, size)
+        if white:
+            look.update(polarity="light", basis="erased", white=white, bare=("light",))
+
+
+def _measure_rims(all_page_data, inpainted_pages, rim_jobs, gray_pages=()):
+    """말풍선 밖 글자마다 원문 테두리 폭을 지운 그림을 바탕 삼아 재서 look["rim_px"]·["rim_polarity"]에 붙인다. 테두리 없이
+    쓴 것이 확인된 글자 극성은 look["bare"]에 붙인다. 흑백 쪽(gray_pages)이 아니면 색 테두리도 재서 look["rim_tint"]에 붙인다.
 
     지우기가 다 끝난 뒤라야 글자 뒤 바탕(지운 그림)을 안다. 흰 종이·먹칠 바탕(basis "plain")은 테두리가 바탕과 같은 색이라
     보이지도 재지지도 않아 건너뛴다. look은 실행 중 값이라 대사집에 쓰지 않는다 (serialization).
     """
     for page_idx, entries, glyphs in rim_jobs:
         original, erased = all_page_data[page_idx].image_rgb, inpainted_pages[page_idx]
-        img_h, img_w = original.shape[:2]
-        for (element, (x1, y1, x2, y2)), glyph in zip(entries, glyphs):
+        for index, ((element, box), glyph) in enumerate(zip(entries, glyphs)):
             look = element.look
-            if glyph is None or not look or look.get("basis") == "plain":
+            plain = not look or look.get("basis") == "plain"
+            if glyph is None or (plain and page_idx in gray_pages):
                 continue
-            pad = rim_window_px(element.font_size)
-            wx1, wy1, wx2, wy2 = max(0, x1 - pad), max(0, y1 - pad), min(img_w, x2 + pad), min(img_h, y2 + pad)
-            mask = np.zeros((wy2 - wy1, wx2 - wx1), bool)
-            mask[y1 - wy1:y2 - wy1, x1 - wx1:x2 - wx1] = glyph
-            rim = measure_rim(original[wy1:wy2, wx1:wx2], erased[wy1:wy2, wx1:wx2], mask, element.font_size)
-            if rim is not None:
-                look["rim_px"], look["rim_polarity"] = rim
-
-
-def _is_grayscale(image_rgb):
-    """흑백 페이지인가 — 8픽셀 간격으로 본 모든 점에서 RGB 채널 차이가 8 미만."""
-    sample = image_rgb[::8, ::8].astype(np.int16)
-    return bool(np.abs(sample[..., 0] - sample[..., 1]).max() < 8
-                and np.abs(sample[..., 1] - sample[..., 2]).max() < 8)
+            source, ground, mask = _rim_crops(original, erased, box, glyph, element.font_size)
+            if page_idx not in gray_pages:
+                if look and look.get("rows"):
+                    _measure_row_looks(original, erased, element, box, _without_others(glyph, entries, index))
+                rim_tint = measure_tint_rim(source, ground, mask, element.font_size, ((look or {}).get("tint") or {}).get("rgb"))
+                if rim_tint is not None:
+                    if look is None:
+                        look = element.look = {}
+                    look["rim_tint"] = rim_tint
+            if not plain:
+                _measure_plain_rim(look, source, ground, mask, element.font_size)
 
 
 def _expand_box_within(text_box, pad, outer_box=None, border_keep=2):
@@ -819,31 +1633,231 @@ def _expand_box_within(text_box, pad, outer_box=None, border_keep=2):
     - 말풍선 테두리 안쪽 border_keep px까지만 확장 (테두리 선 보존)
     - 어떤 경우에도 원래 텍스트 박스보다 작아지지 않음 (잔상 방지 우선)
     """
-    x1, y1, x2, y2 = (float(v) for v in text_box[:4])
-    ex1, ey1, ex2, ey2 = x1 - pad, y1 - pad, x2 + pad, y2 + pad
-    if outer_box is not None:
-        ox1, oy1, ox2, oy2 = (float(v) for v in outer_box[:4])
-        ex1 = max(ex1, ox1 + border_keep)
-        ey1 = max(ey1, oy1 + border_keep)
-        ex2 = min(ex2, ox2 - border_keep)
-        ey2 = min(ey2, oy2 - border_keep)
-    return [min(ex1, x1), min(ey1, y1), max(ex2, x2), max(ey2, y2)]
+    return _from_expand_box_within(text_box, pad, outer_box, border_keep)
 
 
-def inpaint_pages_in_batch(models, all_page_data: List[PageData]) -> List[np.ndarray]:
+def _aligned_hatching(g, erase, own):
+    """글 자리 밖으로 이어지는 옅은 빗금 선이 셋 이상이면 그 선을 찾는다."""
+    hatch = np.zeros_like(erase)
+    pale = ((g >= 125) & (g < 215)).astype(np.uint8)
+    pale[cv2.dilate((g < 110).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0] = 0
+    for lines, edit, inside, dst in ((pale, erase, own, hatch), (pale.T, erase.T, own.T, hatch.T)):
+        outside_runs = cv2.morphologyEx(lines * ~edit, cv2.MORPH_OPEN, np.ones((13, 1), np.uint8),
+                                        borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        if cv2.connectedComponents(outside_runs)[0] < 5:
+            continue
+        nearby = cv2.dilate(outside_runs, np.ones((37, 1), np.uint8))
+        thin = lines & (cv2.boxFilter(lines, -1, (5, 1), normalize=False) <= 2)
+        aligned = cv2.morphologyEx(thin, cv2.MORPH_OPEN, np.ones((6, 1), np.uint8),
+                                   borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        runs = lines & aligned & nearby & edit & inside
+        if cv2.connectedComponents(runs)[0] >= 4:
+            dst |= runs > 0
+    return hatch
+
+
+def _trim_border_padding(image, mask, bubbles, boxes, fills):
+    """가시선을 뺀 뒤 글과 떨어져 테두리 곁에 남은 밝은 팽창 여백만 걷어 낸다."""
+    for bubble in bubbles:
+        crop = _bubble_crop_box(image, bubble.bubble_box)
+        if crop is None:
+            continue
+        x, y, r, b = crop
+        region = mask[y:b, x:r]
+        if not region.any():
+            continue
+        _, labels, stats, _ = cv2.connectedComponentsWithStats(region, connectivity=8)
+        left, top, width, height, area = stats.T
+        small = ((area < _PAPER_DOT_AREA) & (left > 0) & (top > 0)
+                 & (left + width < r - x) & (top + height < b - y))
+        small[0] = False
+        if not small.any():
+            continue
+        # 이웃 글자 상자와 그 가장자리는 건드리지 않는다.
+        for box in boxes:
+            if box is not None:
+                u, v, w, h = box
+                small[labels[max(0, v - y - 1):max(0, h - y + 2), max(0, u - x - 1):max(0, w - x + 2)]] = False
+        if not small.any():
+            continue
+        gray = cv2.cvtColor(image[y:b, x:r], cv2.COLOR_RGB2GRAY)
+        paper = int(np.median(gray))
+        if paper - _PAPER_TONE_GAP <= _PAPER_LIGHT:
+            continue
+        ink_mask = gray < paper - _PAPER_TONE_GAP
+        small[labels[ink_mask]] = False
+        if not small.any():
+            continue
+        kernel = np.ones((3, 3), np.uint8)
+        fringe = cv2.dilate(small[labels].astype(np.uint8), kernel) > 0
+        if any(fill[y:b, x:r][fringe].any() for fill, _ in fills):
+            continue
+        # 흰 여백에 닿는 먹이 말풍선 짧은 변에 견줄 만큼 길게 이어지는지 확인한다.
+        _, ink, spans, _ = cv2.connectedComponentsWithStats(ink_mask.astype(np.uint8))
+        long_line = np.maximum(spans[:, 2], spans[:, 3]) >= min(gray.shape) * _ABSORB_MAX_SPAN_RATIO
+        long_line[0] = False
+        edge = cv2.dilate((long_line[ink] & (gray < _PAPER_LIGHT)).astype(np.uint8), kernel) > 0
+        near = np.bincount(labels[edge], minlength=len(small)) > 0
+        region[(small & near)[labels]] = 0
+
+
+def _art_lines(image_rgb, mask, fills, entries):
+    """지우기 모델 마스크는 그대로 두고, 되살릴 원고 그림 선과 그 가장자리 자리를 모은다."""
+    if not any(glyph is not None for _, glyph in entries):
+        return []
+    direct = np.zeros(mask.shape, bool)
+    for fill, _ in fills:
+        direct |= fill
+    active = (mask > 0) | direct
+    glyphs = np.zeros_like(active)
+    for (_, (x, y, r, b)), glyph in entries:
+        if glyph is not None:
+            glyphs[y:b, x:r] |= glyph
+    lines_to_check = []
+    for (_, box), glyph in entries:
+        if glyph is None or glyph.mean() < _MIN_GLYPH_RATIO:
+            continue
+        x, y, r, b = box
+        left, top = max(0, x - 24), max(0, y - 24)
+        roi = np.s_[top:b + 24, left:r + 24]
+        g = cv2.cvtColor(image_rgb[roi], cv2.COLOR_RGB2GRAY)
+        erase = active[roi]
+        ink = g < 205
+        if direct[roi].any() and (g >= 230).mean() > .65:
+            own = np.zeros_like(erase)
+            own[y - top:b - top, x - left:r - left] = True
+            hatch = _aligned_hatching(g, erase, own & direct[roi])
+            if hatch.any():
+                yy, xx = np.where(hatch)
+                lines_to_check.append(((yy + top, xx + left), None))
+
+        # 후속 선 계산은 실제로 해당되는 성분을 만날 때만 한다. 연결 방식과 검사 순서는 그대로다.
+        _, parts, stats, _ = cv2.connectedComponentsWithStats((ink & erase).astype(np.uint8))
+        labels = None
+        for i in np.flatnonzero(stats[:, cv2.CC_STAT_AREA] >= 16):
+            if i == 0:
+                continue
+            u, v, w, h, area = map(int, stats[i])
+            span = max(w, h)
+            if span < 20 or area > 9 * span:
+                continue
+            edge = min(u + left - x, v + top - y, r - u - left - w, b - v - top - h)
+            if edge < -12 or u + left >= r or v + top >= b or u + left + w <= x or v + top + h <= y:
+                continue
+            if labels is None:
+                n, labels = cv2.connectedComponents(ink.astype(np.uint8))
+                outside = np.bincount(labels[~erase], minlength=n)
+                contact = cv2.dilate((ink & ~erase).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+                isolated = cv2.filter2D(ink.astype(np.uint8), -1, cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))) <= 2
+                thick = cv2.distanceTransform((g < _PAPER_LIGHT).astype(np.uint8), cv2.DIST_L2, 5) > 2.25
+            sl = np.s_[v:v + h, u:u + w]
+            part = parts[sl] == i
+            away = outside[labels[sl][part][0]]
+            share = glyphs[roi][sl][part].mean()
+            dense = thick[sl][part].mean()
+            dark_share = (g[sl][part] < 145).mean()
+            if isolated[sl][part].mean() > .06 or dark_share < .4:
+                continue
+            yy, xx = np.where(contact[sl] & part)
+            joined = len(xx) > 1 and max(np.ptp(xx), np.ptp(yy)) >= span * .55
+            crossing = away >= 14 and area <= 4 * span and share < .35 and dense == 0
+            long_line = joined and away >= span and span >= 80 and area <= 6 * span and dense < .01
+            tip = edge <= 0 and span >= 30 and share < .18 and dense < .015 and away > 0
+            contour = (joined and away > 2 * area and span >= 55 and edge <= 0
+                       and dense < .08 and dark_share >= .65)
+            narrow = (span >= 25 and span >= 4 * min(w, h) and area < 2.3 * span
+                      and share < .18 and dense == 0 and (away > 0 or edge >= 6))
+            if narrow and not away:
+                vertical = h > w
+                start, end = (v, v + h) if vertical else (u, u + w)
+                base = u if vertical else v
+                free = ink & ~erase & ~thick
+                tail = free if vertical else free.T
+                line = part if vertical else part.T
+                narrow = False
+                for rows, tip_row in ((slice(max(0, start - 16), start), line[0]),
+                                      (slice(end, end + 16), line[-1])):
+                    center = base + int(np.flatnonzero(tip_row).mean())
+                    if tail[rows, max(0, center - 2):center + 3].any(axis=1).sum() >= 5:
+                        narrow = True
+            if not (crossing or long_line or contour or tip or narrow):
+                continue
+            sizes = cv2.connectedComponentsWithStats(part.astype(np.uint8), connectivity=4)[2][1:, 4]
+            if sizes.max() < .90 * area:
+                continue
+
+            window = np.s_[max(0, v - 5):v + h + 5, max(0, u - 5):u + w + 5]
+            line = (parts[window] == i).astype(np.uint8)
+            other = (parts[window] != 0) & (line == 0)
+            close = cv2.dilate(line, np.ones((5, 5), np.uint8)) > 0
+            if (close & other & glyphs[roi][window]).any():
+                continue
+            if not direct[roi][sl][part].all():
+                ring = cv2.dilate(line, np.ones((11, 11), np.uint8)) > 0
+                if (ring & other).sum() > .10 * area:
+                    continue
+            yy, xx = np.where(part)
+            light = close & erase[window] & (g[window] >= 205)
+            sy, sx = np.where(light)
+            lines_to_check.append(((yy + top + v, xx + left + u),
+                                   (sy + top + window[0].start, sx + left + window[1].start)))
+    return lines_to_check
+
+
+def _restore_art_lines(original, erased, lines):
+    """그림 선의 대부분이 지워진 곳만 원고 색으로 되살린다."""
+    for line, edge in lines:
+        before = original[line]
+        after = erased[line]
+        if (after[:, 0].astype(np.int16) - before[:, 0] >= 32).mean() < .60:
+            continue
+        erased[line] = before
+        if edge is not None:
+            bright = original[edge]
+            dark = erased[edge][:, 0] < 205
+            erased[edge[0][dark], edge[1][dark]] = bright[dark]
+
+
+def inpaint_pages_in_batch(models, all_page_data: List[PageData], *, on_ready=None) -> List[np.ndarray]:
     """
-    여러 페이지의 모든 텍스트 영역을 하나의 배치로 Inpaint합니다.
+    쪽별로 바탕을 직접 칠하고, 남은 지우기 조각만 모델 처리 묶음에 모은다.
 
-    결과 합성은 마스크 영역(지운 글자 부분)에만 적용한다. 컨텍스트 패치의
-    나머지 픽셀은 원본 그대로 유지되므로 글자 주변 그림이 열화되지 않는다.
+    모델 결과는 마스크와 각 조각의 소유 영역이 겹치는 화소에만 붙인다.
+    모델에 넘길 조각이 없으면 직접 칠한 곳의 필요한 복원과 테두리 계측을 마치고 반환한다.
+    on_ready(쪽, 그림)는 후처리가 끝난 순서로 여러 작업자에서 부를 수 있다.
+    대사를 공유하는 묶음에서는 부르지 않는다. 반환 목록은 항상 입력 순서다.
     """
     lama_model = models['inpainting']
     text_mask_model = models.get('text_mask')
     all_patches_to_inpaint = []
     all_patches_metadata = []
+    art_lines = {}
     gray_pages = set()
     page_masks = {}  # 쪽 번호 → 지우기 모델이 지울 곳 — 다 지운 뒤 한 가지 색 바탕의 자리를 고르게 칠할 때 쓴다
     rim_jobs = []  # (쪽 번호, 말풍선 밖 (대사, 박스), 글자 마스크) — 다 지운 뒤 원문 테두리 폭을 잰다
+    bubble_rim_jobs = []  # 말풍선 글의 같은 것
+
+    residue_jobs = {}
+    filled_pages = set()
+
+    def finish_panels(indices):
+        # 복구와 잔획 정리까지 마친 뒤 테를 포함한 원화 전체를 보장한다.
+        for idx in indices:
+            page, result = all_page_data[idx], inpainted_pages[idx]
+            for box in page.panel_boxes:
+                x, y, r, b = map(int, box)
+                result[y:b, x:r] = page.image_rgb[y:b, x:r]
+            if on_ready is not None:
+                on_ready(page, result)
+        return inpainted_pages
+
+    def finish_residues(indices):
+        for idx in indices:
+            if idx not in residue_jobs:
+                continue
+            direct, bubbles, freeforms = residue_jobs[idx]
+            _residue_fill(all_page_data[idx].image_rgb, inpainted_pages[idx], direct,
+                          page_masks[idx] > 0, bubbles, freeforms)
 
     # 원본 이미지를 복사하여 최종 결과물로 사용할 리스트를 초기화합니다.
     inpainted_pages = [p.image_rgb.copy() for p in all_page_data]
@@ -851,74 +1865,521 @@ def inpaint_pages_in_batch(models, all_page_data: List[PageData]) -> List[np.nda
     bubble_pad = max(0, int(config.INPAINT_BUBBLE_MASK_PADDING))
     freeform_pad = max(0, int(config.INPAINT_MASK_PADDING))
 
-    logger.info("모든 페이지에서 Inpaint할 영역을 수집 중...")
-    for page_idx, page_data in enumerate(all_page_data):
-        plan = _page_erase_plan(page_data, text_mask_model, bubble_pad, freeform_pad)
-        if plan is None:
-            continue
-        coords_to_erase, own_regions, full_page_mask, fills, freeform_entries, freeform_glyphs, grayscale = plan
+    def collect_page(page_idx, page_data, plan):
+        coords_to_erase, own_regions, full_page_mask, fills, freeform_entries, freeform_glyphs, bubble_job, grayscale = plan
+        # 팽창한 마스크와 직접 칠할 영역 양쪽에서 번호판을 뺀다.
+        for box in page_data.panel_boxes:
+            x, y, r, b = map(int, box)
+            full_page_mask[y:b, x:r] = 0
+            for fill, _ in fills:
+                fill[y:b, x:r] = False
         if grayscale:
             gray_pages.add(page_idx)
+            entries = list(zip(freeform_entries, freeform_glyphs)) + list(zip(*bubble_job))
+            art_lines[page_idx] = _art_lines(page_data.image_rgb, full_page_mask, fills, entries)
         rim_jobs.append((page_idx, freeform_entries, freeform_glyphs))
+        bubble_rim_jobs.append((page_idx, *bubble_job))
         # 말풍선 흰 바탕은 먼저 칠한다 — 지우기 모델은 칠한 그림을 보고 남은 곳만 지운다
         source = page_data.image_rgb
         if fills:
             source = inpainted_pages[page_idx]
             for fill, color in fills:
-                # Keep the original page-size fill, but only index its nonempty bounds.
+                # 쪽 크기 마스크를 유지하되 실제로 칠할 자리가 있는 범위만 읽고 쓴다.
                 x, y, w, h = cv2.boundingRect(fill.view(np.uint8))
                 if w and h:
+                    filled_pages.add(page_idx)
                     roi = np.s_[y:y + h, x:x + w]
                     active = fill[roi]
                     source[roi][active] = color
                     full_page_mask[roi][active] = 0
+        if grayscale:
+            direct = np.zeros(full_page_mask.shape, bool)
+            for fill, _ in fills:
+                direct |= fill
+            residue_jobs[page_idx] = direct, bubble_job, (freeform_entries, freeform_glyphs)
         page_masks[page_idx] = full_page_mask
+        if grayscale and page_data.speech_bubbles:
+            _trim_border_padding(page_data.image_rgb, full_page_mask, page_data.speech_bubbles,
+                                 [box for (_, box), _ in entries], fills)
         for patch, patch_mask, coords, own_region in _context_patches(source, full_page_mask,
                                                                       coords_to_erase, own_regions):
             all_patches_to_inpaint.append((patch, patch_mask))
             all_patches_metadata.append({'page_idx': page_idx, 'coords': coords, 'own_region': own_region})
 
+    logger.info("모든 페이지에서 Inpaint할 영역을 수집 중...")
+
+    # 흑백 원고에 말풍선 글만 있으면 글 상자와 말풍선 전체를 본 뒤에는 추가 추론이 없다.
+    # 모델은 본래 스레드에서 순서대로 부르고, 직전 쪽의 계획과 수집을 다음 추론과 겹친다.
+    def plan_and_collect(idx, page, prepared):
+        plan = _page_erase_plan(page, None, bubble_pad, freeform_pad, prepared)
+        collect_page(idx, page, plan)
+
+    submit = getattr(text_mask_model, "submit_masks", None)
+    # 같은 대사가 여러 쪽에 공유되면 모양 측정이 겹치지 않도록 기존 순서를 쓴다.
+    if submit is not None or on_ready is not None:
+        elements = [id(e) for page in all_page_data for e in page.text_elements()]
+        if len(set(elements)) != len(elements):
+            submit = on_ready = None
+    pending = None
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for page_idx, page_data in enumerate(all_page_data):
+            more = page_idx + 1 < len(all_page_data)
+            if (submit is not None and page_data.speech_bubbles and not page_data.freeform_texts
+                    and _is_grayscale(page_data.image_rgb)):
+                boxes = _bubble_regions(page_data, bubble_pad)
+                prepared = (boxes, _bubble_glyphs(page_data, submit, boxes), _crop_glyphs(page_data, submit, boxes))
+                if pending is not None:
+                    pending.result()
+                pending = worker.submit(plan_and_collect, page_idx, page_data, prepared)
+                continue
+            plan = _page_erase_plan(page_data, text_mask_model, bubble_pad, freeform_pad)
+            if pending is not None:
+                pending.result()
+                pending = None
+            if plan is None:
+                continue
+            if more:
+                pending = worker.submit(collect_page, page_idx, page_data, plan)
+            else:
+                collect_page(page_idx, page_data, plan)
+        if pending is not None:
+            pending.result()
+
     if not all_patches_to_inpaint:
-        logger.info("Inpaint할 텍스트가 없습니다.")
+        finish_residues(residue_jobs)
+        logger.info("지우기 모델에 넘길 조각이 없습니다.")
+        for idx, lines in art_lines.items():
+            _restore_art_lines(all_page_data[idx].image_rgb, inpainted_pages[idx], lines)
+        for page, result in zip(all_page_data, inpainted_pages):
+            _restore_original_ink(page, result)
+        # 모델에 넘긴 조각이 없어도 직접 칠한 자리는 고정점 복원과 테두리 계측이 필요하다.
+        def finished_jobs(jobs):
+            selected = []
+            for idx, entries, glyphs in jobs:
+                if idx not in filled_pages:
+                    continue
+                before = all_page_data[idx].image_rgb
+                after = inpainted_pages[idx]
+                checked = []
+                for (_, (x, y, r, b)), glyph in zip(entries, glyphs):
+                    roi = np.s_[y:b, x:r]
+                    ready = (glyph is not None and glyph.any()
+                             and not page_masks[idx][roi].any()
+                             and np.any((before[roi] != after[roi]).any(axis=2) & glyph.astype(bool)))
+                    checked.append(glyph if ready else None)
+                selected.append((idx, entries, checked))
+            return selected
+
+        for idx, entries, glyphs in bubble_rim_jobs:
+            if idx not in filled_pages or idx not in gray_pages:
+                continue
+            page = all_page_data[idx]
+            direct = residue_jobs[idx][0]
+            bubbles = {id(b.text_element): b for b in page.speech_bubbles}
+            for (element, box), glyph in zip(entries, glyphs):
+                if glyph is None or not glyph.any():
+                    continue
+                x, y, r, b = box
+                if any(x < u and l < r and y < v and t < b for l, t, u, v in
+                       [*page.untouched_boxes, *page.label_boxes]):
+                    continue
+                _restore_pins(page, bubbles[id(element)], glyph, box, inpainted_pages[idx], direct)
+        _measure_rims(all_page_data, inpainted_pages, finished_jobs(rim_jobs), gray_pages)
+        _measure_bubble_rims(all_page_data, inpainted_pages, finished_jobs(bubble_rim_jobs))
+        return finish_panels(range(len(all_page_data)))
+
+    def paste(i, patch):
+        meta = all_patches_metadata[i]
+        idx = meta['page_idx']
+        _paste_patch(inpainted_pages[idx], patch, all_patches_to_inpaint[i][1],
+                     meta['coords'], meta['own_region'], grayscale=idx in gray_pages)
+
+    def flatten(idx):
+        _flatten_plain_spots(all_page_data[idx].image_rgb, inpainted_pages[idx], page_masks[idx])
+
+    def restore(indices, rims, bubble_rims, progress=None):
+        for idx in indices:
+            if idx in art_lines:
+                _restore_art_lines(all_page_data[idx].image_rgb, inpainted_pages[idx], art_lines[idx])
+        for idx in indices:
+            if idx in page_masks:
+                page, result = all_page_data[idx], inpainted_pages[idx]
+                _clean_numbered_rows(page, result, page_masks[idx])
+                _restore_original_ink(page, result)
+        # 직접 칠하거나 모델로 지운 뒤 판면을 복구한다. 글이 겹친 부분은 제외한다.
+        for jobs, freeform in ((rims, True), (bubble_rims, False)):
+            for idx, entries, glyphs in jobs:
+                page = all_page_data[idx]
+                bubbles = {id(b.text_element): b for b in page.speech_bubbles}
+                for (element, box), glyph in zip(entries, glyphs):
+                    if glyph is None or not glyph.any():
+                        continue
+                    x, y, r, b = box
+                    if any(x < u and l < r and y < v and t < b for l, t, u, v in
+                           [*page.untouched_boxes, *page.label_boxes]):
+                        continue
+                    roi = np.s_[y:b, x:r]
+                    active = page_masks[idx][roi] > 0
+                    if not freeform and idx in gray_pages:
+                        _restore_pins(page, bubbles[id(element)], glyph, box, inpainted_pages[idx])
+                    if not active.any():
+                        continue
+                    source, result = page.image_rgb[roi], inpainted_pages[idx][roi]
+                    if freeform:
+                        _restore_plate(source, result, active, glyph, element.original_text or "")
+                        _restore_banner_mark(source, result, active)
+                        _restore_tone_plate(source, result, active, glyph)
+                    elif idx in gray_pages and active.mean() > .95:
+                        _restore_slanted_rule(source, result, active, glyph)
+        if progress is not None:
+            progress[indices[0]] = 1
+        _measure_rims(all_page_data, inpainted_pages, rims, gray_pages)
+        if progress is not None:
+            progress[indices[0]] = 2
+        _measure_bubble_rims(all_page_data, inpainted_pages, bubble_rims)
+        if progress is not None:
+            progress[indices[0]] = 3
+        finish_residues(indices)
+        finish_panels(indices)
+
+    indices = range(len(all_page_data))
+    if on_ready is None:
+        patches = erase_patches_in_batch(lama_model, all_patches_to_inpaint)
+        for i, patch in enumerate(tqdm(patches, desc="Applying Patches")):
+            paste(i, patch)
+        with ThreadPoolExecutor(max_workers=min(4, len(page_masks))) as workers:
+            list(workers.map(flatten, page_masks))
+        restore(indices, rim_jobs, bubble_rim_jobs)
         return inpainted_pages
 
-    # 모든 페이지의 모든 패치를 한 번에 처리
-    inpainted_patches = erase_patches_in_batch(lama_model, all_patches_to_inpaint)
+    # 캔버스 크기순으로 받은 조각을 쪽 안에서는 원래 순서로 붙인다.
+    # 입력이 직접 칠한 결과의 뷰일 수 있어 그 쪽의 마지막 전송까지 기다린다.
+    by_page = [[] for _ in indices]
+    for i, meta in enumerate(all_patches_metadata):
+        by_page[meta['page_idx']].append(i)
+    remaining = list(map(len, by_page))
+    tasks = {}
+    progress = [0] * len(indices)
 
-    logger.info("Inpaint된 패치를 원본 페이지에 다시 적용 중...")
-    for i, patch_meta in enumerate(tqdm(all_patches_metadata, desc="Applying Patches")):
-        page_idx = patch_meta['page_idx']
-        inpainted_patch = inpainted_patches[i]
-        if page_idx in gray_pages:  # 흑백 페이지 — LaMa가 지어낸 옅은 색을 없앤다
-            inpainted_patch = cv2.cvtColor(cv2.cvtColor(inpainted_patch, cv2.COLOR_RGB2GRAY), cv2.COLOR_GRAY2RGB)
-        _paste_patch(inpainted_pages[page_idx], inpainted_patch, all_patches_to_inpaint[i][1],
-                     patch_meta['coords'], patch_meta['own_region'])
+    def finish(idx, patches):
+        for i in by_page[idx]:
+            paste(i, patches[i])
+        if idx in page_masks:
+            flatten(idx)
+        restore([idx], [job for job in rim_jobs if job[0] == idx],
+                [job for job in bubble_rim_jobs if job[0] == idx], progress)
 
-    for page_idx, full_page_mask in page_masks.items():
-        _flatten_plain_spots(all_page_data[page_idx].image_rgb, inpainted_pages[page_idx], full_page_mask)
-    _measure_rims(all_page_data, inpainted_pages, rim_jobs)
+    def collected(indexes, patches):
+        for i in indexes:
+            idx = all_patches_metadata[i]['page_idx']
+            remaining[idx] -= 1
+            if remaining[idx] == 0:
+                tasks[idx] = workers.submit(finish, idx, patches)
+
+    # 뒤 캔버스에서 실패하면 순정은 아직 테두리를 재기 전이다.
+    # 계측은 모양 사전의 최상위 키만 바꾸므로 기존 사전과 값의 참조까지 돌려놓는다.
+    # 원래 계측 순서는 말풍선 밖 전체(1), 안 전체(2), 잔획과 번호판(3)이다.
+    looks = [((phase, idx), e, e.look, None if e.look is None else e.look.copy())
+             for phase, jobs in enumerate((rim_jobs, bubble_rim_jobs), 1)
+             for idx, entries, _ in jobs for e, _ in entries]
+    completed = False
+    try:
+        with ThreadPoolExecutor(max_workers=min(4, len(indices))) as workers:
+            for idx in indices:
+                if not remaining[idx]:
+                    tasks[idx] = workers.submit(finish, idx, ())
+            erase_patches_in_batch(lama_model, all_patches_to_inpaint, collected=collected)
+            completed = True
+            for idx in indices:
+                tasks[idx].result()
+    except BaseException:
+        # 모든 작업자가 멈춘 뒤 실패 지점보다 앞서 계산해 둔 뒷부분만 되돌린다.
+        failed = (progress[idx], idx) if completed else (0, 0)
+        for position, element, look, saved in looks:
+            if position <= failed:
+                continue
+            element.look = look
+            if look is not None:
+                look.clear()
+                look.update(saved)
+        raise
     return inpainted_pages
 
 
-def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, freeform_pad: int):
+def _mark_strokes(gray, glyph, em, wave):
+    """세로쓰기 좌표에서 글줄을 따라 이어지는 가는 먹과 글자 사이의 물결 획을 찾는다."""
+    ink = (gray < _PAPER_LIGHT).astype(np.uint8)
+
+    def opened(src, height, width):
+        return cv2.morphologyEx(src, cv2.MORPH_OPEN, np.ones((height, width), np.uint8),
+                                borderType=cv2.BORDER_CONSTANT, borderValue=0)
+
+    # 옆으로 퍼지는 접점을 끊은 뒤, 긴 직선과 휘어진 가는 획을 따로 본다.
+    narrow = ink - opened(ink, 1, 2 * round(em * .1) + 1)
+    straight = opened(narrow, 2 * round(em * .3) + 1, 1)
+    reach = 2 * round(em * .4) + 1
+    near = cv2.dilate(glyph.astype(np.uint8), np.ones((reach, 3), np.uint8))
+    found = np.zeros_like(ink)
+    for strokes in (straight, narrow):
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(strokes)
+        for i in range(1, count):
+            x, y, w, h, area = stats[i]
+            if h < .7 * em or h < 3 * w or w > .4 * em or not .04 * em <= area / h <= .2 * em:
+                continue
+            if min(x, ink.shape[1] - x - w) < .1 * em:
+                continue
+            # 적어도 한 끝은 흰 바탕에서 끝나야 한다.
+            if not ((y > 0 and not ink[y - 1, x:x + w].any())
+                    or (y + h < len(ink) and not ink[y + h, x:x + w].any())):
+                continue
+            roi = np.s_[y:y + h, x:x + w]
+            part = labels[roi] == i
+            if glyph[roi][part].mean() >= _SHAPED_MIN_INK:
+                continue
+            if not near[roi][part].any():
+                # 한 줄을 차지하는 긴 획은 한 글자 간격의 이웃 줄로 정렬을 확인한다.
+                columns = (x - round(em), x + round(em))
+                if h < em or not any(glyph[:, max(0, col - w):col + w + 1].any()
+                                     for col in columns if 0 <= col < ink.shape[1]):
+                    continue
+            # 직선 끝에서 가늘어진 그림 선은 따라가지 않는다.
+            if strokes is straight:
+                widths = part.sum(axis=1)
+                part[widths < .5 * np.median(widths)] = False
+            found[roi][part] = 1
+    if wave:
+        # 글자 마스크의 양 끝 사이에 든 굽은 획을 잇는다.
+        bridge = cv2.morphologyEx(glyph.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((reach, 1), np.uint8),
+                                  borderType=cv2.BORDER_CONSTANT, borderValue=0)
+        gaps = ink & bridge & ~glyph.astype(np.uint8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(gaps)
+        for i in range(1, count):
+            x, y, w, h, area = stats[i]
+            if h > .3 * em and h > w and w < .4 * em and area > .05 * em * h:
+                found[labels == i] = 1
+    return found
+
+
+def _add_mark_strokes(image, mask, element, box, glyph, fill):
+    """원문에 장음·물결이 있는 글 상자 안에서 놓친 획과 밝은 테두리를 더한다."""
+    text = element.original_text or ''
+    wave = any(c in '～〜~' for c in text)
+    if glyph is None or not (wave or any(c in 'ーｰ─━―' for c in text)):
+        return
+    clipped = _clip_coords_to_image(image, element.text_box)
+    if clipped is None:
+        return
+    x, y, r, b = clipped
+    gray = cv2.cvtColor(image[y:b, x:r], cv2.COLOR_RGB2GRAY)
+    local = glyph[y - box[1]:b - box[1], x - box[0]:r - box[0]]
+    em = element.font_size or min(gray.shape)
+    if em < 5 or local.shape != gray.shape or (gray >= _PAPER_LIGHT).mean() < _PAPER_MIN_LIGHT:
+        return
+    marks = (_mark_strokes(gray, local, em, wave) if b - y >= r - x
+             else _mark_strokes(gray.T, local.T, em, wave).T)
+    if not marks.any():
+        return
+    region = mask[y:b, x:r]
+    # 단색 바탕에서 획을 이미 덮었으면 테두리를 넓히지 않는다.
+    if (element.look or {}).get("basis") == "plain" and not marks[region == 0].any():
+        return
+    size = 2 * _GLYPH_DILATE_PX + 1
+    grown = cv2.dilate(marks, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))
+    add = (marks > 0) | ((grown > 0) & (gray >= _PAPER_LIGHT))
+    if fill is None:
+        region[add] = 255
+    else:
+        fill[0][y:b, x:r] |= add
+
+
+def _arrow_head(part):
+    """가운데의 긴 축 한쪽 끝에서만 양옆으로 갈라지는 화살촉을 찾는다."""
+    h, w = part.shape
+    if w < 5 or not .3 * h < w < 1.3 * h:
+        return False
+    third = w // 3
+    shaft = part[:, third:-third].sum(axis=0)
+    if shaft.max() < .75 * h:
+        return False
+    left, right = part[:, :third].any(axis=1), part[:, -third:].any(axis=1)
+    wings = left | right
+    return ((left & right).sum() >= .15 * h
+            and (not wings[:h // 3].any() or not wings[-(h // 3):].any()))
+
+
+def _keep_side_lines(image, mask, element, box, grown, keep_out, fill):
+    """독립된 선과 화살표를 팽창·흡수한 마스크에서 빼고 고른 흰 바탕의 글만 칠한다."""
+    if any(c in '←→↑↓↔↕↗↘↙↖' for c in (element.original_text or '')):
+        return fill
+    x1, y1, x2, y2 = box
+    em = element.font_size or min(x2 - x1, y2 - y1)
+    pad = max(4, round(2 * em))
+    x, y = max(0, x1 - pad), max(0, y1 - pad)
+    crop = image[y:y2 + pad, x:x2 + pad]
+    gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
+    roi = np.s_[y:y + len(gray), x:x + gray.shape[1]]
+    region = mask[roi]
+    a, b, r, d = grown
+    own = np.zeros_like(gray, bool)
+    own[b - y:d - y, a - x:r - x] = True
+    for left, top, right, bottom in keep_out:
+        other = _clip_coords_to_image(gray, (left - x, top - y, right - x, bottom - y))
+        if other is not None:
+            left, top, right, bottom = other
+            own[top:bottom, left:right] = False
+    active = own & ((region > 0) if fill is None else fill[0][roi])
+    if not active.any():
+        return fill
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((gray < _PAPER_LIGHT).astype(np.uint8))
+    keep = np.zeros_like(gray)
+    for i in np.unique(labels[active]):
+        if not i:
+            continue
+        a, b, w, h, area = stats[i]
+        if max(w, h) < em or area > .25 * em * max(w, h):
+            continue
+        component = (x + a, y + b, x + a + w, y + b + h)
+        if _box_overhang(component, box) < .25 * em:
+            continue
+        part = labels[b:b + h, a:a + w] == i
+        line = max(w, h) >= 2 * em and min(w, h) < .15 * em
+        if line or _arrow_head(part) or _arrow_head(part.T):
+            keep[b:b + h, a:a + w][part] = 1
+    if not keep.any():
+        return fill
+    guard = (keep > 0) | ((cv2.dilate(keep, np.ones((5, 5), np.uint8)) > 0) & (gray >= _PAPER_LIGHT))
+    region[guard & own] = 0
+    if fill is not None:
+        fill[0][roi][guard & own] = False
+        return fill
+    # 흰 바탕에 남긴 그림 선을 지우기 모델이 글자 자리로 연장하지 않게 한다.
+    erase = (region > 0) & own
+    ring = (cv2.dilate(erase.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & ~erase & ~guard
+    if np.count_nonzero(ring) >= _FLAT_MIN_RING and (gray[ring] >= _FLAT_LIGHT).mean() >= _FLAT_SHARE:
+        page_fill = np.zeros_like(mask, bool)
+        page_fill[roi] = erase
+        return page_fill, _paper_median(crop, ring)
+    return None
+
+
+def _clean_numbered_rows(page, result, mask):
+    """분리한 번호 옆의 고른 밝은 바탕에서 지운 글 안쪽에 남은 짧은 흔적만 완화한다."""
+    if not page.label_boxes:
+        return
+    for text in page.freeform_texts:
+        box = _clip_coords_to_image(result, text.text_box)
+        if box is None:
+            continue
+        x, y, r, b = box
+        if not any(top == y and 0 <= x - right < bottom - top and bottom <= b
+                   for _, top, right, bottom in page.label_boxes):
+            continue
+        area = result[y:b, x:r]
+        if not _is_grayscale(area):
+            continue
+        gray = cv2.cvtColor(area, cv2.COLOR_RGB2GRAY)
+        low, mid, high = np.percentile(gray, [10, 50, 90])
+        if mid < 160 or high - low > 48:
+            continue
+        _, ids, stats, _ = cv2.connectedComponentsWithStats((gray < mid - 24).astype(np.uint8))
+        left, top, width, height, size = stats.T
+        inner = ((left > 0) & (top > 0) & (left + width < r - x) & (top + height < b - y)
+                 & (width < (b - y)) & (height < b - y) & (size >= 2))
+        inner[0] = False
+        # 칸선처럼 상자 밖으로 이어지는 획과 지우기 범위 밖의 그림은 건드리지 않는다.
+        active = mask[y:b, x:r] > 0
+        inner[ids[~active]] = False
+        residual = inner[ids]
+        if not residual.any() or residual.mean() > 0.08:
+            continue
+        expanded = cv2.dilate(residual.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        smooth = cv2.medianBlur(area, 13)
+        inside = expanded & active
+        area[inside] = smooth[inside]
+
+
+def _restore_original_ink(page, result):
+    """지우기 모델이 이웃 획을 따라 그리지 않도록 합성 뒤에 보존할 원문 획만 되돌린다."""
+    boxes = [*page.untouched_boxes, *page.label_boxes]
+    if not boxes:
+        return
+    erase_boxes = [text.text_box for text in page.text_elements()]
+    image = page.image_rgb
+    for box in boxes:
+        bounds = _clip_coords_to_image(image, box)
+        if bounds is None:
+            continue
+        x, y, r, b = bounds
+        roi = np.s_[y:b, x:r]
+        if np.array_equal(result[roi], image[roi]):
+            continue
+
+        left, top = max(0, x - 3), max(0, y - 3)
+        gray = cv2.cvtColor(image[top:b + 3, left:r + 3], cv2.COLOR_RGB2GRAY)
+        cell = np.s_[y - top:b - top, x - left:r - left]
+        background = np.median(gray[cell])
+        if background < 128:  # 어두운 바탕의 흰 글씨
+            gray = 255 - gray
+            background = 255 - background
+        ink = gray < min(200, background - 48)
+        count, labels = cv2.connectedComponents(ink.astype(np.uint8))
+        # 망점은 거르되 대비가 큰 점과 끊어진 가는 획은 남긴다.
+        keep = np.bincount(labels.ravel(), minlength=count) >= 3
+        keep[labels[gray < background - 96]] = True
+        keep[0] = False
+        # 두 줄의 상자가 겹쳐도 이웃 글에서 넘어온 획은 지워야 한다.
+        neighbour = np.zeros_like(ink)
+        for x1, y1, x2, y2 in erase_boxes:
+            if x1 < r + 3 and y1 < b + 3 and x2 > left and y2 > top:
+                neighbour[max(0, int(y1) - top):int(np.ceil(y2)) - top,
+                          max(0, int(x1) - left):int(np.ceil(x2)) - left] = True
+        neighbour[cell] = False
+        keep[labels[neighbour]] = False
+        strokes = keep[labels[cell]]
+        if np.array_equal(result[roi][strokes], image[roi][strokes]):
+            continue
+        protected = cv2.dilate(strokes.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        result[roi][protected] = image[roi][protected]
+
+
+def _bubble_regions(page_data, bubble_pad):
+    return [(_expand_box_within(b.text_element.text_box, bubble_pad, b.bubble_box), b.bubble_box)
+            for b in page_data.speech_bubbles]
+
+
+def _bubble_glyphs(page_data, text_mask_model, bubble_erase_entries):
+    bubble_boxes = [_clip_coords_to_image(page_data.image_rgb, expanded_box) for expanded_box, _ in bubble_erase_entries]
+    bubble_entries = [(bubble.text_element, box) for bubble, box in zip(page_data.speech_bubbles, bubble_boxes)
+                      if box is not None]
+    bubble_glyphs = _glyph_masks(text_mask_model, page_data.image_rgb, [box for _, box in bubble_entries])
+    return bubble_boxes, bubble_entries, bubble_glyphs
+
+
+def _crop_glyphs(page_data, text_mask_model, bubble_erase_entries):
+    bubble_crops = [_bubble_crop_box(page_data.image_rgb, bubble_box) for _, bubble_box in bubble_erase_entries]
+    valid_crops = [box for box in bubble_crops if box is not None]
+    crop_glyphs = _glyph_masks(text_mask_model, page_data.image_rgb, valid_crops)
+    return bubble_crops, crop_glyphs
+
+
+def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, freeform_pad: int, prepared=None):
     """한 쪽에서 지울 곳을 정하고 원문 글자 모양을 잰다. 지울 글자가 없으면 None.
 
     (지울 박스, 합성 소유 영역, 쪽 마스크, 말풍선 흰 바탕 칠하기 [(칠할 픽셀, 색)], 말풍선 밖 (대사, 박스),
-    말풍선 밖 글자 모양 마스크, 흑백 여부). 소유 영역 밖 픽셀은 그 패치가 절대 덮어쓰지 않는다 — 공유 마스크 때문에 큰 패치
+    말풍선 밖 글자 모양 마스크, 말풍선 글의 ((대사, 박스), 글자 모양 마스크), 흑백 여부). 소유 영역 밖 픽셀은 그 패치가 절대 덮어쓰지 않는다 — 공유 마스크 때문에 큰 패치
     (축소→복원으로 화질이 떨어진 것)가 이웃 말풍선 영역을 흐릿한 버전으로 덮어쓰는 사고를 막는다.
     """
     all_coords_to_erase = []
     own_regions = []
-    bubble_erase_entries = []
-    for bubble in page_data.speech_bubbles:
-        expanded_box = _expand_box_within(bubble.text_element.text_box, bubble_pad, bubble.bubble_box)
-        bubble_erase_entries.append((expanded_box, bubble.bubble_box))
+    bubble_erase_entries = _bubble_regions(page_data, bubble_pad) if prepared is None else prepared[0]
+    for bubble, (expanded_box, bubble_box) in zip(page_data.speech_bubbles, bubble_erase_entries):
+        bubble.text_element.ruled_box = None
         all_coords_to_erase.append(expanded_box)
         own_regions.append([
-            min(expanded_box[0], bubble.bubble_box[0]),
-            min(expanded_box[1], bubble.bubble_box[1]),
-            max(expanded_box[2], bubble.bubble_box[2]),
-            max(expanded_box[3], bubble.bubble_box[3]),
+            min(expanded_box[0], bubble_box[0]),
+            min(expanded_box[1], bubble_box[1]),
+            max(expanded_box[2], bubble_box[2]),
+            max(expanded_box[3], bubble_box[3]),
         ])
     freeform_entries = []
     freeform_slots = []  # all_coords_to_erase에서 그 말풍선 밖 글자의 자리
@@ -937,13 +2398,14 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
 
     # 글자 모양 마스크(넓히기 전) — 말풍선 밖 글자 지우기와 원문 글자 모양 실측에 함께 쓴다
     freeform_glyphs = _glyph_masks(text_mask_model, page_data.image_rgb, freeform_boxes)
-    bubble_boxes = [_clip_coords_to_image(page_data.image_rgb, expanded_box) for expanded_box, _ in bubble_erase_entries]
-    bubble_entries = [(bubble.text_element, box) for bubble, box in zip(page_data.speech_bubbles, bubble_boxes)
-                      if box is not None]
-    bubble_glyphs = _glyph_masks(text_mask_model, page_data.image_rgb, [box for _, box in bubble_entries])
+    if prepared is None:
+        bubble_boxes, bubble_entries, bubble_glyphs = _bubble_glyphs(page_data, text_mask_model, bubble_erase_entries)
+    else:
+        _, (bubble_boxes, bubble_entries, receive), (bubble_crops, receive_crops) = prepared
+        bubble_glyphs = receive() if bubble_entries else []
     _measure_looks(page_data.image_rgb, freeform_entries, freeform_glyphs, freeform=True)
     _measure_looks(page_data.image_rgb, bubble_entries, bubble_glyphs)
-    grayscale = _is_grayscale(page_data.image_rgb)
+    grayscale = prepared is not None or _is_grayscale(page_data.image_rgb)
     if not grayscale:
         _measure_tints(text_mask_model, page_data.image_rgb,
                        [element for element, _ in bubble_entries + freeform_entries])
@@ -953,13 +2415,20 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
     glyph_of = dict(zip((index for index, box in enumerate(bubble_boxes) if box is not None), bubble_glyphs))
     # 흰 테두리를 두른 검은 글자가 검게 칠한 상자에 들었으면 테두리째 상자 색으로 메운다 — 흰 바탕 말풍선으로 다루지 않는다
     rim_fills = {}
+    # 흰 테두리를 두른 검은 글자가 밝지 않은 바탕에 놓인 말풍선 — 테두리를 흰 종이로 보고 칠하지 않는다.
+    # 검은 선으로 닫힌 흰 바탕은 글자 테두리가 아니라 작은 흰 말풍선이라 그대로 흰 종이로 다룬다
+    off_paper = set()
     for index, (bubble, (expanded_box, bubble_box)) in enumerate(zip(page_data.speech_bubbles, bubble_erase_entries)):
         look = bubble.text_element.look or {}
         if look.get("polarity") == "dark" and look.get("outline"):
             rim_fill = _dark_box_rim_fill(page_data.image_rgb, expanded_box, bubble_box)
             if rim_fill is not None:
                 rim_fills[index] = rim_fill
-    papers = [None if index in rim_fills else _bubble_paper(page_data.image_rgb, expanded_box, bubble_box, glyph_of.get(index))
+            elif (not _light_ground(page_data.image_rgb, expanded_box, bubble_box)
+                  and not _lined_paper(page_data.image_rgb, expanded_box, bubble_box)):
+                off_paper.add(index)
+    papers = [None if index in rim_fills or index in off_paper
+              else _bubble_paper(page_data.image_rgb, expanded_box, bubble_box, glyph_of.get(index))
               for index, (expanded_box, bubble_box) in enumerate(bubble_erase_entries)]
     bubble_masks = _off_paper_erase_masks(page_data.image_rgb, bubble_erase_entries, bubble_boxes, bubble_glyphs, papers)
     box_coords = [expanded_box for (expanded_box, _), mask in zip(bubble_erase_entries, bubble_masks) if mask is None]
@@ -974,7 +2443,17 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
     all_text_boxes = ([b.text_element.text_box for b in page_data.speech_bubbles]
                       + [t.text_box for t in page_data.freeform_texts]
                       + list(getattr(page_data, "untouched_boxes", [])))  # 원문으로 둘 글자 (pipeline이 붙임)
-    for (ff_text, box), slot, glyph_mask in zip(freeform_entries, freeform_slots, glyph_masks):
+    fills = []
+    for (ff_text, box), slot, glyph_mask, glyph in zip(freeform_entries, freeform_slots, glyph_masks, freeform_glyphs):
+        # 독립 번호판 옆 흰 종이의 제목은 판 무늬가 번지지 않도록 종이색으로 직접 칠한다.
+        x, y, r, b = map(int, ff_text.text_box)
+        if any((r == left or x == right) and y <= top < bottom <= b
+               for left, top, right, bottom in page_data.panel_boxes):
+            paper = page_data.image_rgb[y:b, x:r]
+            fill = np.zeros_like(full_page_mask, dtype=bool)
+            fill[y:b, x:r] = True
+            fills.append((fill, np.median(paper[[0, -1]], axis=(0, 1)).astype(np.uint8)))
+            continue
         if glyph_mask is None:
             continue
         keep_out = [b for b in all_text_boxes if b is not ff_text.text_box]
@@ -983,16 +2462,27 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
         if grown is not None:
             all_coords_to_erase[slot] = list(grown)
             own_regions[slot] = list(grown)
+        _complete_dots(page_data.image_rgb, full_page_mask, ff_text, box)
+        _add_mark_strokes(page_data.image_rgb, full_page_mask, ff_text, box, glyph, None)
+        fill = _framed_paper_fill(page_data.image_rgb, full_page_mask, box, grown or box, glyph, keep_out)
+        fill = _keep_side_lines(page_data.image_rgb, full_page_mask, ff_text, box, grown or box, keep_out, fill)
+        if fill is not None:
+            fills.append(fill)
     # 박스 곁에 남은 후리가나·첨자 같은 미탐지 글자 조각을 마스크로 흡수 — 글자 모양 모델로 그림 선은 거른다
-    bubble_crops = [_bubble_crop_box(page_data.image_rgb, bubble_box) for _, bubble_box in bubble_erase_entries]
-    valid_crops = [box for box in bubble_crops if box is not None]
-    crop_glyphs = iter(_glyph_masks(text_mask_model, page_data.image_rgb, valid_crops))
+    if prepared is None:
+        bubble_crops, crop_glyphs = _crop_glyphs(page_data, text_mask_model, bubble_erase_entries)
+    else:
+        crop_glyphs = receive_crops() if receive_crops else []
+    crop_glyphs = iter(crop_glyphs)
+    crop_masks = []
     absorbed_pieces = []
     for (expanded_box, bubble_box), crop_box in zip(bubble_erase_entries, bubble_crops):
         glyph = next(crop_glyphs) if crop_box is not None else None
+        crop_masks.append(glyph)
         absorbed_pieces.append(_absorb_residual_ink(page_data.image_rgb, full_page_mask, expanded_box, bubble_box, glyph))
     # 흰 바탕 말풍선은 지울 곳을 흰 바탕 안으로 줄인다 — 글자 모양으로 지우는 말풍선은 삐져나온 곳을 따로 다루지 않는다
-    fills = []
+    erase_text_boxes = ([b.text_element.text_box for b in page_data.speech_bubbles]
+                        + [t.text_box for t in page_data.freeform_texts])
     for index, (paper, bubble_mask, absorbed) in enumerate(zip(papers, bubble_masks, absorbed_pieces)):
         fill = None
         expanded_box, bubble_box = bubble_erase_entries[index]
@@ -1001,9 +2491,25 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
             # 넓혀 찾은 흰 바탕으로 칠할 수 없으면 말풍선 상자 안만 보는 원래 방식으로 돌아간다
             wide_paper = _bubble_paper(page_data.image_rgb, expanded_box, bubble_box, glyph_of.get(index), wide=True)
             fill = _bubble_paper_fill(page_data.image_rgb, full_page_mask, wide_paper, spill=True, absorbed=absorbed,
-                                      keep_text_outside=True)
+                                      keep_text_outside=True, text_boxes=erase_text_boxes)
         if fill is None:
-            fill = _bubble_paper_fill(page_data.image_rgb, full_page_mask, paper, spill=bubble_mask is None, absorbed=absorbed)
+            fill = _bubble_paper_fill(page_data.image_rgb, full_page_mask, paper, spill=bubble_mask is None, absorbed=absorbed,
+                                      text_boxes=erase_text_boxes)
+        if fill is None and paper is not None and not _paper_closed(paper.interior):
+            # 테두리 선의 가는 틈으로 흰 바탕이 밖으로 샌 말풍선 — 틈을 막은 흰 바탕으로 한 번 더 본다
+            fill = _bubble_paper_fill(page_data.image_rgb, full_page_mask, _gap_sealed(paper), spill=bubble_mask is None,
+                                      absorbed=absorbed, text_boxes=erase_text_boxes)
+        if fill is None and bubble_mask is None and bubble_boxes[index] is not None and index not in rim_fills:
+            others = erase_text_boxes[:index] + erase_text_boxes[index + 1:] + list(page_data.untouched_boxes)
+            fill = _ruled_paper_fill(page_data.image_rgb, full_page_mask, paper, bubble_boxes[index], others,
+                                     page_data.speech_bubbles[index].text_element)
+        if bubble_mask is None and index not in rim_fills:
+            others = bubble_boxes[:index] + bubble_boxes[index + 1:] + freeform_boxes
+            _keep_crossing_ink(page_data.image_rgb, paper, bubble_crops[index], crop_masks[index],
+                               full_page_mask, fill, others, absorbed)
+        if index not in rim_fills:
+            _add_mark_strokes(page_data.image_rgb, full_page_mask, page_data.speech_bubbles[index].text_element,
+                              bubble_boxes[index], glyph_of.get(index), fill)
         if fill is not None:
             fills.append(fill)
     for index, rim_fill in rim_fills.items():
@@ -1011,7 +2517,7 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
             x1, y1, x2, y2 = bubble_boxes[index]
             full_page_mask[y1:y2, x1:x2] = 0
         fills.append(rim_fill)
-    return all_coords_to_erase, own_regions, full_page_mask, fills, freeform_entries, freeform_glyphs, grayscale
+    return all_coords_to_erase, own_regions, full_page_mask, fills, freeform_entries, freeform_glyphs, (bubble_entries, bubble_glyphs), grayscale
 
 
 def _context_patches(image_rgb, full_page_mask, coords_to_erase, own_regions):
@@ -1044,12 +2550,15 @@ def _context_patches(image_rgb, full_page_mask, coords_to_erase, own_regions):
     return patches
 
 
-def _paste_patch(page_rgb, inpainted_patch, patch_mask, coords, own_region):
+def _paste_patch(page_rgb, inpainted_patch, patch_mask, coords, own_region, *, grayscale=False):
     """지운 패치를 쪽에 붙인다 — 마스크 ∩ 자기 소유 영역 픽셀만 교체해 글자 주변 원본 그림을 보존하고,
     다른 박스 영역을 (화질이 다른) 이 패치 결과로 덮어쓰지 않는다."""
     ctx_x1, ctx_y1, ctx_x2, ctx_y2 = coords
     h, w = ctx_y2 - ctx_y1, ctx_x2 - ctx_x1
     if inpainted_patch.shape[0] != h or inpainted_patch.shape[1] != w:
+        if grayscale:
+            inpainted_patch = cv2.cvtColor(cv2.cvtColor(inpainted_patch, cv2.COLOR_RGB2GRAY), cv2.COLOR_GRAY2RGB)
+            grayscale = False
         inpainted_patch = cv2.resize(inpainted_patch, (w, h), interpolation=cv2.INTER_LANCZOS4)
 
     region = page_rgb[ctx_y1:ctx_y2, ctx_x1:ctx_x2]
@@ -1063,6 +2572,8 @@ def _paste_patch(page_rgb, inpainted_patch, patch_mask, coords, own_region):
     roi = np.s_[sy1:sy2, sx1:sx2]
     active = patch_mask[roi] > 127
     dst, src = region[roi], inpainted_patch[roi]
+    if grayscale:  # 실제 붙일 사각에서만 지우기 모델이 만든 옅은 색을 없앤다.
+        src = cv2.cvtColor(cv2.cvtColor(src, cv2.COLOR_RGB2GRAY), cv2.COLOR_GRAY2RGB)
     if (dst.dtype == src.dtype == np.uint8 and dst.strides[1:] == (3, 1)
             and dst.strides[0] >= dst.shape[1] * 3 and not np.may_share_memory(src, dst)):
         cv2.copyTo(src, active.view(np.uint8), dst)
@@ -1122,7 +2633,16 @@ def _canvas_batches(patch_mask_list, target_size):
     return batches
 
 
-def erase_patches_in_batch(lama_model, patch_mask_list, target_size=512):
+def _stack_canvases(canvases, pinned):
+    """바이트 캔버스는 고정 메모리에 바로 모아 다음 묶음 준비와 전송을 겹친다."""
+    if pinned and all(c.dtype == np.uint8 for c in canvases):
+        batch = torch.empty((len(canvases), *canvases[0].shape), dtype=torch.uint8, device="cpu", pin_memory=True)
+        np.stack(canvases, out=batch.numpy())
+        return batch
+    return torch.from_numpy(np.stack(canvases))
+
+
+def erase_patches_in_batch(lama_model, patch_mask_list, target_size=512, *, collected=None):
     """(이미지, 마스크) 조각 리스트를 받아 일괄적으로 텍스트를 제거합니다. target_size는 가장 작은 캔버스의 한 변."""
     if not patch_mask_list:
         return []
@@ -1133,6 +2653,23 @@ def erase_patches_in_batch(lama_model, patch_mask_list, target_size=512):
     cuda_bytes = str(getattr(lama_model, "device", "")).startswith("cuda")
     if cuda_bytes:
         divisor = torch.tensor(255.0, dtype=torch.float32, device=lama_model.device)
+
+    pending = None
+
+    def collect(batch):
+        indexes, output, metas, ready = batch
+        if ready is not None:
+            ready.synchronize()
+        for index, canvas_out, (w, h, new_w, new_h, scale) in zip(indexes, output.numpy(), metas):
+            crop = canvas_out[:new_h, :new_w]
+            if scale < 1.0:
+                crop = cv2.resize(crop, (w, h), interpolation=cv2.INTER_LANCZOS4)
+            elif ready is not None:
+                # 작은 조각 때문에 고정 메모리 묶음 전체를 계속 잡아 두지 않는다.
+                crop = crop.copy()
+            all_output_patches[index] = crop
+        if collected is not None:
+            collected(indexes, all_output_patches)
 
     for canvas, indexes in tqdm(_canvas_batches(patch_mask_list, target_size), desc="Inpainting Batches"):
         img_canvases = []
@@ -1145,13 +2682,13 @@ def erase_patches_in_batch(lama_model, patch_mask_list, target_size=512):
             mask_canvases.append(mask_canvas)
             metas.append(meta)
 
-        raw = torch.from_numpy(np.stack(img_canvases)).permute(0, 3, 1, 2)
-        masks = torch.from_numpy(np.stack(mask_canvases)).unsqueeze(1)
+        raw = _stack_canvases(img_canvases, cuda_bytes).permute(0, 3, 1, 2)
+        masks = _stack_canvases(mask_canvases, cuda_bytes).unsqueeze(1)
         if cuda_bytes and raw.dtype == masks.dtype == torch.uint8:
-            # Tensor division matches CPU division for all 256 byte values.
-            # A scalar divisor on CUDA can instead multiply by the reciprocal.
-            img_batch = raw.to(lama_model.device).float().div_(divisor)
-            mask_batch = (masks.to(lama_model.device) > 127).float()
+            # 텐서로 나누면 가능한 모든 바이트 값에서 CPU 계산과 일치한다.
+            # CUDA에서 상수로 나누면 역수를 곱하는 계산으로 바뀔 수 있다.
+            img_batch = raw.to(lama_model.device, non_blocking=True).float().div_(divisor)
+            mask_batch = (masks.to(lama_model.device, non_blocking=True) > 127).float()
         else:
             img_batch = raw.float().div_(255.0).to(lama_model.device)
             mask_batch = torch.from_numpy((masks.numpy() > 127).astype(np.float32)).to(lama_model.device)
@@ -1159,21 +2696,31 @@ def erase_patches_in_batch(lama_model, patch_mask_list, target_size=512):
         with torch.inference_mode():
             inpainted_batch = lama_model.model(img_batch, mask_batch)
 
-        out_np = (
+        output = (
             inpainted_batch.clamp(0, 1)
             .mul(255.0)
             .round()
             .to(torch.uint8)
             .permute(0, 2, 3, 1)
-            .cpu()
-            .numpy()
         )
+        # 같은 스트림에서 받은 직후의 이벤트만 기다린다. 다음 추론을 먼저 제출해 CPU 대기를 줄인다.
+        ready = None
+        if output.is_cuda:
+            stream = torch.cuda.current_stream(output.device)
+            output = output.to("cpu", non_blocking=True)
+            ready = stream.record_event()
+        else:
+            output = output.cpu()
+        if pending is not None:
+            collect(pending)
+        if ready is None:
+            collect((indexes, output, metas, ready))
+            pending = None
+        else:
+            pending = indexes, output, metas, ready
 
-        for index, canvas_out, (w, h, new_w, new_h, scale) in zip(indexes, out_np, metas):
-            crop = canvas_out[:new_h, :new_w]
-            if scale < 1.0:
-                crop = cv2.resize(crop, (w, h), interpolation=cv2.INTER_LANCZOS4)
-            all_output_patches[index] = crop
+    if pending is not None:
+        collect(pending)
 
     logger.info("배치 Inpainting 완료.")
     return all_output_patches

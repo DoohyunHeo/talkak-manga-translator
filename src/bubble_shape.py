@@ -2,10 +2,19 @@
 import cv2
 import numpy as np
 
+from src.bubble_contours import (
+    shape_solidity as _from_shape_solidity,
+    hollow_count as _from_hollow_count,
+    sharp_corners as _from_sharp_corners,
+)
+
 # 말풍선 가운데 띠(높이의 가운데 이 비율)에서 가운데를 지나는 흰 구간 폭의 하위 20%를 안쪽 폭으로 본다.
 # 물결·뾰족 테두리는 탐지 상자 안쪽으로 들어와 있어 상자 기준 폭으로는 글자가 테두리에 닿는다
 _INNER_BAND = 0.6
 _INNER_WHITE = 200
+
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+INNER_WHITE = _INNER_WHITE
 
 
 def inner_width(gray, bubble_box):
@@ -19,26 +28,39 @@ def inner_width(gray, bubble_box):
         return None
     cx = (x1 + x2) // 2
     band = int((y2 - y1) * (1 - _INNER_BAND) / 2)
-    widths = []
-    for y in range(y1 + band, y2 - band, 2):
-        row = gray[y, x1:x2] >= _INNER_WHITE
-        c = cx - x1
-        if not row[c]:
-            continue
-        left = c - int(np.argmin(row[c::-1])) if not row[:c + 1].all() else 0
-        right = c + int(np.argmin(row[c:])) if not row[c:].all() else len(row)
-        widths.append(right - left)
-    return float(np.percentile(widths, 20)) if len(widths) >= 5 else None
+    rows = gray[y1 + band:y2 - band:2, x1:x2] >= _INNER_WHITE
+    c = cx - x1
+    rows = rows[rows[:, c]]
+    if len(rows) < 5:
+        return None
+    # 줄마다 가운데에서 처음 끊긴 곳을 함께 찾아 이전과 같은 폭을 잰다.
+    left, right = rows[:, c::-1], rows[:, c:]
+    starts = np.where(left.all(axis=1), 0, c - np.argmin(left, axis=1))
+    ends = np.where(right.all(axis=1), rows.shape[1], c + np.argmin(right, axis=1))
+    return float(np.percentile(ends - starts, 20))
 
 
 # 말풍선 안쪽 흰 영역 — 글자 자리를 품은 흰 덩어리의 구멍(지우고 남은 얼룩)을 메운 모양. 흰 덩어리가 말풍선 상자 넓이의
 # _INTERIOR_MIN_SHARE보다 작으면(검은·톤 말풍선) 쓰지 않는다
 _INTERIOR_MIN_SHARE = 0.3
 _INTERIOR_PAD = 4
+_INTERIOR_BRIDGE = 7         # 안쪽으로 뻗은 이보다 가는 선은 안쪽으로 친다
+_INTERIOR_BRIDGE_DEPTH = 14  # 그런 선 가운데 테두리에서 이만큼 넘게 들어온 것만
+_SHOW_THROUGH_RATIO = 0.5    # 가운데를 지나는 흰 구간이 메운 안쪽 폭의 이 배 밑이면 속에 그림이 비치는 말풍선
 
 
-def bubble_interior(gray, bubble_box, text_box):
-    """(안쪽 흰 영역에서 테두리까지 거리 지도, 지도의 쪽 좌표 x, y) 또는 None."""
+def _shows_through(gray, bubble_box, region):
+    """말풍선 가운데를 지나는 흰 구간(inner_width)이 구멍을 메운 안쪽 폭보다 훨씬 좁은가 — 속에 그림·톤이 깔려 있다."""
+    filled = interior_width((region,))
+    if filled is None:
+        return False
+    inner = inner_width(gray, bubble_box)
+    return inner is not None and inner < _SHOW_THROUGH_RATIO * filled
+
+
+def bubble_interior(gray, bubble_box, text_box, bridged=False):
+    """(안쪽 흰 영역에서 테두리까지 거리 지도, 지도의 쪽 좌표 x, y) 또는 None. bridged면 글을 지운 그림에서 속이 비치는
+    말풍선의 안쪽으로 뻗은 가는 그림 선도 안쪽으로 친다."""
     if gray is None:
         return None
     h, w = gray.shape
@@ -58,6 +80,20 @@ def bubble_interior(gray, bubble_box, text_box):
     _, rest = cv2.connectedComponents((~region).astype(np.uint8), connectivity=8)
     edge = set(np.unique(np.concatenate([rest[0], rest[-1], rest[:, 0], rest[:, -1]]))) - {0}
     region |= (rest > 0) & ~np.isin(rest, list(edge))  # 가장자리에 닿지 않는 조각은 구멍 — 메운다
+    if bridged and _shows_through(gray, bubble_box, region):
+        # 속이 비치는 말풍선 — 테두리에서 안쪽 깊이 뻗은 가는 그림 선도 메운다 (글 줄이 그 선에서 끊긴 것으로 재지 않게).
+        # 테두리를 따라 얕게 팬 홈은 그대로 둔다
+        size = _INTERIOR_BRIDGE
+        closed = cv2.morphologyEx(np.pad(region.astype(np.uint8), size), cv2.MORPH_CLOSE,
+                                  cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))[size:-size, size:-size]
+        lines = (closed > 0) & ~region
+        if lines.any():
+            depth = cv2.distanceTransform(closed, cv2.DIST_L2, 3)
+            count, parts = cv2.connectedComponents(lines.astype(np.uint8), connectivity=8)
+            deepest = np.zeros(count, dtype=np.float32)
+            np.maximum.at(deepest, parts.ravel(), depth.ravel())
+            deepest[0] = 0
+            region |= (deepest >= _INTERIOR_BRIDGE_DEPTH)[parts]
     if region.sum() < _INTERIOR_MIN_SHARE * (bubble_box[2] - bubble_box[0]) * (bubble_box[3] - bubble_box[1]):
         return None
     return cv2.distanceTransform(region.astype(np.uint8), cv2.DIST_L2, 3), x1, y1
@@ -173,13 +209,7 @@ _SMOOTH_MIN_SOLIDITY = 0.95
 
 def _shape_solidity(interior):
     """안쪽 흰 모양 넓이 ÷ 그 모양을 감싼 볼록한 테두리 넓이 — 잴 수 없으면 None."""
-    region = (interior[0] > 0).astype(np.uint8)
-    contours, _ = cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        return None
-    contour = max(contours, key=cv2.contourArea)
-    hull = cv2.contourArea(cv2.convexHull(contour))
-    return cv2.contourArea(contour) / hull if hull > 0 else None
+    return _from_shape_solidity(interior)
 
 
 def is_smooth_shape(interior):
@@ -199,17 +229,7 @@ _HOLLOW_MIN_SHARE = 0.1
 
 def _hollow_count(interior):
     """흰 모양과 그 볼록한 테두리 사이 빈 곳(가시 사이 골·꼬리 양옆)의 수 — 가장 큰 빈 곳의 _HOLLOW_MIN_SHARE 이상만."""
-    region = (interior[0] > 0).astype(np.uint8)
-    contours, _ = cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        return 0
-    contour = max(contours, key=cv2.contourArea)
-    body, hull = np.zeros_like(region), np.zeros_like(region)
-    cv2.drawContours(body, [contour], -1, 1, thickness=cv2.FILLED)
-    cv2.drawContours(hull, [cv2.convexHull(contour)], -1, 1, thickness=cv2.FILLED)
-    count, _, stats, _ = cv2.connectedComponentsWithStats(((hull > 0) & (body == 0)).astype(np.uint8), connectivity=8)
-    areas = stats[1:count, cv2.CC_STAT_AREA]
-    return int((areas >= _HOLLOW_MIN_SHARE * areas.max()).sum()) if areas.size else 0
+    return _from_hollow_count(interior, _HOLLOW_MIN_SHARE)
 
 
 # 각진 말풍선(곧거나 살짝 들어간 변이 뾰족한 모서리에서 꺾이는 다각형·톱니 상자)은 볼록한 테두리를 거의 채워
@@ -254,27 +274,7 @@ def _crossed_share(gray, interior, text_box):
 
 def _sharp_corners(interior):
     """흰 모양 테두리에서 (바깥으로 뾰족한 모서리 수, 안으로 패인 골 수)."""
-    region = (interior[0] > 0).astype(np.uint8)
-    contours, _ = cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    if not contours:
-        return 0, 0
-    outline = max(contours, key=cv2.contourArea)[:, 0, :].astype(float)
-    steps = np.linalg.norm(np.diff(np.vstack([outline, outline[:1]]), axis=0), axis=1)
-    length = float(steps.sum())
-    travelled = np.concatenate([[0.0], np.cumsum(steps)[:-1]])
-    marks = np.searchsorted(travelled, np.arange(0.0, length, max(2.0, length * _CORNER_STEP)))
-    points = outline[np.clip(marks, 0, len(outline) - 1)]
-    if len(points) < 8:
-        return 0, 0
-    before, after = points - np.roll(points, 1, axis=0), np.roll(points, -1, axis=0) - points
-    turn = np.degrees(np.arctan2(before[:, 0] * after[:, 1] - before[:, 1] * after[:, 0], (before * after).sum(axis=1)))
-    if turn.sum() < 0:  # 테두리를 도는 방향과 상관없이 바깥으로 꺾이는 쪽이 양수가 되게
-        turn = -turn
-
-    def peaks(values):
-        return int(((values >= _CORNER_SHARP) & (values >= np.roll(values, 1)) & (values > np.roll(values, -1))).sum())
-
-    return peaks(turn), peaks(-turn)
+    return _from_sharp_corners(interior, _CORNER_STEP, _CORNER_SHARP)
 
 
 def is_burst_shape(interior):

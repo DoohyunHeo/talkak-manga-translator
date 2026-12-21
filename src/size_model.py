@@ -38,15 +38,19 @@ class _SizeNet(nn.Module):
         return self.head(pooled).squeeze(1), self.head_w(pooled).squeeze(1)
 
 
-def _letterbox(crop):
-    """(넣은 그림 float32 0~1, 넣은 배율)."""
+# 회색 화소의 모든 가능한 값에 기존 실수 변환을 같은 순서로 적용한다.
+_NORMALIZED = ((np.arange(256, dtype=np.float32) / 255.0) - 0.5) / 0.25
+
+
+def _letterbox(crop, canvas):
+    """흰 바탕에 회색 조각을 넣고 배율을 돌려준다."""
     gray = crop.convert("L")
     w, h = gray.size
     scale = SIZE / max(w, h)
     nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
-    canvas = Image.new("L", (SIZE, SIZE), 255)
-    canvas.paste(gray.resize((nw, nh), Image.BILINEAR), ((SIZE - nw) // 2, (SIZE - nh) // 2))
-    return np.asarray(canvas, dtype=np.float32) / 255.0, scale
+    x, y = (SIZE - nw) // 2, (SIZE - nh) // 2
+    canvas[y:y + nh, x:x + nw] = np.asarray(gray.resize((nw, nh), Image.BILINEAR))
+    return scale
 
 
 def _checkpoint_key(path):
@@ -76,10 +80,17 @@ class SizeModel:
         """조각마다 (원문 글자 칸 크기 px, 획 두께 ÷ 글자 칸). 너무 작은 조각은 (None, None)."""
         out = [(None, None)] * len(crops)
         todo = [i for i, c in enumerate(crops) if c is not None and min(c.size) >= _MIN_CROP_PX]
+        if not todo:
+            return out
+        table = torch.from_numpy(_NORMALIZED).to(self.device)
         for start in range(0, len(todo), BATCH):
             chunk = todo[start:start + BATCH]
-            arrays, scales = zip(*(_letterbox(crops[i]) for i in chunk))
-            x = torch.from_numpy((np.stack(arrays) - 0.5) / 0.25)[:, None].to(self.device).repeat(1, 3, 1, 1)
+            # 한 묶음의 바탕을 한 번만 만들고 장치로는 화소당 한 바이트만 보낸다.
+            pixels = np.full((len(chunk), SIZE, SIZE), 255, dtype=np.uint8)
+            scales = [_letterbox(crops[i], pixels[j]) for j, i in enumerate(chunk)]
+            indices = torch.from_numpy(pixels).to(self.device).int().flatten()
+            x = table.index_select(0, indices).view(-1, 1, SIZE, SIZE).repeat(1, 3, 1, 1)
+            del indices
             with torch.inference_mode():
                 size_logs, weight_logs = self.net(x.half() if self.half else x)
             for i, value, weight, scale in zip(chunk, size_logs.float().cpu().numpy(), weight_logs.float().cpu().numpy(), scales):

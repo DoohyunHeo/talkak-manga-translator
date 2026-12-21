@@ -1,8 +1,11 @@
 """말풍선 밖 글의 식자 준비 — 글자 모양과 테두리를 정하고, 이웃 글과 긴 세로 캡션을 살핀다."""
 from dataclasses import replace
+import cv2
 import numpy as np
 from src import config
+from src.data_models import AUTO_WEIGHT
 from src.text_layout import (
+    rewrap_horizontal_at_size,
     apply_text_look, color_lightness, resolve_freeform_style, vertical_candidate,
 )
 from src.font_strokes import glyph_stroke_px, with_stroke_floor
@@ -27,6 +30,95 @@ def _title_rim(style, font_size, dialogue_px):
         return style
     width = min(_TITLE_RIM_PX[1], max(_TITLE_RIM_PX[0], _TITLE_RIM_RATIO * float(font_size)))
     return replace(style, stroke_width=max(style.stroke_width, width))
+
+
+# 원문이 테두리 없이 쓴 글(look["bare"]에 그릴 글자색의 극성이 든 글)은 테두리 없이 그린다 (look["rimless"] — settle_bare_rims).
+# 테두리 없이도 읽히는 바탕일 때만 — 지운 글자 상자를 글자 크기의 _BARE_BLUR_RATIO배로 흐려(톤의 점은 회색으로) 글자색과 밝기
+# 차가 _BARE_CONTRAST에 못 미치는 화소가 _BARE_CLASH_SHARE 넘으면 테두리를 그대로 둔다. 같은 칸에서 한 글씨로 쓴 무리(같은
+# 글꼴·글자색, 원문 크기가 비슷한 글끼리 이어진 것)는 함께 정한다 — 모두 읽히는 바탕이고 테두리 없이 쓴 것으로 재진 글이 절반을 넘고 원문
+# 테두리나 외곽선이 재진 글이 없을 때만 무리 전체를 테두리 없이 (재기는 조각마다 흔들려 같은 글씨가 테두리 있는 글과 없는
+# 글로 갈린다). 지운 바탕과 견줘 흰 글자로 확인된 글(look["white"])은 원문도 그 바탕에서 테두리 없이 읽혔으므로 밝기 차
+# 조건을 _BARE_WHITE_CONTRAST · _BARE_WHITE_CLASH_SHARE로 낮춘다
+_BARE_BLUR_RATIO = 0.25
+_BARE_CONTRAST = 35.0
+_BARE_CLASH_SHARE = 0.1
+_BARE_WHITE_CONTRAST = 15.0
+_BARE_WHITE_CLASH_SHARE = 0.15
+_WHITE_FILL = 200    # 채움의 R·G·B가 모두 이 이상이면 흰 글
+
+
+def _bare_ground(img_pil, element, style):
+    """지운 글자 상자가 테두리 없이도 이 글자색이 읽히는 바탕인가."""
+    x1, y1, x2, y2 = (max(0, int(v)) for v in element.text_box[:4])
+    x2, y2 = min(img_pil.width, x2), min(img_pil.height, y2)
+    if x2 <= x1 or y2 <= y1:
+        return False
+    reach = 2 * max(1, int(round(_BARE_BLUR_RATIO * float(element.font_size or 0)))) + 1
+    ground = cv2.blur(np.asarray(img_pil.crop((x1, y1, x2, y2)).convert("L")), (reach, reach)) / 2.55
+    white = (element.look or {}).get("white")
+    contrast, share = (_BARE_WHITE_CONTRAST, _BARE_WHITE_CLASH_SHARE) if white else (_BARE_CONTRAST, _BARE_CLASH_SHARE)
+    return float((np.abs(ground - color_lightness(style.color)) < contrast).mean()) <= share
+
+
+def _bare_rim(element, style):
+    look = element.look or {}
+    if style.stroke_width > 0 and look.get("rimless") and not look.get("rim_tint"):
+        return replace(style, stroke_width=0.0)
+    return style
+
+
+def _as_judged(element):
+    """번역 고치기에서 정한 글씨체·글꼴을 걷어 낸 사본 — 정한 것이 없으면 그대로."""
+    if not element.auto_style and not element.font_choice:
+        return element
+    return element.copy_with(font_style=element.auto_style or element.font_style, font_choice=None)
+
+
+def settle_bare_rims(img_pil, page_data):
+    """테두리 없이 그릴 말풍선 밖 글에 표시한다 (look["rimless"]). 흰 글자로 확인된 글이 든 무리의 흰 글은 모두 그 원문
+    획 폭(look["white"]의 stroke_em, 여럿이면 가운데 값)을 함께 쓴다 — 한 글씨의 굵기가 글마다 갈리지 않게. 무리는 번역
+    고치기에서 글씨체를 바꾼 글도 바꾸기 전 글씨체로 묶는다 — 한 글을 고쳐도 그 글의 테두리와 이웃 글의 굵기는 그대로다."""
+    texts = page_data.freeform_texts
+    for text in texts:
+        if text.look and "rimless" in text.look:
+            text.look = {key: value for key, value in text.look.items() if key != "rimless"}
+    if not any((text.look or {}).get("bare") for text in texts):
+        return
+    dialogue_px = page_dialogue_px(page_data)
+    face, styles, bare, rimmed = {}, {}, set(), set()
+    for i, text in enumerate(texts):
+        if not text.translated_text or not text.font_size:
+            continue
+        _, font_path, style = freeform_setup(img_pil, _as_judged(text), dialogue_px)
+        if style.stroke_width <= 0:
+            continue
+        dark = sum(style.color[:3]) < 3 * 128
+        face[i], styles[i] = (font_path, dark), style
+        look = text.look or {}
+        if (look.get("outline") or look.get("rim_tint") or (dark and look.get("white_band"))
+                or (look.get("rim_px") and look.get("rim_polarity") == ("dark" if dark else "light"))):
+            rimmed.add(i)
+        elif ("dark" if dark else "light") in (look.get("bare") or ()):
+            bare.add(i)
+    if not bare:
+        return
+    keys = list(face)
+    groups = []
+    if len(keys) > 1:
+        panel = freeform_panels(img_pil, page_data, keys)
+        groups = linked_groups(keys, lambda i, j: (panel[i] == panel[j] and face[i] == face[j]
+                                                   and same_size_px(texts[i], texts[j])))
+    grouped = {i for group in groups for i in group}
+    for group in groups + [[i] for i in bare - grouped]:
+        if (2 * len(bare.intersection(group)) > len(group) and not rimmed.intersection(group)
+                and all(_bare_ground(img_pil, texts[i], styles[i]) for i in group)):
+            for i in group:
+                texts[i].look = {**(texts[i].look or {}), "rimless": True}
+        strokes = [texts[i].look["white"]["stroke_em"] for i in group if (texts[i].look or {}).get("white")]
+        for i in group if strokes else ():
+            if min(styles[i].color[:3]) >= _WHITE_FILL:
+                look = texts[i].look or {}
+                texts[i].look = {**look, "white": {"surround": None, **(look.get("white") or {}), "stroke_em": float(np.median(strokes))}}
 
 
 # 지운 글자 상자에서 밝기가 DARK_BACKGROUND_LUMA 미만인 픽셀 비율이 이 값 이상이면 글자색과 테두리색을 바꾼다.
@@ -84,17 +176,22 @@ _RIM_FOLLOW_MAX_PX = 8.0
 
 
 def follow_rim(plan, element):
+    if plan.style.outer_color is not None or plan.style.hollow_body:
+        return plan
     look = element.look or {}
     rim_px, polarity = look.get("rim_px"), look.get("rim_polarity")
     style = plan.style
     # 검은 글자엔 흰 테두리, 흰 글자엔 검은 테두리 — 잰 테두리 색이 그릴 테두리 색과 같을 때만 따른다
-    if (rim_px and polarity and element.font_size and style.stroke_width > 0
-            and (min(style.stroke_color[:3]) >= 128) == (polarity == "dark")):
+    follows = bool(polarity) and (min(style.stroke_color[:3]) >= 128) == (polarity == "dark")
+    rim_tint = look.get("rim_tint")
+    if rim_tint and tuple(style.stroke_color[:3]) == tuple(rim_tint["rgb"]):
+        rim_px, follows = rim_tint["px"], True
+    if rim_px and follows and element.font_size and style.stroke_width > 0:
         size = float(plan.font_size)
         scaled = (float(rim_px) - _RIM_FOLLOW_BIAS_PX) * size / float(element.font_size)
         visible = max(_rim_floor(element.font_size), min(_RIM_FOLLOW_MAX_PX, _RIM_FOLLOW_MAX_RATIO * size, scaled))
         style = _scaled_rim(replace(style, stroke_width=2.0 * visible))
-    style = _carry_rim(style, element, plan.font_path, plan.font_size)
+    style = _carry_rim(_white_stroke(style, element, plan.font_size), element, plan.font_path, plan.font_size)
     return plan if style == plan.style else replace(plan, style=style)
 
 
@@ -181,13 +278,76 @@ def _tint_carry(style, look, font_size):
     return with_stroke_floor(style, _rim_floor(font_size) * float(config.FREEFORM_RIM_SCALE))
 
 
+def _tint_rim(style, look, font_size):
+    """원문의 색 테두리(look["rim_tint"], font_attributes.measure_tint_rim)를 그 색으로 두르고, 흰·검은 채움이면 글자색도 그
+    채움으로 둔다. 획 폭 하한은 글자 밖으로 보이는 테두리 폭까지 올린다 — 가는 획이 테두리에 덮이지 않게."""
+    rim = (look or {}).get("rim_tint")
+    if not rim or not font_size:
+        return style
+    color = {"light": (255, 255, 255), "dark": (0, 0, 0)}.get(rim["fill"], style.color)
+    style = replace(style, color=color, stroke_color=tuple(int(v) for v in rim["rgb"]),
+                    stroke_width=2.0 * _rim_floor(font_size))
+    return with_stroke_floor(style, _rim_floor(font_size) * float(config.FREEFORM_RIM_SCALE))
+
+
+# 원문에 테두리가 없던 흰 글자(look["white"])는 그림 위에 테두리 없이 얹히므로 획 폭 하한을 원문의 '획 폭 ÷ 글자 크기'
+# (_WHITE_MAX_STROKE까지) × 그릴 크기로 올린다 — 가는 글꼴의 흰 획은 그림에 묻힌다. 흰 바탕에 걸쳐 테두리 없이는 안 읽히는
+# 글은 원문 글자 둘레의 색으로 두르고(밝으면 _WHITE_RIM_LIGHTNESS까지 어둡게), 획 폭 하한을 글자 밖으로 보이는 테두리 폭의
+# _WHITE_STROKE_PER_RIM배로 올린다 — 가는 흰 획은 양쪽 테두리에 묻힌다. 번역 고치기에서 굵기를 정한 글은 하한을 올리지 않는다
+_WHITE_MAX_STROKE = 0.11
+_WHITE_RIM_LIGHTNESS = 60.0
+_WHITE_STROKE_PER_RIM = 2.0
+
+
+def _weight_chosen(element):
+    """번역 고치기에서 굵기를 정한 글인가 — 글씨체까지 정한 대사의 굵기는 글씨체 칸(style_choice)에 담긴다."""
+    return element.weight_choice != AUTO_WEIGHT and (bool(element.weight_choice) or element.style_choice in WEIGHT_STYLES)
+
+
+def _white_stroke(style, element, drawn_size):
+    """흰 글자의 획 폭 하한을 그릴 크기에 맞춰 실은 모양."""
+    white = (element.look or {}).get("white")
+    if not white or not drawn_size or _weight_chosen(element):
+        return style
+    floor = min(white["stroke_em"], _WHITE_MAX_STROKE) * float(drawn_size)
+    if style.stroke_width > 0:
+        floor = max(floor, _WHITE_STROKE_PER_RIM * _rim_floor(element.font_size) * float(config.FREEFORM_RIM_SCALE))
+    return with_stroke_floor(style, floor)
+
+
+def _white_rim(style, look):
+    surround = ((look or {}).get("white") or {}).get("surround")
+    if not surround or style.stroke_width <= 0:
+        return style
+    dim = min(1.0, _WHITE_RIM_LIGHTNESS / max(1.0, color_lightness(surround)))
+    return replace(style, stroke_color=tuple(int(v * dim) for v in surround))
+
+
+def _item_colors(element, font_path, style):
+    """원문 줄과 대응하는 항목마다 글자색과 테두리색만 따로 정한다."""
+    looks = (element.look or {}).get("item_looks")
+    if not looks or not element.translated_text or element.translated_text.count("\n") + 1 != len(looks):
+        return style
+    colors = []
+    for line, look in zip(element.translated_text.split("\n"), looks, strict=True):
+        row = look_for_font(look, font_path, element.font_size)
+        shade = apply_text_look(style, row, freeform=True, font_size=element.font_size)
+        if shade is None and not row.get("rim_tint"):
+            colors.append((line, None, None))
+            continue
+        shade = _white_rim(_tint_rim(shade or style, row, element.font_size), row)
+        colors.append((line, shade.color, shade.stroke_color))
+    return replace(style, item_colors=tuple(colors))
+
+
 def freeform_setup(img_pil, element, dialogue_px):
     """(준비된 요소, 글꼴 경로, 글자 모양) — 말풍선 밖 글자. 화면 글줄 크기 맞추기와 식자가 모두 이 모양을 쓴다.
     번역 고치기에서 정한 회전 각도는 이 사본에만 넣는다 (원문에서 잰 기울기는 대사집에 그대로)."""
     font_path = element_font_path(element)
     element = prepare_element(element, font_path)
     if element.angle_choice is not None:
-        element = element.copy_with(angle=element.angle_choice)
+        source_angle, element = element.angle, element.copy_with(angle=element.angle_choice)
+        element.source_angle = source_angle
     box_width = element.text_box[2] - element.text_box[0]
     box_height = element.text_box[3] - element.text_box[1]
     style = resolve_freeform_style(element, box_width, box_height, font_path)
@@ -198,7 +358,26 @@ def freeform_setup(img_pil, element, dialogue_px):
              or _invert_style_for_dark_background(img_pil, element.text_box, style))
     style = _tint_carry(style, look, element.font_size)
     style = _busy_background_rim(img_pil, element, style)
-    style = _title_rim(style, element.font_size, dialogue_px)
+    style = _tint_rim(_bare_rim(element, _title_rim(style, element.font_size, dialogue_px)), look, element.font_size)
+    band = (element.look or {}).get("white_band")
+    if band is False and _dark_rimmed(style) and _bare_ground(img_pil, element, style):
+        style = replace(style, stroke_width=0.0)
+    elif band and sum(style.color[:3]) < 3 * 128 and not style.stroke_width:
+        style = replace(style, stroke_color=(255, 255, 255), stroke_width=2 * _rim_floor(element.font_size))
+    style = _white_stroke(_white_rim(style, look), element, element.font_size)
+    style = _item_colors(element, font_path, style)
+    # 분리한 가로 본문이 제 크기로 들어가지 않으면 상자를 넓히지 않고 줄 간격만 좁혀 본다.
+    if (getattr(element, "split_size_body", False) and not element.size_choice and element.font_size
+            and box_width > box_height and style.line_spacing > 1.1 and element.translated_text):
+        def fits(candidate):
+            return rewrap_horizontal_at_size(element, box_width, box_height, font_path, candidate,
+                                             element.font_size, in_bubble=False)
+
+        wrapped, fits_normal = fits(style)
+        if not fits_normal and "\n" in wrapped:
+            compact = replace(style, line_spacing=1.1)
+            if fits(compact)[1]:
+                style = compact
     if element.slant_choice:  # 번역 고치기에서 기울여 쓰기를 켠 말풍선 밖 글자
         style = replace(style, slant=EXCLAMATION_SLANT)
     return element, font_path, _carry_rim(_scaled_rim(_visible_rim(style, element.font_size)), element, font_path,

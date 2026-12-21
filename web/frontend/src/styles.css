@@ -526,6 +526,9 @@ code.cmd { display: block; padding: 10px 12px; background: var(--raised); border
 .spot.shown.failed { border-color: #c77700; }
 .spot.edited { border: 2px solid #1b8fe0; background: rgba(27, 143, 224, 0.1); }
 .spot.active { border: 3px solid #0f6cb3; background: rgba(27, 143, 224, 0.14); }
+.spot.movable { cursor: move; touch-action: none; }
+.le-move { margin-top: 8px; }
+.le-link { margin-left: 6px; padding: 0; border: 0; background: none; color: #0f6cb3; font: inherit; text-decoration: underline; cursor: pointer; }
 .spot-no { position: absolute; top: -10px; left: -10px; min-width: 20px; height: 20px; padding: 0 5px; background: #0f6cb3; color: #fff; font-size: 11px; font-weight: 800; line-height: 20px; text-align: center; }
 .spot .badge { position: absolute; top: -10px; right: -8px; padding: 1px 7px; background: #0f6cb3; color: #fff; font-size: 11px; font-weight: 800; }
 /* 저장하기 전 수정 미리 보기 — 글자 크기는 쪽 폭 기준(cqw), 누르면 아래 자리 단추가 받는다 */
@@ -567,7 +570,7 @@ code.cmd { display: block; padding: 10px 12px; background: var(--raised); border
 .line-state { color: var(--warn-ink); }
 .line-badge { color: var(--blue-ink); }
 .line-original { font-family: var(--font-ja); font-size: 12px; color: var(--tone); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.line-text { font-size: 14px; line-height: 1.45; white-space: pre-line; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.line-text { font-size: 14px; line-height: 1.45; white-space: pre-line; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; }
 .line-text.empty { color: var(--tone); }
 .panel-foot { flex: none; padding: 12px 18px 14px; border-top: 1px solid var(--ink); }
 .editbar { display: flex; flex-direction: column; gap: 10px; font-size: 13px; color: var(--tone); }

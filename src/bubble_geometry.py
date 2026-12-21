@@ -1,0 +1,137 @@
+"""말풍선의 탐지 상자와 흰 영역에서 앵커·폭·바깥 경계를 읽는다."""
+
+import math
+
+import numpy as np
+
+from src import bubble_shape
+
+def _bubble_anchor(bubble_box, interior):
+    """말풍선 안 글자를 가운데 정렬로 놓을 기준점 (x, y).
+
+    안쪽 흰 영역(interior)을 잴 수 있으면 그 무게중심 — 칸 벽·모서리에 잘린 말풍선은 보이는 부분의 가운데가 탐지 상자
+    가운데보다 벽 쪽에 있다. 원문 글자 상자는 따르지 않는다 (일본어 세로 글은 말풍선 한쪽에 치우친 일이 많아, 그 가운데를
+    따르면 한국어 가로 식자가 위·옆으로 떠 보인다). 잴 수 없으면(검은·톤 말풍선) 상자 가운데.
+    """
+    if interior is not None:
+        center_x, center_y = bubble_shape.interior_center(interior)
+        return int(round(center_x)), int(round(center_y))
+    x1, y1, x2, y2 = bubble_box[:4]
+    return (x1 + x2) // 2, (y1 + y2) // 2
+
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+bubble_anchor = _bubble_anchor
+
+def _outward_rect(x1, y1, x2, y2):
+    return (int(math.floor(x1)), int(math.floor(y1)), int(math.ceil(x2)), int(math.ceil(y2)))
+
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+outward_rect = _outward_rect
+
+def _bubble_target_rect(bubble_box, target_width, target_height, center=None):
+    """글자 덩어리가 놓일 사각 영역 — 기준점(center) 둘레, 없으면 상자 가운데 둘레."""
+    if center is not None:
+        cx, cy = center
+    else:
+        cx = (bubble_box[0] + bubble_box[2]) / 2
+        cy = (bubble_box[1] + bubble_box[3]) / 2
+    return _outward_rect(cx - target_width / 2, cy - target_height / 2, cx + target_width / 2, cy + target_height / 2)
+
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+bubble_target_rect = _bubble_target_rect
+
+# 안쪽 흰 폭으로 줄인 목표 폭의 바닥 — 말풍선 상자 폭의 이 배. 잰 폭이 이 바닥에 걸리면 말풍선 속의 톤·무늬·비치는 그림 틈을
+# 잰 것일 수 있어, 구멍을 메운 안쪽 흰 영역의 폭(bubble_shape.interior_width)으로 다시 본다. 그 폭도 바닥을 못 넘고 말풍선
+# 가운데가 흰 종이가 아니면 안쪽 폭을 잴 수 없는 말풍선으로 보고 상자 기준 폭을 쓴다 — 톤 틈의 폭으로 맞추면 넓은 말풍선에
+# 두세 글자짜리 줄이 여럿 쌓인다
+_TARGET_MIN_WIDTH = 0.4
+
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+TARGET_MIN_WIDTH = _TARGET_MIN_WIDTH
+
+
+def _paper_interior(page_gray, bubble_box, text_box, *, raw_interior=None, inner_width=None):
+    """말풍선 안쪽 흰 영역 — 톤이 깔려 흰 영역이 조각나게 잡히는 말풍선(가운데 흰 폭도 메운 안쪽 폭도 좁고 가운데가 흰 종이가
+    아니다)은 모양을 잴 수 없는 것으로 보고 None."""
+    interior = (raw_interior or bubble_shape.bubble_interior)(page_gray, bubble_box, text_box, bridged=True)
+    if interior is None:
+        return None
+    floor = _TARGET_MIN_WIDTH * (bubble_box[2] - bubble_box[0])
+    inner = (inner_width or bubble_shape.inner_width)(page_gray, bubble_box)
+    if inner is not None and inner < floor:
+        filled = bubble_shape.interior_width(interior)
+        if (filled is None or filled < floor) and not bubble_shape.is_paper_middle(page_gray, bubble_box):
+            return None
+    return interior
+
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+paper_interior = _paper_interior
+
+_TONED_PAPER_LUMA = 200  # 이 밝기 미만이면 흰 종이가 아니다
+
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+TONED_PAPER_LUMA = _TONED_PAPER_LUMA
+
+# 글 상자가 말풍선 상자 옆으로 크게 나가 있으면 탐지 상자가 말풍선의 일부만 잡은 것이다 — 쪽을 가로지르는 넓은 해설 띠, 괘선으로
+# 나뉜 상자. 글 상자가 상자 폭의 _STRETCH_MIN배 넘게 옆으로 나가 있고, 글 상자의 좌우 끝까지 넓힌 상자에서 새로 든 곳이 지운
+# 그림에서 흰 종이(밝기 _TONED_PAPER_LUMA 이상인 화소가 _STRETCH_PAPER 이상)이면 넓힌 상자를 그 말풍선의 상자로 쓴다. 말풍선에
+# 걸친 효과음이나 그림이 글 상자에 딸려 온 곳은 흰 종이가 아니라 탐지 상자 그대로 둔다. 넓힌 상자는 안쪽 흰 영역과 안쪽 흰 폭에
+# 맞추지 않고 상자 기준으로 식자한다 — 괘선으로 나뉜 상자에서는 그 값들이 괘선 사이의 띠 하나를 가리킨다
+_STRETCH_MIN = 1 / 3
+
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+STRETCH_MIN = _STRETCH_MIN
+_STRETCH_PAPER = 0.9
+
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+STRETCH_PAPER = _STRETCH_PAPER
+
+
+def _box_around_text(page_gray, bubble):
+    """식자에 쓸 말풍선 상자 — 넓힐 까닭이 없으면 탐지 상자 그대로(같은 객체)."""
+    box, text = bubble.bubble_box, bubble.text_element.text_box
+    if bubble.text_element.ruled_box is not None:
+        return bubble.text_element.ruled_box
+    if page_gray is None:
+        return box
+    out_x = max(0.0, box[0] - text[0]) + max(0.0, text[2] - box[2])
+    if out_x <= _STRETCH_MIN * (box[2] - box[0]):
+        return box
+    height, width = page_gray.shape
+    x1, y1 = max(0, int(min(box[0], text[0]))), max(0, int(box[1]))
+    x2, y2 = min(width, int(np.ceil(max(box[2], text[2])))), min(height, int(np.ceil(box[3])))
+    if x2 <= x1 or y2 <= y1:  # 쪽 밖에 놓인 상자
+        return box
+    added = np.ones((y2 - y1, x2 - x1), dtype=bool)
+    added[max(0, int(box[1]) - y1):max(0, int(box[3]) - y1), max(0, int(box[0]) - x1):max(0, int(box[2]) - x1)] = False
+    if not added.any() or float((page_gray[y1:y2, x1:x2][added] >= _TONED_PAPER_LUMA).mean()) < _STRETCH_PAPER:
+        return box
+    return [x1, y1, x2, y2]
+
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+box_around_text = _box_around_text
+
+_WALL_FLAT_SHARE = 0.6  # 안쪽 흰 영역의 한쪽 끝이 1화소 안으로 곧게 이어져야 하는 몫 (영역 높이의)
+
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+WALL_FLAT_SHARE = _WALL_FLAT_SHARE
+
+def _flat_ends(interior):
+    """안쪽 흰 영역의 (왼쪽 끝이 곧은가, 오른쪽 끝이 곧은가, 왼쪽 끝 x, 오른쪽 끝 다음 x) — x는 쪽 좌표. 영역이 너무
+    작으면 None. 잘라 본 그림의 가장자리에 닿은 끝은 곧다고 보지 않는다 (그 너머를 모른다)."""
+    region = interior[0] > 0
+    rows, columns = np.nonzero(region.any(axis=1))[0], np.nonzero(region.any(axis=0))[0]
+    if len(rows) < 8 or len(columns) < 8:
+        return None
+    top, bottom, left, right = int(rows[0]), int(rows[-1]), int(columns[0]), int(columns[-1])
+    part = region[top:bottom + 1]
+    filled = part.any(axis=1)
+    firsts = np.where(filled, part.argmax(axis=1), part.shape[1])
+    lasts = np.where(filled, part.shape[1] - 1 - part[:, ::-1].argmax(axis=1), -1)
+    enough = _WALL_FLAT_SHARE * len(part)
+    flat_left = left > 0 and int((firsts <= left + 1).sum()) >= enough
+    flat_right = right < region.shape[1] - 1 and int((lasts >= right - 1).sum()) >= enough
+    return flat_left, flat_right, interior[1] + left, interior[1] + right + 1
+
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+flat_ends = _flat_ends

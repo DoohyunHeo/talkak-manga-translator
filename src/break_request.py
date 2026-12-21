@@ -71,7 +71,7 @@ def mark_book(pages: List[PageData], json_path: str, session_factory: Callable, 
         callback(ProgressEvent(PipelinePhase.TRANSLATION, done, len(chunks), message, level=level,
                                extras={"break_lines": len(items), "requests_done": done, "requests_total": len(chunks)}))
 
-    notify(0, f"대사 {len(items)}개의 끊어 읽을 자리를 묻는 중...")
+    notify(0, f"대사 {len(items)}개의 줄바꿈 위치를 묻는 중...")
     answered = []
     executor = ThreadPoolExecutor(max_workers=max(1, int(size)), thread_name_prefix="breaks")
     try:
@@ -85,7 +85,7 @@ def mark_book(pages: List[PageData], json_path: str, session_factory: Callable, 
                 result["marked"] += BREAK_MARK in marked
             logger.info("끊어 읽기 표시 %d/%d: 대사 %d개 중 %d개 받음 (%s, %.1f초)", done, len(chunks), len(chunk),
                         len(answers), info["status"], info["seconds"])
-            notify(done, f"끊어 읽을 자리를 받았습니다 ({done}/{len(chunks)})")
+            notify(done, f"줄바꿈 위치를 받았습니다 ({done}/{len(chunks)})")
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
         if answered:

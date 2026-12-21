@@ -2,6 +2,7 @@
 import logging
 import os
 from contextlib import nullcontext
+from threading import Lock
 from typing import Tuple
 
 import torch
@@ -170,7 +171,7 @@ def load_font_checkpoint(model_path, role):
         logger.info(f"Skipping font {role} checkpoint load: '{model_path}' does not exist.")
         return None
 
-    # Stage the checkpoint beside the CPU model; transfer the populated model only once.
+    # 체크포인트를 CPU 모형 옆에서 채운 뒤 완성된 모형을 한 번만 옮긴다.
     location = config.DEVICE
     if str(location).startswith("cuda") and hasattr(torch, "get_default_device") and torch.get_default_device().type == "cpu":
         location = "cpu"
@@ -195,6 +196,60 @@ def load_font_checkpoint(model_path, role):
         f"style_head={'O' if 'head_style.weight' in state_dict else 'X'}"
     )
     return font_model
+
+
+_book_models = {}
+_book_models_lock = Lock()
+
+
+def clear_book_models():
+    """책 사이에 보관한 모양·굵기 모델의 참조를 놓는다."""
+    with _book_models_lock:
+        _book_models.clear()
+
+
+def _book_model(role, path, load):
+    # 역할마다 한 개만 보관한다. 배치를 줄인 설정에서는 측정 뒤 바로 놓는다.
+    with _book_models_lock:
+        if config.BATCH_SCALE < 100:
+            _book_models.clear()
+            return load()
+        try:
+            stat = os.stat(path) if path else None
+        except OSError:
+            stat = None
+        if stat is None:
+            _book_models.pop(role, None)
+            return load()
+
+        device = torch.device(config.DEVICE)
+        dtype = torch.get_default_dtype()
+        if device.type == "cuda":
+            if device.index is None:
+                device = torch.device("cuda", torch.cuda.current_device())
+            if role == "weight":
+                dtype = torch.float16
+        key = (os.path.abspath(path), stat.st_mtime_ns, stat.st_size, stat.st_ino, device, dtype)
+        cached = _book_models.get(role)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+
+        del cached
+        _book_models.pop(role, None)
+        model = load()
+        if model is not None:
+            _book_models[role] = key, model
+        return model
+
+
+def book_style_model():
+    path = config.FONT_STYLE6_MODEL_PATH
+    return _book_model("style6", path, lambda: load_font_checkpoint(path, "style6"))
+
+
+def book_weight_model():
+    from src.size_model import load_weight_model
+    return _book_model("weight", config.FONT_WEIGHT_MODEL_PATH, load_weight_model)
 
 
 def resolve_style_name(font_model, predicted_index):

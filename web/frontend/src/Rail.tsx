@@ -45,7 +45,7 @@ export function Rail(props: { route: string[]; job: Job | null; onDismiss: () =>
       )}
       {job && <RailJob job={job} onDismiss={onDismiss} />}
       {!onShelf && !guided && (
-        <button className="rail-new" onClick={newBook} aria-disabled={picking} aria-label="새 책 번역하기">
+        <button className="rail-new" onClick={newBook} aria-disabled={picking} aria-label="새 책 추가">
           {picking ? <span className="spinner" aria-hidden="true" /> : <PlusIcon size={22} />}
           <span className="label">새 책</span>
         </button>
