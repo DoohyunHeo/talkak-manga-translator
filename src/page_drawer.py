@@ -887,7 +887,14 @@ def _recover_roles(ground, image, report, drawn):
     return replay(ground, drawn) if accepted else image
 
 
-def _contact_plans(plan, element, width):
+def _measured_contact_angle(plan, element):
+    """원문에서 잰 작은 기울기가 자동 배치에 그대로 남아 있는지 본다."""
+    return (config.MIN_ROTATION_ANGLE < abs(plan.angle) <= 12
+            and element.angle_choice is None and plan.angle == element.angle
+            and element.font_style in WEIGHT_STYLES and not plan.style.slant)
+
+
+def _contact_plans(plan, element, width, keep_angle=False):
     """좁은 자리에서는 어절 단위 줄바꿈과 작은 장평 보정을 먼저 비교한다."""
     from src.text_renderer import LINE_HEAD_FORBIDDEN, LINE_TAIL_FORBIDDEN
     from src.text_wrapping import (
@@ -911,13 +918,19 @@ def _contact_plans(plan, element, width):
                 or not line[mid-1:mid+1].isalpha()):
             continue
         splits.append("\n".join(lines[:i]+[line[:mid], line[mid:]]+lines[i+1:]))
-    # 작은 기울기 때문에 좁은 칸의 양 끝이 넘치면 가로 배치로 돌린다.
-    floor = max(config.MIN_FONT_SIZE, round(.84 * plan.font_size), plan.font_size - 2)
+    # 기울기를 지킬 때는 글자 크기를 줄이지 않는다.
+    if keep_angle and plan.angle and not _measured_contact_angle(plan, element):
+        return
+    angle = plan.angle if keep_angle else 0.
+    floor = (plan.font_size if keep_angle else
+             max(config.MIN_FONT_SIZE, round(.84 * plan.font_size), plan.font_size - 2))
+    midword = count_midword_breaks(source, plan.text) if keep_angle else None
+    singles = count_single_char_lines(plan.text) if keep_angle else None
     for size in range(plan.font_size, floor - 1, -1):
         for scale in (1., .9, .8):
             style = replace(plan.style, horizontal_scale=plan.style.horizontal_scale * scale,
-                            line_spacing=max(plan.style.line_spacing, 1.28),
-                            stroke_width=min(plan.style.stroke_width, 1.))
+                            line_spacing=1.18 if angle else max(plan.style.line_spacing, 1.28),
+                            stroke_width=plan.style.stroke_width if keep_angle else min(plan.style.stroke_width, 1.))
             texts = [plan.text, *splits]
             for limit in (width, width * .85):
                 for wrap in (wrap_text_korean, wrap_text_seams, wrap_text_chars_loose):
@@ -926,13 +939,16 @@ def _contact_plans(plan, element, width):
                 if (not is_layout_equivalent(source, text)
                         or count_name_breaks(source, text) > count_name_breaks(source, plan.text)):
                     continue
+                if keep_angle and (count_midword_breaks(source, text) > midword + 1
+                                   or count_single_char_lines(text) > singles):
+                    continue
                 cost = (3 * (plan.font_size - size) + 15 * (1 - scale)
                         + 4 * count_midword_breaks(source, text) + 6 * count_single_char_lines(text)
                         + .3 * text.count("\n"))
-                yield cost, replace(plan, text=text, font_size=size, style=style, angle=0.)
+                yield cost, replace(plan, text=text, font_size=size, style=style, angle=angle)
 
 
-def _contact_fit(old, element, row, job, image, gray, page, others, side):
+def _contact_fit(old, element, row, job, image, gray, page, others, side, keep_angle=False):
     """원문 중심에 가까운 흰 바탕을 찾아 실제 알파 전체로 여백을 확인한다."""
     from src.job_finalize import with_text_margin
     from src.bubble_jobs import OUTLINE_MARGIN_RATIO
@@ -942,7 +958,7 @@ def _contact_fit(old, element, row, job, image, gray, page, others, side):
     best = None
     width = min(side[2]-side[0], job.safe_rect[2]-job.safe_rect[0])
     blocked_by_rect = {}
-    for cost, plan in sorted(_contact_plans(old.plan, element, width), key=lambda p: p[0]):
+    for cost, plan in sorted(_contact_plans(old.plan, element, width, keep_angle), key=lambda p: p[0]):
         if best and cost >= best[0]:
             break
         size = plan.font_size
@@ -974,7 +990,18 @@ def _contact_fit(old, element, row, job, image, gray, page, others, side):
 
 
 def _share_room(pair, image, gray, page, others):
+    """원문 기울기를 지킨 배치를 먼저 찾고, 자리가 없을 때만 눕힌다."""
+    if any(_measured_contact_angle(old.plan, element) for old, element, _, _ in pair):
+        tilted = _share_contact_room(pair, image, gray, page, others, True)
+        if tilted:
+            return tilted
+    return _share_contact_room(pair, image, gray, page, others, False)
+
+
+def _share_contact_room(pair, image, gray, page, others, keep_angle):
     """원문 두 중심이 한 말풍선에 놓인 경우에만 좌우 순서를 지키며 함께 다시 맞춘다."""
+    from src.alpha_contact import touches
+
     def center(item):
         x, y, r, b = item[1].text_box
         return (x+r)/2, (y+b)/2
@@ -998,11 +1025,11 @@ def _share_room(pair, image, gray, page, others):
             fits = []
             for item, side in ((a, (l, t, cut, d)), (b, (cut+gap, t, r, d))):
                 old, element, row, own = item
-                fit = _contact_fit(old, element, row, own or job, image, gray, page, others, side)
+                fit = _contact_fit(old, element, row, own or job, image, gray, page, others, side, keep_angle)
                 if not fit:
                     break
                 fits.append(fit)
-            if len(fits) == 2:
+            if len(fits) == 2 and (not keep_angle or not touches(fits[0][1], (fits[1][1],))):
                 score = fits[0][0] + fits[1][0]
                 if not best or score < best[0]:
                     best = score, {id(item[0]): fit[1:] for item, fit in zip((a, b), fits)}
@@ -1097,7 +1124,11 @@ def _resolve_contacts(ground, image, report, drawn, jobs, framed):
         others = tuple(o for i, (_, _, o) in enumerate(drawn) if i not in group)
         if len(group) == 1:
             old, e, row, job = items[0]
-            fit = _contact_fit(old, e, row, job, image, gray, page, others, (0, 0, *image.size))
+            side = (0, 0, *image.size)
+            fit = (_contact_fit(old, e, row, job, image, gray, page, others, side, True)
+                   if _measured_contact_angle(old.plan, e) else None)
+            if not fit:
+                fit = _contact_fit(old, e, row, job, image, gray, page, others, side)
             picks = {id(old): fit[1:]} if fit else None
         else:
             picks = _share_room(items, image, gray, page, others)
