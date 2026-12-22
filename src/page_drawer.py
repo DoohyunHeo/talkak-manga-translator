@@ -1284,6 +1284,7 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
         img_pil = balance_final_ink(inpainted_image, img_pil, report, drawn)
         img_pil = _recover_roles(inpainted_image, img_pil, report, drawn)
         img_pil = _resolve_contacts(inpainted_image, img_pil, report, drawn, bubble_jobs, framed | screen_rows)
+        img_pil = _contain_final_layers(inpainted_image, img_pil, report, drawn, bubble_jobs, geometries)
     return img_pil, report, drawn
 
 
@@ -1291,3 +1292,183 @@ def draw_text_on_image(inpainted_image, page_data: PageData):
     """번역 글자를 그리고 보고서를 제외한 이미지 배열만 돌려준다."""
     image, _report = render_page_text(inpainted_image, page_data)
     return image
+
+def _boundary_choices(layer, ctx, blocked, edge, reach, limit):
+    """실제 잉크와 거리 지도를 겹쳐 이탈이 적은 가까운 자리부터 확인한다."""
+    import cv2
+
+    if layer.ink_bbox is None:
+        return
+    x, y, r, b = edge
+    l, t, u, v = layer.layer.getchannel("A").getbbox()
+    if u - l > r - x or v - t > b - y:
+        return
+    a = np.asarray(layer.layer.getchannel("A"))[t:v, l:u]
+    occupied = cv2.matchTemplate(blocked, (a > 0).astype(np.uint8), cv2.TM_CCORR)
+    forbidden = np.zeros_like(blocked)
+    if ctx.safe_rect:
+        left, top, right, bottom = ctx.safe_rect
+        forbidden.fill(1)
+        if left < r and top < b and right > x and bottom > y:
+            forbidden[max(0, top-y):bottom-y, max(0, left-x):right-x] = 0
+    if ctx.interior:
+        dist, ox, oy = ctx.interior
+        inside = np.zeros_like(blocked)
+        left, top = max(x, ox), max(y, oy)
+        right, bottom = min(r, ox+dist.shape[1]), min(b, oy+dist.shape[0])
+        if left >= right or top >= bottom:
+            return
+        gap = max(1., ctx.interior_margin_ratio * layer.plan.font_size)
+        inside[top-y:bottom-y, left-x:right-x] = dist[top-oy:bottom-oy, left-ox:right-ox] >= gap
+        forbidden |= 1 - inside
+    core = (a >= typeset_qa.INK_ALPHA_THRESHOLD).astype(np.uint8)
+    costs = np.rint(cv2.matchTemplate(forbidden, core, cv2.TM_CCORR))
+    ys, xs = np.nonzero((occupied < .5) & (costs <= limit))
+    dx, dy = xs + x - l - layer.paste_x, ys + y - t - layer.paste_y
+    travel = dx*dx + dy*dy
+    valid = np.flatnonzero(travel <= reach*reach)
+    order = np.lexsort((travel[valid], costs[ys[valid], xs[valid]]))
+    for i in valid[order[:32]]:
+        yield layer.shifted(dx[i], dy[i])
+
+
+def _boundary_variants(old, element, row, rect):
+    """먼저 옮기고, 이탈이 계속될 때만 작은 폭으로 크기와 행 구성을 조절한다."""
+    import math
+    from src.text_wrapping import count_name_breaks, count_unnatural_breaks
+    from src.text_layout import horizontal_wrap_alternatives
+
+    yield old
+    plan = old.plan
+    if not rect or not row.final.outside_px or old.plan.style.outer_color is not None or not rewrap_allowed(element):
+        return
+    size = plan.font_size
+    floor = max(config.MIN_FONT_SIZE, math.ceil(.65 * (element.judged_size or size)),
+                math.ceil(.8 * size))
+    width, height = rect[2] - rect[0], rect[3] - rect[1]
+    source = element.translated_text or ""
+    for px in range(size, min(floor, size)-1, -1):
+        if px != size and row.final.outside_px < size / 3:
+            break
+        if px != size:
+            row.renders += 1
+            yield typeset_qa.render_plan(replace(plan, font_size=px))
+        if (plan.vertical and plan.vertical_columns == 1 and not plan.angle and plan.text == source
+                and len(source) >= 4 and len(source) % 2 == 0 and all("가" <= ch <= "힣" for ch in source)
+                and len(source) * px >= 1.6 * height and width >= 2.2 * px):
+            # 세로 한 단이 칸 높이를 크게 넘으면 이름과 활용 어미를 보호하며 두 단을 시험한다.
+            mid = len(source) // 2
+            split = source[:mid] + "\n" + source[mid:]
+            if not count_name_breaks(source, split) and not count_unnatural_breaks(source, split):
+                row.renders += 1
+                yield typeset_qa.render_plan(replace(plan, font_size=px, vertical_columns=2,
+                                                      vertical_column_height=mid * px + .5))
+        if row.final.outside_px >= size:
+            # 좁은 칸의 굵은 테두리는 두께를 일부 덜고, 장평은 원래의 오분의 사까지 허용한다.
+            for factor in (1., .9, .8):
+                stroke = plan.style.stroke_width
+                if stroke >= 2:
+                    stroke = max(1.25, min(stroke, .12 * px))
+                style = replace(plan.style, horizontal_scale=plan.style.horizontal_scale * factor,
+                                stroke_width=stroke)
+                if style != plan.style:
+                    row.renders += 1
+                    yield typeset_qa.render_plan(replace(plan, font_size=px, style=style))
+        if plan.vertical or not source or row.final.outside_px < size or "\n" in source:
+            continue
+        for text in horizontal_wrap_alternatives(element, width, height, plan.font_path, plan.style, px,
+                                                 typeset_qa.MAX_SOFT_ALTERNATIVES, in_bubble=row.kind == "bubble"):
+            alt = replace(plan, text=text, font_size=px)
+            if text != plan.text and typeset_qa.is_safe_alternative(plan, alt, source):
+                row.renders += 1
+                yield typeset_qa.render_plan(alt)
+
+
+def _contain_final_layers(ground, image, report, drawn, jobs, geometries):
+    """화면 끝의 옅은 알파까지 살리고 기존 안전 영역과 이웃을 다시 검사한다."""
+    import cv2
+    from src.alpha_contact import touches
+    from src.bubble_jobs import OUTLINE_MARGIN_RATIO
+    from src.freeform_rows import replay
+    from src.job_finalize import with_text_margin
+
+    page = report.page
+    rows = {(row.kind, row.index): row for row in report.elements}
+    bubbles = {job.index: job for job in jobs}
+    gray = None
+    changed = False
+    w, h = image.size
+    for at, (kind, index, old) in enumerate(drawn):
+        row = rows.get((kind, index))
+        if row is None or old.ink_bbox is None or row.final.collision_px:
+            continue
+        x, y = old.paste_x, old.paste_y
+        if not row.final.outside_px and x >= 0 and y >= 0 and x+old.layer.width <= w and y+old.layer.height <= h:
+            continue
+        l, t, r, b = old.layer.getchannel("A").getbbox()
+        clipped = x+l < 0 or y+t < 0 or x+r > w or y+b > h
+        if not clipped and not row.final.outside_px:
+            continue
+        e, p = _element_at(page, kind, index), old.plan
+        if (e.user_edited or e.look_chosen or e.bounded_piece or e.line_box or e.size_choice
+                or e.offset_choice or e.angle_choice is not None or e.keeps_breaks
+                or page.line_keys.get(id(e)) in report.pieces or p.opening or p.line_join
+                or p.lead_offset != (0, 0) or p.style.item_colors or p.style.hollow_body
+                or any(key in row.strategy for key in ("center_marks", "center_native_ellipsis", "wider_rows"))):
+            continue
+        job = bubbles.get(index) if kind == "bubble" else None
+        frame = geometries[index].frame if kind == "freeform" and index in geometries else None
+        rect = job.safe_rect if job else frame.rect if frame else None
+        if job and job.element.room is None:
+            rect = with_text_margin(rect, max(p.font_size, job.plan.font_size), job.margin_ratio)
+        if not rect and row.final.outside_px:
+            continue
+        if gray is None:
+            gray = cv2.cvtColor(ground, cv2.COLOR_RGB2GRAY)
+            for box in page.panel_boxes:
+                left, top, right, bottom = map(int, box)
+                gray[max(0, top):max(0, bottom), max(0, left):max(0, right)] = 255
+        peers = tuple(o for i, (_, _, o) in enumerate(drawn) if i != at)
+        ctx = typeset_qa.QAContext(image.size, rect, occupied=peers,
+                                    interior=job.interior if job else frame.interior if frame else None,
+                                    interior_margin_ratio=OUTLINE_MARGIN_RATIO if job else 0., full_ink=True)
+        before = _role_dark(old, gray)
+        reach = max(4, round(p.font_size * (.3 if clipped else .65)))
+        pad = reach + p.font_size
+        if p.vertical and rect and b-t > 1.6 * (rect[3]-rect[1]):
+            reach = max(reach, round((b-t) * .5))
+            pad = reach + p.font_size
+        edge = max(0, x+l-pad), max(0, y+t-pad), min(w, x+r+pad), min(h, y+b+pad)
+        if edge[0] >= edge[2] or edge[1] >= edge[3]:
+            continue
+        blocked = _plate_positions(gray, edge, peers, page, None, 0)
+        blocked = cv2.dilate(blocked, np.ones((3, 3), np.uint8))
+        best = None
+        limit = 0 if clipped else row.final.outside_px - 1
+        for variant in _boundary_variants(old, e, row, rect):
+            for trial in _boundary_choices(variant, ctx, blocked, edge, reach, limit):
+                if touches(trial, peers) or any(a > b for a, b in zip(_role_dark(trial, gray), before)):
+                    continue
+                actual = typeset_qa.evaluate(trial, ctx)
+                final = typeset_qa.evaluate(trial, replace(ctx, full_ink=not job))
+                loss = max(actual.outside_px, final.outside_px)
+                if loss > limit or final.collision_px or final.clipped_px:
+                    continue
+                if variant.plan.vertical_columns != p.vertical_columns and loss > row.final.outside_px * .25:
+                    continue
+                if trial.layer is not old.layer and loss > row.final.outside_px * .75:
+                    continue
+                best = trial, final
+                limit = loss - 1
+                break
+            if limit < 0:
+                break
+        if best:
+            if not changed and not np.array_equal(np.asarray(replay(ground, drawn)), np.asarray(image)):
+                return image
+            placed, row.final = best
+            drawn[at] = kind, index, placed
+            row.plan_after = placed.plan
+            row.strategy += "+contain_ink"
+            changed = True
+    return replay(ground, drawn) if changed else image
