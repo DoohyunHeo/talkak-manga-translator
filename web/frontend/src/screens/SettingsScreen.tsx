@@ -1006,8 +1006,9 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
                   <div className="text">
                     <b id="sfx-label">효과음도 번역하기</b>
                     <span><Prose>
-                      효과음·의태어(두근두근, 꽉 같은 글자)도 한국어로 바꿉니다. 다만 효과음을 전부 찾아내지는 못해서, 큰 효과음은
-                      원문 그대로 남고 작은 효과음도 일부는 빠질 수 있습니다. 이미 번역한 책은 ‘처음부터 다시 번역’해야 바뀝니다.
+                      아직 실험적 기능입니다. 효과음·의태어(두근두근, 꽉 같은 글자)도 한국어로 바꿉니다. 다만 효과음을 전부
+                      찾아내지는 못해서, 큰 효과음은 원문 그대로 남고 작은 효과음도 일부는 빠질 수 있습니다. 이미 번역한 책은
+                      ‘처음부터 다시 번역’해야 바뀝니다.
                     </Prose></span>
                   </div>
                   <button className="switch" role="switch" aria-checked={settings.translate_sfx} aria-labelledby="sfx-label" disabled={locked} onClick={() => save({ translate_sfx: !settings.translate_sfx })}>

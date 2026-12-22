@@ -180,7 +180,7 @@ class PipelineConfig:
     # 묶음의 번역을 받은 바로 뒤 그 묶음을 번역기에 한 번 더 읽혀 번역한 티가 나는 대사만 고친다 (translator.polish_items).
     # 기본은 끔 — 묶음마다 요청이 하나 더 든다
     POLISH_TRANSLATION: bool = False
-    # 효과음·의태어도 번역한다 — 번역 지침에 효과음 번역 지침(translator.SFX_INSTRUCTION)을 덧붙이고, 말풍선 밖 큰 가타카나
+    # 효과음·의태어도 번역한다 — 번역 지침에 효과음 번역 지침(translator.SFX_INSTRUCTION)을 덧붙이고, 말풍선 밖 가타카나
     # 효과음 거르기(text_filters.exclusion_reason)도 하지 않는다. 기본은 끔 — 글자 찾기 모델은 손글씨 크기를 넘는 큰
     # 효과음을 찾지 않아, 번역되는 효과음과 원문으로 남는 효과음이 섞인다
     TRANSLATE_SFX: bool = False

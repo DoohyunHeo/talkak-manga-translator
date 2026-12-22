@@ -5,8 +5,9 @@
 '번역 제외'가 되어 지우지도 식자하지도 않는다.
 
 효과음·의태어는 번역 지침으로도 '번역 불가'가 되므로, 코드로는 확실한 것만 거른다 — 가타카나 효과음은
-글자가 그 쪽 말풍선 대사보다 1.5배 이상 클 때만. 채팅·화면 글자처럼 대사 크기의 가타카나는
-번역에 넘긴다. 효과음도 번역하는 설정(keep_sfx)이면 효과음은 거르지 않는다.
+글자가 그 쪽 말풍선 대사보다 1.5배 이상 크거나, 그보다 작아도 글자 짜임이 의성어·의태어일 때(sfx_shaped)만.
+채팅·화면 글자처럼 대사 크기의 가타카나 낱말은 번역에 넘긴다. 효과음도 번역하는 설정(keep_sfx)이면 효과음은
+거르지 않는다.
 """
 import re
 import unicodedata
@@ -15,6 +16,7 @@ from typing import Optional
 _KANA = re.compile(r"[぀-ゟ゠-ヿー]")
 _KATAKANA = re.compile(r"[゠-ヿー]")
 _REPEATED = re.compile(r"(.{1,2})\1{2,}")
+_PLAIN_KANA = re.compile(r"[゠-ヿ.,、。~〜―—-]+")
 _URL = re.compile(r"scan|https?:|www\.|\.com|\.org|\.net")
 _SNS_ONLY = re.compile(r"[@#][A-Za-z0-9_.]+")
 _MAGAZINE_TITLES = {
@@ -25,6 +27,28 @@ _MAGAZINE_TITLES = {
 SFX_MAX_CHARS = 6
 SFX_MIN_SIZE_RATIO = 1.5   # 쪽 말풍선 대사 글자 크기(중앙값)의 이 배 이상일 때만 가타카나를 효과음으로
 _MIN_REFERENCE_BUBBLES = 3
+
+# 글자 짜임으로 가리는 효과음. 이름·외래어·사람이 내는 말과 갈리지 않는 것(ガラ, チャチャ, ハハハ, クッ)은 넣지 않고 번역에 넘긴다 —
+# 번역 지침이 한 번 더 거르므로 놓치는 쪽이 이름을 원문으로 남기는 쪽보다 낫다.
+# 뿌리: 촉음을 붙이거나(バサッ) 되풀이하면(ガサガサ) 의성어·의태어가 되는 토막
+_SFX_ROOTS = (
+    "ガサ ガシャ ガシ ガタ ガチ ガチャ ガツ ガバ ガブ ガラ ガリ ガク ガコ カサ カシャ カタ カチ カチャ カリ キラ キリ キュル ギシ ギラ "
+    "クシャ グイ グサ グシャ グチャ グツ グニャ グニュ グラ グビ コソ コツ コト ゴク ゴソ ゴツ ゴト ゴロ ゴポ ゴボ ゴリ ザク ザラ ザワ "
+    "シャリ ジタ ジャラ ジャリ ジュル ジュワ ジリ ジロ ジワ スタ スパ スル ズキ ズシ ズブ ズル ゾク ゾロ ゾワ チャプ チャリ チョロ チラ "
+    "ドカ ドキ ドク ドサ ドシ ドス ドタ ドバ ドボ ドロ トコ トボ バキ バサ バシ バシャ バタ バチ バリ パカ パサ パシ パタ パチ パラ パリ "
+    "ヒソ ヒラ ビキ ビク ビシ ビシャ ビタ ビチャ ビリ ピカ ピク ピシ ピシャ ピタ ピチャ ピリ ピコ フラ フワ ブク ブル プカ プス プル "
+    "プニ プヨ ベタ ベチャ ペタ ペコ ボキ ボコ ボソ ボタ ボト ボリ ボロ ポキ ポコ ポタ ポツ ポト ポリ ポロ ポカ ミシ ムギュ ムズ ムニュ "
+    "メキ メラ モグ モゾ モニュ ヨロ ヌル ユラ ニヤ ニタ ワク ソワ シュバ ズバ").replace(" ", "|")
+_SFX_BEAT = "[カキガゴザスズドバパビピブボポコ]|[シジチヂ]ャ|[キギシビヒピ]ュ|ヒョ|ドウ"   # 촉음 하나로 끝나는 한 박
+_SFX_RING = "ガタ|ゴト|ガシャ|ピシャ|グシャ|カシャ|ポキ|ポコ|ズド|ドク|トク|ドシ|ヒュ|ビュ|ピュ|ギュ"   # ン으로 울림을 남기는 토막
+_SFX_SHAPE = re.compile(
+    rf"(?:{_SFX_ROOTS}|{_SFX_BEAT}|(?:{_SFX_RING})ー*ン|ポコン)ー*ッ"                       # バサッ, ビーッ, ポコンッ
+    rf"|((?:{_SFX_ROOTS}|(?:{_SFX_RING})ン|ガション|[ドバズブ]ン)|(?!カ)(?:{_SFX_BEAT})ッ)\1+ッ?"   # ガタガタ, ヒュンヒュン
+    r"|([ガゴザジズダドタチトスバビブボパピポコ])\2{2,}[ッン]?"                            # ゴゴゴ
+    r"|(?:[ゴドボ][オォー]{2,}|[ザバ][アァー]{2,}|[ズブ][ウゥー]{2,}|[ジビヒシ]ュ[ウゥー]{2,}|[ビヒ]ョ[オォー]{2,})[ッン]?"   # ザァァ
+    rf"|(?:{_SFX_RING})ー*ン|(?:ドシ|ドカ|ポカ|カコ|ドゴ)ー+ン"                              # ガシャン, ドシーン
+    r"|ガタ|ゴト|ガシャ|ピシャ|グシャ|バシャ|ドサ|バサ|パサ|ガサ|グサ|カチャ|ザワ|ミシ|ビキ|モニュ|ムニュ|グニュ"
+    r"|スタタ|ガタタ|ゴトト|ドタタ|ヒュ|ビュ")
 
 
 def median_size(sizes, fallback: Optional[float] = None) -> Optional[float]:
@@ -49,11 +73,19 @@ def numeric_label(text: str) -> bool:
         or (ch.isalpha() and "LATIN" in unicodedata.name(ch, "")) for ch in norm)
 
 
+def sfx_shaped(kana: str) -> bool:
+    """부호를 뺀 가타카나 글이 글자 짜임만으로 효과음·의태어인지 (크기는 보지 않는다).
+
+    촉음으로 끊기는 소리(バサッ), 되풀이(ガタガタ, ゴゴゴ), 길게 끄는 소리(ザァァ), 흔한 의성어(ガシャン)만 본다.
+    """
+    return bool(_SFX_SHAPE.fullmatch(kana))
+
+
 def exclusion_reason(text: str, in_bubble: bool, size_ratio: Optional[float] = None,
                      keep_sfx: bool = False) -> Optional[str]:
     """번역하지 않을 글자면 그 이유("기호"/"부속물"/"숫자"/"영문"/"효과음"), 아니면 None.
 
-    size_ratio = 이 글자 크기 ÷ 쪽 말풍선 대사 크기(dialogue_size). 모르면 효과음으로 보지 않는다.
+    size_ratio = 이 글자 크기 ÷ 쪽 말풍선 대사 크기(dialogue_size). 모르거나 작으면 글자 짜임이 효과음일 때만 효과음으로 본다.
     keep_sfx면 효과음도 번역하므로 "효과음"은 돌려주지 않는다.
     """
     norm = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or ""))
@@ -71,12 +103,16 @@ def exclusion_reason(text: str, in_bubble: bool, size_ratio: Optional[float] = N
     letters = [ch for ch in norm if ch.isalpha()]
     if letters and all("LATIN" in unicodedata.name(ch, "") for ch in letters):
         return "영문"
-    if not keep_sfx and not in_bubble and size_ratio is not None and size_ratio >= SFX_MIN_SIZE_RATIO:
+    if not keep_sfx and not in_bubble:
         # 문장부호·기호만 빼고 가나·한자·영숫자는 남긴다 — 한자가 섞이면(이름 등) 효과음이 아니다
         core = "".join(ch for ch in norm if _KANA.match(ch) or ch.isalnum())
-        if core and all(_KATAKANA.match(ch) for ch in core) and (
-                len(core) <= SFX_MAX_CHARS or _REPEATED.search(core)):
-            return "효과음"
+        if core and all(_KATAKANA.match(ch) for ch in core):
+            if size_ratio is not None and size_ratio >= SFX_MIN_SIZE_RATIO and (
+                    len(core) <= SFX_MAX_CHARS or _REPEATED.search(core)):
+                return "효과음"
+            # 느낌표·물음표·따옴표·화살표가 붙은 글은 외침이나 설명일 수 있어 번역에 넘긴다
+            if _PLAIN_KANA.fullmatch(norm) and sfx_shaped(core.replace("・", "")):
+                return "효과음"
     return None
 
 
