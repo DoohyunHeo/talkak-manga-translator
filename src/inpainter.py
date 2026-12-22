@@ -576,6 +576,31 @@ def _gap_sealed(paper):
     return None
 
 
+def _tone_parted(image_rgb, paper):
+    """옅은 톤까지 이어진 흰 바탕을 종이색 가까운 밝기로 다시 갈라 종이만 남긴다. 닫힌 종이에 글자가 다 들지 않으면 None."""
+    if paper.text is None or not paper.text.any():
+        return None
+    x1, y1, x2, y2 = paper.crop_box
+    gray = cv2.cvtColor(image_rgb[y1:y2, x1:x2], cv2.COLOR_RGB2GRAY)
+    level = int(np.median(gray[paper.interior > 0])) - _PAPER_TONE_GAP
+    if level <= _PAPER_LIGHT:
+        return None
+    light = gray >= level
+    interior, hull = _paper_contour(light, paper.own)
+    if hull is None or not _paper_closed(interior):
+        return None
+    # 테두리에 붙은 글자가 파먹은 윤곽을 메운다
+    size = 2 * _SEAL_JOIN_PX + 1
+    hull = cv2.morphologyEx(np.pad(hull.astype(np.uint8), size), cv2.MORPH_CLOSE,
+                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size)))[size:-size, size:-size] > 0
+    # 윤곽 바로 밖은 글자 모양에 섞인 테두리 선이다
+    rim = cv2.dilate(hull.astype(np.uint8), np.ones((2 * _PAPER_LINE_PX + 1,) * 2, np.uint8)) > 0
+    if (not _paper_closed(hull)
+            or np.count_nonzero(paper.text & ~rim) > _PAPER_TEXT_OUT * np.count_nonzero(paper.text)):
+        return None
+    return paper._replace(light=light, interior=interior, hull=hull)
+
+
 def _box_covers_paper(paper, box):
     """쪽 크기의 시험 마스크나 색 계측 없이 넘침 없는 직접 칠을 확인한다."""
     if paper is None or not _holds_text(paper) or not _paper_closed(paper.interior):
@@ -678,13 +703,13 @@ def _ruled_paper_fill(image_rgb, full_page_mask, paper, box, other_boxes, elemen
 
 
 def _bubble_paper_fill(image_rgb, full_page_mask, paper, spill=False, absorbed=None, keep_text_outside=False,
-                       text_boxes=()):
+                       text_boxes=(), letters_only=False):
     """흰 바탕 말풍선(paper)의 지울 곳을 흰 바탕 안으로 줄이고 (칠할 픽셀 bool, 색)을 돌려준다. 해당하지 않으면 None.
 
     spill=True면 흰 바탕을 거의 다 덮지 않는 말풍선도 다룬다 (글자 모양을 알아야 한다). absorbed는 글자 상자 곁에서 주워
     지울 곳에 더한 조각 (_absorb_residual_ink가 돌려준 값). keep_text_outside=True면 글자의 _PAPER_TEXT_OUT 넘게가
     흰 바탕 윤곽 밖에 있을 때 닫힌 말풍선이어도 윤곽 밖 글자를 지울 곳에 남긴다. text_boxes는 쪽의 지울 글자 상자 전부 —
-    크롭 안에 들어온 다른 글의 지울 곳은 줄이지 않는다.
+    크롭 안에 들어온 다른 글의 지울 곳은 줄이지 않는다. letters_only=True면 고르지 않은 종이는 칠하지 않고 글자만 지운다.
     """
     if paper is None or not _holds_text(paper):
         return None
@@ -707,7 +732,8 @@ def _bubble_paper_fill(image_rgb, full_page_mask, paper, spill=False, absorbed=N
         fill = hull & mask
     elif spill and paper.text is not None:
         kept = np.where(neighbours, mask_crop, 0)
-        fill = _spilled_paper_fill(crop, mask_crop, paper, color, _in_paper_crop(paper, absorbed))
+        fill = _spilled_paper_fill(crop, mask_crop, paper, color, _in_paper_crop(paper, absorbed),
+                                   letters_only)
         np.maximum(mask_crop, kept, out=mask_crop)
         if fill is None:
             return None
@@ -888,14 +914,15 @@ def _paper_tone(crop, paper, color, near_text):
     return cv2.dilate(tone.astype(np.uint8), np.ones((size, size), np.uint8)) > 0
 
 
-def _spilled_paper_fill(crop, mask_crop, paper, color, absorbed=None):
+def _spilled_paper_fill(crop, mask_crop, paper, color, absorbed=None, letters_only=False):
     """흰 바탕 윤곽 안의 글자 상자에서 칠할 픽셀(bool)을 돌려준다. 종이색(color)으로 칠하기 어려운 곳이면 None.
 
     윤곽 밖은 글자만 남기고 지울 곳에서 뺀다(mask_crop을 고친다). 글자 상자가 윤곽 밖으로 삐져나오지 않은 말풍선에서는
     글자 상자 밖으로 이어지는 먹(_ink_running_out)을 지울 곳과 칠할 곳에서 빼고 — 그 가운데 가는 선은 섞인 먹으로 세지도
     않는다 — 글자 상자 곁에서 주워 지울 곳에 더한 조각(absorbed — 크롭 크기 bool)은 윤곽 안이면 함께 칠한다.
     윤곽 안에 든 종이가 아닌 곳(_paper_tone — 옅은 톤, 점 톤, 회색 글씨, 점선 테두리 밖의 바탕)은 칠하지 않고 그 자리의
-    글자만 지운다 — 종이색으로 덮으면 톤 한가운데에 네모난 자국이 난다."""
+    글자만 지운다 — 종이색으로 덮으면 톤 한가운데에 네모난 자국이 난다. letters_only=True면 종이가 고르지 않아 칠할 수 없을 때
+    포기하지 않고 글자와 그 둘레의 번짐만 지울 곳에 남긴다 — 상자째 지우면 종이와 테두리까지 사라진다."""
     own, hull, text = paper.own, paper.hull, paper.text
     mask = mask_crop > 0
     spilled = np.count_nonzero(own & mask & ~hull) >= _PAPER_SPILL_MIN
@@ -914,14 +941,19 @@ def _spilled_paper_fill(crop, mask_crop, paper, color, absorbed=None):
         fill &= ~kept
     if not spilled and absorbed is not None:
         fill |= absorbed & hull & mask
+    text_out = cv2.dilate((text & ~hull).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
     deep = cv2.erode(paper.interior, np.ones((5, 5), np.uint8)) > 0  # 글자·테두리 가장자리의 흐린 화소를 뺀 종이
     size = 2 * _PAPER_SEAM_PX + 1
     seam = (cv2.dilate(fill.astype(np.uint8), np.ones((size, size), np.uint8)) > 0) & deep & ~mask
     if np.count_nonzero(seam) >= _PAPER_SEAM_MIN:
         gap = np.abs(crop[seam].astype(np.int16) - color.astype(np.int16)).max(axis=1)
         if (gap <= _PAPER_SEAM_GAP).mean() < _PAPER_SEAM_SHARE:
-            return None  # 고르지 않은 종이 — 한 가지 색으로 칠하면 자국이 난다
-    text_out = cv2.dilate((text & ~hull).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
+            if not letters_only:
+                return None  # 고르지 않은 종이 — 한 가지 색으로 칠하면 자국이 난다
+            size = 2 * _GLYPH_DILATE_PX + 1
+            letters = cv2.dilate(text.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))) > 0
+            mask_crop[own & ~(letters & hull | text_out)] = 0
+            return np.zeros_like(fill)
     mask_crop[own & ~hull & ~text_out] = 0  # 흰 바탕 밖은 글자만 지운다
     if kept is not None:
         mask_crop[kept] = 0  # 글자 상자 밖으로 이어지는 먹은 그림이다
@@ -2695,6 +2727,11 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
             others = erase_text_boxes[:index] + erase_text_boxes[index + 1:] + list(page_data.untouched_boxes)
             fill = _ruled_paper_fill(page_data.image_rgb, full_page_mask, paper, bubble_boxes[index], others,
                                      page_data.speech_bubbles[index].text_element)
+        if fill is None and paper is not None and bubble_mask is None and index not in rim_fills:
+            # 종이 밖 옅은 톤까지 흰 바탕으로 이어진 글 — 종이만 갈라 칠하고, 그래도 고르지 않은 종이는 글자만 지운다
+            for part, letters_only in ((_tone_parted(page_data.image_rgb, paper), False), (paper, True)):
+                fill = fill or _bubble_paper_fill(page_data.image_rgb, full_page_mask, part, spill=True, absorbed=absorbed,
+                                                  text_boxes=erase_text_boxes, letters_only=letters_only)
         if bubble_mask is None and index not in rim_fills:
             others = bubble_boxes[:index] + bubble_boxes[index + 1:] + freeform_boxes
             _keep_crossing_ink(page_data.image_rgb, paper, bubble_crops[index], crop_masks[index],
