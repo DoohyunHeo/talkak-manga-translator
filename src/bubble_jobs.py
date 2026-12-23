@@ -29,7 +29,7 @@ from src.speech_groups import attached_boxes, bubble_panels, panel_sides, same_s
 from src.speech_weights import unify_speech_styles
 from src.bubble_geometry import (
     bubble_anchor as _bubble_anchor, outward_rect as _outward_rect, bubble_target_rect as _bubble_target_rect, TARGET_MIN_WIDTH as _TARGET_MIN_WIDTH,
-    paper_interior as _paper_interior, TONED_PAPER_LUMA as _TONED_PAPER_LUMA, box_around_text as _box_around_text,
+    own_room, paper_interior as _paper_interior, TONED_PAPER_LUMA as _TONED_PAPER_LUMA, box_around_text as _box_around_text,
     flat_ends as _flat_ends,
 )
 
@@ -488,6 +488,8 @@ def _speech_geometry_cache(page_gray):
 def _page_speech_geometry(page_data, page_gray):
     boxes = {index: _box_around_text(page_gray, bubble)
              for index, bubble in enumerate(page_data.speech_bubbles) if bubble.text_element.translated_text}
+    rooms = {index: own_room(page_gray, page_data.speech_bubbles[index], page_data.speech_bubbles) for index in boxes}
+    boxes.update({index: room[0] for index, room in rooms.items() if room})
     raw_interior, inner_width = _speech_geometry_cache(page_gray)
 
     interiors = {}
@@ -495,7 +497,7 @@ def _page_speech_geometry(page_data, page_gray):
         detected = page_data.speech_bubbles[index]
         interiors[index] = (_paper_interior(page_gray, box, detected.text_element.text_box,
                                              raw_interior=raw_interior, inner_width=inner_width)
-                            if box is detected.bubble_box else None)
+                            if box is detected.bubble_box else rooms[index][1] if rooms[index] else None)
     return boxes, interiors, raw_interior, inner_width
 
 

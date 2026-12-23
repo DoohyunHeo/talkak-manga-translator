@@ -5,8 +5,9 @@
 - 모델이 굵은 장식 글씨 두 가지(둥근 글씨·붓글씨)도 가르면, 그렇게 확신한 조각은 그 글꼴 칸으로 쓴다
   (_EXTRA_SHAPE_TO_FONT_KEY). 둥근 글씨는 쪽 단위로 정한다 (_round_lines).
 - 가는명조는 확신할 때만(MINCHO_MIN_PROB) 해설 글꼴로, 아니면 보통체. 말풍선 밖 보통체(굵지 않은 평문)도 어두운 바탕의 흰
-  글자가 아니면, 꼬리 없는 네모 해설 상자(bubble_shape.is_caption_box)의 보통체도 해설 글꼴로 쓴다. 설정 '나레이션체를
-  평문체로'(NARRATION_AS_STANDARD)를 켜면 모두 보통체로 그린다.
+  글자가 아니면, 꼬리 없는 네모 해설 상자(bubble_shape.caption_boxes)의 보통체도 해설 글꼴로 쓴다. 명조로 쓴 대사가 있는 쪽의 가는
+  보통체는 명조로 쓴 다른 대사로 본다(_join_mincho_mates). 설정 '나레이션체를 평문체로'(NARRATION_AS_STANDARD)를 켜면 모두
+  보통체로 그린다.
 - 설정에서 따로 글꼴을 쓰지 않기로 한 글씨체 칸(PLAIN_STYLES)은 보통체로 보고 굵기 판정에 맡긴다.
 - 굵기 = 크기·굵기 모델(src/size_model.py)이 잰 획 두께 ÷ 글자 칸 — 원문 획만으로 정한다 (대사집의 stroke_per_em, 없으면
   여기서 모델로 잰다). 글자 폭(세로쓰기 열 폭)과 흰 바탕 여부는 잉크로 잰다(measure_glyph). 보통체 조각의 굵기를 책의 보통
@@ -48,7 +49,7 @@ import numpy as np
 from PIL import Image
 
 from src import config
-from src.bubble_shape import is_caption_box
+from src.bubble_shape import caption_boxes
 from src.font_attributes import is_hollow_lettering, is_hollow_lettering_wide, outlined_fill_view
 from src.font_strokes import OWN_WEIGHT_STYLES
 from src.glyph_metrics import estimate_text_angle
@@ -98,6 +99,20 @@ _MATE_MIN_PROB = 0.4
 _MATE_FROM = {"round": ("shouting", "semibold"), "brush": ("shouting", "semibold"), "pop": ("shouting", "semibold"),
               "scared": ("standard", "semibold", "shouting"),
               "handwriting": ("standard", "narration", "semibold", "shouting")}
+# 명조로 확신한 대사가 있는 쪽에서 해설 글꼴로 맞출 보통체 대사의 조건 (_join_mincho_mates). 명조 대사는 고딕 대사보다 획이 가늘어,
+# 모양 모델이 갈피를 못 잡는 짧은 글도 굵기로는 갈린다. 명조 대사 굵기의 가운데 값에서 그 쪽의 고딕 대사 굵기까지의 거리 가운데
+# _THIN_REACH 안에 드는 글만 맞춘다 (_THIN_SHORT_CHARS자까지는 굵기가 높게 재지므로 _THIN_SHORT_REACH). 고딕 대사 굵기는 책의
+# 보통 대사 굵기(1)와, 고딕 확률 _THIN_SURE_PROB 이상·_THIN_LONG_CHARS자 이상인 대사 굵기 가운데 가장 가는 것 — 그 거리가
+# _THIN_MIN_GAP에 못 미치는 쪽(가는 고딕이나 굵은 명조를 쓰는 쪽)은 굵기로 가를 수 없어 맞추지 않는다
+_THIN_REACH = 0.5
+_THIN_SHORT_CHARS = 2
+_THIN_SHORT_REACH = 0.67
+_THIN_SURE_PROB = 0.91
+_THIN_LONG_CHARS = 8
+_THIN_MIN_GAP = 0.1
+# 명조로 확신한 대사가 없는 쪽은 앞뒤 쪽 대사가 모두 명조일 때만(글자 수로 이 비율 이상) 그 굵기에 견준다
+_THIN_PAGE_SHARE = 0.75
+_CAPTION_SHORT_CHARS = 3   # 해설 상자에 홀로 손글씨로 판정된 글을 다른 상자에 맞출 글자 수 상한
 _COMMON_BANDWIDTH = 0.04   # 가장 흔한 굵기를 찾을 때 로그 굵기마다 씌우는 가우스 띠 폭
 # 보통 대사의 굵기로 볼 수 있는 범위 — 책마다 가장 흔한 굵기는 0.10~0.15에 모인다. 외침이 대부분인 짧은 화처럼 굵은 글씨
 # 무리가 가장 흔한 책은 가장 흔한 굵기가 위쪽 끝을 넘는다 — 그때는 이 범위 안에서 가장 흔한 굵기를 보통 대사 굵기로 본다
@@ -286,6 +301,13 @@ def _box_values(box):
 def _caption_key(bubble):
     # 글자 상자의 int 절삭과 말풍선 면적 계산은 반올림 전 좌표에도 의존한다.
     return repr((_box_values(bubble.bubble_box), _box_values(bubble.text_element.text_box)))
+
+
+def _caption_bubbles(page, gray):
+    """쪽의 말풍선마다 네모 해설 상자인가 — {대사 객체의 id: caption_boxes의 값}."""
+    bubbles = page.speech_bubbles
+    found = caption_boxes(gray, [b.bubble_box for b in bubbles], [b.text_element.text_box for b in bubbles])
+    return {id(b.text_element): caption for b, caption in zip(bubbles, found)}
 
 
 def _measurement_inputs(pages, input_dir, fingerprints):
@@ -686,15 +708,14 @@ def _measure_book(book_pages, input_dir, size_model=None, *, only=None, captions
         if bgr is None:
             return None, found
         if captions is not None and not config.NARRATION_AS_STANDARD:
-            gray = None
+            boxed = None
             for bubble in page.speech_bubbles:
                 key = _key(name, bubble.text_element)
                 if only is not None and key not in only:
                     continue
-                if gray is None:
-                    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-                caption = is_caption_box(gray, bubble.bubble_box, bubble.text_element.text_box)
-                found[key] = [_caption_key(bubble), bool(caption), expected]
+                if boxed is None:
+                    boxed = _caption_bubbles(page, cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY))
+                found[key] = [_caption_key(bubble), boxed[id(bubble.text_element)], expected]
         return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), found
 
     def crops(executor=None):
@@ -1214,6 +1235,54 @@ def _join_page_mates(choices, elements, names, loose, typeset):
         choices[key] = (slot, "page_mate")
 
 
+def _thin_speech(page, elements, names, bold_rule):
+    """쪽의 말풍선 대사마다 {열쇠: (보통 대사에 견준 굵기, 글자 수, 모델이 1위로 본 분류, 그 확률)} — 굵기를 잴 수 없는 글과 어두운
+    바탕의 흰 글자는 뺀다."""
+    speech = {}
+    for bubble in page.speech_bubbles:
+        element = bubble.text_element
+        key = _key(page.source_page, element)
+        r = elements.get(key)
+        if r is None or not _judgeable(r) or r.get("inv") or r.get("hollow"):
+            continue
+        chars = _char_count(element)
+        weight = bold_rule.boldness(_speech_weight(r), r.get("size"), chars, r.get("v"), _kanji_share(element))
+        top = int(np.argmax(r["p"]))
+        speech[key] = (weight, chars, names[top], r["p"][top])
+    return speech
+
+
+def _join_mincho_mates(choices, speech, around):
+    """명조로 확신한 대사가 있는 쪽에서, 획이 그 대사만큼 가는 보통체 대사를 해설 글꼴로 맞춘다 — 한 쪽의 명조 대사 가운데 짧은 글만
+    고딕으로 갈리지 않게 (이유 mincho_mate, 기준은 _THIN_REACH의 설명). choices: {열쇠: (글꼴 설정 키, 이유)}는 그 자리에서 고친다.
+    speech: 그 쪽의 _thin_speech, around: 앞뒤 쪽의 _thin_speech를 주는 함수."""
+    def sure(items):
+        return [item for item in items.values() if item[2] == "mincho" and item[3] >= MINCHO_MIN_PROB]
+
+    if not any(choices.get(key, ("",))[0] == "standard" for key in speech):
+        return
+    voices = sure(speech)
+    if not voices:
+        if min((item[0] for item in speech.values()), default=1.0) > 1.0 - _THIN_MIN_GAP:
+            return
+        for items in around():
+            found = sure(items)
+            if not found or (sum(item[1] for item in found)
+                             < _THIN_PAGE_SHARE * sum(item[1] for item in items.values())):
+                return
+            voices += found
+    voice = float(np.median([item[0] for item in voices]))
+    plain = min([1.0] + [weight for weight, chars, shape, prob in speech.values()
+                         if shape == "standard" and prob >= _THIN_SURE_PROB and chars >= _THIN_LONG_CHARS])
+    if plain - voice < _THIN_MIN_GAP:
+        return
+    for key, (weight, chars, shape, _) in speech.items():
+        reach = _THIN_SHORT_REACH if chars <= _THIN_SHORT_CHARS else _THIN_REACH
+        if (choices.get(key, ("",))[0] == "standard" and shape in ("standard", "mincho")
+                and weight <= voice + reach * (plain - voice)):
+            choices[key] = ("narration", "mincho_mate")
+
+
 def _speech_tier(r, bold_rule, chars, in_bubble, kanji):
     """대사로 쓸 조각의 굵기에 맞는 (글꼴 설정 키, 이유) — 보통 굵기이거나 굵기를 판정할 수 없으면 None. 인수는 _choose와
     같다."""
@@ -1358,6 +1427,13 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
     changed = 0
     round_keys = _round_lines(book_pages, elements)
     book_size = _book_dialogue_size(book_pages, elements, names, bold_rule, narration_as_standard, round_keys)
+    match_mincho = bold_rule is not None and not narration_as_standard and "narration" not in config.PLAIN_STYLES
+    order_of = {page.source_page: i for i, page in enumerate(book_pages)}
+
+    @lru_cache(maxsize=None)
+    def thin_speech(i):
+        return _thin_speech(book_pages[i], elements, names, bold_rule) if 0 <= i < len(book_pages) else {}
+
     for page in target_pages:
         page.book_dialogue_px = book_size  # 말풍선이 적은 쪽의 대사 크기 기준 (식자가 쓴다)
         loose = {id(text) for text in page.freeform_texts}
@@ -1380,6 +1456,10 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
                 typeset.add(key)
         _join_page_mates(choices, elements, names,
                          {_key(page.source_page, text) for text in page.freeform_texts}, typeset)
+        number = order_of.get(page.source_page)
+        if match_mincho and number is not None:
+            _join_mincho_mates(choices, _thin_speech(page, elements, names, bold_rule),
+                               lambda number=number: (thin_speech(number - 1), thin_speech(number + 1)))
         for element in page.text_elements():
             key = _key(page.source_page, element)
             r = elements.get(key)
@@ -1478,19 +1558,24 @@ def _match_line_pieces(pages):
 
 
 def _caption_boxes_in_narration(pages, input_dir, captions=None):
-    """꼬리 없는 네모 해설 상자에 든 보통체 대사를 해설 글꼴로 쓴다. 바꾼 수를 돌려준다."""
+    """꼬리 없는 네모 해설 상자에 든 보통체 대사를 해설 글꼴로 쓴다. 조건을 다 채운 상자를 해설 글꼴로 쓰는 쪽에서는 이어 붙었거나
+    테두리가 거친 상자의 보통체와, 홀로 손글씨로 판정된 짧은 상자도 맞춘다. 바꾼 수를 돌려준다."""
     changed = 0
     for page in pages:
         candidates = [b for b in page.speech_bubbles
-                      if b.text_element.font_style == "standard" and (b.text_element.translated_text or "").strip()]
-        gray = None
+                      if b.text_element.font_style in ("standard", "narration", "handwriting")
+                      and (b.text_element.translated_text or "").strip()]
+        if all(b.text_element.font_style == "narration" for b in candidates):
+            continue
+        levels = {}
+        boxed = None
         tried = False
         # 시작 뒤 원고가 바뀌었을 수 있다. 유효한 캡션이 있는 쪽만 압축 데이터 지문으로 재확인한다.
         checked, digest = False, None
         for bubble in candidates:
             item = (captions or {}).get(_key(page.source_page, bubble.text_element))
             cached = (isinstance(item, list) and len(item) == 3 and item[0] == _caption_key(bubble)
-                      and isinstance(item[1], bool) and item[2])
+                      and type(item[1]) is int and item[2])
             if cached and not checked:
                 checked = True
                 from src.checkpoint import file_fingerprint as _file_fingerprint
@@ -1499,19 +1584,29 @@ def _caption_boxes_in_narration(pages, input_dir, captions=None):
                 except OSError:
                     digest = None
             if cached and digest == item[2]:
-                caption = item[1]
+                level = item[1]
             else:
                 if not tried:
                     tried = True
                     image = read_image_bgr(os.path.join(input_dir, page.source_page))
                     if image is not None:
-                        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-                if gray is None:
+                        boxed = _caption_bubbles(page, cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
+                if boxed is None:
                     continue
-                caption = is_caption_box(gray, bubble.bubble_box, bubble.text_element.text_box)
-            if caption:
-                bubble.text_element.font_style = "narration"
+                level = boxed[id(bubble.text_element)]
+            if level:
+                levels.setdefault(bubble.text_element.font_style == "handwriting", []).append((level, bubble.text_element))
+        plain, odd = levels.get(False, []), levels.get(True, [])
+        if not any(level == 2 for level, _ in plain):
+            continue
+        for _, element in plain:
+            if element.font_style == "standard":
+                element.font_style = "narration"
                 changed += 1
+        if len(plain) > 1 and len(odd) == 1 and _char_count(odd[0][1]) <= _CAPTION_SHORT_CHARS:
+            element = odd[0][1]
+            element.font_style, element.font_style_reason, element.stroke_gain = "narration", "caption_mate", None
+            changed += 1
     if changed:
         logger.info("네모 해설 상자 %d곳을 해설 글꼴로 씁니다", changed)
     return changed

@@ -49,6 +49,12 @@ _INTERIOR_BRIDGE_DEPTH = 14  # 그런 선 가운데 테두리에서 이만큼 �
 _SHOW_THROUGH_RATIO = 0.5    # 가운데를 지나는 흰 구간이 메운 안쪽 폭의 이 배 밑이면 속에 그림이 비치는 말풍선
 
 
+def white_regions(gray):
+    """이어진 흰 칸마다 번호를 붙인 지도 (0은 흰 바탕이 아닌 곳). 테두리의 한두 화소 틈으로 옆 칸과 이어지지 않게 1화소씩 깎는다."""
+    white = cv2.erode((gray >= _INNER_WHITE).astype(np.uint8), np.ones((3, 3), np.uint8))
+    return cv2.connectedComponents(white, connectivity=4)[1]
+
+
 def _shows_through(gray, bubble_box, region):
     """말풍선 가운데를 지나는 흰 구간(inner_width)이 구멍을 메운 안쪽 폭보다 훨씬 좁은가 — 속에 그림·톤이 깔려 있다."""
     filled = interior_width((region,))
@@ -352,3 +358,82 @@ def is_caption_box(gray, bubble_box, text_box, interior=_UNMEASURED):
     paper[max(0, int(text_box[1]) - oy - 3):max(0, int(text_box[3]) - oy + 3),
           max(0, int(text_box[0]) - ox - 3):max(0, int(text_box[2]) - ox + 3)] = False
     return bool(paper.any()) and float((crop[paper] >= _CAPTION_PAPER).mean()) >= _CAPTION_CLEAN
+
+
+# 네모 해설 상자가 있는 쪽의 다른 네모 상자 — 계단처럼 이어 붙어 안쪽 흰 영역이 옆 상자로 이어지거나, 모서리·변이 조금 거칠어
+# is_caption_box의 조건을 다 채우지 못한 것. 흰 영역이 이어진 상자는 한 덩어리로 보고, 덩어리 테두리의 _OUTLINE_STRAIGHT 이상이
+# 가로·세로로 곧고, _OUTLINE_LINE 이상에 어두운 선이 붙어 있고, 글자 자리 밖의 _OUTLINE_CLEAN 이상이 흰 바탕이면 네모 상자로 친다.
+# 흰 영역이 말풍선 상자들 밖으로 새면 테두리 선이 옅은 것이므로 더 흰 데만 흰 영역으로 보고 다시 잰다 (_OUTLINE_WHITES)
+_OUTLINE_WHITES = (_INNER_WHITE, 240)
+_OUTLINE_PAD = 6
+_OUTLINE_STRAIGHT = 0.95
+_OUTLINE_LINE = 0.9
+_OUTLINE_CLEAN = 0.9
+
+
+def caption_boxes(gray, bubble_boxes, text_boxes):
+    """쪽의 말풍선마다 네모 해설 상자인가 (gray: 원본 흑백 쪽) — [2: 조건을 다 채운 상자(is_caption_box), 1: 이어 붙었거나 테두리가
+    조금 거친 네모 상자, 0: 아님]. 1은 2가 있는 쪽에서만 찾는다 — 한 쪽의 해설 상자가 서로 다른 글꼴로 갈리지 않게 맞추는 데 쓴다."""
+    found = [2 if is_caption_box(gray, box, text) else 0 for box, text in zip(bubble_boxes, text_boxes)]
+    if not any(found) or all(found):
+        return found
+    h, w = gray.shape
+    near = np.zeros((h, w), dtype=np.uint8)
+    for x1, y1, x2, y2 in (_padded(box, _OUTLINE_PAD, w, h) for box in bubble_boxes):
+        near[y1:y2, x1:x2] = 1
+    for x, y, bw, bh, _ in cv2.connectedComponentsWithStats(near)[2][1:]:
+        near[y:y + bh, x:x + bw] = 1  # 어긋나게 이어 붙은 상자는 상자 사이의 귀퉁이까지
+    edge = (near > 0) & (cv2.erode(near, np.ones((3, 3), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0) == 0)
+    left = {i for i, caption in enumerate(found) if not caption}
+    for white in _OUTLINE_WHITES:
+        if not left:
+            break
+        _, labels = cv2.connectedComponents(((gray >= white) & (near > 0)).astype(np.uint8), connectivity=4)
+        leaked = set(np.unique(labels[edge]).tolist())
+        regions = {}
+        for i, text in enumerate(text_boxes):
+            x1, y1, x2, y2 = _padded(text, 0, w, h)
+            inside = labels[y1:y2, x1:x2]
+            inside = inside[inside > 0]
+            if inside.size:
+                regions.setdefault(int(np.bincount(inside).argmax()), []).append(i)
+        for label, members in regions.items():
+            if label in leaked or left.isdisjoint(members):
+                continue
+            if _is_outlined(gray, labels, label, [bubble_boxes[i] for i in members], [text_boxes[i] for i in members]):
+                for i in left.intersection(members):
+                    found[i] = 1
+            left.difference_update(members)
+    return found
+
+
+def _padded(box, pad, w, h):
+    x1, y1, x2, y2 = (int(round(v)) for v in box[:4])
+    return max(0, x1 - pad), max(0, y1 - pad), min(w, x2 + pad), min(h, y2 + pad)
+
+
+def _is_outlined(gray, labels, label, bubble_boxes, text_boxes):
+    """흰 영역 한 덩어리(labels의 label)가 곧은 테두리 선을 두른 빈 네모 — 이어 붙은 네모 — 인가."""
+    h, w = gray.shape
+    x1, y1, x2, y2 = _padded((min(b[0] for b in bubble_boxes), min(b[1] for b in bubble_boxes),
+                              max(b[2] for b in bubble_boxes), max(b[3] for b in bubble_boxes)), _OUTLINE_PAD + 1, w, h)
+    crop, region = gray[y1:y2, x1:x2], (labels[y1:y2, x1:x2] == label).astype(np.uint8)
+    contours = cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0]
+    if not contours:
+        return False
+    contour = max(contours, key=cv2.contourArea)
+    points = cv2.approxPolyDP(contour, 3, True)[:, 0].astype(np.float64)
+    steps = np.abs(np.roll(points, -1, axis=0) - points)
+    lengths = np.hypot(steps[:, 0], steps[:, 1])
+    straight = lengths[steps.min(axis=1) <= 0.05 * lengths + 1.5].sum()
+    if straight < _OUTLINE_STRAIGHT * max(1.0, lengths.sum()):
+        return False
+    lined = cv2.dilate((crop < _CAPTION_LINE).astype(np.uint8), np.ones((7, 7), np.uint8))
+    rim = contour[:, 0]
+    if lined[rim[:, 1], rim[:, 0]].mean() < _OUTLINE_LINE:
+        return False
+    paper = cv2.drawContours(np.zeros_like(region), [contour], -1, 1, -1) > 0
+    for text in text_boxes:
+        tx1, ty1, tx2, ty2 = _padded(text, 3, w, h)
+        paper[max(0, ty1 - y1):max(0, ty2 - y1), max(0, tx1 - x1):max(0, tx2 - x1)] = False
+    return bool(paper.any()) and float((crop[paper] >= _CAPTION_PAPER).mean()) >= _OUTLINE_CLEAN

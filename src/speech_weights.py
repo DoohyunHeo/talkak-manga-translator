@@ -441,13 +441,14 @@ def _unify_speech_shapes(page_data, group_of):
     모두 해설 글꼴, 아니면 모두 보통체 (이유 speech_shape).
 
     굵게 쓰지 않는 보통체와, 모양 모델이 명조로 본 해설 글꼴만 다룬다 — 굵은 대사, 손글씨·꾸밈 글꼴, 네모 해설 상자라서 해설
-    글꼴로 쓰는 보통체는 그대로 둔다. 맞닿은 말풍선은 원문 글자 크기가 비슷하고 원문 획 굵기(둘 다 쟀으면)가
+    글꼴로 쓰는 보통체, 획 굵기로 쪽의 명조 대사에 맞춘 글(mincho_mate — 곁의 고딕 대사와 굵기로 이미 갈랐다)은 그대로 둔다. 맞닿은 말풍선은 원문 글자 크기가 비슷하고 원문 획 굵기(둘 다 쟀으면)가
     _ATTACHED_STROKE_RATIO배 안일 때만 이어지는 말로 본다. group_of: {말풍선 번호: 붙은 무리 번호}."""
     bubbles = page_data.speech_bubbles
 
     def plain(element):
         return not element.style_choice and (
-            element.font_style == "standard" or (element.font_style == "narration" and element.font_style_raw == "mincho"))
+            element.font_style == "standard" or (element.font_style == "narration" and element.font_style_raw == "mincho"
+                                                 and element.font_style_reason != "mincho_mate"))
 
     def linked(i, j):
         if group_of.get(i, -1) == group_of.get(j, -2):

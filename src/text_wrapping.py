@@ -1255,6 +1255,12 @@ def _mark_break_ends(text):
     return ends
 
 
+def pause_offsets(source_text):
+    """띄어쓰지 않은 문장 부호 뒤에 새 말이 시작하는 자리들 (그래⋯|하지만) — 공백을 뺀 누적 글자 수."""
+    return {len("".join(source_text[:at].split())) for at in _mark_break_ends(source_text)
+            if not phrase_rules.clings(source_text, at)}
+
+
 def _prolongs(before, after):
     """after가 before의 모음을 소리만 끌어 잇는 글자인지 ('저'→'어'·'으'→'음')."""
     if not (_is_hangul(before) and _is_hangul(after)):

@@ -7,7 +7,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from src import bubble_shape, config, typeset_qa
+from src import bubble_shape, config, phrase_rules, typeset_qa
 from src.alpha_contact import (
     dark_background_ink_counts as _dark_background_ink_counts,
     dark_background_ink_counts_at as _dark_background_ink_counts_at,
@@ -25,7 +25,8 @@ from src.text_layout import (
     place_freeform_plan, rewrap_horizontal_at_size, short_word_split,
 )
 from src.text_wrapping import (
-    balanced_tail_wraps, count_inside_breaks, count_midword_breaks, worsens_line_breaks, wrap_text_seams,
+    attached_seam_offsets, balanced_tail_wraps, count_inside_breaks, count_midword_breaks, pause_offsets,
+    worsens_line_breaks, wrap_text_seams,
 )
 from src.text_renderer import center_native_ellipsis, measure_line
 from src.freeform_jobs import follow_rim
@@ -405,19 +406,22 @@ def _even_rows(plan, source):
 
 
 _WHOLE_WORDS_MAX_CUTS = 12     # 이보다 줄을 바꿀 수 있는 자리가 많은 긴 글은 보지 않는다
-_WHOLE_WORDS_MIN_SCALE = 0.9   # 한가운데가 갈린 낱말을 붙이려고 글자를 줄이는 한도
-_WHOLE_WORDS_TAIL_SCALE = 0.95 # 조사·어미 앞에서 갈린 낱말을 붙이려고 글자를 줄이는 한도
+_WHOLE_WORDS_MIN_SCALE = 0.9   # 갈린 낱말을 붙이려고 글자를 줄이는 한도
+_WHOLE_WORDS_TAIL_SCALE = 0.95 # 띄어 써도 되는 보조용언 앞에서만 갈린 말을 붙이려고 글자를 줄이는 한도
+_WHOLE_WORDS_DEEP_SCALE = 0.8  # 형태소 한가운데가 갈려 뜻이 끊긴 낱말을 붙일 때의 한도 — 원문 크기의 정책 하한도 지킨다
 _WHOLE_WORDS_TRIALS = 6        # 크기마다 그려 볼 배치 수
 
 
 def _row_cuts(source, text):
-    """공백을 뺀 글자 수로 센 자리 (띄어쓴 곳, 낱말을 가르지 않고 줄을 바꿀 수 있는 곳, 지금 줄이 바뀐 곳). 겹말은 가운데에서도 바꾼다."""
+    """공백을 뺀 글자 수로 센 자리 (띄어쓴 곳, 낱말을 가르지 않고 줄을 바꿀 수 있는 곳, 지금 줄이 바뀐 곳). 겹말의 가운데와
+    문장 부호 뒤에서 새 말이 시작하는 곳에서도 바꾼다."""
     words = source.split()
     ends = np.cumsum([len(word) for word in words]).tolist()
     spaces = set(ends[:-1])
     twins = {end - len(word) + len(twin.group(1)) for word, end in zip(words, ends)
              if (twin := re.match(r"([가-힣]{2,})\1(?![가-힣])", word))}
-    return spaces, spaces | twins, set(np.cumsum([len("".join(row.split())) for row in text.splitlines()]).tolist()[:-1])
+    now = set(np.cumsum([len("".join(row.split())) for row in text.splitlines()]).tolist()[:-1])
+    return spaces, spaces | twins | pause_offsets(source), now
 
 
 def _room_in_page(room, size):
@@ -428,31 +432,54 @@ def _room_in_page(room, size):
     return np.minimum(dist, edge), x0, y0
 
 
-def _whole_words(plan, source, across):
+def _seam_cuts(source):
+    """공백을 뺀 글자 수로 센, 낱말 안에서 갈라도 읽히는 자리와 갈리면 뜻이 끊기는 자리. 반으로 가른 이름과 같은 음절을 길게 끈
+    소리는 갈려도 뜻이 끊기지 않는다."""
+    compact = "".join(source.split())
+    seams = {len("".join(source[:at].split()))
+             for at in (*phrase_rules.morph_seams(source), *phrase_rules.particle_seams(source))}
+    rows = {at: f"{compact[:at]}\n{compact[at:]}" for at in range(1, len(compact))}
+    return seams, {at for at, text in rows.items() if at not in seams and compact[at - 1] != compact[at]
+                   and count_inside_breaks(source, text) and count_midword_breaks(source, text, True)}
+
+
+def _whole_words(plan, source, across, floor):
     """줄 사이에서 갈린 낱말을 한 줄에 붙인 배치를 나은 것부터 낸다. across는 말풍선에서 가장 넓은 곳의 폭.
 
     줄은 낱말을 가르지 않는 곳과 이미 끊겨 있던 곳에서만 바꾸고 줄 수는 하나까지만 다르게 한다. 지금 크기로 들어가지 않으면
-    글자를 조금 줄이되, 조사·어미 앞처럼 끊어도 읽히는 곳은 한가운데가 갈린 낱말보다 덜 줄인다."""
+    글자를 조금 줄인다. 붙일 수 없으면 형태소 한가운데 대신 갈라도 읽히는 자리로 옮기고, 그것도 안 되면 floor까지 더 줄인다.
+    반으로 가른 이름은 더 줄이지 않는다."""
     spaces, whole, now = _row_cuts(source, plan.text)
+    seams, torn = _seam_cuts(source)
     cuts, compact = sorted(whole | now), "".join(source.split())
     if len(cuts) > _WHOLE_WORDS_MAX_CUTS:
         return
-    before = count_midword_breaks(source, plan.text), len(now - whole)
+    if len(whole | now | seams) <= _WHOLE_WORDS_MAX_CUTS:
+        cuts = sorted(whole | now | seams)
+    before, deep = (count_midword_breaks(source, plan.text), len(now - whole)), len(now & torn)
+    aids = attached_seam_offsets(source)
     lone = lambda text: sum(len(re.findall(r"[가-힣]", row)) == 1 for row in text.splitlines()[1:])
-    options = []
+    options, joined = [], []
     for count in range(max(0, len(now) - 1), len(now) + 2):
         for chosen in map(set, combinations(cuts, count)):
             text = "".join(("\n" if i in chosen else " " if i in spaces else "") + char for i, char in enumerate(compact))
             broken = count_midword_breaks(source, text), len(chosen - whole)
-            if (broken < before and broken[1] <= before[1] and lone(text) <= lone(plan.text)
+            if (broken <= before and broken[1] <= before[1] and lone(text) <= lone(plan.text)
+                    and (broken < before or len(chosen & torn) < deep)
                     and _keeps_front(source, plan.text, text)
                     and typeset_qa.is_safe_alternative(plan, replace(plan, text=text, line_join=None), source)
                     and not worsens_phrasing(source, plan.text, text)
+                    and len(chosen & torn) <= deep
                     and count_inside_breaks(source, text) <= count_inside_breaks(source, plan.text)):
-                options.append((broken, len(chosen ^ now), text))
-    split = [option for option in options if option[0][0] < before[0]]
-    for group, scale in ((split, _WHOLE_WORDS_MIN_SCALE), (options, _WHOLE_WORDS_TAIL_SCALE)):
-        for size in range(plan.font_size, round(plan.font_size * scale) - 1, -1):
+                options.append(((len(chosen & torn), *broken), len(chosen ^ now), text))
+                if broken[1] < before[1] and now - chosen - whole - aids:
+                    joined.append(options[-1])
+    split = [option for option in options if option[0][1] < before[0]]
+    mended = [option for option in options if option[0][0] < deep]
+    least = max(floor, round(plan.font_size * _WHOLE_WORDS_DEEP_SCALE))
+    bit, tail = (round(plan.font_size * scale) for scale in (_WHOLE_WORDS_MIN_SCALE, _WHOLE_WORDS_TAIL_SCALE))
+    for group, low in ((split, bit), (joined, max(bit, min(floor, tail))), (options, tail), (mended, least)):
+        for size in range(plan.font_size, low - 1, -1):
             ranked = []
             for broken, moved, text in group:
                 widest = max(measure_line(line, plan.font_path, size, plan.style) for line in text.splitlines())
@@ -463,13 +490,14 @@ def _whole_words(plan, source, across):
 
 
 def _wider_rows(old, source, ctx, gray, protected):
-    """좁은 세로 칸 양옆에서 선과 그림 앞까지만 늘리고 가로 행수를 줄인다."""
+    """좁은 세로 칸 양옆에서 선과 그림 앞까지만 늘리고 가로 행수를 줄인다. 늘릴 자리가 없으면 그 칸 안에서 글자 폭과 크기를
+    줄여 갈린 낱말을 붙인다."""
     from src.text_wrapping import is_layout_equivalent
 
     plan = old.plan
     size = plan.font_size
     x, y, r, b = ctx.safe_rect
-    if (b-y < 3*(r-x) or r-x > 3.2*size or plan.text.count("\n") < 4
+    if (b-y < 2*(r-x) or r-x > 3.2*size or plan.text.count("\n") < 4
             or count_midword_breaks(source, plan.text) < 2 or max(plan.style.color[:3]) > 64
             or not re.fullmatch(r"[가-힣 .!?…⋯]+", source)):
         return
@@ -484,8 +512,6 @@ def _wider_rows(old, source, ctx, gray, protected):
         if np.mean(gray[y:b, col] < 80) > .1 or protected[y:b, col].any():
             break
         end = col+1
-    if end-l <= r-x:
-        return
     room = replace(ctx, safe_rect=(l, y, end, b))
     before = _dark_counts(old, gray)
     patch = gray[y:b, l:end]
@@ -692,7 +718,7 @@ def balance_final_ink(ground, image, report, drawn):
         element = bubble.text_element if bubble is not None else page.freeform_texts[index]
         row = rows.get((kind, index))
         plan = initial.plan
-        if (row is None or not row.final.ok or initial.layer is None or initial.ink_bbox is None
+        if (row is None or initial.layer is None or initial.ink_bbox is None
                 or plan.opening or plan.lead_offset != (0, 0)
                 or element.user_edited or not rewrap_allowed(element) or element.line_box
                 or element.bounded_piece or line_keys.get(id(element)) in report.pieces
@@ -701,6 +727,9 @@ def balance_final_ink(ground, image, report, drawn):
         current = initial
         source = element.translated_text or ""
         can_wrap = not plan.vertical and not plan.angle and "\n" in plan.text and "\n" not in source
+        # 검사를 통과하지 못한 글은 갈린 낱말을 붙이면서 검사도 통과하는 배치로만 바꾼다
+        if not row.final.ok and not (can_wrap and bubble is not None and count_inside_breaks(source, plan.text)):
+            continue
         wraps = balanced_tail_wraps(source, plan.text) if bubble and can_wrap else ()
         punct = bool(_FINAL_ELLIPSIS.search(plan.text))
         if not can_wrap and not punct:
@@ -729,7 +758,7 @@ def balance_final_ink(ground, image, report, drawn):
                                    full_ink=True)
         applied, final = [], row.final
         renders = 0
-        if wraps and interior is not None:
+        if wraps and interior is not None and final.ok:
             get_width = lambda line: measure_line(line, plan.font_path, plan.font_size, plan.style)
             ranked = sorted({rank for choice in wraps
                              if (rank := _balance_rank(source, plan.text, choice, get_width)) is not None})
@@ -750,13 +779,15 @@ def balance_final_ink(ground, image, report, drawn):
             room = bubble_shape.bubble_interior(paper, rect, element.text_box)
             across = np.ptp(np.flatnonzero(room[0].max(axis=0) > 0)) if room is not None else 0
             inside = replace(ctx, interior=_room_in_page(room, image.size)) if across else ctx
-            for option in _whole_words(plan, source, across):
+            for option in _whole_words(plan, source, across, policy_floor_size(element.font_size or plan.font_size)):
                 trial = _fit_even_rows(current, option, inside, protected, gray)
                 renders += 1
                 if trial is not None:
                     ctx, current, final = inside, trial, typeset_qa.evaluate(trial, inside)
                     applied.append("whole_words")
                     break
+        if not final.ok:
+            continue
         centered_trial = None
         if punct and not plan.vertical and not plan.angle:
             with center_native_ellipsis():
@@ -796,7 +827,14 @@ def balance_final_ink(ground, image, report, drawn):
                     applied.append("joined_phrases")
                     break
         if can_wrap and not applied and not bubble:
-            for option, room, forbidden, before in _wider_rows(initial, source, ctx, gray, protected):
+            options = list(_wider_rows(initial, source, ctx, gray, protected))
+            # 글이 놓인 칸을 지나는 그림 선을 모두 비켜 갈 자리가 없으면, 그 칸 안에서는 지금보다 더 덮지 않는 자리를 찾는다
+            for (option, room, forbidden, before), strict in [(o, True) for o in options] + [(o, False) for o in options]:
+                if not strict:
+                    x, y, r, b = rect
+                    left = x - room.safe_rect[0]
+                    forbidden = forbidden.copy()
+                    forbidden[:, left:left + r - x] = protected[y:b, x:r]
                 trial = _place_wider(initial, option, room, forbidden, before, gray, protected)
                 renders += 1
                 if trial is not None:

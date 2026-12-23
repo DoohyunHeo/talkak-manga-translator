@@ -111,6 +111,60 @@ def _box_around_text(page_gray, bubble):
 # 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
 box_around_text = _box_around_text
 
+# 탐지 상자 하나가 맞닿은 두 말풍선을 함께 덮으면, 상자 가운데에 놓은 글이 옆 말풍선의 글과 겹치고 자기 말풍선은 빈다. 상자가 다른
+# 대사의 말풍선 상자를 _COVERED_SHARE 넘게 덮고 있고, 두 글이 서로 떨어진 흰 칸에 놓여 있으면 자기 칸에 맞춰 상자를 줄인다.
+# 한 말풍선 안에 나란히 쓴 두 글은 흰 칸이 이어져 있어 그대로 둔다
+_COVERED_SHARE = 0.9
+_OWN_ROOM_FILL = 0.3  # 자기 흰 칸이 줄인 상자의 이만큼은 채워야 한다 — 그림 틈의 조각을 칸으로 보지 않게
+
+
+def own_room(page_gray, bubble, bubbles):
+    """옆 말풍선까지 덮은 탐지 상자 대신 쓸 (자기 글이 놓인 흰 칸의 상자, 그 칸의 안쪽 거리 지도 — bubble_shape.bubble_interior의
+    꼴). 바꿀 까닭이 없으면 None. page_gray는 글을 지운 흑백 쪽."""
+    box, text = bubble.bubble_box, bubble.text_element.text_box
+    covered = [other.text_element.text_box for other in bubbles if other is not bubble and _covers(bubble, other)]
+    if page_gray is None or not covered:
+        return None
+    height, width = page_gray.shape
+    x1, y1, x2, y2 = max(0, int(box[0])), max(0, int(box[1])), min(width, int(box[2])), min(height, int(box[3]))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    labels = bubble_shape.white_regions(page_gray[y1:y2, x1:x2])
+    room = _region_under(labels, text, x1, y1)
+    if not room or any(_region_under(labels, other, x1, y1) in (0, room) for other in covered):
+        return None
+    region = labels == room
+    rows, columns = np.nonzero(region)
+    own = [x1 + int(columns.min()), y1 + int(rows.min()), x1 + int(columns.max()) + 1, y1 + int(rows.max()) + 1]
+    if (len(rows) < _OWN_ROOM_FILL * (own[2] - own[0]) * (own[3] - own[1]) or not _holds_center(own, text)
+            or any(_holds_center(own, other) for other in covered)):
+        return None
+    paper = np.zeros_like(page_gray)
+    paper[y1:y2, x1:x2][region] = 255
+    return own, bubble_shape.bubble_interior(paper, own, text, bridged=True)
+
+
+def _covers(bubble, other):
+    """bubble의 상자가 other의 말풍선을 통째로 덮고, 두 글은 저마다 자기 자리에 있는가."""
+    a, b = bubble.bubble_box, other.bubble_box
+    size = (b[2] - b[0]) * (b[3] - b[1])
+    shared = max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    return (size < (a[2] - a[0]) * (a[3] - a[1]) and shared >= _COVERED_SHARE * size
+            and bubble.text_element.ruled_box is None and other.text_element.ruled_box is None
+            and _holds_center(b, other.text_element.text_box) and not _holds_center(b, bubble.text_element.text_box))
+
+
+def _holds_center(box, text):
+    return box[0] <= (text[0] + text[2]) / 2 <= box[2] and box[1] <= (text[1] + text[3]) / 2 <= box[3]
+
+
+def _region_under(labels, text, x, y):
+    """글자 자리에 가장 많이 걸친 흰 칸의 번호 — 없으면 0."""
+    part = labels[max(0, int(text[1]) - y):max(0, int(text[3]) - y), max(0, int(text[0]) - x):max(0, int(text[2]) - x)]
+    part = part[part > 0]
+    return int(np.bincount(part).argmax()) if part.size else 0
+
+
 _WALL_FLAT_SHARE = 0.6  # 안쪽 흰 영역의 한쪽 끝이 1화소 안으로 곧게 이어져야 하는 몫 (영역 높이의)
 
 # 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.

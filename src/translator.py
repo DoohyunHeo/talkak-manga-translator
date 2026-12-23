@@ -334,11 +334,36 @@ def _drop_ruby_gloss(text: str, readings: Sequence[str]) -> str:
 _WAVE_PERIOD = re.compile(r"([~〜～])\.+(?=\s|$)")
 # 공백·닫는 따옴표나 문자열 끝 앞에서 말줄임표에 붙은 마침표를 제거한다 — 만화 대사는 말줄임표로 끝난 말에 마침표를 찍지 않는다.
 _ELLIPSIS_PERIOD = re.compile(r"⋯[.。]+(?=\s|$|[\"'”’」』)])")
+# 줄표에 붙은 마침표 하나만 말끝에서 뺀다. 말줄임표나 글에 이어진 점은 그대로 둔다.
+_DASH_PERIOD = re.compile(r"(?<![—―])([—―]+)\.(?=[\"'”’」』)\]）】]*(?:\s|$))")
+_DASH_BARE_URL = re.compile(
+    r"(?i)(?<![a-z0-9.-])(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z]{2,63}"
+    r"(?::[0-9]{1,5})?[/#?][^\s<>\"'\u2018\u2019\u201c\u201d\u300c-\u300f]+"
+)
 # 공백이나 문자열 끝 앞에서 늘임표·물결표·말줄임표에 붙은 쉼표를 제거한다.
 _MARK_COMMA = re.compile(r"([—―─~〜～…⋯])[,，](?=\s|$)")
 # 의문형 어미나 의문사로 끝나는 패턴에 맞으면 마지막 마침표를 물음표로 바꾼다.
 _KKA_PERIOD = re.compile(r"([가-힣])까(요?)\.(?=\s|$)")
 _WH_JI_PERIOD = re.compile(r"(?<![가-힣])(왜|뭐|누구|어디|언제|어째서)지\.(?=\s|$)")
+
+
+def _drop_dash_period(text: str) -> str:
+    """줄표 뒤의 말끝 점만 정리하고 주소·식별자는 그대로 둔다."""
+    if not _DASH_PERIOD.search(text):
+        return text
+    urls = tuple(m.span() for pattern in (_COLON_URL, _DASH_BARE_URL) for m in pattern.finditer(text))
+
+    def drop(match):
+        start = match.start()
+        if start:
+            previous = unicodedata.normalize("NFKC", text[start - 1])
+            if (previous.isascii() and previous.isalnum()) or previous in "_/@\\.":
+                return match[0]
+        if any(left <= start < right for left, right in urls):
+            return match[0]
+        return match[1]
+
+    return _DASH_PERIOD.sub(drop, text)
 
 
 def _question_marks(text: str) -> str:
@@ -369,18 +394,36 @@ _HANJA = re.compile("[㐀-䶿一-鿿々〆]")
 
 
 def clean_translation(original: str, text: str, readings: Sequence[str] = ()) -> str:
+    """자동 번역 답의 문장부호를 정리하되 원문과 같은 답의 기존 판정은 지킨다."""
+    target = isinstance(text, str) and ("—." in text or "―." in text)
+    cleaned, changed = _clean_translation_text(original, text, readings, dash_period=target)
+    if changed:
+        source = _echo_text(original).casefold()
+        if "—" in source or "―" in source:
+            previous, _ = _clean_translation_text(original, text, readings, dash_period=False)
+            if source in (_echo_text(previous).casefold(), _echo_text(cleaned).casefold()):
+                return previous
+    return cleaned
+
+
+def _clean_translation_text(original, text, readings, *, dash_period):
     """번역문을 원문 부호에 맞춘다 — 공백·말줄임표 정리, 전각 물결표는 반각으로, 못 읽었다는 안내 문구, 원문에 없는 감싼 따옴표·끝 로마자 조각·
     쌍점, 한자 후리가나를 옮긴 괄호 병기, 물결표·말줄임표 뒤 마침표, 늘인 소리 뒤 쉼표를 빼고, 묻는 꼴 끝의 마침표를 물음표로,
     '!?'를 '?!'로, 촉음으로 끊긴 짧은 비명 끝의 마침표를 느낌표로, 第가 빠진 회차 제목에 '제'를 붙인다. 짧은 본용언 뒤에
     띄어 쓴 보조용언은 붙인다."""
     text = _WAVE_PERIOD.sub(r"\1", _normalize_ellipsis(" ".join(str(text or "").split()).replace("～", "~")))
     text = _ELLIPSIS_PERIOD.sub("⋯", text)
+    changed = False
+    if dash_period:
+        fixed = _drop_dash_period(text)
+        changed = fixed != text
+        text = fixed
     text = attach_auxiliaries(_question_first(_question_marks(_MARK_COMMA.sub(r"\1", text))))
     source = request_text(original or "").strip()
     if text not in _UNTRANSLATABLE_ANSWERS and _is_failure_note(text, source):
-        return ""
+        return "", changed
     if not text or not source:
-        return text
+        return text, changed
     if _CLIPPED_CRY.match(source):
         text = _END_PERIOD.sub("!", text)
     before_structure = text
@@ -422,10 +465,14 @@ def clean_translation(original: str, text: str, readings: Sequence[str] = ()) ->
         # 위에서 덜어 낸 자리가 말끝이 되었을 수 있어 문장부호를 한 번 더 고른다
         text = _WAVE_PERIOD.sub(r"\1", _normalize_ellipsis(text))
         text = _ELLIPSIS_PERIOD.sub("⋯", text)
+        if dash_period:
+            fixed = _drop_dash_period(text)
+            changed |= fixed != text
+            text = fixed
         text = _question_first(_question_marks(_MARK_COMMA.sub(r"\1", text)))
         if _CLIPPED_CRY.match(source):
             text = _END_PERIOD.sub("!", text)
-    return text
+    return text, changed
 
 
 class _TranslationStopped(Exception):
@@ -1165,8 +1212,12 @@ def request_shorter(session: TranslationSession, items: List[dict], dictionary=N
         element = known.get(key)
         if element is None:
             continue
-        texts = [clean_translation(element.original_text, text, element.furigana or ())
-                 for text in (entry.get("texts") or []) if isinstance(text, str)]
+        manual = _has_manual_answer(element)
+        texts = [
+            (_clean_translation_text(element.original_text, text, element.furigana or (), dash_period=False)[0]
+             if manual else clean_translation(element.original_text, text, element.furigana or ()))
+            for text in (entry.get("texts") or []) if isinstance(text, str)
+        ]
         out[key] = [text for text in texts if text]
     return out, {"status": "ok", "seconds": round(time.time() - started, 1)}
 

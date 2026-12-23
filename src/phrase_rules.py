@@ -578,6 +578,23 @@ def morph_seams(paragraph):
         return ()
 
 
+def clings(paragraph, at):
+    """줄바꿈 없는 글의 at번째 글자에서 시작하는 형태소가 앞말에 붙는 조사·어미·접미사·'이다'인지."""
+    return any(token.start == at and (token.tag[0] in "JE" or token.tag[:2] in ("XS", "VC"))
+               for token in _morphs_or_empty(paragraph))
+
+
+def particle_seams(paragraph):
+    """줄바꿈 없는 글에서, 두 글자 이상 명사 뒤에 한 글자 조사가 둘 이상 이어 붙은 자리들 (우리나라|에는) — 오름차순 글자 번호.
+    morph_seams는 조사 하나가 두 글자일 때만 든다. 이름·지명 안은 들지 않고, 분석기를 쓸 수 없으면 빈 튜플."""
+    tokens, names = _morphs_or_empty(paragraph), name_spans(paragraph)
+    return tuple(second.start for first, second, third in zip(tokens, tokens[1:], tokens[2:])
+                 if first.tag.split("-")[0] in ("NNG", "NNP") and first.len >= 2 and second.tag.startswith("J")
+                 and third.tag.startswith("J") and first.start + first.len == second.start
+                 and second.start + second.len == third.start and third.len
+                 and not any(start < second.start < end for start, end in names))
+
+
 @lru_cache(maxsize=4096)
 def _morph_seams(paragraph):
     tokens = _morphs(paragraph)
