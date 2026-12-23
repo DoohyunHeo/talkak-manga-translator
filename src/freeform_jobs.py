@@ -297,7 +297,8 @@ def _tint_rim(style, look, font_size):
 # 원문에 테두리가 없던 흰 글자(look["white"])는 그림 위에 테두리 없이 얹히므로 획 폭 하한을 원문의 '획 폭 ÷ 글자 크기'
 # (_WHITE_MAX_STROKE까지) × 그릴 크기로 올린다 — 가는 글꼴의 흰 획은 그림에 묻힌다. 흰 바탕에 걸쳐 테두리 없이는 안 읽히는
 # 글은 원문 글자 둘레의 색으로 두르고(밝으면 _WHITE_RIM_LIGHTNESS까지 어둡게), 획 폭 하한을 글자 밖으로 보이는 테두리 폭의
-# _WHITE_STROKE_PER_RIM배로 올린다 — 가는 흰 획은 양쪽 테두리에 묻힌다. 번역 고치기에서 굵기를 정한 글은 하한을 올리지 않는다
+# _WHITE_STROKE_PER_RIM배로 올린다 — 가는 흰 획은 양쪽 테두리에 묻힌다. 원문도 어두운 띠를 두른 글(ringed)은 원문의 획 폭만 따른다.
+# 번역 고치기에서 굵기를 정한 글은 하한을 올리지 않는다
 _WHITE_MAX_STROKE = 0.11
 _WHITE_RIM_LIGHTNESS = 60.0
 _WHITE_STROKE_PER_RIM = 2.0
@@ -314,7 +315,7 @@ def _white_stroke(style, element, drawn_size):
     if not white or not drawn_size or _weight_chosen(element):
         return style
     floor = min(white["stroke_em"], _WHITE_MAX_STROKE) * float(drawn_size)
-    if style.stroke_width > 0:
+    if style.stroke_width > 0 and not white.get("ringed"):
         floor = max(floor, _WHITE_STROKE_PER_RIM * _rim_floor(element.font_size) * float(config.FREEFORM_RIM_SCALE))
     return with_stroke_floor(style, floor)
 

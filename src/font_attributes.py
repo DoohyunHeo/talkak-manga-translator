@@ -317,7 +317,8 @@ def measure_text_look(crop_rgb, glyph_mask, font_size, freeform=False):
 
     basis는 극성을 정한 근거: "plain"(한 가지 색 바탕의 반대색) / "outline"(외곽선 확인) / "halo"(흰 띠에 둘러싸인 검은
     채움 — 띠가 외곽선인지는 모른다) / "tone"(톤·그림 바탕 위의 테두리 없는 흰 글자, 말풍선 밖 글자만) /
-    "ink"(글자 영역에 많은 색 — 덜 믿을 만해 식자에는 쓰지 않는다) / None. 지우기 뒤에 흰 글자로 확인되면 "erased"(read_white_text).
+    "ink"(글자 영역에 많은 색 — 덜 믿을 만해 식자에는 쓰지 않는다) / None. 지우기 뒤에 흰 글자로 확인되면 "erased"
+    (read_white_text, read_ringed_white).
     freeform=True(말풍선 밖 글자)면 흰 종이 바탕에서도 '흰 채움+검은 외곽선' 가설을 한 번 본다. 말풍선 속 글자는 이 가설을 보지 않는다.
     """
     look = {"polarity": None, "outline": None, "outline_px": 0.0, "basis": None}
@@ -557,6 +558,47 @@ def read_white_text(orig_rgb, erased_rgb, glyph_mask, font_size):
     ring = far & ~near
     return {"stroke_em": round(2.0 * float(white.sum()) / max(1, edge) / float(font_size), 4),   # 획 폭 = 넓이 × 2 ÷ 가장자리 (_fill_thickness와 같은 셈)
             "surround": tuple(int(v) for v in np.median(orig_rgb[ring], axis=0)) if ring.any() else None}
+
+
+# 톤·그림 위에 어두운 외곽선이나 번진 그림자를 두른 흰 글 — 흰 획의 바깥 띠가 지운 그림보다 어두운 몫이 _RINGED_MIN_DARK 이상이고
+# 흰 획에 갇힌 어두운 곳이 _RINGED_MAX_HELD배 이하일 때만 본다. 흰 테두리를 두른 검은 글자는 띠의 바깥이 바탕과 같거나 검은 획이 갇힌다
+_RINGED_LIGHT = 200              # 흰 획의 최소 밝기
+_RINGED_LIFT = 20                # 흰 획은 지운 그림보다 이만큼 밝다
+_RINGED_DROP = 15                # 띠는 지운 그림보다 이만큼 어둡다
+_RINGED_BAND = (1.5, 3.5)        # 흰 획에서 띠까지의 거리(px)
+_RINGED_MIN_SIDE = 0.25          # 흰 덩어리의 긴 변 ÷ 글자 크기가 이보다 작으면 톤의 점·부스러기로 보고 뺀다
+_RINGED_MIN_DARK = 0.85
+_RINGED_MAX_HELD = 0.1
+_RINGED_MIN_WHITE = 0.1          # 흰 획의 넓이 ÷ 글자 크기²
+
+
+def read_ringed_white(orig_rgb, erased_rgb, glyph_mask, font_size):
+    """어두운 띠를 두른 흰 글이면 read_white_text와 같은 값에 표시를 단 {"stroke_em", "surround": 띠의 색, "ringed": True}, 아니면 None."""
+    if not glyph_mask.any() or not font_size:
+        return None
+    gray = cv2.cvtColor(orig_rgb, cv2.COLOR_RGB2GRAY)
+    ground = cv2.blur(cv2.cvtColor(erased_rgb, cv2.COLOR_RGB2GRAY), (7, 7)).astype(int)
+    region = cv2.dilate(glyph_mask.astype(np.uint8), _ellipse(5)) > 0
+    white = region & (gray >= _RINGED_LIGHT) & (gray.astype(int) - ground >= _RINGED_LIFT)
+    white = cv2.morphologyEx(white.astype(np.uint8), cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
+    count, parts, stats, _ = cv2.connectedComponentsWithStats(white, connectivity=8)
+    strokes = [i for i in range(1, count) if stats[i, 2:4].max() >= _RINGED_MIN_SIDE * font_size]
+    white = np.isin(parts, strokes)
+    area = int(white.sum())
+    if area < _RINGED_MIN_WHITE * font_size ** 2:
+        return None
+    dark = cv2.blur(gray, (3, 3)).astype(int) - ground <= -_RINGED_DROP
+    _, spaces = cv2.connectedComponents((~white).astype(np.uint8), connectivity=4)
+    open_spaces = np.unique(np.concatenate([spaces[0], spaces[-1], spaces[:, 0], spaces[:, -1]]))
+    outside = ~white & np.isin(spaces, open_spaces)
+    away = cv2.distanceTransform((~white).astype(np.uint8), cv2.DIST_L2, 5)
+    band = outside & (away >= _RINGED_BAND[0]) & (away <= _RINGED_BAND[1])
+    if (not band.any() or float(dark[band].mean()) < _RINGED_MIN_DARK
+            or int((dark & ~white & ~outside).sum()) > _RINGED_MAX_HELD * area):
+        return None
+    edge = area - int(cv2.erode(white.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))).sum())
+    return {"stroke_em": round(2.0 * area / max(1, edge) / float(font_size), 4),
+            "surround": tuple(int(v) for v in np.median(orig_rgb[band], axis=0)), "ringed": True}
 
 
 # 가로 글의 줄 — 글자 마스크를 가로로 훑어 글자가 이어진 띠를 줄로 본다

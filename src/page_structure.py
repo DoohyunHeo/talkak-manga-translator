@@ -7,6 +7,7 @@
   말풍선 밖 글자로 살린다 (대사를 버리지 않는다). 본문 곁에 따로 쓴 작은 글(곁글)도 합치지 않고 따로 살린다
 - 말풍선 안 글자 없이 말풍선 밖 글자만 품은 말풍선은 탐지 점수가 충분할 때만 그 글자를 말풍선 대사로 삼는다
 - 말풍선 밖에 남은 글 가운데 탐지 점수가 낮은 한두 글자 조각과 판독이 미덥지 않은 짧은 가나 조각은 글로 치지 않는다
+- 대사 블록과 한 말풍선에 배정된 효과음 블록은 말풍선 밖 글자로도 탐지됐으면 대사와 합치지 않는다
 """
 import difflib
 import os
@@ -20,6 +21,7 @@ from src import config
 from src.bubble_shape import bubble_interior
 from src.data_models import PageData, SpeechBubble, TranslationStatus
 from src.list_rows import holds_list
+from src.text_filters import exclusion_reason
 from src.utils import is_box_inside, nfkc_without_whitespace as _nfkc_without_whitespace
 from src.page_block_geometry import (
     MERGE_MAX_GAP_FONT_RATIO, area as _area, assign_bubble as _assign_bubble, box_gap as _box_gap,
@@ -133,6 +135,14 @@ def _split_edge_notes(members, gray, bubble_box, dual):
         else:
             body.append(part)
     return body, notes
+
+
+def _split_sfx(members, dual):
+    """(대사 블록들, 효과음 블록들) — 말풍선 밖 글자로도 탐지됐고(dual) 글자 짜임이 효과음인 블록을 가른다. 대사가 남지 않으면 가르지 않는다."""
+    sfx = [m for m in members if id(m) in dual and exclusion_reason(m.original_text, False) == "효과음"]
+    if len(sfx) == len(members):
+        return members, []
+    return [m for m in members if not any(m is s for s in sfx)], sfx
 
 
 def _merge_elements(elements):
@@ -369,6 +379,10 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
             elif holds_list(bubble_box, free_texts):
                 titles.extend(members)  # 목록 창의 제목은 창 한가운데가 아니라 제자리에 놓는다
                 continue
+            if len(members) > 1:
+                members, sfx = _split_sfx(members, dual)
+                free_texts.extend(sfx)  # 그림에 그린 효과음은 대사로 합치지 않는다
+                _add(stats, "kept_as_freeform", len(sfx))
             if len(members) > 1 and any(short_reading(m.original_text) for m in members):
                 if gray is None and batch_images_rgb[page_idx] is not None:
                     gray = cv2.cvtColor(batch_images_rgb[page_idx], cv2.COLOR_RGB2GRAY)

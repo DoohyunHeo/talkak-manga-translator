@@ -16,7 +16,8 @@ from src.data_models import PageData
 from src.freeform_frame import find_frame
 from src.font_attributes import (
     distinct_tints, is_grayscale as _is_grayscale,
-    measure_text_look, measure_text_tint, measure_tint_rim, read_rim, read_white_text, rim_window_px, text_rows,
+    measure_text_look, measure_text_tint, measure_tint_rim, read_rim, read_ringed_white, read_white_text,
+    rim_window_px, text_rows,
 )
 
 from src.apart_texts import reserve_original, restore_original
@@ -2094,7 +2095,7 @@ def _measure_row_looks(original, erased, element, box, glyph):
 
 
 def _measure_plain_rim(look, source, ground, mask, size):
-    """무채색 테두리와 테두리 없는 흰 글자를 글상자와 각 줄에서 같은 기준으로 잰다."""
+    """무채색 테두리, 테두리 없는 흰 글자, 어두운 띠를 두른 흰 글자를 글상자와 각 줄에서 같은 기준으로 잰다."""
     rim, bare = read_rim(source, ground, mask, size)
     if rim is not None:
         look["rim_px"], look["rim_polarity"] = rim
@@ -2105,6 +2106,11 @@ def _measure_plain_rim(look, source, ground, mask, size):
         white = read_white_text(source, ground, mask, size)
         if white:
             look.update(polarity="light", basis="erased", white=white, bare=("light",))
+            return
+    if rim is None and look.get("basis") in (None, "ink") and not look.get("tint") and not look.get("rim_tint"):
+        white = read_ringed_white(source, ground, mask, size)
+        if white:
+            look.update(polarity="light", basis="erased", white=white)
 
 
 def _uniform_letter_color(source, ground, own):

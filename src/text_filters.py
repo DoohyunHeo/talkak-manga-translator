@@ -1,8 +1,8 @@
 """번역하지 않을 글자 거르기 — 기호만 있는 대사, 로마자만으로 된 글, 효과음과 잡지 부속물(워터마크·주소·SNS 아이디·잡지 제호).
 
 말풍선 밖의 가타카나로만 된 글자는 대부분 효과음이다. 긴 외래어·이름은 지키도록 6자 이하이거나 같은 글자가
-되풀이되는 것만 효과음으로 본다. 히라가나 효과음은 짧은 대사 조각과 구별되지 않아 거르지 않는다. 거른 글자는
-'번역 제외'가 되어 지우지도 식자하지도 않는다.
+되풀이되는 것만 효과음으로 본다. 히라가나는 짧은 대사 조각과 섞이므로 크기로는 거르지 않고 글자 짜임이 의성어·의태어일
+때(hiragana_sfx)만 거른다. 거른 글자는 '번역 제외'가 되어 지우지도 식자하지도 않는다.
 
 효과음·의태어는 번역 지침으로도 '번역 불가'가 되므로, 코드로는 확실한 것만 거른다 — 가타카나 효과음은
 글자가 그 쪽 말풍선 대사보다 1.5배 이상 크거나, 그보다 작아도 글자 짜임이 의성어·의태어일 때(sfx_shaped)만.
@@ -45,7 +45,8 @@ _SFX_SHAPE = re.compile(
     rf"(?:{_SFX_ROOTS}|{_SFX_BEAT}|(?:{_SFX_RING})ー*ン|ポコン)ー*ッ"                       # バサッ, ビーッ, ポコンッ
     rf"|((?:{_SFX_ROOTS}|(?:{_SFX_RING})ン|ガション|[ドバズブ]ン)|(?!カ)(?:{_SFX_BEAT})ッ)\1+ッ?"   # ガタガタ, ヒュンヒュン
     r"|([ガゴザジズダドタチトスバビブボパピポコ])\2{2,}[ッン]?"                            # ゴゴゴ
-    r"|(?:[ゴドボ][オォー]{2,}|[ザバ][アァー]{2,}|[ズブ][ウゥー]{2,}|[ジビヒシ]ュ[ウゥー]{2,}|[ビヒ]ョ[オォー]{2,})[ッン]?"   # ザァァ
+    r"|(?:[ゴドボ][オォー]{2,}|[ザバ][アァー]{2,}|[ズブ][ウゥー]{2,}|[ジビヒシ]ュ[ウゥー]{2,}"
+    r"|[ビヒ]ウ[ウゥー]{2,}|[ビヒ]ョ[オォー]{2,})[ッン]?"   # ザァァ, 작은 ュ를 크게 읽은 ヒウウウ
     rf"|(?:{_SFX_RING})ー*ン|(?:ドシ|ドカ|ポカ|カコ|ドゴ)ー+ン"                              # ガシャン, ドシーン
     r"|ガタ|ゴト|ガシャ|ピシャ|グシャ|バシャ|ドサ|バサ|パサ|ガサ|グサ|カチャ|ザワ|ミシ|ビキ|モニュ|ムニュ|グニュ"
     r"|スタタ|ガタタ|ゴトト|ドタタ|ヒュ|ビュ")
@@ -81,6 +82,20 @@ def sfx_shaped(kana: str) -> bool:
     return bool(_SFX_SHAPE.fullmatch(kana))
 
 
+_HIRAGANA_TO_KATAKANA = {code: code + 0x60 for code in range(0x3041, 0x3097)}
+# 히라가나로 쓰면 효과음이 아니라 사람이 내는 소리(웃음·하품)이거나 문장의 토막(~마다, ~분들)일 때가 많은 짜임
+_HIRAGANA_SPEECH = re.compile(r"ブ[ー~〜]*ッ|フワ[ー~〜]+ッ|ゴト|ガタ")
+
+
+def hiragana_sfx(text: str) -> bool:
+    """공백을 뺀 글이 히라가나로 쓴 효과음·의태어인지 (글자 짜임만 본다) — 느낌표·물음표가 붙은 글은 외침일 수 있어 아니라고 본다."""
+    kana = text.translate(_HIRAGANA_TO_KATAKANA)
+    if kana == text or not _PLAIN_KANA.fullmatch(kana):
+        return False
+    core = "".join(ch for ch in kana if _KATAKANA.match(ch)).replace("・", "")
+    return sfx_shaped(core) and not _HIRAGANA_SPEECH.fullmatch(kana)
+
+
 def exclusion_reason(text: str, in_bubble: bool, size_ratio: Optional[float] = None,
                      keep_sfx: bool = False) -> Optional[str]:
     """번역하지 않을 글자면 그 이유("기호"/"부속물"/"숫자"/"영문"/"효과음"), 아니면 None.
@@ -113,7 +128,61 @@ def exclusion_reason(text: str, in_bubble: bool, size_ratio: Optional[float] = N
             # 느낌표·물음표·따옴표·화살표가 붙은 글은 외침이나 설명일 수 있어 번역에 넘긴다
             if _PLAIN_KANA.fullmatch(norm) and sfx_shaped(core.replace("・", "")):
                 return "효과음"
+        elif hiragana_sfx(norm):
+            return "효과음"
     return None
+
+
+# 그림을 사이에 두고 띄어 쓴 효과음은 낱글자 조각들로 잡혀 조각만 보면 대사 같다. 말풍선 밖의 가나 두 글자 이하 조각 둘이
+# 크기가 비슷하고(_SFX_PART_SIZE_SPREAD배 안) 가까우며(글자 크기의 _SFX_PART_GAP배 안) 이어 읽으면 효과음 짜임일 때 둘 다 효과음으로 본다
+_SFX_PART_CHARS = 2
+_SFX_PART_SIZE_SPREAD = 1.4
+_SFX_PART_GAP = 2.5
+_SFX_JOINED = re.compile(r"[トドガゴバボパポズカコ]ンッ?")
+
+
+def split_sfx_parts(texts):
+    """말풍선 밖 글 가운데 이어 읽으면 효과음이 되는 조각들 (id 집합)."""
+    parts = []
+    for text in texts:
+        norm = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text.original_text or "")).translate(_HIRAGANA_TO_KATAKANA)
+        core = "".join(ch for ch in norm if _KATAKANA.match(ch)).replace("・", "")
+        if text.font_size and 1 <= len(core) <= _SFX_PART_CHARS and _PLAIN_KANA.fullmatch(norm):
+            parts.append((text, core))
+    found = set()
+    for first, head in parts:
+        for second, tail in parts:
+            size = max(first.font_size, second.font_size)
+            if (first is second or len(head + tail) < 3 or first.text_box[1] > second.text_box[1] + size
+                    or size > _SFX_PART_SIZE_SPREAD * min(first.font_size, second.font_size)):
+                continue
+            a, b = first.text_box, second.text_box
+            gap = max(a[0] - b[2], b[0] - a[2], a[1] - b[3], b[1] - a[3], 0)
+            if gap <= _SFX_PART_GAP * size and (sfx_shaped(head + tail) or _SFX_JOINED.fullmatch(head + tail)):
+                found |= {id(first), id(second)}
+    return found
+
+
+# 그림에 걸쳐 크게 흩어 쓴 외침·효과음은 한 토막만 글로 잡히곤 한다. 그 토막만 번역하면 사이의 그림까지 지우고 남은 글자와 말이
+# 섞이므로, 말풍선 밖의 가나 두 글자 이하 조각이 쪽 대사의 _TORN_SIZE_RATIO배 이상 크고 탐지 점수가 낮으면 원문을 둔다.
+# 느낌표·물음표까지 잡힌 글은 토막이 아니라 온전한 외침으로 본다
+_TORN_MAX_CHARS = 2
+_TORN_SIZE_RATIO = 2.5
+
+
+def torn_lettering(texts, dialogue_size_px: Optional[float], max_score: float):
+    """말풍선 밖 글 가운데 크게 그린 글씨의 한 토막으로 보이는 것 (id 집합). max_score보다 낮은 탐지 점수만 본다."""
+    found = set()
+    for text in texts:
+        norm = unicodedata.normalize("NFKC", text.original_text or "")
+        letters = [ch for ch in norm if ch.isalnum() and ch != "ー"]
+        if "!" in norm or "?" in norm:
+            continue
+        if (dialogue_size_px and letters and len(letters) <= _TORN_MAX_CHARS and all(_KANA.match(ch) for ch in letters)
+                and text.detection_score is not None and text.detection_score < max_score
+                and (text.font_size or 0) >= _TORN_SIZE_RATIO * dialogue_size_px):
+            found.add(id(text))
+    return found
 
 
 # 도안 로고가 여러 조각으로 잡혀 일부만 번역되면 반쪽만 한국어가 된다. 말풍선 밖의 큰 글자(쪽 말풍선 대사의 2배 이상)

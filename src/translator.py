@@ -39,7 +39,7 @@ from src.kana_hangul import KANA
 from src.phrase_rules import attach_auxiliaries
 from src.progress import EventLevel, PipelinePhase, ProgressEvent
 from src.reading_order import reading_order
-from src.text_filters import dialogue_size, exclusion_reason, numeric_label
+from src.text_filters import dialogue_size, exclusion_reason, numeric_label, split_sfx_parts, torn_lettering
 from src.translation_cli import TranslationSession, TranslationTimeout, TranslationUnavailable
 from src.utils import nfkc_without_whitespace as _nfkc_without_whitespace
 from src.word_readings import is_own_reading, loose_sound
@@ -719,6 +719,10 @@ def prepare_items(pages: List[PageData], page_numbers: Optional[Sequence[int]] =
         reference = dialogue_size(page_data.speech_bubbles, fallback_size)
         freeform = {id(element) for element in page_data.freeform_texts}
         looks = look_cues.page_looks(page_data, reference, common)
+        # 그림에 흩어 쓴 글씨의 조각들 — 조각만으로는 대사 같아도 원본 그대로 둔다
+        scattered = set() if config.TRANSLATE_SFX else (
+            split_sfx_parts(page_data.freeform_texts)
+            | torn_lettering(page_data.freeform_texts, reference, config.TORN_LETTERING_LEVELS[config.ARTWORK_FILTER]))
         # 탐지 순서가 아니라 읽는 순서로 보낸다 — 앞뒤 대사가 이어져야 문맥이 산다
         for text_idx, element in enumerate(reading_order(page_data), start=1):
             if not element.needs_translation or _has_manual_answer(element):
@@ -728,7 +732,7 @@ def prepare_items(pages: List[PageData], page_numbers: Optional[Sequence[int]] =
                 continue
             ratio = element.font_size / reference if reference and element.font_size else None
             reason = exclusion_reason(element.original_text, in_bubble=id(element) not in freeform, size_ratio=ratio,
-                                      keep_sfx=config.TRANSLATE_SFX)
+                                      keep_sfx=config.TRANSLATE_SFX) or ("효과음" if id(element) in scattered else None)
             if reason:
                 element.translation_status = TranslationStatus.EXCLUDED  # 효과음·부속물은 원본 그대로 둔다
                 skipped[reason] += 1
