@@ -1321,6 +1321,8 @@ def _choose(r, names, bold_rule, narration_as_standard, chars=0, in_bubble=False
             shape, reason = "standard", "mincho_setting"
         elif probs[names.index("mincho")] < MINCHO_MIN_PROB:
             shape, reason = "standard", "mincho_threshold"
+        elif in_bubble and (_speech_tier(r, bold_rule, chars, in_bubble, kanji) or ("",))[0] == "shouting":
+            shape, reason = "standard", "bold_weight"  # 해설 글꼴은 가늘다 — 굵은 외침은 모양보다 굵기를 따른다
     bold = _speech_tier(r, bold_rule, chars, in_bubble, kanji) if shape == "standard" else None
     if bold is not None:
         return bold
