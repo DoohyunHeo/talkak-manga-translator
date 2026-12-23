@@ -63,6 +63,7 @@ _ART_MAX_COVER = 0.4    # 글줄 밖을 이만큼 넘게 덮은 덩어리는 그
 _CELL_MAX_CUT = 0.2     # 칸 경계에 걸린 먹이 평균 먹의 이 비율을 넘으면 칸을 잘못 나눈 것이다
 _ROW_SIDE, _ROW_END = 0.12, 0.2  # 글줄 옆과 끝에 두는 여유(글자 크기의 배)
 _RUBY_WIDTH = 0.6       # 한자 곁 덧말 자리의 폭(글자 크기의 배)
+_CELL_MIN_FILL = 0.35   # 한자가 든 칸은 먹이 칸 길이의 이만큼은 걸쳐야 한다
 _KANJI = re.compile("[\u3005\u3400-\u4dbf\u4e00-\u9fff]")
 
 
@@ -148,6 +149,21 @@ def _columns_cells(columns, size):
     return min((one for one in tried if one[0] <= least + 0.06), key=lambda one: abs(one[1] - usual))
 
 
+def _cells_filled(columns, step, cells, text, sideways):
+    """한자를 놓을 칸마다 먹이 충분히 걸치는가. 빈 자리까지 칸으로 세어 글자 수가 우연히 맞은 것을 거른다."""
+    order = range(len(columns)) if sideways else reversed(range(len(columns)))
+    read = 0
+    for index in order:
+        profile = columns[index][4]
+        for cell in range(cells[index]):
+            if _KANJI.match(text[read + cell]) and text[read + cell] not in "一二三":
+                rows = np.flatnonzero(profile[int(cell * step):int((cell + 1) * step) + 1])
+                if not len(rows) or rows[-1] - rows[0] + 1 < _CELL_MIN_FILL * step:
+                    return False
+        read += cells[index]
+    return True
+
+
 def _text_rows(columns, step, cells, text, shape, size, sideways):
     """글줄 자리와 글줄 끝에서 한 글자 더 간 자리 → 상자 크기 bool 둘. 한자 곁의 덧말 자리도 글줄로 본다."""
     rows, beyond = np.zeros(shape, bool), np.zeros(shape, bool)
@@ -215,6 +231,8 @@ def art_beside_text(gray, box, glyph, font_size, text, painted=False):
         cut, step, cells = _columns_cells(columns, font_size)
         if max(cells) < 2 or sum(cells) != len(expected) or cut > _CELL_MAX_CUT or best is not None and cut >= best[0]:
             continue  # 글줄마다 한 칸뿐이면 글 방향을 거꾸로 본 것이다
+        if not _cells_filled(columns, step, cells, expected, flip):
+            continue
         inner = labels[own]
         rows, beyond = _text_rows(columns, step, cells, expected, glyph.shape, font_size, flip)
         cover = np.bincount(inner[~rows], minlength=len(stats)) / max(1, np.count_nonzero(~rows))

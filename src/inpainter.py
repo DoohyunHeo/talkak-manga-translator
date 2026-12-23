@@ -198,6 +198,23 @@ def _broken_outline(image_rgb, threshold, text_box, crop_box):
     return touched[crop_box[1] - top:crop_box[3] - top, crop_box[0] - left:crop_box[2] - left]
 
 
+# 말풍선 밖 글의 크기는 (원문 글자 폭 × _LOOSE_FILL ÷ 글자 몸통 비)까지, 판정 크기의 _LOOSE_GROW배 안에서 크게 본다. 손글씨는 몸통이
+# 작고 글자 사이가 벌어져, 판정 크기로는 곁의 획과 흰 테두리를 덜 살핀다
+_LOOSE_FILL = 0.95
+_LOOSE_BODY = {"handwriting": 0.62, "brush": 0.62}
+_LOOSE_BODY_PLAIN = 0.87
+_LOOSE_GROW = 1.3
+
+
+def _source_size(element):
+    """지울 곳을 정할 때 쓰는 원문 글자 크기. font_size는 그릴 글꼴의 한글 높이에 맞춘 값이라, 그 값을 쓰면 글꼴에 따라 지울 곳이
+    달라진다."""
+    size, glyph = element.judged_size or element.font_size, element.source_glyph_px
+    if element.judged_size and glyph and element.freeform_raw_size is not None:
+        size = min(_LOOSE_GROW * size, max(size, _LOOSE_FILL * glyph / _LOOSE_BODY.get(element.font_style, _LOOSE_BODY_PLAIN)))
+    return size
+
+
 def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=None, font_size=None):
     """말풍선 안에서 탐지 박스 곁에 붙은 미탐지 글자 조각을 마스크로 흡수합니다.
 
@@ -341,11 +358,29 @@ _GLYPH_ABSORB_MAX_AREA_RATIO = 0.35  # 박스 넓이의 이 비율을 넘는 덩
 # 흰 글자는 놓친 획이나 기호도 밝은 덩어리라 이 기준을 쓰지 않는다
 _GLYPH_ABSORB_LIGHT_AREA = 0.25
 _GLYPH_ABSORB_LIGHT_OVERLAP = 0.1
+# 함께 지우는 검은 획이 글자 크기의 _RIM_LENGTH배보다 길고(줄표·긴소리표), 둘레의 흰 띠가 글자 크기의 _RIM_REACH배 안에서
+# 끝나면 흰 테두리를 두른 획이다 — 그 띠도 지운다. 띠는 흰 화소가 _RIM_LIGHT 이상인 거리까지, 그 바깥은 _RIM_OUTER 이하여야 한다
+_RIM_LENGTH = 1.5
+_RIM_REACH = 0.2
+_RIM_LIGHT = 0.6
+_RIM_OUTER = 0.3
 
 
 def _bubble_crop_box(image_rgb, bubble_box):
     """_absorb_residual_ink가 보는 말풍선 크롭과 같은 (x1, y1, x2, y2), 너무 작으면 None."""
     return _from_bubble_crop_box(image_rgb, bubble_box)
+
+
+def _stroke_rim(component, light, mask, font_size):
+    """검은 획을 두른 얇은 흰 테두리(bool). 흰 바탕에 놓였거나 테두리가 없는 획이면 None."""
+    away = cv2.distanceTransform((~component).astype(np.uint8), cv2.DIST_L2, 5)
+    limit = max(3, round(_RIM_REACH * font_size))
+    bands = [light[(away > step) & (away <= step + 1) & ~mask] for step in range(1, 2 * limit)]
+    shares = [band.mean() if band.size else 0.0 for band in bands]
+    width = next((i for i, share in enumerate(shares) if share < _RIM_LIGHT), len(shares))
+    if not 2 <= width <= limit or np.mean(shares[width + 1:2 * width + 2]) > _RIM_OUTER:
+        return None
+    return (away <= width + 2) & light
 
 
 def _absorb_freeform_ink(crop, mask, font_size=None):
@@ -376,6 +411,10 @@ def _absorb_freeform_ink(crop, mask, font_size=None):
             if area >= large_area and (mask[roi][component] > 0).mean() < _GLYPH_ABSORB_LIGHT_OVERLAP:
                 continue
             added[roi][component] = 255
+            if candidates is dark and font_size and max(bw, bh) >= _RIM_LENGTH * font_size:
+                rim = _stroke_rim(labels == label, gray >= _PAPER_LIGHT, mask > 0, font_size)
+                if rim is not None:
+                    added[rim] = 255
     if not added.any():
         return mask
     contours, _ = cv2.findContours(added, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -496,11 +535,13 @@ _RUNNING_OUT_SHARE = 0.5      # 글자 상자에 걸친 먹 덩어리 가운데 
 _OUTLINE_LETTER_GAP = 0.6     # 선에 닿은 글자가 흰 바탕 윤곽을 파고든 자리를 글자 크기의 이 배까지 메워 본다
 _OUTLINE_LINE_GAP = 1.5       # 두른 선의 안쪽 끝은 윤곽을 글자 크기의 이 배까지 메워 잡는다
 _OUTLINE_LETTER_DEPTH = 0.35  # 메운 윤곽 안쪽으로 글자 크기의 이 배 이상 들어온 조각만 글자로 보고 지운다
+_OUTLINE_LETTER_DEPTH_PX = 20  # 큰 글자는 이만큼(px)만 들어와도 글자로 본다 — 테두리 무늬의 깊이는 글자 크기를 따라 커지지 않는다
 _OUTLINE_NOTCH_PX = 4         # 글자 획이 선에 닿아 흰 바탕 윤곽이 파인 곳을 이 폭까지 메워 본다
 _OUTLINE_MIN_SHARE = 0.25     # 윤곽 바로 밖 화소의 이 비율 이상을 차지하는 먹 덩어리 = 흰 바탕을 두른 선
 _OUTLINE_MIN_EDGE = 20        # 글자 모양에 섞이지 않은 선이 이만큼은 있어야 선의 굵기를 잰다
 _OUTLINE_MAX_PX = 8           # 선의 굵기로 볼 폭의 상한
 _OUTLINE_MIN_INK = 0.7        # 글자로 본 조각의 먹 가운데 선 굵기 안에 든 비율이 이 이상이면 선
+_OUTLINE_STUB_SHARE = 0.3     # 윤곽 밖에 남은 글자 토막에서 선의 굵기 너머에 있는 먹의 비율 하한
 _OUTLINE_MAX_TURN = 1.8       # 조각이 윤곽에 닿은 길이가 조각 대각선의 이 배를 넘으면 감긴 획 (반원을 이은 테두리가 1.6)
 _PAPER_LINE_PX = 5            # 글자 상자 안에 이 폭의 네모가 다 어두운 곳이 있는 먹 덩어리는 선이 아니라 굵은 먹
 _PAPER_TONE_GAP = 25          # 종이색과 이만큼 넘게 다른 밝은 화소 = 종이가 아닌 밝은 바탕(옅은 톤·회색 글씨·말풍선 밖 바탕)
@@ -910,11 +951,12 @@ def _letters_on_outline(paper, font_size):
     filled = _notches_filled(paper.hull, pad)
     depth = cv2.distanceTransform(filled, cv2.DIST_L2, 5)[pad + 1:-pad - 1, pad + 1:-pad - 1]
     _, pieces = cv2.connectedComponents(beyond.astype(np.uint8), connectivity=8)
-    deep = np.unique(pieces[beyond & (depth >= _OUTLINE_LETTER_DEPTH * font_size)])
+    enough = min(_OUTLINE_LETTER_DEPTH * font_size, _OUTLINE_LETTER_DEPTH_PX)
+    deep = np.unique(pieces[beyond & (depth >= enough)])
     if not len(deep):
         return None
     letters = np.isin(pieces, deep)
-    near = cv2.distanceTransform((~letters).astype(np.uint8), cv2.DIST_L2, 5) <= _OUTLINE_LETTER_DEPTH * font_size
+    near = cv2.distanceTransform((~letters).astype(np.uint8), cv2.DIST_L2, 5) <= enough
     letters |= outside & near & (depth > 0)
     pad = max(1, round(_OUTLINE_LINE_GAP * font_size))
     inner = cv2.dilate(_notches_filled(paper.hull, pad), np.ones((3, 3), np.uint8))[pad + 1:-pad - 1, pad + 1:-pad - 1] > 0
@@ -923,7 +965,8 @@ def _letters_on_outline(paper, font_size):
     left = letters & ~inner
     away = cv2.distanceTransform((~inner).astype(np.uint8), cv2.DIST_L2, 5)
     _, pieces = cv2.connectedComponents(left.astype(np.uint8), connectivity=8)
-    stubs = np.unique(pieces[left & (away > _OUTLINE_MAX_PX)])
+    beyond_line = np.bincount(pieces[left & (away > _OUTLINE_MAX_PX)], minlength=pieces.max() + 1)
+    stubs = np.flatnonzero(beyond_line > _OUTLINE_STUB_SHARE * np.bincount(pieces.ravel()))  # 나머지는 두른 선과 그에 이어진 그림이다
     if len(stubs):
         erase |= cv2.dilate(np.isin(pieces, stubs).astype(np.uint8), kernel) > 0
     return erase
@@ -1640,7 +1683,7 @@ def _clear_plate_bleed(page, result, active):
             continue
         if gray is None:
             gray = cv2.cvtColor(result, cv2.COLOR_RGB2GRAY)
-        frame = find_frame(gray, element.text_box, element.font_size, element.angle)
+        frame = find_frame(gray, element.text_box, _source_size(element), element.angle)
         if not frame:
             continue
         x, y, r, b = frame.rect
@@ -1854,7 +1897,7 @@ def _glyphs_without_art(image_rgb, entries, glyphs, painted=False):
     for (element, box), glyph in zip(entries, glyphs):
         art = None
         if (element.look or {}).get("polarity") != "light" and glyph is not None and glyph.mean() >= _MIN_GLYPH_RATIO:
-            art = art_beside_text(gray, box, glyph, element.font_size, element.original_text, painted)
+            art = art_beside_text(gray, box, glyph, _source_size(element), element.original_text, painted)
         if art is not None and np.count_nonzero(art[0] & glyph) >= ART_MIN_INK:
             beside = cv2.dilate((art[0] & glyph).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
             glyph = glyph & (art[1] | ~beside)
@@ -1963,7 +2006,7 @@ def _measure_looks(image_rgb, entries, glyphs, freeform=False):
     freeform=True는 말풍선 밖 글자 — 흰 종이 위 검은 외곽선 흰 글자 검사를 더 한다 (말풍선 속 글자는 이 검사 없이 잰다).
     """
     for index, ((element, (x1, y1, x2, y2)), glyph) in enumerate(zip(entries, glyphs)):
-        element.look = (measure_text_look(image_rgb[y1:y2, x1:x2], glyph, element.font_size, freeform=freeform)
+        element.look = (measure_text_look(image_rgb[y1:y2, x1:x2], glyph, _source_size(element), freeform=freeform)
                         if glyph is not None else None)
         rows = text_rows(_without_others(glyph, entries, index)) if freeform and element.look is not None else ()
         if rows:
@@ -1995,7 +2038,7 @@ def _measure_tints(text_mask_model, image_rgb, elements):
     if not crops:
         return
     for element, crop, glyph in zip(measured, crops, text_mask_model(crops)):
-        tint = measure_text_tint(crop, glyph, element.font_size)
+        tint = measure_text_tint(crop, glyph, _source_size(element))
         if tint is not None:
             element.look["tint"] = tint
 
@@ -2020,7 +2063,7 @@ def _measure_bubble_rims(all_page_data, inpainted_pages, bubble_jobs):
             look = element.look
             if glyph is None or not look or look.get("basis") == "plain" or look.get("polarity") == "light":
                 continue
-            rim, bare = read_rim(*_rim_crops(original, erased, box, glyph, element.font_size), element.font_size)
+            rim, bare = read_rim(*_rim_crops(original, erased, box, glyph, _source_size(element)), _source_size(element))
             if rim is not None and rim[1] == "dark":
                 look["rim_px"], look["rim_polarity"] = rim
             if bare:
@@ -2030,7 +2073,7 @@ def _measure_bubble_rims(all_page_data, inpainted_pages, bubble_jobs):
 def _measure_row_looks(original, erased, element, box, glyph):
     """이웃 글을 뺀 마스크에서 원문 한 줄의 획만 남겨 채움과 테두리 색을 잰다."""
     left, top = box[:2]
-    size = element.font_size
+    size = _source_size(element)
     looks = []
     for row in element.look["rows"]:
         x1, y1, x2, y2 = row
@@ -2138,17 +2181,17 @@ def _measure_rims(all_page_data, inpainted_pages, rim_jobs, gray_pages=()):
             plain = not look or look.get("basis") == "plain"
             if glyph is None or (plain and page_idx in gray_pages):
                 continue
-            source, ground, mask = _rim_crops(original, erased, box, glyph, element.font_size)
+            source, ground, mask = _rim_crops(original, erased, box, glyph, _source_size(element))
             if page_idx not in gray_pages:
                 if look and look.get("rows"):
                     _measure_row_looks(original, erased, element, box, _without_others(glyph, entries, index))
-                rim_tint = measure_tint_rim(source, ground, mask, element.font_size, ((look or {}).get("tint") or {}).get("rgb"))
+                rim_tint = measure_tint_rim(source, ground, mask, _source_size(element), ((look or {}).get("tint") or {}).get("rgb"))
                 if rim_tint is not None:
                     if look is None:
                         look = element.look = {}
                     look["rim_tint"] = rim_tint
             if not plain:
-                _measure_plain_rim(look, source, ground, mask, element.font_size)
+                _measure_plain_rim(look, source, ground, mask, _source_size(element))
                 x, y, r, b = box
                 own = _without_others(glyph, entries, index) > 0
                 role = _letter_role(original[y:b, x:r], erased[y:b, x:r], own, look)
@@ -2708,7 +2751,7 @@ def _add_mark_strokes(image, mask, element, box, glyph, fill):
     x, y, r, b = clipped
     gray = cv2.cvtColor(image[y:b, x:r], cv2.COLOR_RGB2GRAY)
     local = glyph[y - box[1]:b - box[1], x - box[0]:r - box[0]]
-    em = element.font_size or min(gray.shape)
+    em = _source_size(element) or min(gray.shape)
     if em < 5 or local.shape != gray.shape or (gray >= _PAPER_LIGHT).mean() < _PAPER_MIN_LIGHT:
         return
     marks = (_mark_strokes(gray, local, em, wave) if b - y >= r - x
@@ -2748,7 +2791,7 @@ def _keep_side_lines(image, mask, element, box, grown, keep_out, fill):
     if any(c in '←→↑↓↔↕↗↘↙↖' for c in (element.original_text or '')):
         return fill
     x1, y1, x2, y2 = box
-    em = element.font_size or min(x2 - x1, y2 - y1)
+    em = _source_size(element) or min(x2 - x1, y2 - y1)
     pad = max(4, round(2 * em))
     x, y = max(0, x1 - pad), max(0, y1 - pad)
     crop = image[y:y2 + pad, x:x2 + pad]
@@ -3037,7 +3080,7 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
     _, bubble_arts = _glyphs_without_art(page_data.image_rgb, bubble_entries, bubble_glyphs, painted=True)
     # 말풍선 밖 글자와 흰 종이 위가 아닌 말풍선 글자는 글자 모양으로, 그 밖의 말풍선 글자는 박스로 지운다 (글자를 못 찾으면 박스)
     glyph_masks = _freeform_erase_masks(page_data.image_rgb, freeform_boxes, shaped_glyphs,
-                                        [None if (element.look or {}).get("polarity") == "light" else element.font_size
+                                        [None if (element.look or {}).get("polarity") == "light" else _source_size(element)
                                          for element, _ in freeform_entries])
     glyph_of = dict(zip((index for index, box in enumerate(bubble_boxes) if box is not None), bubble_glyphs))
     # 흰 테두리를 두른 검은 글자가 검게 칠한 상자에 들었으면 테두리째 상자 색으로 메운다 — 흰 바탕 말풍선으로 다루지 않는다
@@ -3081,7 +3124,7 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
         if glyph_mask is None:
             continue
         keep_out = [b for b in all_text_boxes if b is not ff_text.text_box]
-        grown = _absorb_freeform_halo(page_data.image_rgb, full_page_mask, box, ff_text.font_size,
+        grown = _absorb_freeform_halo(page_data.image_rgb, full_page_mask, box, _source_size(ff_text),
                                       text_mask_model, keep_out)
         if grown is not None:
             all_coords_to_erase[slot] = list(grown)
@@ -3104,7 +3147,7 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
         glyph = next(crop_glyphs) if crop_box is not None else None
         crop_masks.append(glyph)
         absorbed_pieces.append(_absorb_residual_ink(page_data.image_rgb, full_page_mask, expanded_box, bubble_box, glyph,
-                                                    bubble.text_element.font_size))
+                                                    _source_size(bubble.text_element)))
     # 흰 바탕 말풍선은 지울 곳을 흰 바탕 안으로 줄인다 — 글자 모양으로 지우는 말풍선은 삐져나온 곳을 따로 다루지 않는다
     erase_text_boxes = ([b.text_element.text_box for b in page_data.speech_bubbles]
                         + [t.text_box for t in page_data.freeform_texts])
@@ -3113,7 +3156,7 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
     for index, (paper, bubble_mask, absorbed) in enumerate(zip(papers, bubble_masks, absorbed_pieces)):
         fill = None
         expanded_box, bubble_box = bubble_erase_entries[index]
-        font_size = page_data.speech_bubbles[index].text_element.font_size
+        font_size = _source_size(page_data.speech_bubbles[index].text_element)
         if bubble_mask is None and index not in rim_fills and _box_overhang(expanded_box, bubble_box) >= _PAPER_WIDE_MIN:
             # 말풍선 일부만 탐지돼 글자 상자가 말풍선 상자 밖으로 나간 글 — 밖으로 나간 자리도 같은 흰 바탕이면 칠해서 지운다.
             # 넓혀 찾은 흰 바탕으로 칠할 수 없으면 말풍선 상자 안만 보는 원래 방식으로 돌아간다
@@ -3153,9 +3196,10 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
             unpainted.pop(index, None)
     for index in boxed:  # 굵은 획이 말풍선을 갈라 흰 바탕을 찾지 못한 글 — 상자째 지우면 테두리까지 사라진다
         element, box = page_data.speech_bubbles[index].text_element, unpainted.pop(index)
-        split = _split_paper(page_data.image_rgb, box, bubble_erase_entries[index][1], glyph_of.get(index), element.font_size)
+        split = _split_paper(page_data.image_rgb, box, bubble_erase_entries[index][1], glyph_of.get(index),
+                             _source_size(element))
         fill = _split_paper_fill(page_data.image_rgb, full_page_mask, split, absorbed_pieces[index], unpainted.values(),
-                                 element.font_size)
+                                 _source_size(element))
         if fill is None:
             unpainted[index] = box
         else:

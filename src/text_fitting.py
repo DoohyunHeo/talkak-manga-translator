@@ -633,8 +633,42 @@ def seam_wrap_for_size(req: FitRequest, size) -> Optional[str]:
     return None
 
 
-# 한 글자 관형사와 꾸미는 말('두 / 분은'·'한 / 명'), 수와 단위를 가르는 배치라면, 그 크기의 이 배까지 줄여서라도 가르지 않는
-# 배치를 찾는다 — 크기를 먼저 고르고 줄바꿈을 나중에 고르면 한 단계 작은 크기의 깔끔한 배치를 놓친다
+def _splits_word_cleanly(source, wrapped_text) -> bool:
+    """낱말 가운데에서 바뀐 줄마다 앞줄에 글자가 둘 이상 남고, 뒷줄도 글자가 둘 이상이거나 조사·어미로 시작하는가."""
+    lines = [line.strip() for line in wrapped_text.split("\n") if line.strip()]
+    spots = [at for at, ch in enumerate(source) if not ch.isspace()]
+    count = 0
+    for before, after in zip(lines, lines[1:]):
+        count += sum(not ch.isspace() for ch in before)
+        at = spots[count]
+        if source[at - 1].isspace():
+            continue
+        if len(_letters(before)) <= 1 or len(_letters(after)) <= 1 and not phrase_rules.clings(source, at):
+            return False
+    return True
+
+
+def _tiny_word_fallback(req: FitRequest, candidate: FitCandidate) -> FitCandidate:
+    """어절 경계만 쓰는 배치가 원문 크기의 WHOLE_WORD_MIN_SIZE_RATIO배에도 읽을 수 있는 크기(MIN_READABLE_TEXT_SIZE)에도 못
+    미치면, 어절을 한 번만 갈라 SEAM_WORD_GAIN배 이상 커지는 가장 큰 배치 (없으면 그대로). 이름·지명을 가르거나 글자 하나만
+    떼어 놓는 배치(_splits_word_cleanly)는 쓰지 않는다."""
+    readable = min(int(req.initial_font_size), config.MIN_READABLE_TEXT_SIZE)
+    if ("\n" in req.text or candidate.font_size >= math.ceil(req.initial_font_size * WHOLE_WORD_MIN_SIZE_RATIO)
+            or candidate.font_size >= readable or _midword_breaks(req, candidate.wrapped_text)):
+        return candidate
+    low = max(config.MIN_FONT_SIZE, math.ceil(SEAM_WORD_GAIN * candidate.font_size))
+    for size in range(readable, low - 1, -1):
+        for score, text in rank_wraps_for_size(req, size):
+            if (_midword_breaks(req, text) <= 1 and not count_name_breaks(req.text, text)
+                    and not count_name_halvings(req.text, text) and _splits_word_cleanly(req.text, text)
+                    and fits_target(req, text, size)):
+                return FitCandidate(score, text, size, "tiny_word", candidate.width_ratio, True)
+    return candidate
+
+
+# 한 글자 관형사와 꾸미는 말('두 / 분은'·'한 / 명'), 수와 단위, '-아/어'에 붙은 '지다'('귀여워 / 졌네')를 가르는 배치라면, 그
+# 크기의 이 배까지 줄여서라도 가르지 않는 배치를 찾는다 — 크기를 먼저 고르고 줄바꿈을 나중에 고르면 한 단계 작은 크기의
+# 깔끔한 배치를 놓친다
 UNGLUED_MIN_SIZE_RATIO = 0.88
 
 
@@ -859,6 +893,8 @@ def _best_fit_candidate(req: FitRequest) -> Optional[FitCandidate]:
 
     if best_candidate.fits and req.text and _midword_breaks(req, best_candidate.wrapped_text):
         best_candidate = _whole_word_fallback(req, best_candidate)
+    if req.in_bubble and best_candidate.fits and req.text:
+        best_candidate = _tiny_word_fallback(req, best_candidate)
     if best_candidate.fits and req.text and count_determiner_breaks(req.text, best_candidate.wrapped_text):
         best_candidate = _unglued_fallback(req, best_candidate)
     if req.in_bubble and best_candidate.fits:

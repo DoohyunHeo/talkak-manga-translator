@@ -3,7 +3,9 @@
 import re
 from functools import lru_cache
 
-from src.text_wrapping import PHRASE_END_MARKS, abbreviation_pair, break_tokens, is_determiner, word_break_offsets
+from src.text_wrapping import (
+    PHRASE_END_MARKS, abbreviation_pair, break_tokens, is_determiner, ji_offsets, word_break_offsets,
+)
 
 # 뒤 어절과 붙여 읽는 한 글자 부사. 그 밖의 한 글자 어절은 일반 어절 경계로 다룬다.
 _CLINGING_ADVERBS = ("안", "못", "잘", "다", "더", "또", "꼭", "좀", "참", "막", "딱", "쭉", "늘", "곧", "꽤", "확", "푹", "싹")
@@ -157,8 +159,8 @@ single_word_boundaries = _single_word_boundaries
 
 @lru_cache(maxsize=4096)
 def _determiner_boundaries(source_text):
-    """한 글자 관형사와 꾸미는 말 사이, 수와 단위 사이의 자리들."""
-    boundaries = set()
+    """한 글자 관형사와 꾸미는 말 사이, 수와 단위 사이, '-아/어'와 거기 붙은 '지다' 사이의 자리들."""
+    boundaries = set(ji_offsets(source_text))
     for paragraph_offset, paragraph in _paragraph_offsets(source_text):
         words = paragraph.split(" ")
         cum = paragraph_offset
@@ -186,7 +188,7 @@ def count_single_word_breaks(source_text, wrapped_text):
     return _breaks_at(_single_word_boundaries(source_text or ""), wrapped_text)
 
 def count_determiner_breaks(source_text, wrapped_text):
-    """줄 경계 가운데 한 글자 관형사와 꾸미는 말 사이, 또는 수와 단위 사이에서 끊은 곳의 수."""
+    """줄 경계 가운데 한 글자 관형사와 꾸미는 말 사이, 수와 단위 사이, '-아/어지-' 사이에서 끊은 곳의 수."""
     return _breaks_at(_determiner_boundaries(source_text or ""), wrapped_text)
 
 

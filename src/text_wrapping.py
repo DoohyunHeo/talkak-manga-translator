@@ -316,6 +316,13 @@ def _cached_tail_starts(source_text):
 
 
 @lru_cache(maxsize=4096)
+def ji_offsets(source_text):
+    """활용 꼬리가 시작하는 자리 가운데 '-아/어'에 붙은 '지다' 앞('귀여워|졌네')인 것들. 뒤 토막만으로는 뜻이 읽히지 않는다."""
+    compact = "".join(ch for ch in source_text if not ch.isspace())
+    return frozenset(at for at in _cached_tail_starts(source_text) if compact[at] in _AUX_JI_HEADS)
+
+
+@lru_cache(maxsize=4096)
 def _natural_break_offsets(source_text):
     """끊어도 어절 중간 끊김으로 치지 않는 자리들 — 어절 경계와 활용 꼬리 앞."""
     return _word_break_offsets(source_text) | _cached_tail_starts(source_text)
