@@ -94,12 +94,15 @@ class Pass2Stage:
                 pending.result()
                 pending = None
 
+        def stopped():
+            return abort.is_set() or self.should_stop()
+
         def draw(loaded_pages, inpainted_images, inpaint_share, tickets):
             nonlocal completed_pages
             try:
                 jobs = None
                 for page_data, inpainted_image in zip(loaded_pages, inpainted_images):
-                    if abort.is_set() or self.should_stop():
+                    if stopped():
                         break
                     page_started_at = time.perf_counter()
                     with self.clock.measure("식자"):
@@ -111,9 +114,12 @@ class Pass2Stage:
                                 tickets.clear()
                             else:
                                 jobs = pool.submit(loaded_pages, inpainted_images)
-                        final_image_rgb, report = pool.result(jobs, page_data, inpainted_image)
+                        outcome = pool.result(jobs, page_data, inpainted_image, should_stop=stopped)
+                        if outcome is typeset_pool.RESULT_STOPPED:
+                            break
+                        final_image_rgb, report = outcome
 
-                    if abort.is_set() or self.should_stop():
+                    if stopped():
                         break
                     output_path = os.path.join(self.output_dir, page_data.source_page)
                     final_image_bgr = cv2.cvtColor(final_image_rgb, cv2.COLOR_RGB2BGR)
@@ -121,7 +127,7 @@ class Pass2Stage:
                         saved = write_image_bgr(output_path, final_image_bgr)
                     if not saved:
                         failed.append(page_data.source_page)
-                        logger.error("결과 이미지 저장 실패: %s", output_path)
+                        logger.error("결과 이미지를 저장하지 못했습니다.")
                         self.callback(ProgressEvent(
                             PipelinePhase.PASS2_PAGE, completed_pages, total_pages,
                             f"{page_data.source_page} 저장 실패 — 다음 실행에서 다시 만듭니다",
@@ -198,6 +204,8 @@ class Pass2Stage:
                             with self.clock.measure("모델 준비"):
                                 ensure_model()
                             ensure_model = None
+                            if self.should_stop():
+                                break
 
                         started = time.perf_counter()
                         tickets = []
@@ -272,7 +280,7 @@ class Pass2Stage:
         except (FileNotFoundError, ValueError):
             pages = None
         except OSError as e:  # 지금 읽을 수 없는 기록 — 새로 쓰면 다른 쪽의 기록까지 잃는다
-            logger.warning("식자 기록 %s을(를) 읽지 못해 이 쪽은 남기지 않습니다: %s", name, e)
+            logger.warning("식자 기록 %s을(를) 읽지 못해 이 쪽은 남기지 않습니다: %s (오류 번호 %s)", name, type(e).__name__, e.errno)
             return
         if not isinstance(pages, dict):  # 아직 없거나 깨진 기록 — 새로 쓴다
             pages = {}
@@ -282,7 +290,7 @@ class Pass2Stage:
                 json.dump(pages, f, ensure_ascii=False)
             replace_file(path + ".tmp", path)
         except OSError as e:
-            logger.warning("식자 기록 %s을(를) 남기지 못했습니다: %s", name, e)
+            logger.warning("식자 기록 %s을(를) 남기지 못했습니다: %s (오류 번호 %s)", name, type(e).__name__, e.errno)
 
     def _load_page_batch(self, batch_pages: Sequence[PageData], path_map) -> Tuple[List[PageData], List[str]]:
         """원본을 읽어 붙인 페이지와 읽지 못한 페이지 이름."""
@@ -291,7 +299,7 @@ class Pass2Stage:
         for page_data in batch_pages:
             original_path = path_map.get(page_data.source_page)
             if not original_path:
-                logger.warning("'%s'의 원본 경로를 찾을 수 없습니다.", page_data.source_page)
+                logger.warning("쪽에 해당하는 원본 경로를 찾을 수 없습니다.")
                 missing.append(page_data.source_page)
                 continue
             batch_entries.append((page_data, original_path))
@@ -313,7 +321,7 @@ class Pass2Stage:
         for (page_data, original_path), image_rgb in zip(batch_entries, images_rgb):
             if image_rgb is None:
                 failed_names.append(page_data.source_page)
-                logger.warning("'%s' 로딩 실패", original_path)
+                logger.warning("원본 이미지를 읽지 못했습니다.")
                 continue
             page_data.image_rgb = image_rgb
             loaded_pages.append(page_data)
@@ -321,7 +329,7 @@ class Pass2Stage:
         return loaded_pages, missing + failed_names
 
     def _notify_load_failure(self, failed_names):
-        logger.warning("%d개의 페이지 로딩에 실패했습니다: %s", len(failed_names), failed_names)
+        logger.warning("%d개의 페이지 로딩에 실패했습니다.", len(failed_names))
         self.callback(ProgressEvent(
             PipelinePhase.PASS2_PAGE, 0, 0,
             f"식자 단계 이미지 로딩 실패: {', '.join(failed_names[:3])}"

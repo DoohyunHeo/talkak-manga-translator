@@ -18,6 +18,7 @@ import numpy as np
 from PIL import Image
 
 from src import config, phrase_rules, typeset_qa as qa
+from src.typeset_qa import replay_ordered_layers as _replay_ordered_layers
 from src.apart_texts import MARKS_ONLY, TextSlot, separate_slots
 from src.glyph_metrics import ink_mask
 from src.bubble_jobs import page_dialogue_px
@@ -602,10 +603,8 @@ def _try_slots(page, element, previous, matched, others, ground, stacked, placed
 
 
 def _replay(background, drawn):
-    image = Image.fromarray(background)
-    for _, _, layer in drawn:
-        qa.composite(image, layer)
-    return image
+    return _replay_ordered_layers(background, drawn, lambda value: Image.fromarray(value),
+                                  lambda image, item: qa.composite(image, item))
 
 # 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
 replay = _replay

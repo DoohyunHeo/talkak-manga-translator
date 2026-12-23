@@ -31,8 +31,9 @@ from src.text_wrapping import (
     LINE_TAIL_FORBIDDEN,
     PHRASE_END_MARKS,
     TALL_BUBBLE_RATIO,
+    abbreviation_pair,
+    adds_abbreviation_break,
     attached_seam_offsets,
-    break_tokens,
     build_wrap_candidates,
     is_determiner,
     count_lone_middle_lines,
@@ -49,6 +50,7 @@ from src.text_wrapping import (
     wrap_keep_phrases,
     wrap_text_korean,
     wrap_text_seams,
+    wrap_tokens,
 )
 from src.fit_boundaries import (
     count_phrase_joins,
@@ -185,7 +187,7 @@ def _shape_wrap(req: FitRequest):
     """말풍선 모양 따라 줄바꿈 — 줄 수를 늘려 가며 줄마다 그 높이의 폭까지 어절을 채워, 어절이 모두 들어가는 가장 적은
     줄 수. 원문에 정한 줄바꿈이 있거나 끝내 안 들어가면 보통 줄바꿈으로."""
     def shape_wrap(text, font_path, font_size, style, max_width):
-        tokens = break_tokens(text.split())
+        tokens = wrap_tokens(text.split())
         if not tokens or "\n" in text.strip():
             return wrap_text_korean(text, font_path, font_size, style, max_width)
         for n in range(1, min(len(tokens), _SHAPE_MAX_LINES) + 1):
@@ -383,7 +385,8 @@ def worsens_phrasing(source_text, base_text, candidate_text):
     위해 갈라도 된다."""
     least = phrase_rules.GUARD_MIN_WEIGHT
     return (tight_break_weight(source_text, candidate_text, least) > tight_break_weight(source_text, base_text, least) + 1e-6
-            or count_sentence_joins(candidate_text) > count_sentence_joins(base_text))
+            or count_sentence_joins(candidate_text) > count_sentence_joins(base_text)
+            or adds_abbreviation_break(source_text, base_text, candidate_text))
 
 
 def _score_wrapped_candidate(req: FitRequest, wrapped_text, font_size, predicted_size=None):
@@ -719,7 +722,8 @@ def _short_text_whole(req: FitRequest, wrapped_text, font_size):
     lines = [line for line in (wrapped_text or "").split("\n") if line.strip()]
     if len(lines) < 2 or "\n" in text or len(_letters(text)) > _ONE_LINE_LETTERS:
         return None
-    if any(line.strip()[-1] in PHRASE_END_MARKS for line in lines[:-1]):
+    if any(left.strip()[-1] in PHRASE_END_MARKS and not abbreviation_pair(left.split()[-1], right.split()[0])
+           for left, right in zip(lines, lines[1:])):
         return None
     inside = any(at not in _space_boundaries(text) for at in _line_ends(lines))
     if not inside and min(len(_letters(line)) for line in lines) > 1:
@@ -756,7 +760,7 @@ def find_best_fit_font(req: FitRequest):
     if req.text and req.in_bubble and req.names is None and not req.keep_lines:
         candidate = _kept_name_fallback(req, candidate)
     logger.debug(
-        f"[font-fit] text='{req.text[:20]}...' target=({req.target_width:.0f}x{req.target_height:.0f}) "
+        f"[font-fit] 글자 {len(req.text)}개 target=({req.target_width:.0f}x{req.target_height:.0f}) "
         f"best={candidate.font_size}, wrap={candidate.wrap_name}, width_ratio={candidate.width_ratio:.2f}, "
         f"score={candidate.score:.2f}, fits={candidate.fits}"
     )

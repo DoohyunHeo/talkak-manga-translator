@@ -1,12 +1,10 @@
-import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react'
 import { Prose } from '../Prose'
 import { api, post, put, type DictionaryAdd, type DictionaryEntry, type FreeformPreview, type Settings } from '../api'
 import { useApp } from '../App'
 import { ConfirmDialog } from '../ConfirmDialog'
 import { useDocumentTitle } from '../hooks'
 import { AlertIcon, CheckIcon, FolderIcon } from '../icons'
-
-const loadedFonts = new Set<string>()
 
 // 생각 깊이 이름 — 권장 표시는 서버가 알려 주는 기본값(translation_effort_default)에 붙인다
 const EFFORT_LABELS: Record<string, string> = {
@@ -30,35 +28,68 @@ function fontFamily(file: string) {
   return `mb-font-${(hash >>> 0).toString(36)}`
 }
 
-// 브라우저가 읽기를 거부한 글꼴 파일 (옛 형식의 한글 글꼴 일부) — 미리보기를 서버가 그린 그림으로 보여 준다
-const failedFonts = new Set<string>()
-const failedListeners = new Set<() => void>()
+type PreviewFontEntry = {
+  listeners: Set<() => void>
+  face?: FontFace
+  loading: boolean
+  failed: boolean
+}
+
+const previewFonts = new Map<string, PreviewFontEntry>()
+
+async function loadPreviewFont(file: string, entry: PreviewFontEntry) {
+  const wasFailed = entry.failed
+  try {
+    // FontFace를 만드는 순간 바로 실패해도 같은 글꼴을 기다리는 구독은 한 번의 시도를 공유한다.
+    await Promise.resolve()
+    if (previewFonts.get(file) !== entry) return
+    const face = new FontFace(fontFamily(file), 'url(/api/fonts/' + encodeURIComponent(file) + ')', { weight: '1 1000' })
+    const loaded = await face.load()
+    if (previewFonts.get(file) !== entry) return
+    document.fonts.add(loaded)
+    entry.face = loaded
+    entry.failed = false
+  } catch {
+    if (previewFonts.get(file) === entry) entry.failed = true
+  } finally {
+    if (previewFonts.get(file) === entry) {
+      entry.loading = false
+      if (entry.failed !== wasFailed) {
+        for (const listener of [...entry.listeners]) {
+          if (entry.listeners.has(listener)) listener()
+        }
+      }
+    }
+  }
+}
+
+function subscribePreviewFont(file: string, notify: () => void): () => void {
+  if (!file) return () => {}
+  let entry = previewFonts.get(file)
+  if (!entry) {
+    entry = { listeners: new Set(), loading: false, failed: false }
+    previewFonts.set(file, entry)
+  }
+  const leased = entry
+  const listener = () => notify() // 같은 함수로 여러 번 불러도 하나씩 따로 센다
+  leased.listeners.add(listener)
+  if (!leased.loading && !leased.face) {
+    leased.loading = true
+    void loadPreviewFont(file, leased)
+  }
+  return () => {
+    if (!leased.listeners.delete(listener) || leased.listeners.size || previewFonts.get(file) !== leased) return
+    // 읽기는 도중에 멈출 수 없다 — 아무도 쓰지 않게 된 글꼴은 다 읽어도 등록하지 않는다
+    previewFonts.delete(file)
+    if (leased.face) document.fonts.delete(leased.face)
+  }
+}
 
 /** 글꼴 미리보기 — 서버가 내주는 글꼴 파일을 그대로 읽는다. 브라우저가 못 읽는 파일이면 true. */
 function useFontFace(file: string): boolean {
-  const [, setFailedCount] = useState(0)
-  useEffect(() => {
-    const listener = () => setFailedCount(failedFonts.size)
-    failedListeners.add(listener)
-    return () => {
-      failedListeners.delete(listener)
-    }
-  }, [])
-  useEffect(() => {
-    if (!file || loadedFonts.has(file)) return
-    loadedFonts.add(file)
-    // 한 파일이 모든 굵기를 맡는다고 알린다 — 브라우저가 굵은 파일을 한 번 더 가짜로 굵게 그리지 않고,
-    // 가변 글꼴은 굵기 축을 따른다. 합성 굵게는 미리보기가 직접 그린다(FontPreview의 embolden)
-    const face = new FontFace(fontFamily(file), `url(/api/fonts/${encodeURIComponent(file)})`, { weight: '1 1000' })
-    face
-      .load()
-      .then((loaded) => document.fonts.add(loaded))
-      .catch(() => {
-        failedFonts.add(file)
-        failedListeners.forEach((listener) => listener())
-      })
-  }, [file])
-  return failedFonts.has(file)
+  const subscribe = useCallback((notify: () => void) => subscribePreviewFont(file, notify), [file])
+  const failed = useCallback(() => previewFonts.get(file)?.failed ?? false, [file])
+  return useSyncExternalStore(subscribe, failed, () => false)
 }
 
 const PREVIEW_PX = 21 // 미리보기 글자 크기 (.preview)
@@ -180,7 +211,39 @@ function FontPreview(props: { file: string; sample: string; weight?: number; emb
 }
 
 /** 설정을 저장하고 저장됐는지 돌려준다 — 실패하면 까닭을 알림으로 보인다. */
-type Save = (patch: Record<string, unknown>) => Promise<boolean>
+type Save = (patch: Record<string, unknown>, quiet?: boolean) => Promise<boolean>
+
+function makeSettingsRequests(read: () => Promise<Settings>, write: (patch: Record<string, unknown>) => Promise<Settings>) {
+  let generation = 0
+  let tail = Promise.resolve()
+  return {
+    generation: () => generation,
+    async load() {
+      const order = generation
+      await tail
+      if (order !== generation) return null
+      try {
+        const value = await read()
+        return order === generation ? value : null
+      } catch (error) {
+        if (order !== generation) return null
+        throw error
+      }
+    },
+    save(patch: Record<string, unknown>) {
+      ++generation
+      const response = tail.then(() => write(patch))
+      tail = response.then(() => undefined, () => undefined)
+      return response
+    },
+  }
+}
+
+// 저장하는 중에 설정 화면을 나갔다 다시 열어도 보낸 순서를 지킨다
+const settingsRequests = makeSettingsRequests(
+  () => api<Settings>('/api/settings'),
+  (patch) => put<Settings>('/api/settings', patch),
+)
 
 /** 막대 설정 — 끄는 동안은 값(draft)만 바꿔 미리보기가 따르고, 손을 멈추면 한 번 저장한다.
  *  저장 전에 화면을 떠나도 고른 값은 저장한다. reset은 기다리지 않고 바로 저장한다(자동·기본값으로). */
@@ -188,30 +251,40 @@ function useSliderSetting(key: string, save: Save) {
   const [draft, setDraft] = useState<number | null>(null)
   const timer = useRef<number | undefined>(undefined)
   const pending = useRef<number | null>(null)
+  const revision = useRef(0)
   useEffect(
     () => () => {
+      ++revision.current
       window.clearTimeout(timer.current)
-      if (pending.current !== null) put('/api/settings', { [key]: pending.current }).catch(() => {})
+      const value = pending.current
+      pending.current = null
+      if (value !== null) void save({ [key]: value }, true)
     },
-    [key],
+    [key, save],
   )
-  const change = (next: number) => {
-    setDraft(next)
-    pending.current = next
+  // 여러 설정을 한 번에 되돌리는 저장도 이 값을 쓴다
+  const choose = (value: number | null) => {
+    const order = ++revision.current
     window.clearTimeout(timer.current)
+    pending.current = null
+    setDraft(value)
+    return (ok: boolean) => {
+      if (ok && order === revision.current) setDraft(null)
+    }
+  }
+  const change = (next: number) => {
+    const settle = choose(next)
+    pending.current = next
     timer.current = window.setTimeout(async () => {
       pending.current = null
-      await save({ [key]: next })
-      setDraft(null)
+      settle(await save({ [key]: next }))
     }, 500)
   }
   const reset = async (value: number | null) => {
-    window.clearTimeout(timer.current)
-    pending.current = null
-    await save({ [key]: value })
-    setDraft(null)
+    const settle = choose(value)
+    settle(await save({ [key]: value }))
   }
-  return { draft, change, reset }
+  return { draft, change, reset, choose }
 }
 
 /** 말풍선 밖 글자 테두리 예시 — 스크린톤 위 검은 글자의 흰 테두리, 먹칠과 톤에 걸친 흰 글자의 검은 테두리.
@@ -314,7 +387,13 @@ function FreeformFitSetting(props: {
   const shrinkFirst = mode.value === 'shrink'
   const widenText = widenValue <= 1 ? '넓히지 않음' : `원래 폭의 ${widenValue.toFixed(1)}배`
   const isDefault = mode.value === mode.default && shrinkValue === shrink.default && widenValue === widen.default
-  const resetAll = () => save({ freeform_fit_mode: mode.default, freeform_shrink_min: shrink.default, freeform_widen_max: widen.default })
+  const resetAll = async () => {
+    const settleShrink = shrinkSlider.choose(shrink.default)
+    const settleWiden = widenSlider.choose(widen.default)
+    const ok = await save({ freeform_fit_mode: mode.default, freeform_shrink_min: shrink.default, freeform_widen_max: widen.default })
+    settleShrink(ok)
+    settleWiden(ok)
+  }
   const widened = !!preview && preview.width_ratio > 1
   const outcome = !preview
     ? '예시 그림을 그리는 중…'
@@ -554,23 +633,38 @@ function keepGuideDraft(draft: string | null) {
 }
 
 /** 번역 지침 편집 칸 — 고친 글은 '저장'을 눌러야 저장하고, 기본 지침으로 되돌릴 때는 한 번 묻는다. */
+function sameGuide(a: string, b: string) {
+  const normalized = (value: string) => value.replace(/\r\n/g, '\n').trim()
+  return normalized(a) === normalized(b)
+}
+
+function acceptGuideDraft(draft: { text: string; dirty: boolean }, saved: string) {
+  return !draft.dirty || sameGuide(draft.text, saved)
+    ? { text: saved, dirty: false }
+    : draft
+}
+
 function GuideSetting(props: { guide: Guide; locked: boolean; save: Save }) {
   const { guide, locked, save } = props
   const [draft, setDraft] = useState(() => keptGuideDraft() ?? guide.value)
   const [asking, setAsking] = useState(false)
   // 저장된 지침이 바뀌면(저장·기본값으로 되돌리기) 칸을 그 글로 맞추고 적어 둔 것을 지운다
   const saved = useRef(guide.value)
+  const edited = useRef({ text: draft, dirty: !sameGuide(draft, guide.value) })
   useEffect(() => {
     if (saved.current === guide.value) return
     saved.current = guide.value
-    setDraft(guide.value)
-    keepGuideDraft(null)
+    const next = acceptGuideDraft(edited.current, guide.value)
+    edited.current = next
+    setDraft(next.text)
+    keepGuideDraft(next.dirty ? next.text : null)
   }, [guide.value])
-  const edit = (text: string) => {
+  const edit = (text: string, discard = false) => {
+    edited.current = { text, dirty: !discard }
     setDraft(text)
-    keepGuideDraft(text.trim() === guide.value.trim() ? null : text)
+    keepGuideDraft(sameGuide(text, guide.value) ? null : text)
   }
-  const changed = draft.trim() !== guide.value.trim()
+  const changed = !sameGuide(draft, guide.value)
   const tooLong = draft.length > guide.max
   const state = changed ? '저장하지 않은 수정 내용이 있습니다' : guide.custom ? '수정한 지침으로 번역합니다' : '기본 지침으로 번역합니다'
   const reset = async () => {
@@ -603,7 +697,7 @@ function GuideSetting(props: { guide: Guide; locked: boolean; save: Save }) {
         </span>
         <span className="grow" />
         {changed && (
-          <button className="btn small" disabled={locked} onClick={() => edit(guide.value)}>
+          <button className="btn small" disabled={locked} onClick={() => edit(guide.value, true)}>
             수정 취소
           </button>
         )}
@@ -645,6 +739,10 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
   const [step, setStep] = useState(0)
   const [finishing, setFinishing] = useState(false)
   const [settings, setSettings] = useState<Settings | null>(null)
+  const readOrder = useRef(0)
+  const visit = useRef(0)
+  const visible = useRef(false)
+  const pathOrder = useRef(0)
   const [login, setLogin] = useState<{ ok: boolean; message: string } | null>(null)
   const [checking, setChecking] = useState(false)
   const [editPath, setEditPath] = useState(false)
@@ -666,25 +764,39 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
     setFinishing(false)
   }
 
-  const load = useCallback(() => {
-    api<Settings>('/api/settings')
-      .then(setSettings)
-      .catch((e) => toast((e as Error).message, 'error'))
+  const load = useCallback(async () => {
+    const order = ++readOrder.current
+    const generation = settingsRequests.generation()
+    const current = () => visible.current && order === readOrder.current && generation === settingsRequests.generation()
+    try {
+      const value = await settingsRequests.load()
+      if (value !== null && current()) setSettings(value)
+    } catch (e) {
+      if (current()) toast((e as Error).message, 'error')
+    }
   }, [toast])
 
   useEffect(() => {
+    visible.current = true
     load()
     // 글꼴 폴더에 파일을 넣고 돌아오면 목록을 새로 읽는다
     const onFocus = () => document.visibilityState === 'visible' && load()
     window.addEventListener('focus', onFocus)
-    return () => window.removeEventListener('focus', onFocus)
+    return () => {
+      visible.current = false
+      ++readOrder.current
+      ++visit.current
+      window.removeEventListener('focus', onFocus)
+    }
   }, [load])
 
-  const save = useCallback(
-    async (patch: Record<string, unknown>) => {
+  const save = useCallback<Save>(
+    async (patch, quiet) => {
+      const owner = visit.current
       try {
-        setSettings(await put<Settings>('/api/settings', patch))
-        toast('저장했습니다. 다음 작업부터 적용됩니다.')
+        const value = await settingsRequests.save(patch)
+        if (visible.current && owner === visit.current) setSettings(value)
+        if (!quiet) toast('저장했습니다. 다음 작업부터 적용됩니다.')
         return true
       } catch (e) {
         toast((e as Error).message, 'error')
@@ -725,8 +837,10 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
 
   const savePath = async (event: FormEvent) => {
     event.preventDefault()
+    const order = ++pathOrder.current
+    const owner = visit.current
     if (!(await save({ agy_path: path }))) return // 저장하지 못하면 적던 경로가 남게 칸을 열어 둔다
-    setEditPath(false)
+    if (visible.current && owner === visit.current && order === pathOrder.current) setEditPath(false)
     refreshSystem()
   }
 
@@ -932,7 +1046,7 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
                 </span>
               </div>
               {!editPath && (
-                <button className="link" onClick={() => { setPath(settings.agy_path); setEditPath(true) }} disabled={locked}>
+                <button className="link" onClick={() => { ++pathOrder.current; setPath(settings.agy_path); setEditPath(true) }} disabled={locked}>
                   위치 직접 입력
                 </button>
               )}
@@ -942,9 +1056,9 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
               <form className="field" onSubmit={savePath}>
                 <label htmlFor="agy-path">agy.exe 전체 경로 (비우면 자동으로 찾습니다)</label>
                 <div className="row">
-                  <input id="agy-path" name="agy-path" className="input" value={path} onChange={(e) => setPath(e.target.value)} placeholder="C:\Users\…\AppData\Local\agy\bin\agy.exe" spellCheck={false} autoComplete="off" />
+                  <input id="agy-path" name="agy-path" className="input" value={path} onChange={(e) => { ++pathOrder.current; setPath(e.target.value) }} placeholder="C:\Users\…\AppData\Local\agy\bin\agy.exe" spellCheck={false} autoComplete="off" />
                   <button className="btn" type="submit">저장</button>
-                  <button className="btn ghost" type="button" onClick={() => setEditPath(false)}>취소</button>
+                  <button className="btn ghost" type="button" onClick={() => { ++pathOrder.current; setEditPath(false) }}>취소</button>
                 </div>
               </form>
             )}

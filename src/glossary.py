@@ -16,7 +16,7 @@ import unicodedata
 from collections import Counter
 from typing import Dict, Iterable, List, Optional, Tuple
 
-from src.data_models import TranslationStatus
+from src.data_models import LOOK_CHOICES, TranslationStatus
 from src.kana_hangul import hangul_for_kana, is_hangul_syllable
 from src.utils import replace_file
 
@@ -36,6 +36,7 @@ _KATAKANA_CHAR = re.compile(f"[{_KATAKANA}]")
 _HIRAGANA = re.compile("[ぁ-ゖゝ-ゟ]")
 _JAPANESE = re.compile(f"[ぁ-ゖ{_KANJI}{_KATAKANA}]")
 _HANGUL_WORD = re.compile("[가-힣]+")
+_HANGUL_COMPARE = re.compile(r"[\u1100-\u11ff\ua960-\ua97f가-힣\ud7b0-\ud7ff]+")
 
 # 이름 뒤에 붙는 호칭 — 원문에서 이름 바로 뒤에 와도 이름이 끝난 것으로 본다
 _JP_HONORIFICS = ("ちゃん", "くん", "さん", "さま", "先輩", "先生", "様", "君", "殿", "氏")
@@ -43,14 +44,8 @@ _JP_HONORIFICS = ("ちゃん", "くん", "さん", "さま", "先輩", "先生",
 PRONOUN_TARGETS = {"와시", "오레", "보쿠", "와타시", "와타쿠시", "아타시", "아타이", "우치", "오이라", "오라", "와이",
                    "와가하이", "오누시", "오마에", "안타", "아나타", "키사마", "테메", "테메에", "소나타", "키미", "셋샤"}
 
-# 번역문에서 이름 바로 뒤에 올 수 있는 조사·호칭 — 이 밖의 글자가 붙으면 더 긴 낱말의 일부로 본다
-_NAME_ENDINGS = ("이에요", "예요", "이었", "였", "이랑", "랑", "이나", "이여", "이라", "라", "이야", "야", "으로", "로",
-                 "은", "는", "을", "를", "과", "와", "이", "가", "의", "에게", "에겐", "에서", "에", "께", "도", "만",
-                 "한테", "하고", "아", "여", "씨", "군", "짱", "쨩", "님", "선배", "선생", "네", "들", "까지", "부터",
-                 "처럼", "보다", "뿐")
-# 한 글자 표기는 흔한 낱말과 겹치기 쉬워 조사가 분명할 때만 바꾼다
-_SHORT_NAME_ENDINGS = ("이", "가", "은", "는", "을", "를", "의", "에게", "한테", "도", "만", "와", "과", "랑", "이랑",
-                       "아", "야", "씨", "군", "짱", "쨩", "님")
+# 받침 없는 이름 뒤에서 '이'가 빠진 '이다'의 활용
+_NAME_BARE_COPULA = ("다", "고", "지", "냐", "니까", "면", "든", "죠", "잖", "거든", "구나", "며", "란")
 
 
 def normalize_source(text) -> str:
@@ -69,6 +64,11 @@ def _kana_reading(source: str) -> str:
     return _READING_MARKS.sub("", hangul_for_kana(source))
 
 
+def _hangul_comparison(text: str) -> str:
+    """비교용 — 자모로 풀어 적은 한글을 한 글자로 모은다."""
+    return _HANGUL_COMPARE.sub(lambda m: unicodedata.normalize("NFC", m[0]), text)
+
+
 def _is_hangul(ch: str) -> bool:
     return is_hangul_syllable(ch)
 
@@ -84,7 +84,7 @@ def _final_is_rieul(ch: str) -> bool:
 def _jamo(text: str) -> List[int]:
     """한글을 첫소리·가운뎃소리·끝소리 번호로 푼 목록 (받침 없는 글자는 끝소리를 넣지 않는다, 한글이 아니면 글자 번호)."""
     out = []
-    for ch in text:
+    for ch in _hangul_comparison(text):
         code = ord(ch) - 0xAC00
         if 0 <= code < 11172:
             out += [code // 588, 100 + (code % 588) // 28]
@@ -111,10 +111,12 @@ def sounds_like(translation: str, reading: str) -> bool:
     """번역문에 가나 읽기(reading)를 소리대로 적은 한글 낱말이 있는가 — 긴소리를 빼고 적은 꼴과 표기법에 따라 갈리는
     첫소리(가토 / 카토)도 같은 소리로 본다. 긴 읽기(_SPACED_NAME_MIN자 이상)는 띄어 쓴 표기(성 이름)와도 맞춰 본다."""
     kana = "".join(chr(ord(ch) - 0x60) if "ァ" <= ch <= "ヶ" else ch for ch in reading or "")
-    targets = {_READING_MARKS.sub("", hangul_for_kana(form)) for form in (kana, _LONG_VOWEL.sub("", kana))}
+    targets = {_READING_MARKS.sub("", _hangul_comparison(hangul_for_kana(form)))
+               for form in (kana, _LONG_VOWEL.sub("", kana))}
     targets = [target for target in targets if target and all(_is_hangul(ch) for ch in target)]
-    words = _HANGUL_WORD.findall(translation or "")
-    joined = _HANGUL_WORD.findall(_READING_MARKS.sub("", translation or ""))
+    compared = _hangul_comparison(translation or "")
+    words = _HANGUL_WORD.findall(compared)
+    joined = _HANGUL_WORD.findall(_READING_MARKS.sub("", compared))
     for target in targets:
         for word in (joined if len(target) >= _SPACED_NAME_MIN else words):
             wanted = _sound(target)
@@ -202,12 +204,13 @@ def dictionary_lines(dictionary: Optional[Dict[str, str]], texts: Iterable[str])
 
 def _fix_particle(rest: str, old: str, new: str) -> str:
     """표기를 바꾼 뒤 바로 뒤 조사를 새 표기의 받침에 맞춘다 (rest = 이름 뒤 글자들)."""
-    old_final, new_final = _has_final(old[-1]), _has_final(new[-1])
+    old_last, new_last = _hangul_comparison(old)[-1], _hangul_comparison(new)[-1]
+    old_final, new_final = _has_final(old_last), _has_final(new_last)
     if old_final == new_final:
-        if old_final and _final_is_rieul(new[-1]) != _final_is_rieul(old[-1]):
-            if rest.startswith("으로") and _final_is_rieul(new[-1]):
+        if old_final and _final_is_rieul(new_last) != _final_is_rieul(old_last):
+            if rest.startswith("으로") and _final_is_rieul(new_last):
                 return "로" + rest[2:]
-            if rest.startswith("로") and _final_is_rieul(old[-1]):
+            if rest.startswith("로") and _final_is_rieul(old_last):
                 return "으" + rest
         return rest
     if old_final:  # 받침 있음 → 없음
@@ -220,12 +223,12 @@ def _fix_particle(rest: str, old: str, new: str) -> str:
         if rest.startswith("아") and not (len(rest) > 1 and _is_hangul(rest[1])):
             return "야" + rest[1:]
         return rest
-    # 받침 없음 → 있음 (뜻이 둘로 갈리는 야·나는 그대로 둔다)
+    # 받침 없음 → 있음 (뜻이 둘로 갈리는 야·나·네는 그대로 둔다)
     for a, b in (("예요", "이에요"), ("였", "이었"), ("랑", "이랑"), ("라", "이라"), ("는", "은"), ("를", "을"),
-                 ("와", "과"), ("가", "이")):
+                 ("와", "과"), ("가", "이"), *((end, "이" + end) for end in _NAME_BARE_COPULA)):
         if rest.startswith(a):
             return b + rest[len(a):]
-    if rest.startswith("로") and not _final_is_rieul(new[-1]):
+    if rest.startswith("로") and not _final_is_rieul(new_last):
         return "으" + rest
     return rest
 
@@ -240,18 +243,53 @@ def _inside(text: str, at: int, part: str, whole: str) -> bool:
     return False
 
 
+# 이름 바로 뒤에 이어질 수 있는 말 — [호칭][들][격 조사][보조사…][이다·인용의 활용]. 이 꼴로 끝까지 풀리지 않으면 더 긴 낱말로 본다
+_NAME_TITLE = "(?:선배님|선생님|선배|선생|씨|군|짱|쨩|님)"
+_NAME_CASE = ("(?:이랑|랑|이|가|을|를|의|과|와|하고|에게서|에게|에겐|에서|에선|에|엔|한테서|한테|한텐|께서|께선|께|"
+              "으로서|로서|으로써|로써|으로|로|으론|론|처럼|보다|같이|끼리|네)")
+_NAME_AUX = ("(?:까지|까진|부터|조차|마저|밖에|뿐|만큼|대로|마다|쯤|커녕|이라도|라도|이나|나|이든지|든지|은|는|도|만|의|이|가|을|를|과|와|"
+             "로|에게|에|요)")
+# 뒤에 다른 어미가 더 이어져도 되는 활용 줄기 ('이야기'는 새 낱말이다)
+_NAME_COPULA_STEM = ("(?:이라|라고|라는|라니|라며|라던|라든|라서|라면|라도|이란|이랄|이래|이었|였|이에요|예요|이다|이고|이지|이네|이냐|이니|"
+                     "이군|이구나|이며|이면|이든|이자|이죠|이거든|이잖|이겠|이긴|이기도|이시|이셨|이요|인가|인데|인지|인걸|입니|일까|일수록|이던|이더|이세|이려|이므|이어|라곤|로군|"
+                     "잖아|니까|지만|거든|구나|겠지|이야말로|야말로|이야(?!기))[가-힣]*")
+_NAME_COPULA_END = "(?:아|야|여|이여|일지도?|다|라|(?<!군)인|냐|지|란|고|든|면|서|니|죠|래|며)"
+_NAME_TAIL = re.compile(f"{_NAME_TITLE}?들?{_NAME_CASE}?{_NAME_AUX}{{0,2}}(?:{_NAME_COPULA_STEM}|{_NAME_COPULA_END})?")
+# 한 글자 표기는 흔한 낱말과 겹치기 쉬워 호칭·조사가 분명할 때만 바꾼다
+_SHORT_NAME_TAIL = re.compile("(?:씨|군|짱|쨩|님)?(?:이랑|랑|이|가|은|는|을|를|의|도|만|와|과|에게|한테|아|야|(?:이?라)(?:고|는))?"
+                              "(?:은|는|도|만|까지|부터)?")
+
+
+def _joined_identifier(text: str, at: int, step: int) -> bool:
+    """at 자리의 글자가 이름에 이어 붙은 글자·숫자·기호(코드 이름의 -·./)인지 — step은 이름에서 멀어지는 쪽."""
+    if not 0 <= at < len(text):
+        return False
+    ch = text[at]
+    if ch in "_\u200c\u200d" or unicodedata.category(ch)[0] in "LMN":
+        return True
+    other = at + step
+    return (ch in "-./" and 0 <= other < len(text) and text[other].isascii()
+            and (text[other].isalnum() or text[other] == "_"))
+
+
+def _complete_name_ending(rest: str, short: bool) -> bool:
+    """이름 뒤에 붙은 한글(rest의 앞부분)이 끝까지 호칭·조사·어미로 풀리는지."""
+    match = _HANGUL_WORD.match(rest)
+    return (match is not None and not _joined_identifier(rest, match.end(), 1)
+            and (_SHORT_NAME_TAIL if short else _NAME_TAIL).fullmatch(match[0]) is not None)
+
+
 def _rendering_spots(text: str, old: str, new: str) -> List[int]:
     """번역문에서 old 표기가 낱말(이름)로 쓰인 자리들."""
     spots = []
+    short = len(_hangul_comparison(old)) == 1
     at = text.find(old)
     while at >= 0:
-        rest = text[at + len(old):]
-        if len(old) == 1:
-            # 한 글자는 '할 수'·'난 몰라'처럼 흔한 낱말과 겹친다 — 조사나 문장부호가 바로 붙을 때만
-            ends = not rest or (not _is_hangul(rest[0]) and not rest[0].isspace()) or rest.startswith(_SHORT_NAME_ENDINGS)
-        else:
-            ends = not rest or not _is_hangul(rest[0]) or rest.startswith(_NAME_ENDINGS)
-        if ends and not (at and _is_hangul(text[at - 1])) and not _inside(text, at, old, new):
+        end = at + len(old)
+        rest = text[end:]
+        ends = (not rest or (_complete_name_ending(rest, short) if _is_hangul(rest[0])
+                             else not _joined_identifier(text, end, 1) and (not short or not rest[0].isspace())))
+        if ends and not _joined_identifier(text, at - 1, -1) and not _inside(text, at, old, new):
             spots.append(at)
         at = text.find(old, at + 1)
     return spots
@@ -327,42 +365,74 @@ _KO_CHAN = re.compile(r"([가-힣]{1,6})( ?)([짱쨩])")
 
 
 def _chan_name_run(original: str, at: int) -> str:
-    """원문 at 자리(ちゃん) 바로 앞 이름 — 바로 앞 글자와 같은 문자 종류(한자·가타카나·히라가나)가 이어진 만큼."""
-    kinds = (_KANJI_CHAR, _KATAKANA_CHAR, _HIRAGANA)
-    if at <= 0:
-        return ""
-    kind = next((k for k in kinds if k.match(original[at - 1])), None)
+    """원문 at 자리(ちゃん) 바로 앞 이름 — 바로 앞 글자와 같은 문자 종류(한자·가타카나·히라가나)가 이어진 만큼. 긴소리표는
+    앞 글자를 따르고, 이름과 ちゃん 사이의 띄어쓰기는 건너뛴다."""
+    end = len(original[:at].rstrip())
+    last = len(original[:end].rstrip("ー"))
+    kind = next((k for k in (_KANJI_CHAR, _KATAKANA_CHAR, _HIRAGANA) if last and k.match(original[last - 1])), None)
     if kind is None:
         return ""
-    start = at
-    while start > 0 and kind.match(original[start - 1]):
+    start = end
+    while start > 0 and (original[start - 1] == "ー" or kind.match(original[start - 1])):
         start -= 1
-    return original[start:at]
+    return original[start:end]
 
 
-def unify_honorifics(pages) -> List[Tuple[str, str, str]]:
+def _same_name(run: str, source: str) -> bool:
+    """원문에서 읽은 이름 run이 source인가 — 히라가나·한자 이름은 앞말이 붙어 읽히므로 끝이 같으면 같은 이름, 가타카나는
+    말 전체가 이름이라 똑같아야 한다."""
+    return run == source or (run.endswith(source) and not _KATAKANA_CHAR.match(source[0]))
+
+
+def unify_honorifics(pages, *, manual_evidence=None) -> List[Tuple[str, str, str]]:
     """같은 인물의 ちゃん 호칭을 책 전체에서 한 꼴로 맞춘다 — 쪽마다 '이름'과 '이름 짱'이 섞이지 않게.
 
     ちゃん 하나에 '이름 짱' 하나로 옮긴 대사에서 원문 이름과 한국어 이름을 짝짓고, 그 이름이 나오는
     대사들 가운데 더 많이 쓴 꼴(같으면 앞 쪽에서 쓴 꼴)로 나머지를 고친다. 한 대사에 아는 이름이 둘 이상이면 건드리지 않는다.
     고친 대사마다 (원문 이름+ちゃん, 옛 표기, 새 표기)를 돌려준다.
     """
+    # 사람이 고친 대사는 쓰지 않는다. 현재 수동 편집과 일치할 때만 가상으로 맞춘 글을 판정 근거로 쓴다.
+    projected = {} if manual_evidence is None else manual_evidence
+    live = set()
+
+    def text_for(element):
+        evidence = projected.get(id(element))
+        return element.translated_text if evidence is None else evidence[2]
+
+    def project(element, text):
+        key = id(element)
+        owner, fingerprint, _ = projected[key]
+        projected[key] = (owner, fingerprint, text)
+
     rows = []
     for page in pages:
         for element in page.text_elements():
             if element.translation_status != TranslationStatus.TRANSLATED or not element.translated_text:
                 continue
-            original = normalize_source(element.original_text)
-            if _CHAN in original:
-                rows.append((element, original))
+            original = unicodedata.normalize("NFKC", str(element.original_text or ""))
+            source_runs = tuple(_chan_name_run(original, m.start()) for m in re.finditer(_CHAN, original))
+            if source_runs:
+                rows.append((element, source_runs))
+                if element.user_edited:
+                    key = id(element)
+                    live.add(key)
+                    choices = (getattr(element, name) for name in LOOK_CHOICES)
+                    fingerprint = (element.original_text, element.translated_text,
+                                   element.translation_status, element.auto_text, element.breaks_choice,
+                                   tuple(tuple(v) if isinstance(v, list) else v for v in choices))
+                    previous = projected.get(key)
+                    if previous is None or previous[0] is not element or previous[1] != fingerprint:
+                        projected[key] = (element, fingerprint, element.translated_text)
+    for key in projected.keys() - live:
+        del projected[key]
     # 한국어 이름 → 원문 이름 후보 (ちゃん 하나·짱 하나인 대사에서)
     runs: Dict[str, List[str]] = {}
     spelling: Dict[str, Counter] = {}
-    for element, original in rows:
-        matches = list(_KO_CHAN.finditer(element.translated_text))
-        if original.count(_CHAN) != 1 or len(matches) != 1:
+    for element, source_runs in rows:
+        matches = list(_KO_CHAN.finditer(text_for(element)))
+        if len(source_runs) != 1 or len(matches) != 1:
             continue
-        run = _chan_name_run(original, original.find(_CHAN))
+        run = source_runs[0]
         if run:
             name = matches[0].group(1)
             runs.setdefault(name, []).append(run)
@@ -370,44 +440,50 @@ def unify_honorifics(pages) -> List[Tuple[str, str, str]]:
     sources = {}
     for name, found in runs.items():
         shortest = min(found, key=len)
-        if all(run.endswith(shortest) for run in found):  # 모든 꼴이 가장 짧은 꼴로 끝나면 그 꼴로 (앞 감탄사가 붙어 읽힌 이름)
+        if all(_same_name(run, shortest) for run in found):  # 앞말이 붙어 읽힌 이름은 가장 짧은 꼴로
             sources[name] = shortest
     changes = []
     for name, source in sources.items():
         # 짱은 이름에 붙여 쓴다 (한국어판 표기) — 띄어 쓰면 식자가 이름과 짱 사이에서 줄을 바꿀 수 있다
         chan = spelling[name].most_common(1)[0][0].strip()
-        forms = []  # (대사, 원문, 짱을 붙였는지) — 읽는 순서
-        for element, original in rows:
-            text = element.translated_text
-            if source + _CHAN not in original or sum(1 for other in sources if _rendering_spots(text, other, "")) > 1:
+        forms = []  # (대사, 원문과 정확히 일치한 횟수, 짱을 붙였는지) — 읽는 순서
+        for element, source_runs in rows:
+            text = text_for(element)
+            exact_count = sum(_same_name(run, source) for run in source_runs)
+            if (not exact_count or exact_count != len(source_runs)
+                    or sum(1 for other in sources if _rendering_spots(text, other, "")) > 1):
                 continue
             if any(name + suffix in text for suffix in (" 짱", "짱", " 쨩", "쨩")):
                 spaced = text
                 for suffix in (" 짱", " 쨩"):
                     spaced = replace_rendering(spaced, name + suffix, name + suffix.strip())
-                if spaced != text:
-                    logger.info(f"호칭 붙여 쓰기 ({source}{_CHAN}): {text} → {spaced}")
+                if spaced != text and element.user_edited:
+                    project(element, spaced)
+                elif spaced != text:
+                    logger.info("호칭을 붙여 쓰기로 맞췄습니다")
                     changes.append((source + _CHAN, text, spaced))
                     element.translated_text = spaced
-                forms.append((element, original, True))
+                forms.append((element, exact_count, True))
             elif _rendering_spots(text, name, name + chan):
-                forms.append((element, original, False))
+                forms.append((element, exact_count, False))
         with_chan = sum(1 for form in forms if form[2])
         if not with_chan or with_chan == len(forms):
             continue
         keep = with_chan > len(forms) - with_chan or (with_chan * 2 == len(forms) and forms[0][2])
-        for element, original, has_chan in forms:
+        for element, exact_count, has_chan in forms:
             if has_chan == keep:
                 continue
-            text = element.translated_text
+            text = text_for(element)
             if keep:
-                fixed = replace_rendering(text, name, name + chan, most=original.count(source + _CHAN))
+                fixed = replace_rendering(text, name, name + chan, most=exact_count)
             else:
                 fixed = text
                 for suffix in (" 짱", "짱", " 쨩", "쨩"):
                     fixed = replace_rendering(fixed, name + suffix, name)
-            if fixed != text:
-                logger.info(f"호칭 꼴 맞춤 ({source}{_CHAN}): {text} → {fixed}")
+            if fixed != text and element.user_edited:
+                project(element, fixed)
+            elif fixed != text:
+                logger.info("호칭 표기를 통일했습니다")
                 changes.append((source + _CHAN, name if keep else name + chan, name + chan if keep else name))
                 element.translated_text = fixed
     return changes

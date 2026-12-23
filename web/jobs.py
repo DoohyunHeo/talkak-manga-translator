@@ -7,9 +7,11 @@ import logging
 import os
 import threading
 import time
+from copy import deepcopy
 from typing import Dict, List, Optional, Tuple
 
 from src import config, model_files, translation_cli
+from src.checkpoint import CheckpointUnreadable
 from src.progress import EventLevel, PipelinePhase, ProgressEvent
 from web import library
 from web.state import app_state
@@ -81,30 +83,37 @@ class Job:
 class JobManager:
     def __init__(self):
         self._lock = threading.Lock()
-        self.current: Optional[Job] = None
+        self.current: Optional[Job] = None  # 마지막 작업 — 끝난 뒤에도 화면에 결과를 보인다
         # 차례를 기다리는 책 (책 번호, 실행 방식) — 지금 작업이 끝나면 맨 앞부터 시작한다
         self.queue: List[Tuple[str, str]] = []
         self._queue_version = 0
+        self._revision = 0  # 작업이나 대기열이 바뀔 때마다 는다 — 화면에 새 상태를 보낼지 정한다
+        self._claim = None  # 대기열 맨 앞 책을 읽고 있는 쪽의 표 — 그사이 대기열이 바뀌면 비운다
+        self._active: Optional[Job] = None  # 돌고 있는 작업
+
+    def snapshot_with_revision(self, after_revision: Optional[int] = None) -> Tuple[int, Optional[dict]]:
+        """(지금 판 번호, 상태) — after_revision 뒤로 바뀐 것이 없으면 상태는 None."""
+        with self._lock:
+            revision = self._revision
+            if revision == after_revision or self.current is None:
+                return revision, None
+            state = deepcopy(self.current.snapshot())
+            queue = self.queue.copy()
+        state["queue"] = self._queue_view(queue)
+        return revision, state
 
     def snapshot(self) -> Optional[dict]:
-        with self._lock:
-            if self.current is None:
-                return None
-            state = self.current.snapshot()
-            queue = self.queue.copy()
-        # 상태와 대기 순서만 함께 복사하고, 책장 파일은 작업 잠금을 풀고 읽는다.
-        state["queue"] = self._queue_view(queue)
-        return state
+        return self.snapshot_with_revision()[1]
 
     def active_book_ids(self) -> Tuple[Optional[str], List[str]]:
         """상태 검사에는 제목이나 작업 기록이 필요 없다."""
         with self._lock:
-            running = self.current.book_id if self.current and self.current.status == "running" else None
+            running = self._active.book_id if self._active else None
             return running, [book_id for book_id, _ in self.queue]
 
     def version(self) -> Tuple[int, int]:
-        job = self.current
-        return job.version if job else -1, self._queue_version
+        with self._lock:
+            return self.current.version if self.current else -1, self._queue_version
 
     def is_running(self) -> bool:
         return app_state.is_running
@@ -127,10 +136,20 @@ class JobManager:
             queue = self.queue.copy()
         return self._queue_view(queue)
 
+    def _queue_changed_locked(self):
+        self._queue_version += 1
+        self._revision += 1
+
+    def _clear_queue_locked(self):
+        self._claim = None
+        if self.queue:
+            self.queue.clear()
+            self._queue_changed_locked()
+
     def enqueue(self, books: List[dict], mode: str) -> int:
         """책들을 대기열 뒤에 세운다 (돌고 있거나 이미 기다리는 책은 빼고). 지금 작업이 없으면 맨 앞부터 바로 시작한다."""
         with self._lock:
-            running = self.current.book_id if self.current and self.current.status == "running" else None
+            running = self._active.book_id if self._active else None
             waiting = {book_id for book_id, _ in self.queue}
             added = 0
             for book in books:
@@ -138,135 +157,215 @@ class JobManager:
                     self.queue.append((book["id"], mode))
                     waiting.add(book["id"])
                     added += 1
-            self._queue_version += 1
+            self._queue_changed_locked()
         self._start_next()
         return added
 
     def dequeue(self, book_id: str):
         with self._lock:
+            retry = self._claim is not None and self.queue[0][0] == book_id
+            if retry:
+                self._claim = None
             self.queue = [item for item in self.queue if item[0] != book_id]
-            self._queue_version += 1
+            self._queue_changed_locked()
+        if retry:
+            self._start_next()
 
     def clear_queue(self):
         with self._lock:
-            if self.queue:
-                self.queue.clear()
-                self._queue_version += 1
+            self._clear_queue_locked()
 
     def _start_next(self):
-        """대기열 맨 앞 책을 시작한다 — 다른 작업이 돌고 있으면 그대로 둔다 (그 작업이 끝날 때 다시 부른다)."""
+        """대기열 맨 앞 책을 시작한다 — 책 정보는 잠금을 풀고 읽고, 그사이 대기열이 바뀌었으면 시작하지 않는다."""
         while True:
             with self._lock:
-                if not self.queue or app_state.is_running:
+                if not self.queue or self._claim is not None or self._active or app_state.is_running:
                     return
-                book_id, mode = self.queue.pop(0)
-                self._queue_version += 1
-            book = library.get_book(book_id)
-            if book is None or not os.path.isdir(book["input_dir"]):
-                continue  # 책장에서 지웠거나 원고 폴더가 없어진 책은 건너뛴다
+                book_id, mode = self.queue[0]
+                claim = self._claim = object()
             try:
-                self.start(book, mode)
-            except RuntimeError:  # 그사이 다른 작업이 시작됐다 — 도로 맨 앞에 두고 그 작업이 끝날 때 시작한다
+                book = library.get_book(book_id)
+                job = Job(book, mode) if book is not None and os.path.isdir(book["input_dir"]) else None
+            except Exception:  # noqa: BLE001
                 with self._lock:
-                    self.queue.insert(0, (book_id, mode))
-                    self._queue_version += 1
+                    if self._claim is claim:
+                        self._claim = None
+                logger.error("대기열에서 작업을 준비하지 못했습니다.")
                 return
-            library.touch(book_id)
-            return
+            with self._lock:
+                if self._claim is not claim:
+                    return
+                self._claim = None
+                if job is None:
+                    self.queue.pop(0)
+                    self._queue_changed_locked()
+                    continue
+                if not self._activate_locked(job):
+                    return
+                self.queue.pop(0)
+                self._queue_changed_locked()
+            try:
+                launched = self._launch(job, book)
+            except Exception:  # noqa: BLE001 — 실패한 작업은 이미 종료 상태다.
+                return
+            if launched:
+                try:
+                    library.touch(book_id)
+                except Exception:  # noqa: BLE001 — 이미 시작된 작업은 이 갱신의 성공 여부와 별개다.
+                    logger.error("작업 시작 뒤 최근 사용 상태를 갱신하지 못했습니다.")
+                return
+
+    def _activate_locked(self, job: Job) -> bool:
+        """job을 돌고 있는 작업으로 삼는다 — 다른 작업이 돌고 있으면 False. 잠금을 잡고 부른다."""
+        if self._active or not app_state.acquire():
+            return False
+        self._active = self.current = job
+        self._revision += 1
+        return True
 
     def start(self, book: dict, mode: str, pages: Optional[List[str]] = None) -> Job:
         """책 하나의 작업을 시작한다 (pages를 주면 그 쪽만 식자만 다시). 다른 작업이 돌고 있으면 RuntimeError."""
-        app_state.initialize_pipeline()
-        if not app_state.acquire():
-            raise RuntimeError("다른 작업을 하는 중입니다. 끝나거나 멈춘 뒤에 다시 시도하세요.")
         job = Job(book, mode, pages)
         with self._lock:
-            self.current = job
-        try:
-            threading.Thread(target=self._run, args=(job, book), daemon=True).start()
-        except Exception:
-            app_state.release()  # 작업 스레드를 못 띄웠으면 잡은 잠금을 돌려준다
-            raise
+            if self._claim is not None or not self._activate_locked(job):
+                raise RuntimeError("다른 작업을 하는 중입니다. 끝나거나 멈춘 뒤에 다시 시도하세요.")
+        if not self._launch(job, book):
+            self._start_next()
         return job
 
+    def _launch(self, job: Job, book: dict) -> bool:
+        """자리를 잡은 작업의 스레드를 띄운다 — 그 전에 멈춰 달라고 했으면 멈춘 것으로 끝내고 False."""
+        try:
+            if not app_state.stop_requested:
+                app_state.initialize_pipeline()
+            if app_state.stop_requested:
+                self._complete(job, "stopped", self._stopped_message(job))
+                return False
+            threading.Thread(target=self._run, args=(job, book), daemon=True).start()
+        except Exception as error:
+            try:
+                self._complete(job, *self._failure(job, error))
+            finally:
+                self._complete(job, "error", "", "error")
+            raise
+        return True
+
     def stop(self) -> bool:
-        stopped = app_state.request_stop()
         with self._lock:
-            if self.queue:
-                self.queue.clear()  # 멈추면 기다리던 책도 시작하지 않는다
-                self._queue_version += 1
+            stopped = app_state.request_stop() if self._active is not None else False
+            self._clear_queue_locked()
             if self.current:
-                self.current.version += 1  # 다음 알림을 기다리지 않고 화면에 '멈추는 중'을 바로 보낸다
-        return stopped
+                self.current.version += 1
+                self._revision += 1
+            return stopped
 
     # ── 작업 스레드 ──
 
     def _run(self, job: Job, book: dict):
-        pipeline = app_state.pipeline
-        config._config.INPUT_DIR = book["input_dir"]   # 실행 중에만 — config.json에는 쓰지 않는다
-        pipeline.output_dir = book["output_dir"]
-        pipeline.run_mode = job.mode
-        pipeline.only_pages = set(job.pages) if job.pages else None
-        pipeline.callback = lambda event: self._on_event(job, event)
-        pipeline.should_stop = lambda: app_state.stop_requested
+        with self._lock:
+            if self._active is not job or job.status != "running":
+                return
+            stopped = app_state.stop_requested
+        pipeline = None
+        failure = None
         try:
-            pipeline.run()
-            if app_state.stop_requested:
-                self._finish(job, "stopped", "멈췄습니다. '줄바꿈 다듬기'를 다시 누르면 이어서 합니다." if job.mode == "rebreak"
-                             else "멈췄습니다. '이어서 번역'을 누르면 멈춘 곳부터 다시 합니다.")
+            if not stopped:
+                pipeline = app_state.pipeline
+                config._config.INPUT_DIR = book["input_dir"]   # 실행 중에만 — config.json에는 쓰지 않는다
+                pipeline.output_dir = book["output_dir"]
+                pipeline.run_mode = job.mode
+                pipeline.only_pages = set(job.pages) if job.pages else None
+                pipeline.callback = lambda event: self._on_event(job, event)
+                pipeline.should_stop = lambda: app_state.stop_requested
+                if not app_state.stop_requested:
+                    pipeline.run()
         except translation_cli.TranslationUnavailable as e:
-            logger.error("번역 연결 실패: %s", e)
-            job.error_kind = "translation_unavailable"
-            self._finish(job, "error", str(e))
+            logger.error("번역을 시작하거나 이어갈 수 없습니다.")
+            failure = "error", str(e), "translation_unavailable", None
         except model_files.ModelDownloadError as e:
-            logger.error("모델 파일 받기 실패: %s", e)
-            job.error_kind = "model_download"
-            self._finish(job, "error", str(e))  # 이미 받은 파일은 남아 있어 다시 하면 나머지만 받는다
+            logger.error("모델 준비를 완료하지 못했습니다.")
+            failure = "error", str(e), "model_download", None
+        except CheckpointUnreadable as e:
+            logger.error("저장된 작업을 읽지 못함: %s", e)
+            failure = "error", str(e), "error", None
         except Exception as e:  # noqa: BLE001 — 어떤 실패든 화면에 알리고 잠금을 푼다
-            logger.error("번역 작업 오류: %s", e, exc_info=True)
-            job.error_kind = "error"
-            with self._lock:
-                job.log.append(f"오류: {type(e).__name__}: {e}")  # 원래 오류는 '자세한 기록'에
-            # 줄바꿈 위치를 묻다가 멈춘 책은 끝난 책 그대로라 ‘이어서 번역’이 없다
-            again = "메뉴의 ‘줄바꿈 다듬기’로" if job.mode == "rebreak" else "‘이어서 번역’으로"
-            self._finish(job, "error", f"작업이 예상치 못하게 멈췄습니다. 진행한 곳까지는 저장되어 있으니 {again} "
-                                       "다시 시도하세요. 또 멈추면 ‘자세한 기록’의 마지막 줄을 확인하세요.")
+            failure = self._failure(job, e)
         finally:
             try:
-                if job.status == "running" and job.error_kind:
-                    self._finish(job, "error", job.message)
-                elif job.status == "running":
-                    # 번역을 못 받은 쪽은 식자하지 않으므로, 끝났는지는 책 전체로 본다 (쪽만 다시 쓸 때는 그 쪽들로)
-                    state = library.book_state(book)
-                    if job.pages:
-                        done = {p["name"] for p in state["pages"] if p["typeset"]}
-                        finished = all(name in done for name in job.pages)
+                try:
+                    if pipeline is not None:
+                        try:
+                            pipeline.callback = lambda event: None
+                        finally:
+                            pipeline.only_pages = None
+                except Exception as e:  # noqa: BLE001
+                    if failure is None:
+                        failure = self._failure(job, e)
                     else:
-                        finished = state["status"] == "done"
-                    self._finish(job, "done" if finished else "incomplete", job.message)
-            except Exception as e:  # noqa: BLE001 — 끝난 상태를 읽지 못해도 잠금은 푼다
-                logger.error("작업 마무리 중 오류: %s", e, exc_info=True)
-                if job.status == "running":
-                    self._finish(job, "incomplete", job.message)
+                        logger.error("실패한 작업의 파이프라인 상태를 정리하지 못했습니다.")
+                self._complete(job, *(failure or self._job_outcome(job, book)))
             finally:
-                pipeline.callback = lambda event: None
-                pipeline.only_pages = None
-                app_state.release()
-        # 대기열 — 멈췄거나 다음 책도 똑같이 실패할 오류(번역 연결·모델 받기)면 비우고, 아니면 다음 책을 시작한다
-        if job.status == "stopped" or job.error_kind in ("translation_unavailable", "model_download"):
-            self.clear_queue()
-        else:
-            self._start_next()
+                self._complete(job, "error", "", "error")
+        self._start_next()
 
-    def _finish(self, job: Job, status: str, message: str):
+    @staticmethod
+    def _stopped_message(job: Job) -> str:
+        return ("멈췄습니다. '줄바꿈 다듬기'를 다시 누르면 이어서 합니다." if job.mode == "rebreak"
+                else "멈췄습니다. '이어서 번역'을 누르면 멈춘 곳부터 다시 합니다.")
+
+    def _failure(self, job: Job, error: Exception):
+        """예상하지 못한 오류를 끝난 상태 (상태, 안내, 오류 종류, 기록에 남길 줄)로."""
+        logger.error("작업 실행 중 오류가 발생했습니다.")
+        again = "메뉴의 ‘줄바꿈 다듬기’로" if job.mode == "rebreak" else "‘이어서 번역’으로"
+        message = (f"작업이 예상치 못하게 멈췄습니다. 진행한 곳까지는 저장되어 있으니 {again} "
+                   "다시 시도하세요. 또 멈추면 ‘자세한 기록’의 마지막 줄을 확인하세요.")
+        return "error", message, "error", "작업 중 내부 오류가 발생했습니다. 다시 시도해도 반복되면 멈춘 작업 단계와 함께 이 메시지를 알려주세요."
+
+    def _job_outcome(self, job: Job, book: dict):
+        """오류 없이 돌아온 작업의 끝난 상태 — 번역을 못 받은 쪽은 식자하지 않으므로 책 전체로(쪽만 다시 쓸 때는 그 쪽들로) 본다."""
         with self._lock:
+            stopped, kind = app_state.stop_requested, job.error_kind
+        if stopped:
+            return "stopped", self._stopped_message(job)
+        if kind:
+            return "error", ""
+        try:
+            state = library.book_state(book)
+            if job.pages:
+                done = {p["name"] for p in state["pages"] if p["typeset"]}
+                finished = all(name in done for name in job.pages)
+            else:
+                finished = state["status"] == "done"
+            return "done" if finished else "incomplete", ""
+        except Exception as e:  # noqa: BLE001 — 끝난 상태를 읽지 못해도 잠금은 푼다
+            logger.error("작업 결과 상태를 확인하지 못했습니다.")
+            return "incomplete", ""
+
+    def _complete(self, job: Job, status: str, message: str, error_kind=None, detail=None):
+        """작업을 끝낸다 — 두 번 불러도 처음 것만 남는다. 다음 책도 똑같이 실패할 오류면 대기열을 비운다."""
+        with self._lock:
+            if self._active is not job:
+                return
+            if status in ("done", "incomplete") and app_state.stop_requested:
+                status, message = "stopped", self._stopped_message(job)
+            if error_kind is not None:
+                job.error_kind = error_kind
+            if detail is not None:
+                job.log.append(detail)
             job.status = status
             job.message = message or job.message
             job.finished_at = time.time()
             job.version += 1
+            self._revision += 1
+            if job.error_kind in ("translation_unavailable", "model_download"):
+                self._clear_queue_locked()
+            self._active = None
+            app_state.release()
 
     def _on_event(self, job: Job, event: ProgressEvent):
         with self._lock:
+            if self._active is not job or job.status != "running":
+                return
             phase = event.phase
             text = (event.message or "").strip()
             extras = event.extras or {}
@@ -325,6 +424,7 @@ class JobManager:
                         job.error_kind = "error"  # 시작하지 못하고 끝냈다 — 작업을 오류로 마친다
             job.activity = _activity(job, event, text) or job.activity
             job.version += 1
+            self._revision += 1
 
     @staticmethod
     def _enter(job: Job, stage: str, substage: str):

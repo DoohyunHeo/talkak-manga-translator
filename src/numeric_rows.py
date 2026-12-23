@@ -24,7 +24,7 @@ def _row_gap(rows, sources):
     c, d = rows[1]
     if c - b < 0.35 * min(b - a, d - c):
         return
-    for x, y, r, t in sources:
+    for _, y, _, t in sources:
         if y <= a and b <= t < c:
             return t
         if b < y <= c and t >= d:

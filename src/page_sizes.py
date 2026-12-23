@@ -209,7 +209,8 @@ def screen_line_groups(page_data):
         if getattr(element, "split_size_aux", False):
             continue
         x1, y1, x2, y2 = (element.line_box or element.text_box)[:4]
-        if element.translated_text and element.font_size and (x2 - x1) >= _SCREEN_MIN_ASPECT * (y2 - y1):
+        height = min(y2 - y1, element.line_ink or y2 - y1)      # 줄 상자의 위아래 여백은 빼고 본다
+        if element.translated_text and element.font_size and (x2 - x1) >= _SCREEN_MIN_ASPECT * height:
             lines.append((key, element))
             boxes[key] = (x1, y1, x2, y2)
     elements = dict(lines)

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { api, pageUrl, post, type Book, type Job, type RunMode } from '../api'
 import { useApp } from '../App'
 import { ConfirmDialog } from '../ConfirmDialog'
@@ -11,6 +12,8 @@ import { queueNames, stoppingLine, translationLeft } from '../jobText'
 import { Reader } from './Reader'
 
 type Confirm = null | 'fresh' | 'remove'
+type StopRequest = { startedAt: number; accepted: boolean }
+type StopPhase = 'requesting' | 'stopping' | null
 
 /** page: 주소에 적힌 크게 보는 쪽 (1부터, 없으면 null). */
 export function BookScreen({ id, page }: { id: string; page: number | null }) {
@@ -20,6 +23,9 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
   const [moving, setMoving] = useState(false)
   const [confirm, setConfirm] = useState<Confirm>(null)
   const [starting, setStarting] = useState(false)
+  const startInFlight = useRef(false)
+  const stopInFlight = useRef<StopRequest | null>(null)
+  const [stopRequest, setStopRequest] = useState<StopRequest | null>(null)
 
   // 크게 보는 쪽은 주소에 둔다 — 새로 고침·뒤로 가기에도 같은 쪽이 열린다. 쪽을 넘길 때는 기록을 늘리지 않고,
   // 이 화면에서 연 쪽 보기를 닫을 때는 뒤로 가서 책 화면 기록이 겹치지 않게 한다
@@ -36,12 +42,20 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
     } else replaceRoute(`book/${id}`)
   }
 
+  const requestId = useRef(0)
+  const [loading, setLoading] = useState(false)
   const load = useCallback(async () => {
+    const request = ++requestId.current
+    setLoading(true)
     try {
-      setBook(await api<Book>(`/api/books/${id}`))
+      const latest = await api<Book>(`/api/books/${id}`)
+      if (request !== requestId.current) return
+      setBook(latest)
       setError('')
     } catch (e) {
-      setError((e as Error).message)
+      if (request === requestId.current) setError((e as Error).message)
+    } finally {
+      if (request === requestId.current) setLoading(false)
     }
   }, [id])
 
@@ -51,6 +65,7 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
     window.addEventListener('focus', onFocus)
     document.addEventListener('visibilitychange', onFocus)
     return () => {
+      ++requestId.current
       window.removeEventListener('focus', onFocus)
       document.removeEventListener('visibilitychange', onFocus)
     }
@@ -58,6 +73,17 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
 
   const mine = job && job.book_id === id ? job : null
   const running = mine?.status === 'running'
+  const startedAt = mine?.started_at
+  const stopConfirmed = running && !!mine?.stopping
+  const matchingStop = running && stopRequest?.startedAt === startedAt ? stopRequest : null
+  const stopPhase: StopPhase = stopConfirmed || matchingStop?.accepted ? 'stopping' : matchingStop ? 'requesting' : null
+  useEffect(() => {
+    const request = stopInFlight.current
+    if (request && (!running || stopConfirmed || request.startedAt !== startedAt)) {
+      stopInFlight.current = null
+      setStopRequest(null)
+    }
+  }, [running, stopConfirmed, startedAt])
   const otherRunning = job && job.status === 'running' && job.book_id !== id
   const queue = job?.status === 'running' ? job.queue ?? [] : []
   const queuedAt = queue.findIndex((item) => item.book_id === id) // 차례를 기다리는 책이면 몇 번째인지 (0부터)
@@ -78,6 +104,17 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
   const pageCount = book?.pages?.length ?? 0
   const viewing = page !== null && page >= 1 && page <= pageCount ? page - 1 : null
 
+  const bookHeader = useRef<HTMLElement>(null)
+  const [readerNoticeTarget, setReaderNoticeTarget] = useState<HTMLElement | null>(null)
+  useEffect(() => {
+    // 읽기 화면은 초점을 안에 가두므로, 다시 시도 단추를 그 화면 안에 넣는다 읽기 컴포넌트는 그대로 둔다.
+    setReaderNoticeTarget(
+      error && viewing !== null
+        ? bookHeader.current?.parentElement?.querySelector<HTMLElement>(':scope > .reader[role="dialog"]') ?? null
+        : null,
+    )
+  }, [error, viewing])
+
   // 읽기를 닫으면 마지막으로 본 쪽 타일로 초점과 화면을 옮긴다 — 읽는 동안 넘긴 만큼 목록도 따라간다
   const lastViewed = useRef<number | null>(null)
   useEffect(() => {
@@ -92,11 +129,14 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
     tile?.scrollIntoView({ block: 'center' })
   }, [viewing])
 
-  if (error) {
+  if (!book && error) {
     return (
       <div className="notice error" role="alert">
         <AlertIcon />
         <span className="grow">{error}</span>
+        <button className="btn small" onClick={load} disabled={loading}>
+          다시 시도
+        </button>
         <button className="btn small" onClick={() => go('')}>
           책장으로
         </button>
@@ -113,39 +153,54 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
       ? pages.findIndex((p) => !isTypeset(p.name, p.typeset))
       : -1
 
-  const start = async (mode: RunMode) => {
+  const startRequest = async (request: () => Promise<void>) => {
+    if (startInFlight.current) return
+    startInFlight.current = true
     setStarting(true)
     try {
-      await post(`/api/books/${id}/run`, { mode })
-      refreshBooks()
+      await request()
     } catch (e) {
       toast((e as Error).message, 'error')
     } finally {
+      startInFlight.current = false
       setStarting(false)
     }
   }
 
+  const start = (mode: RunMode) =>
+    startRequest(async () => {
+      await post(`/api/books/${id}/run`, { mode })
+      refreshBooks()
+    })
+
   const stop = async () => {
+    if (!mine || !running || stopConfirmed || stopInFlight.current?.startedAt === mine.started_at) return
+    const request: StopRequest = { startedAt: mine.started_at, accepted: false }
+    stopInFlight.current = request
+    setStopRequest(request)
     try {
-      await post('/api/job/stop') // '멈추는 중'은 진행 상황 칸에 바로 보인다. 기다리던 책도 시작하지 않는다
+      const result = await post<{ ok: boolean }>('/api/job/stop')
+      if (result?.ok === true && stopInFlight.current === request) {
+        const accepted = { ...request, accepted: true }
+        stopInFlight.current = accepted
+        setStopRequest(accepted)
+      }
     } catch (e) {
       toast((e as Error).message, 'error')
+    } finally {
+      if (stopInFlight.current === request) {
+        stopInFlight.current = null
+        setStopRequest(null)
+      }
     }
   }
 
   // 다른 책을 번역하는 동안에는 이 책을 차례에 세운다 — 앞 책이 끝나면 저절로 시작한다
-  const enqueue = async () => {
-    if (starting) return
-    setStarting(true)
-    try {
+  const enqueue = () =>
+    startRequest(async () => {
       await post('/api/queue', { book_ids: [id], mode: 'resume' })
       toast('대기열에 추가했습니다. 앞 책이 끝나면 자동으로 시작합니다.')
-    } catch (e) {
-      toast((e as Error).message, 'error')
-    } finally {
-      setStarting(false)
-    }
-  }
+    })
 
   const dequeue = async () => {
     try {
@@ -178,9 +233,9 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
   let primary = null
   if (running) {
     primary = (
-      <button className="btn" onClick={stop} aria-disabled={mine?.stopping}>
-        {mine?.stopping ? <span className="spinner" aria-hidden="true" /> : <PauseIcon />}
-        {mine?.stopping ? '멈추는 중…' : queue.length ? '모두 멈추기' : '멈추기'}
+      <button className="btn" onClick={stop} disabled={stopPhase !== null}>
+        {stopPhase ? <span className="spinner" aria-hidden="true" /> : <PauseIcon />}
+        {stopPhase === 'stopping' ? '멈추는 중…' : stopPhase === 'requesting' ? '멈추기 요청 중…' : queue.length ? '모두 멈추기' : '멈추기'}
       </button>
     )
   } else if (queuedAt >= 0) {
@@ -199,7 +254,7 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
   } else if (book.status !== 'missing') {
     const label = otherRunning ? '대기열에 추가' : book.status === 'new' ? '번역 시작' : '이어서 번역'
     primary = (
-      <button className="btn primary" onClick={() => (otherRunning ? enqueue() : start('resume'))} aria-disabled={starting}>
+      <button className="btn primary" onClick={() => (otherRunning ? enqueue() : start('resume'))} disabled={starting}>
         {starting ? <span className="spinner" aria-hidden="true" /> : <PlayIcon />}
         {label}
       </button>
@@ -214,9 +269,21 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
       : { text: book.status === 'done' ? '번역 완료' : '시작 전', tone: '' }
   const outputName = book.output_dir.split(/[\\/]/).filter(Boolean).pop() ?? book.output_dir
 
+  const refreshNotice = error ? (
+    <div className="notice warning" role="status" style={{ flexShrink: 0, flexWrap: 'wrap' }}>
+      <AlertIcon />
+      <span className="grow" style={{ minWidth: 0, maxHeight: '5em', overflowY: 'auto', overflowWrap: 'anywhere' }}>
+        책 정보를 새로 받지 못했습니다. 기존 화면을 유지합니다. {error}
+      </span>
+      <button className="btn small" onClick={load} disabled={loading}>
+        다시 시도
+      </button>
+    </div>
+  ) : null
+
   return (
     <>
-      <header className="book-head">
+      <header className="book-head" ref={bookHeader}>
         <div className="titles">
           <a className="crumb" href={`#/folder/${book.folder_id}`}>
             <ChevronLeft />
@@ -241,17 +308,17 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
           {primary}
           <MoreMenu>
             {!running && book.translated_count > 0 && (
-              <button role="menuitem" onClick={() => start('retypeset')} disabled={!!otherRunning}>
+              <button role="menuitem" onClick={() => start('retypeset')} disabled={!!otherRunning || starting}>
                 글자만 다시 쓰기 (번역은 그대로)
               </button>
             )}
             {!running && book.translated_count > 0 && (
-              <button role="menuitem" onClick={() => start('rebreak')} disabled={!!otherRunning}>
+              <button role="menuitem" onClick={() => start('rebreak')} disabled={!!otherRunning || starting}>
                 줄바꿈 다듬기 (번역 AI에 요청)
               </button>
             )}
             {!running && book.status !== 'new' && (
-              <button role="menuitem" onClick={() => setConfirm('fresh')} disabled={!!otherRunning}>
+              <button role="menuitem" onClick={() => setConfirm('fresh')} disabled={!!otherRunning || starting}>
                 처음부터 다시 번역…
               </button>
             )}
@@ -271,6 +338,8 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
           </MoreMenu>
         </div>
       </header>
+
+      {viewing === null ? refreshNotice : readerNoticeTarget && refreshNotice && createPortal(refreshNotice, readerNoticeTarget)}
 
       {book.status === 'missing' && (
         <div className="notice error" role="alert">
@@ -294,7 +363,7 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
         </div>
       )}
 
-      {mine && <ProgressPanel job={mine} book={book} />}
+      {mine && <ProgressPanel job={mine} book={book} stopPhase={stopPhase} />}
 
       <section aria-label="쪽 목록">
         <div className="page-grid">
@@ -368,9 +437,12 @@ export function BookScreen({ id, page }: { id: string; page: number | null }) {
   )
 }
 
-function ProgressPanel({ job, book }: { job: Job; book: Book }) {
+function ProgressPanel({ job, book, stopPhase }: { job: Job; book: Book; stopPhase?: StopPhase }) {
   const running = job.status === 'running'
-  const now = useNow(running)
+  const stoppingText = job.stopping || stopPhase === 'stopping' ? '멈추는 중입니다'
+    : stopPhase === 'requesting' ? '멈추기 요청 중입니다' : null
+  const stopTitle = stoppingText ? (job.stopping || stopPhase === 'stopping' ? '멈추는 중' : '요청 중') : null
+  const now = useNow(running && !stoppingText)
   const retypeset = job.mode === 'retypeset'
   const rebreak = job.mode === 'rebreak' // 줄바꿈 다듬기 — 읽기 없이 묻기와 다시 쓰기 두 단계
   const order = ['reading', 'translating', 'typesetting']
@@ -386,6 +458,9 @@ function ProgressPanel({ job, book }: { job: Job; book: Book }) {
 
   // 쪽을 읽는 동안에도 읽은 묶음부터 뒤에서 번역한다 — 그때는 '읽기'와 '번역'이 함께 도는 중
   const dl = job.stage === 'preparing' ? job.download : null // 처음 한 번 모델 파일을 받는 중
+  const hasPageTotal = Number.isFinite(job.pages_total) && job.pages_total > 0
+  const hasDownloadTotal = !!dl && Number.isFinite(dl.total) && dl.total > 0
+  const pageCountText = hasPageTotal ? `${job.pages_done} / ${job.pages_total}쪽` : '전체 쪽 수 확인 중'
   const tr = job.translation
   const translatingAlongside = job.stage === 'reading' && !!tr && tr.total > 0
   const left = translationLeft(job)
@@ -402,11 +477,11 @@ function ProgressPanel({ job, book }: { job: Job; book: Book }) {
         ? `받은 묶음 ${tr.done} / ${tr.total}`
         : ''
   const steps = retypeset
-    ? [{ key: 'typesetting', title: '글자만 다시 쓰기', sub: `${job.pages_done} / ${job.pages_total || book.page_count}쪽` }]
+    ? [{ key: 'typesetting', title: '글자만 다시 쓰기', sub: pageCountText }]
     : rebreak
       ? [
           { key: 'translating', title: '줄바꿈 위치 묻기', sub: translateSub || '응답을 기다리는 중' },
-          { key: 'typesetting', title: '글자 다시 쓰기', sub: `${job.pages_done} / ${job.pages_total || book.page_count}쪽` },
+          { key: 'typesetting', title: '글자 다시 쓰기', sub: pageCountText },
         ]
       : [
           {
@@ -414,19 +489,20 @@ function ProgressPanel({ job, book }: { job: Job; book: Book }) {
             title: '읽기',
             sub: job.stage === 'preparing'
               ? dl
-                ? `모델 파일 받는 중 (${dl.index}/${dl.count})`
+                ? hasDownloadTotal ? `모델 파일 받는 중 (${dl.index}/${dl.count})` : '모델 파일 크기 확인 중'
                 : '모델 준비 중'
               : `${job.substage || '글자 찾기'}${job.batches > 1 ? ` (묶음 ${job.batch}/${job.batches})` : ''}`,
           },
           { key: 'translating', title: '번역', sub: translateSub },
-          { key: 'typesetting', title: '지우고 쓰기', sub: `${job.pages_done} / ${job.pages_total || book.page_count}쪽` },
+          { key: 'typesetting', title: '지우고 쓰기', sub: pageCountText },
         ]
 
   const typesetting = job.stage === 'typesetting'
-  const measured = typesetting || !!dl // 진행 막대를 채울 수 있는 때: 쪽 쓰기, 모델 파일 받기
-  const percent = typesetting
-    ? job.pages_total ? Math.round((job.pages_done / job.pages_total) * 100) : 0
-    : dl ? Math.round((dl.done / Math.max(1, dl.total)) * 100) : 0
+  const ratio = typesetting ? hasPageTotal ? job.pages_done / job.pages_total : null
+    : dl && hasDownloadTotal ? dl.done / dl.total : null
+  const percent = !stoppingText && ratio !== null && Number.isFinite(ratio)
+    ? Math.round(Math.min(1, Math.max(0, ratio)) * 100) : null
+  const unknownTotal = (typesetting && !hasPageTotal) || (!!dl && !hasDownloadTotal)
   const hint = rebreak
     ? typesetting
       ? '받은 줄바꿈 위치에 맞춰 쪽마다 글자를 다시 씁니다. 끝난 쪽은 아래에서 바로 볼 수 있습니다.'
@@ -452,25 +528,26 @@ function ProgressPanel({ job, book }: { job: Job; book: Book }) {
           : '말풍선과 글자를 찾고 일본어를 읽고 있습니다.'
 
   // 가장 큰 숫자: 쓰는 동안은 남은 시간, 그 전에는 걸린 시간
-  const remaining = typesetting && eta !== null
+  const remaining = !stoppingText && typesetting && hasPageTotal ? eta : null
 
   return (
     <section className="progress" aria-label="진행 상황">
       <div className="eta">
-        <span>{remaining ? '남은 시간' : '걸린 시간'}</span>
-        <strong className="num">{remaining ? `약 ${formatDuration(eta)}` : formatDuration(elapsed)}</strong>
+        <span>{stoppingText ? '작업 상태' : remaining !== null ? '남은 시간' : '걸린 시간'}</span>
+        <strong className="num">{stopTitle ?? (remaining !== null ? `약 ${formatDuration(remaining)}` : formatDuration(elapsed))}</strong>
       </div>
       <div className="run">
-        <p className="activity">{job.stopping ? '멈추는 중입니다' : job.activity}</p>
+        <p className="activity">{stoppingText ?? (unknownTotal ? job.activity + ' · 진행량 확인 중' : job.activity)}</p>
         <div
-          className={`bar${measured ? '' : ' busy'}`}
+          className={`bar${percent === null && !stoppingText ? ' busy' : ''}`}
           role="progressbar"
           aria-label="진행"
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={measured ? percent : undefined}
+          aria-valuemin={percent !== null ? 0 : undefined}
+          aria-valuemax={percent !== null ? 100 : undefined}
+          aria-valuenow={percent ?? undefined}
+          aria-valuetext={stoppingText ?? (unknownTotal ? '확인 중' : undefined)}
         >
-          <span style={measured ? { transform: `scaleX(${percent / 100})` } : undefined} />
+          {!stoppingText && <span style={percent !== null ? { transform: `scaleX(${percent / 100})` } : undefined} />}
         </div>
         <ol className="steps">
           {steps.map((step, i) => {
@@ -481,14 +558,14 @@ function ProgressPanel({ job, book }: { job: Job; book: Book }) {
             return (
               <li key={step.key} className={`step ${state}`}>
                 <b>{step.title}</b>
-                <span className="num">{state === 'todo' ? '기다리는 중' : state === 'done' ? '완료' : step.sub}</span>
+                <span className="num">{state === 'todo' ? '기다리는 중' : state === 'done' ? '완료' : stoppingText ?? step.sub}</span>
               </li>
             )
           })}
         </ol>
       </div>
-      <p className="progress-foot">{job.stopping ? stoppingLine(job) : hint}</p>
-      {!!job.queue?.length && !job.stopping && (
+      <p className="progress-foot">{job.stopping || stopPhase === 'stopping' ? stoppingLine(job) : stoppingText ?? hint}</p>
+      {!!job.queue?.length && !stoppingText && (
         <p className="queue-line">
           대기 중인 책: {queueNames(job.queue)} — ‘모두 멈추기’를 누르면 대기도 모두 취소됩니다.
         </p>

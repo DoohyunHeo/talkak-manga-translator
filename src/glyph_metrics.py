@@ -342,7 +342,7 @@ _BODY_MIN_TILT = 10  # 몸통이 축에서 이 각도 이상 벗어날 때만 �
 
 
 def _row_body_angle(labels, ids, x, y, area):
-    """좌우 잉크 중심을 잇는 선이 양 끝 몸통의 기울기와 맞는지 본다."""
+    """좌우 잉크 중심을 잇는 선이 양 끝 몸통과 같은 쪽으로 기울었으면, 몸통의 투영이 가장 선명해지는 각도를 돌려준다."""
     h, w = labels.shape
     bodies = area >= 0.25 * area.max()
     x, y = x[bodies], y[bodies]
@@ -358,7 +358,12 @@ def _row_body_angle(labels, ids, x, y, area):
     body = math.degrees(math.atan2(y[x.argmax()] - y[x.argmin()], np.ptp(x)))
     if np.std(rows - slope * cols) > 0.22 * h or not 0.5 <= body / angle <= 1.7:
         return None
-    return -round(angle)
+    # 줄마다 길이나 자리가 다르면 반듯한 글도 좌우 중심이 어긋난다 — 같은 쪽으로 돌렸을 때 줄이 선명해지지 않으면 기운 글이 아니다.
+    # 가장 선명한 각도가 찾는 범위의 끝이면 봉우리를 찾지 못한 것이다.
+    tilt, gain = _projection_tilt(np.isin(labels, ids).astype(np.uint8) * 255)
+    if gain < _TILT_GLYPH_MIN_GAIN or abs(tilt) >= _TILT_SEARCH_LIMIT or tilt * angle >= 0:
+        return None
+    return round(max(-_TILT_MAX, min(_TILT_MAX, tilt)))
 
 
 def _column_body_angle(x, y, area, size):
@@ -392,6 +397,26 @@ def _column_body_angle(x, y, area, size):
     return int(angles[best])
 
 
+_ERASED_CHANGE = 40         # 원고와 지운 그림의 채널 차이가 이보다 크면 지워진 글자
+_ERASED_MIN_PX = 20
+_ERASED_TAILS = (0.02, 0.98)  # 글자에서 떨어진 자국이 가운데를 밀지 않도록 위아래 끝에서 버릴 몫
+
+
+def source_ink_middle(original, background, box):
+    """원고에서 지워진 글자의 위 끝과 아래 끝 사이 가운데 (쪽 y). 지워진 글자가 없으면 None."""
+    if original is None or background is None or original.shape != background.shape:
+        return None
+    x1, y1, x2, y2 = (max(0, int(v)) for v in box[:4])
+    if min(original[y1:y2, x1:x2].shape[:2]) < 1:
+        return None
+    change = cv2.absdiff(original[y1:y2, x1:x2], background[y1:y2, x1:x2]).max(axis=2) > _ERASED_CHANGE
+    seen = np.cumsum(change.sum(axis=1))
+    if seen[-1] < _ERASED_MIN_PX:
+        return None
+    top, bottom = np.searchsorted(seen, [share * seen[-1] for share in _ERASED_TAILS])
+    return y1 + (int(top) + int(bottom) + 1) / 2
+
+
 def freeform_body_angle(original, background, box, current):
     """원고에서 지워진 글자 몸통으로 가로 식자의 회전각을 보완한다."""
     if abs(current) >= _BODY_MIN_TILT or original.shape != background.shape:
@@ -414,7 +439,8 @@ def freeform_body_angle(original, background, box, current):
     if len(ids) < 2:
         return current
     ids = ids[area[ids] >= 0.1 * area[ids].max()]
-    if not 2 <= len(ids) <= 64:
+    # 상자에 비해 몸통이 너무 적으면 글자가 아니라 티끌만 남은 것이다.
+    if not 2 <= len(ids) <= 64 or area[ids].sum() < max(40, 0.01 * h * w):
         return current
     x, y, a, b, area = stats[ids].T
     cx, cy = x + a / 2, y + b / 2
@@ -427,3 +453,20 @@ def freeform_body_angle(original, background, box, current):
     else:
         return current
     return _unless_dots_upright(angle, ink) or current
+
+
+def slanted_row_count(original, background, box, angle, size):
+    """기운 가로 글에서 지운 잉크를 angle만큼 되돌려 세운 원문 줄 수. 지운 잉크가 없으면 None."""
+    x1, y1, x2, y2 = (max(0, round(v)) for v in box[:4])
+    rows, cols = np.nonzero(cv2.absdiff(original[y1:y2, x1:x2], background[y1:y2, x1:x2]).max(axis=2) > 48)
+    if len(rows) < 30:
+        return None
+    turn = math.radians(angle)
+    level = cols * math.sin(turn) + rows * math.cos(turn)
+    amount = np.bincount((level - level.min()).astype(int)).astype(float)
+    filled = np.concatenate(([False], amount > 0.12 * np.percentile(amount, 95), [False]))
+    edges = np.flatnonzero(filled[1:] != filled[:-1])
+    # 두 줄이 붙어 한 덩어리면 글자 크기로 나눠 센다. 후리가나와 티끌처럼 잉크가 적은 덩어리는 줄이 아니다.
+    count = sum(max(1, round((end - start) / (1.3 * size))) for start, end in zip(edges[::2], edges[1::2])
+                if amount[start:end].sum() >= 0.15 * amount.sum())
+    return count or None

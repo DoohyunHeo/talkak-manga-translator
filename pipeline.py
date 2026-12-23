@@ -39,7 +39,7 @@ def _typeset_view_keeping_logos(page):
     logo_parts = split_logo_parts(page, dialogue_size(page.speech_bubbles))
     if logo_parts:
         view.freeform_texts = [t for t in view.freeform_texts if id(t) not in logo_parts]
-        logger.info("%s: 도안 로고 조각 %d개를 원문으로 둡니다 (쪼개져 일부만 번역됐거나 라틴 대문자 제목)", page.source_page, len(logo_parts))
+        logger.info("로고 조각 %d개를 식자에서 제외합니다.", len(logo_parts))
     # 원문으로 둘 글자 자리 — 지우기가 번역된 글자 곁 조각을 더 지울 때 이 자리는 건드리지 않는다 (대사집에는 안 씀)
     kept = {id(t) for t in view.freeform_texts} | {id(b.text_element) for b in view.speech_bubbles}
     view.untouched_boxes = [e.text_box for e in page.text_elements() if id(e) not in kept]
@@ -112,7 +112,11 @@ class MangaTranslationPipeline:
         mode: RunMode (비우면 self.run_mode).
         """
         try:
-            return self._run(mode)
+            try:
+                return self._run(mode)
+            except BaseException:
+                self.pass1_stage.abort_review()
+                raise
         except torch.OutOfMemoryError:
             model_loader.free_unused_memory()
             raise
@@ -136,7 +140,7 @@ class MangaTranslationPipeline:
 
         image_paths = list_page_images(config.INPUT_DIR)
         if not image_paths:
-            logger.info(f"'{config.INPUT_DIR}' 폴더에 이미지가 없습니다.")
+            logger.info("입력 폴더에 처리할 이미지가 없습니다.")
             return
 
         # 릴리즈로 배포하는 모델 파일은 없으면 여기서 받는다 — 처음 실행하는 사람이 손으로 받지 않게
@@ -230,7 +234,7 @@ class MangaTranslationPipeline:
     def _open_checkpoint(self, image_paths, mode):
         """출력 폴더의 체크포인트를 열고 입력 그림 지문을 맞춘다 — 내용이 바뀐 입력은 알린다(새로 번역이면 알리지 않는다)."""
         ckpt = CheckpointManager(self.output_dir, config.INPUT_DIR)
-        ckpt.load_or_create(len(image_paths))
+        ckpt.load_or_create(len(image_paths), restart=mode == RunMode.FRESH)
         changed = ckpt.sync_input_fingerprints(image_paths)
         if changed and mode != RunMode.FRESH:
             self.callback(ProgressEvent(
@@ -317,10 +321,7 @@ class MangaTranslationPipeline:
         if not untranslated_pages:
             return all_page_data, untranslated_pages
         names = [page.source_page for page in untranslated_pages]
-        logger.warning(
-            "번역이 완료되지 않은 %d페이지는 식자를 건너뜁니다 (재실행 시 번역 재시도): %s",
-            len(names), names[:5],
-        )
+        logger.warning("번역이 끝나지 않은 %d쪽을 식자에서 제외합니다.", len(names))
         self.callback(ProgressEvent(
             PipelinePhase.TRANSLATION, 0, len(all_page_data),
             f"번역 실패 {len(names)}페이지는 식자하지 않고 남겨 둡니다 — 다시 실행하면 남은 대사만 다시 요청합니다",
@@ -370,7 +371,7 @@ class MangaTranslationPipeline:
                     model_loader.load_translator_session, load_dictionary(config.DICTIONARY_PATH),
                 )
         except Exception as exc:  # noqa: BLE001 — 다듬기일 뿐, 실패해도 받은 번역으로 식자한다
-            logger.warning(f"짧은 번역 단계를 건너뜁니다: {exc}")
+            logger.warning("말풍선 번역 줄이기를 완료하지 못했습니다.")
             return
         if record and record["adopted"]:
             self.callback(ProgressEvent(
@@ -404,7 +405,7 @@ class MangaTranslationPipeline:
         """대사가 바뀐 쪽 가운데 이미 쓴 쪽을 식자 완료에서 지워 다시 쓰게 한다 — 지운 쪽 이름."""
         redo = {name for name in changed_pages if ckpt.is_pass2_done([name])}
         if redo:  # 빈 집합을 넘기면 모든 쪽이 지워진다 (reset_pass2)
-            logger.info("대사가 바뀐 %d쪽을 다시 씁니다: %s", len(redo), sorted(redo)[:5])
+            logger.info("다시 식자할 %d쪽을 체크포인트에서 미완료로 표시합니다.", len(redo))
             ckpt.reset_pass2(redo)
         return redo
 
@@ -427,7 +428,7 @@ class MangaTranslationPipeline:
             try:
                 serialization.save_translations(book_pages, changed, ckpt.json_path)
             except Exception as exc:  # noqa: BLE001 — 저장을 못 해도 이번 식자는 고친 번역으로 한다
-                logger.warning(f"의심 대사 확인이 고친 번역을 대사집에 쓰지 못했습니다: {exc}")
+                logger.warning("확인한 번역 변경사항을 저장하지 못했습니다.")
         if not typeset_pages or not flipped:
             return typeset_pages, changed_pages
         pages = {page.source_page: page for page in book_pages}
@@ -507,7 +508,7 @@ class MangaTranslationPipeline:
         지우기 모델과 줄 나누기에 쓰는 형태소 분석기는 알림 없이 읽는다. 쓰기 단계는 이 결과(font_style.json, 모델)를
         그대로 쓴다.
         """
-        # Only overlap independent CPU setup after the existing cancellation gate.
+        # 기존 취소 확인을 통과한 뒤, 따로 진행할 수 있는 CPU 준비 작업만 병행한다.
         if self.models.get("size") is not None:
             phrase_rules.start_preparation()
         basis = self._style_basis(book_pages)
@@ -548,7 +549,7 @@ class MangaTranslationPipeline:
                    if name not in pages or _translation_print(pages[name]) != mark}
         if not changed:
             return
-        logger.info("먼저 쓴 뒤 대사가 바뀐 %d쪽을 다시 씁니다: %s", len(changed), sorted(changed)[:5])
+        logger.info("먼저 식자한 %d쪽을 재식자 대상으로 돌립니다.", len(changed))
         ckpt.reset_pass2(changed)
         for name in changed:
             del self._early[name]

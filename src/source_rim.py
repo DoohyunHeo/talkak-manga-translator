@@ -2,6 +2,12 @@
 import cv2
 import numpy as np
 
+from src.bubble_shape import shows_through
+
+_LINE_LUMA = 200          # 이보다 어두우면 비치는 그림의 선
+_LINE_FAR_SHARE = 0.05    # 글자에서 떨어진 자리에 선이 이 몫 이상 지나야 끊겼는지 볼 수 있다
+_LINE_CUT_RATIO = 1 / 3   # 글자 바로 옆의 선이 떨어진 자리의 이 배 이하이면 흰 띠에서 끊긴 것
+
 
 def _white_band(source, ground):
     """흰 띠가 보이면 True, 바탕이 이어지면 False, 둘을 가르기 어려우면 None."""
@@ -40,10 +46,29 @@ def _white_band(source, ground):
     return None
 
 
+def _lines_cut_short(source, ground):
+    """비치는 그림의 선이 글자 둘레에서 끊기는가 — 바탕이 거의 흰색이라 밝기 차이로는 흰 띠를 볼 수 없는 말풍선을 위한 것."""
+    ink = (source < 140) & (ground.astype(np.int16) - source > 65)
+    kernel = np.ones((3, 3), np.uint8)
+    core = cv2.morphologyEx(ink.astype(np.uint8), cv2.MORPH_OPEN, kernel)     # 가는 그림 선은 빼고 글자 획만
+    letters = (cv2.dilate(core, kernel) > 0) & ink
+    if letters.sum() < 60:
+        return False
+    distance = cv2.distanceTransform((~letters).astype(np.uint8), cv2.DIST_L2, 5)
+
+    def lines(inner, outer):
+        ring = (distance > inner) & (distance <= outer)
+        return float((source[ring] < _LINE_LUMA).mean()) if ring.sum() >= 30 else None
+
+    near, far = lines(1.5, 3.5), lines(4.5, 9)
+    return near is not None and far is not None and far >= _LINE_FAR_SHARE and near <= _LINE_CUT_RATIO * far
+
+
 def mark_source_rims(page, gray):
     original = page.image_rgb
     if original is None or original.shape[:2] != gray.shape:
         return
+    bubble_boxes = {id(bubble.text_element): bubble.bubble_box for bubble in page.speech_bubbles}
     for text in page.text_elements():
         look = text.look or {}
         if (not text.translated_text or text.look_chosen or look.get("polarity") == "light"
@@ -55,6 +80,10 @@ def mark_source_rims(page, gray):
             continue
         source = cv2.cvtColor(original[y:bottom, x:right], cv2.COLOR_RGB2GRAY)
         band = _white_band(source, ground)
+        if (band is None and look.get("polarity") == "dark" and "dark" not in (look.get("bare") or ())
+                and id(text) in bubble_boxes and _lines_cut_short(source, ground)
+                and shows_through(gray, bubble_boxes[id(text)], text.text_box)):
+            band = True
         if band is False and (look.get("rim_px") or look.get("basis") == "halo"
                               or look.get("polarity") != "dark"):
             continue

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { api, ApiError, post, type Book, type Job, type ShelfFolder, type System } from './api'
 import { go, setTitleProgress, useJob, useRoute } from './hooks'
 import { typesetPercent } from './jobText'
@@ -18,6 +18,8 @@ type AppContext = {
   books: Book[]
   shelfFolders: ShelfFolder[]
   booksLoaded: boolean
+  booksError: string
+  booksLoading: boolean
   refreshBooks: () => Promise<void>
   job: Job | null
   toast: (text: string, tone?: Tone) => void
@@ -32,9 +34,15 @@ export function App() {
   const route = useRoute()
   const [job, connected] = useJob()
   const [system, setSystem] = useState<System | null>(null)
-  const [books, setBooks] = useState<Book[]>([])
-  const [shelfFolders, setShelfFolders] = useState<ShelfFolder[]>([])
-  const [booksLoaded, setBooksLoaded] = useState(false) // 처음 읽기 전에 '책이 없어요'가 잠깐 뜨지 않게
+  const [shelf, setShelf] = useState<{ books: Book[]; folders: ShelfFolder[] } | null>(null)
+  const [booksError, setBooksError] = useState('')
+  const [booksLoading, setBooksLoading] = useState(false)
+  const shelfActive = useRef(true)
+  const shelfRequest = useRef(0)
+  const shelfTrigger = useRef<{ jobKey: string; connected: boolean } | null>(null)
+  const books = shelf?.books ?? []
+  const shelfFolders = shelf?.folders ?? []
+  const booksLoaded = shelf !== null
   const [toasts, setToasts] = useState<Toast[]>([])
   const [skipSetup, setSkipSetup] = useState(false)
 
@@ -53,26 +61,44 @@ export function App() {
   }, [toast])
 
   const refreshBooks = useCallback(async () => {
+    if (!shelfActive.current) return
+    const request = ++shelfRequest.current
+    setBooksLoading(true)
     try {
-      const shelf = await api<{ books: Book[]; folders?: ShelfFolder[] }>('/api/books')
-      setBooks(shelf.books)
-      setShelfFolders(shelf.folders ?? [])
-      setBooksLoaded(true)
+      const latest = await api<{ books: Book[]; folders?: ShelfFolder[] }>('/api/books')
+      if (request !== shelfRequest.current) return
+      setShelf({ books: latest.books, folders: latest.folders ?? [] })
+      setBooksError('')
     } catch (error) {
-      toast((error as Error).message, 'error')
+      if (request === shelfRequest.current) {
+        setBooksError(error instanceof Error && error.message ? error.message : '알 수 없는 오류')
+      }
+    } finally {
+      if (request === shelfRequest.current) setBooksLoading(false)
     }
-  }, [toast])
+  }, [])
 
   useEffect(() => {
     refreshSystem()
-    refreshBooks()
-  }, [refreshSystem, refreshBooks])
+  }, [refreshSystem])
+  useEffect(() => {
+    shelfActive.current = true
+    return () => {
+      shelfActive.current = false
+      ++shelfRequest.current
+      shelfTrigger.current = null
+    }
+  }, [])
 
-  // 작업이 시작되거나 끝나면 책장 상태를 다시 읽는다 (쪽마다 다시 읽지는 않는다)
+  // 작업이 시작되거나 끝날 때, 끊겼던 연결이 돌아올 때 책장 상태를 한 번 다시 읽는다 (쪽마다 다시 읽지는 않는다) — 두 변화가 함께 와도 한 번만 읽는다.
   const jobKey = job ? `${job.book_id}:${job.status}` : ''
   useEffect(() => {
-    if (jobKey) refreshBooks()
-  }, [jobKey, refreshBooks])
+    const previous = shelfTrigger.current
+    shelfTrigger.current = { jobKey, connected }
+    if (!previous || (jobKey && jobKey !== previous.jobKey) || (connected && !previous.connected)) {
+      refreshBooks()
+    }
+  }, [jobKey, connected, refreshBooks])
 
   // 창 제목에 진행을 붙인다 — 다른 창을 보고 있어도 작업 표시줄에서 보이게
   const [dismissed, setDismissed] = useState('')
@@ -115,18 +141,34 @@ export function App() {
       toast((error as Error).message, 'error')
     }
   }
+  const shelfFailure = booksError ? (
+    <div className={booksLoaded ? 'notice warning' : 'notice error'} role={booksLoaded ? 'status' : 'alert'}>
+      <span className="grow">
+        {booksLoaded ? '책장 정보를 새로 받지 못했습니다. 기존 목록을 유지합니다.' : '책장을 불러오지 못했습니다.'} {booksError}
+      </span>
+      <button className="btn small" onClick={refreshBooks} disabled={booksLoading}>
+        다시 시도
+      </button>
+    </div>
+  ) : null
+
   let screen
+  let showShelfRefreshError = false
   if (needsSetup) screen = <SetupScreen onSkip={() => setSkipSetup(true)} />
   else if (needsReview) screen = <SettingsScreen area="" onReviewed={finishReview} />
   else if (route[0] === 'book' && route[1])
     screen = <BookScreen key={route[1]} id={route[1]} page={route[2] === 'page' ? Number(route[3]) || null : null} />
-  else if (route[0] === 'folder' && route[1]) screen = <FolderScreen key={route[1]} id={route[1]} />
   else if (route[0] === 'settings') screen = <SettingsScreen area={route[1] ?? ''} />
-  // #/new(폴더 고르기 창을 못 띄울 때 가는 곳)로 오면 경로 칸이 열린 채로 새로 그린다
-  else screen = <Home key={route[0] === 'new' ? 'new' : 'home'} manual={route[0] === 'new'} />
+  else if (!booksLoaded) screen = shelfFailure ?? <p role="status">책장을 불러오는 중…</p>
+  else {
+    showShelfRefreshError = true
+    if (route[0] === 'folder' && route[1]) screen = <FolderScreen key={route[1]} id={route[1]} />
+    // #/new(폴더 고르기 창을 못 띄울 때 가는 곳)로 오면 경로 칸이 열린 채로 새로 그린다
+    else screen = <Home key={route[0] === 'new' ? 'new' : 'home'} manual={route[0] === 'new'} />
+  }
 
   return (
-    <Ctx.Provider value={{ system, refreshSystem, books, shelfFolders, booksLoaded, refreshBooks, job, toast, openFolder, pickAndOpen }}>
+    <Ctx.Provider value={{ system, refreshSystem, books, shelfFolders, booksLoaded, booksError, booksLoading, refreshBooks, job, toast, openFolder, pickAndOpen }}>
       <a
         className="skip-link"
         href="#main"
@@ -145,6 +187,7 @@ export function App() {
       <div className="app">
         <Rail route={route} job={showJob ? job : null} onDismiss={() => setDismissed(jobId)} guided={needsReview} />
         <main className="main" id="main" tabIndex={-1}>
+          {showShelfRefreshError && shelfFailure}
           {screen}
         </main>
       </div>

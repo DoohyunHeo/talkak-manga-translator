@@ -904,7 +904,7 @@ def load_or_measure(book_pages, output_dir, input_dir, callback=None, *, size_mo
                 json.dump(record, f, ensure_ascii=False)
             replace_file(tmp, path)
         except OSError as exc:
-            logger.warning(f"글씨체 판정 기록을 저장하지 못했습니다: {exc}")
+            logger.warning("글씨체 판정 기록을 저장하지 못했습니다: %s (오류 번호 %s)", type(exc).__name__, exc.errno)
     if missing and callback:
         callback(ProgressEvent(PipelinePhase.LOADING_MODELS, len(book_pages), len(book_pages),
                                f"글씨체 판정: 새로 {len(fresh)}곳, 재사용 {len(valid)}곳", extras={"base_font": True}))

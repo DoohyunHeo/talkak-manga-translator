@@ -18,7 +18,63 @@ export const failedLine = (failed: Brought['failed']) =>
     ? `‘${failed[0].title}’: ${failed[0].message}`
     : `${failed.length}권을 옮기지 못했습니다. 그중 ‘${failed[0].title}’: ${failed[0].message}`
 
-const parentOf = (dir: string) => dir.replace(/[\\/]+[^\\/]+[\\/]*$/, '')
+function folderParent(input: string): string {
+  const path = input.trim().replace(/^"+|"+$/g, '')
+  if (/^[a-z]:[\\/]*$/i.test(path)) return path.slice(0, 2) + '\\'
+  if (path.startsWith('\\\\?\\') || path.startsWith('\\\\.\\')) return path
+  const normalized = /^(?:[a-z]:|\\\\)/i.test(path) ? path.replace(/\//g, '\\') : path
+  return normalized.replace(/[\\/]+$/, '') || normalized.slice(0, 1)
+}
+
+function parentOf(dir: string): string {
+  const path = folderParent(dir)
+  const trimmed = path.replace(/[\\/]+$/, '')
+  if (/^(?:[a-z]:|\\\\[^\\]+\\[^\\]+|\\\\\?\\UNC\\[^\\]+\\[^\\]+)$/i.test(trimmed) || !trimmed) return path
+  const end = trimmed.search(/[\\/][^\\/]*$/)
+  return end < 0 ? '' : folderParent(path.slice(0, end + 1))
+}
+
+function folderPath(parent: string, name: string): string {
+  if (!parent || !name) return ''
+  const separator = /[\\/]$/.test(parent) ? '' : /[\\]|^[a-z]:/i.test(parent) ? '\\' : '/'
+  return parent + separator + name
+}
+
+type FolderPhase = 'picking' | 'changing'
+
+function useFolderAction(onCancel: () => void) {
+  const active = useRef<{ phase: FolderPhase } | null>(null)
+  const [phase, setPhase] = useState<FolderPhase | null>(null)
+  useEffect(() => () => { active.current = null }, [])
+
+  const start = (phase: FolderPhase) => {
+    if (active.current) return null
+    const token = { phase }
+    active.current = token
+    setPhase(phase)
+    return token
+  }
+  const current = (token: { phase: FolderPhase }) => active.current === token
+  const change = (token: { phase: FolderPhase }) => {
+    if (!current(token)) return false
+    token.phase = 'changing'
+    setPhase(token.phase)
+    return true
+  }
+  const finish = (token: { phase: FolderPhase }) => {
+    if (!current(token)) return
+    active.current = null
+    setPhase(null)
+  }
+  const cancel = () => {
+    const token = active.current
+    if (token?.phase === 'changing') return
+    if (token) finish(token)
+    onCancel()
+  }
+
+  return { active, phase, start, current, change, finish, cancel }
+}
 
 /** 책장 폴더 만들기 — 만들 위치와 이름을 받아 그 자리에 실제 폴더를 만든다. */
 export function NewFolderDialog({ onCancel, onCreated }: { onCancel: () => void; onCreated: (folder: ShelfFolder) => void }) {
@@ -27,7 +83,12 @@ export function NewFolderDialog({ onCancel, onCreated }: { onCancel: () => void;
   const [parent, setParent] = useState(() => parentOf(groupFolders(books, shelfFolders)[0]?.dir ?? ''))
   const [name, setName] = useState('')
   const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
+  const action = useFolderAction(onCancel)
+  const busy = action.phase !== null
+  const changing = action.phase === 'changing'
+  const where = folderParent(parent)
+  const folderName = name.trim().replace(/\s+/g, ' ').replace(/[. ]+$/, '')
+  const preview = folderPath(where, folderName)
   const parentRef = useRef<HTMLInputElement>(null)
   const nameRef = useRef<HTMLInputElement>(null)
   useEffect(() => {
@@ -37,51 +98,58 @@ export function NewFolderDialog({ onCancel, onCreated }: { onCancel: () => void;
   }, [])
 
   const browse = async () => {
+    const token = action.start('picking')
+    if (!token) return
     try {
       const chosen = await post<{ path: string | null }>('/api/dialog/folder', {
         title: '폴더를 만들 위치 고르기',
-        initial: parent,
+        initial: where,
         preload: false,
       })
-      if (chosen.path) {
-        setParent(chosen.path)
+      if (action.current(token) && chosen.path) {
+        setParent(folderParent(chosen.path))
         setError('')
         nameRef.current?.focus()
       }
     } catch (e) {
+      if (!action.current(token)) return
       // 폴더 고르기 창을 못 띄우면 위치를 직접 적는다
       setError(e instanceof ApiError && e.status === 501 ? '폴더 고르기 창을 열 수 없습니다. 위치를 직접 입력하세요.' : (e as Error).message)
       parentRef.current?.focus()
+    } finally {
+      action.finish(token)
     }
   }
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (busy) return
-    if (!parent.trim()) {
+    if (action.active.current) return
+    if (!where) {
       setError('폴더를 만들 위치를 고르세요.')
       parentRef.current?.focus()
       return
     }
-    if (!name.trim()) {
+    if (!folderName) {
       setError('폴더 이름을 입력하세요.')
       nameRef.current?.focus()
       return
     }
-    setBusy(true)
+    const token = action.start('changing')
+    if (!token) return
+    setError('')
     try {
-      const folder = await post<ShelfFolder>('/api/folders', { parent_dir: parent.trim(), name: name.trim() })
+      const folder = await post<ShelfFolder>('/api/folders', { parent_dir: where, name: folderName })
+      if (!action.current(token)) return
       await refreshBooks()
-      onCreated(folder)
+      if (action.current(token)) onCreated(folder)
     } catch (e) {
-      setError((e as Error).message)
-      setBusy(false)
+      if (action.current(token)) setError((e as Error).message)
+    } finally {
+      action.finish(token)
     }
   }
-
-  const where = parent.trim().replace(/[\\/]+$/, '')
   return (
-    <Modal labelledBy="new-folder-title" onCancel={onCancel}>
+    <Modal labelledBy="new-folder-title" onCancel={action.cancel}>
       <h2 id="new-folder-title">새 폴더 만들기</h2>
       <p>
         <Prose>고른 위치에 실제 폴더를 만듭니다. 이 폴더로 가져온 책은 원고 폴더가 이 안으로 옮겨집니다.</Prose>
@@ -95,6 +163,7 @@ export function NewFolderDialog({ onCancel, onCreated }: { onCancel: () => void;
             ref={parentRef}
             className="input"
             value={parent}
+            disabled={changing}
             onChange={(e) => {
               setParent(e.target.value)
               setError('')
@@ -103,7 +172,7 @@ export function NewFolderDialog({ onCancel, onCreated }: { onCancel: () => void;
             autoComplete="off"
             spellCheck={false}
           />
-          <button className="btn" type="button" onClick={browse}>
+          <button className="btn" type="button" onClick={browse} disabled={busy}>
             <FolderIcon />
             찾아보기…
           </button>
@@ -115,6 +184,7 @@ export function NewFolderDialog({ onCancel, onCreated }: { onCancel: () => void;
           ref={nameRef}
           className="input"
           value={name}
+          disabled={changing}
           onChange={(e) => {
             setName(e.target.value)
             setError('')
@@ -124,9 +194,9 @@ export function NewFolderDialog({ onCancel, onCreated }: { onCancel: () => void;
           autoComplete="off"
           spellCheck={false}
         />
-        {where && name.trim() && !error && (
+        {preview && !error && (
           <span className="made-path">
-            만들 폴더: {where}\{name.trim()}
+            만들 폴더: {preview}
           </span>
         )}
         {error && (
@@ -135,10 +205,10 @@ export function NewFolderDialog({ onCancel, onCreated }: { onCancel: () => void;
           </span>
         )}
         <div className="row">
-          <button className="btn" type="button" onClick={onCancel}>
+          <button className="btn" type="button" onClick={action.cancel} disabled={changing}>
             취소
           </button>
-          <button className="btn primary" type="submit" aria-disabled={busy}>
+          <button className="btn primary" type="submit" disabled={busy}>
             {busy && <span className="spinner" aria-hidden="true" />}
             만들기
           </button>
@@ -157,57 +227,63 @@ export function ImportDialog({ folder, onCancel, onDone }: ImportProps) {
   const [typing, setTyping] = useState(false)
   const [path, setPath] = useState('')
   const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
+  const action = useFolderAction(onCancel)
+  const busy = action.phase !== null
+  const changing = action.phase === 'changing'
   const pickRef = useRef<HTMLButtonElement>(null)
   const pathRef = useRef<HTMLInputElement>(null)
   useEffect(() => {
     ;(typing ? pathRef : pickRef).current?.focus()
   }, [typing])
 
-  const bring = async (from: string) => {
+  const bring = async (from: string, token: { phase: FolderPhase }) => {
     const result = await post<Brought>(`/api/folders/${folder.id}/import`, { path: from })
+    if (!action.current(token)) return
     await refreshBooks()
+    if (!action.current(token)) return
     if (result.books.length) onDone(result)
     else setError(failedLine(result.failed))
   }
 
   const pick = async () => {
-    if (busy) return
-    setBusy(true)
+    const token = action.start('picking')
+    if (!token) return
     setError('')
     try {
       const chosen = await post<{ path: string | null }>('/api/dialog/folder', {
         title: `고른 폴더를 바로 옮깁니다. 옮겨질 곳: ${folder.title}`,
       })
-      if (chosen.path) await bring(chosen.path)
+      if (chosen.path && action.change(token)) await bring(chosen.path, token)
     } catch (e) {
-      if (e instanceof ApiError && e.status === 501) setTyping(true) // 폴더 고르기 창을 못 띄우면 경로를 적게
+      if (!action.current(token)) return
+      if (token.phase === 'picking' && e instanceof ApiError && e.status === 501) setTyping(true)
       setError((e as Error).message)
     } finally {
-      setBusy(false)
+      action.finish(token)
     }
   }
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (busy) return
+    if (action.active.current) return
     if (!path.trim()) {
       setError('가져올 폴더의 경로를 입력하세요.')
       return
     }
-    setBusy(true)
+    const token = action.start('changing')
+    if (!token) return
     setError('')
     try {
-      await bring(path.trim())
+      await bring(path.trim(), token)
     } catch (e) {
-      setError((e as Error).message)
+      if (action.current(token)) setError((e as Error).message)
     } finally {
-      setBusy(false)
+      action.finish(token)
     }
   }
 
   return (
-    <Modal labelledBy="import-title" onCancel={onCancel}>
+    <Modal labelledBy="import-title" onCancel={action.cancel}>
       <h2 id="import-title">책 가져오기</h2>
       <p>
         <Prose>
@@ -229,6 +305,7 @@ export function ImportDialog({ folder, onCancel, onDone }: ImportProps) {
               ref={pathRef}
               className="input"
               value={path}
+              disabled={changing}
               onChange={(e) => {
                 setPath(e.target.value)
                 setError('')
@@ -245,16 +322,16 @@ export function ImportDialog({ folder, onCancel, onDone }: ImportProps) {
           </span>
         )}
         <div className="row">
-          <button className="btn" type="button" onClick={onCancel}>
+          <button className="btn" type="button" onClick={action.cancel} disabled={changing}>
             취소
           </button>
           {typing ? (
-            <button className="btn primary" type="submit" aria-disabled={busy}>
+            <button className="btn primary" type="submit" disabled={busy}>
               {busy && <span className="spinner" aria-hidden="true" />}
               옮겨서 가져오기
             </button>
           ) : (
-            <button className="btn primary" type="button" ref={pickRef} onClick={pick} aria-disabled={busy}>
+            <button className="btn primary" type="button" ref={pickRef} onClick={pick} disabled={busy}>
               {busy ? <span className="spinner" aria-hidden="true" /> : <FolderIcon />}
               폴더 골라 옮기기…
             </button>
@@ -283,7 +360,9 @@ export function MoveDialog({ bookIds, fromId, title, onCancel, onMoved }: MovePr
   const [others] = useState(() => groupFolders(books, shelfFolders).filter((folder) => folder.id !== fromId))
   const [target, setTarget] = useState(others[0]?.id ?? '')
   const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
+  const action = useFolderAction(onCancel)
+  const busy = action.phase !== null
+  const changing = action.phase === 'changing'
   const listRef = useRef<HTMLDivElement>(null)
   const closeRef = useRef<HTMLButtonElement>(null)
   useEffect(() => {
@@ -293,25 +372,26 @@ export function MoveDialog({ bookIds, fromId, title, onCancel, onMoved }: MovePr
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     const folder = others.find((f) => f.id === target)
-    if (busy || !folder) return
-    setBusy(true)
+    if (!folder) return
+    const token = action.start('changing')
+    if (!token) return
     setError('')
     try {
       const result = await post<Brought>(`/api/folders/${folder.id}/books`, { book_ids: bookIds })
+      if (!action.current(token)) return
       await refreshBooks()
+      if (!action.current(token)) return
       if (result.books.length) onMoved(folder, result)
-      else {
-        setError(failedLine(result.failed))
-        setBusy(false)
-      }
+      else setError(failedLine(result.failed))
     } catch (e) {
-      setError((e as Error).message)
-      setBusy(false)
+      if (action.current(token)) setError((e as Error).message)
+    } finally {
+      action.finish(token)
     }
   }
 
   return (
-    <Modal labelledBy="move-dialog-title" onCancel={onCancel}>
+    <Modal labelledBy="move-dialog-title" onCancel={action.cancel}>
       <h2 id="move-dialog-title">{title}</h2>
       {others.length ? (
         <>
@@ -322,7 +402,7 @@ export function MoveDialog({ bookIds, fromId, title, onCancel, onMoved }: MovePr
             <div className="folder-pick" role="radiogroup" aria-labelledby="move-dialog-title" ref={listRef}>
               {others.map((folder) => (
                 <label key={folder.id}>
-                  <input type="radio" name="move-target" checked={target === folder.id} onChange={() => { setTarget(folder.id); setError('') }} />
+                  <input type="radio" name="move-target" checked={target === folder.id} disabled={changing} onChange={() => { setTarget(folder.id); setError('') }} />
                   <span className="name">
                     {folder.title}
                     <small>{folder.dir}</small>
@@ -337,10 +417,10 @@ export function MoveDialog({ bookIds, fromId, title, onCancel, onMoved }: MovePr
               </span>
             )}
             <div className="row">
-              <button className="btn" type="button" onClick={onCancel}>
+              <button className="btn" type="button" onClick={action.cancel} disabled={changing}>
                 취소
               </button>
-              <button className="btn primary" type="submit" aria-disabled={busy}>
+              <button className="btn primary" type="submit" disabled={busy}>
                 {busy && <span className="spinner" aria-hidden="true" />}
                 옮기기
               </button>
@@ -353,7 +433,7 @@ export function MoveDialog({ bookIds, fromId, title, onCancel, onMoved }: MovePr
             <Prose>옮길 다른 폴더가 없습니다. 책장에서 ‘새 폴더’로 폴더를 먼저 만드세요.</Prose>
           </p>
           <div className="row">
-            <button className="btn primary" ref={closeRef} onClick={onCancel}>
+            <button className="btn primary" ref={closeRef} onClick={action.cancel}>
               닫기
             </button>
           </div>

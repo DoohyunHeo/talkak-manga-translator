@@ -19,13 +19,21 @@ export function MoreMenu({ children }: { children: ReactNode }) {
       if (!menuRef.current?.contains(target) && !buttonRef.current?.contains(target)) close(false)
     }
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return
+      const target = e.target
+      if (target instanceof HTMLElement && (target.isContentEditable || target.closest('textarea, input, select'))) return
       if (e.key === 'Escape') close(true)
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        const items = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('button:not([disabled])') ?? [])
-        const at = items.indexOf(document.activeElement as HTMLButtonElement)
-        items[(at + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length]?.focus()
-        e.preventDefault()
-      }
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+      if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+      const menu = menuRef.current
+      const active = document.activeElement
+      if (!menu || !active || (!menu.contains(active) && active !== buttonRef.current)) return
+      const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('button:not([disabled])'))
+      if (!items.length) return
+      const at = items.indexOf(active as HTMLButtonElement)
+      const next = e.key === 'ArrowDown' ? (at + 1) % items.length : (at < 0 ? items.length - 1 : (at + items.length - 1) % items.length)
+      items[next].focus()
+      e.preventDefault()
     }
     document.addEventListener('pointerdown', onPointer)
     document.addEventListener('keydown', onKey)

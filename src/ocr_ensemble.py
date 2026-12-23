@@ -45,7 +45,9 @@ _SPLIT_MAX_SIMILARITY = 0.6
 def readings_split(*texts):
     """판독들이 모두 엇갈렸는지 — 어느 둘도 같거나 _SPLIT_MAX_SIMILARITY 이상 닮지 않았다."""
     keys = [agreement_key(text) for text in texts]
-    return all(difflib.SequenceMatcher(None, a, b).ratio() < _SPLIT_MAX_SIMILARITY
+    # 견주는 순서에 따라 값이 달라질 수 있어 두 방향 가운데 높은 쪽을 쓰고, 되풀이한 글자도 닮은 것으로 센다
+    return all(a != b and max(difflib.SequenceMatcher(None, a, b, autojunk=False).ratio(),
+                              difflib.SequenceMatcher(None, b, a, autojunk=False).ratio()) < _SPLIT_MAX_SIMILARITY
                for a, b in itertools.combinations(keys, 2))
 
 
@@ -72,10 +74,42 @@ _LETTER = re.compile("[0-9A-Za-z%s%s-%s%s-%s%s-%s]" % tuple(
 _SMALL_VOWELS = str.maketrans("ぁぃぅぇぉァィゥェォ", "あいうえおアイウエオ")
 
 
+_VOICE_MARKS = "\u3099\u309a\uff9e\uff9f"
+
+
 def _letters(text):
-    """부호와 장음을 뺀 글자들의 (자리, 글자) — 전각과 반각, 작은 모음과 큰 모음은 같게 본다."""
-    pairs = ((i, unicodedata.normalize("NFKC", ch).translate(_SMALL_VOWELS)) for i, ch in enumerate(text or ""))
-    return [(i, ch) for i, ch in pairs if _LETTER.fullmatch(ch)]
+    """부호와 장음을 뺀 글자들의 (시작 포함, 끝 제외, 글자) — 전각과 반각, 작은 모음과 큰 모음은 같게 보고, 따로 떨어진 탁점은 앞
+    글자와 한 글자로 본다."""
+    text = text or ""
+    letters = []
+    at = 0
+    while at < len(text):
+        start = at
+        at += 1
+        key = unicodedata.normalize("NFKC", text[start])
+        if _LETTER.fullmatch(key):
+            while at < len(text) and text[at] in _VOICE_MARKS:
+                at += 1
+            if at > start + 1:
+                key = unicodedata.normalize("NFKC", text[start:at])
+        key = key.translate(_SMALL_VOWELS)
+        if _LETTER.fullmatch(key):
+            letters.append((start, at, key))
+    return letters
+
+
+def _occurrences(keys, word, spans=None):
+    """word가 서로 겹치지 않게 나온 횟수 — spans를 주면 한 구간 안에 온전히 든 것만 센다."""
+    total = 0
+    size = len(word)
+    for at, stop in ((0, len(keys)),) if spans is None else spans:
+        while at + size <= stop:
+            if keys[at:at + size] == word:
+                total += 1
+                at += size
+            else:
+                at += 1
+    return total
 
 
 def keep_agreed(primary, check, reread):
@@ -85,24 +119,34 @@ def keep_agreed(primary, check, reread):
     if first == second:
         return reread if third == first or not primary else primary
     mine, last = _letters(primary), _letters(reread)
-    a, b, v = ("".join(ch for _, ch in part) for part in (mine, _letters(check), last))
+    a, b, v = (tuple(ch for _, _, ch in part) for part in (mine, _letters(check), last))
     shared = difflib.SequenceMatcher(None, a, b, autojunk=False)
     if not a or not b or shared.ratio() < _SPLIT_MAX_SIMILARITY:
         return reread
-    agreed = {i for m in shared.get_matching_blocks() if m.size >= _AGREED_MIN_CHARS for i in range(m.a, m.a + m.size)}
-    kept = list(reread)
+    agreed_spans = [(m.a, m.a + m.size) for m in shared.get_matching_blocks() if m.size >= _AGREED_MIN_CHARS]
+    agreed = {i for start, end in agreed_spans for i in range(start, end)}
+    kept = []
+    copied = 0
     for tag, start, end, v_start, v_end in difflib.SequenceMatcher(None, a, v, autojunk=False).get_opcodes():
         fewer = (end - start) - (v_end - v_start)
         if fewer >= _AGREED_MIN_CHARS:
             for both, run in itertools.groupby(range(start, end), key=agreed.__contains__):
-                word = "".join(a[i] for i in run)
-                if both and len(word) >= _AGREED_MIN_CHARS and word not in v:  # 자리만 옮겨 읽은 글자는 빠진 것이 아니다
+                if not both:
+                    continue
+                word = tuple(a[i] for i in run)
+                if len(word) < _AGREED_MIN_CHARS:
+                    continue
+                present = _occurrences(v, word)
+                if not present or present < _occurrences(a, word, agreed_spans):
                     return primary
         elif tag == "replace" and fewer == 0:
             for i, j in zip(range(start, end), range(v_start, v_end)):
                 if i in agreed:
-                    kept[last[j][0]] = primary[mine[i][0]]
-    return "".join(kept)
+                    p_start, p_end, _ = mine[i]
+                    r_start, r_end, _ = last[j]
+                    kept.extend((reread[copied:r_start], primary[p_start:p_end]))
+                    copied = r_end
+    return "".join((*kept, reread[copied:])) if kept else reread
 
 
 def _from_pretrained(loader, repo, revision, **kwargs):

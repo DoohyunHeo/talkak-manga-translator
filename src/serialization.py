@@ -83,12 +83,55 @@ def _set_repeats_aside(page: PageData) -> None:
         page.set_aside += [(name, at, item) for at, item in enumerate(before) if id(item) not in kept]
 
 
-def load_page_data_json(path: str) -> List[PageData]:
+class InvalidPageData(ValueError):
+    """저장된 대사집이 알맞은 꼴이 아니다."""
+
+
+def _validate_page_records(data):
+    """대사집의 꼴을 확인한다 — 어긋나면 InvalidPageData."""
+    def box(value):
+        return (
+            isinstance(value, list) and len(value) == 4
+            and all(type(coordinate) in (int, float) for coordinate in value)
+        )
+
+    statuses = {status.value for status in TranslationStatus}
+
+    def text(value):
+        if not isinstance(value, dict):
+            return False
+        status = value.get("translation_status", TranslationStatus.PENDING.value)
+        return (
+            box(value.get("text_box")) and isinstance(value.get("original_text"), str)
+            and all(key in value for key in ("font_size", "font_style", "angle"))
+            and (value.get("translated_text") is None or isinstance(value["translated_text"], str))
+            and isinstance(status, str) and status in statuses
+        )
+
+    if not isinstance(data, list):
+        raise InvalidPageData("대사집이 쪽 목록이 아닙니다.")
+    for page in data:
+        if not isinstance(page, dict) or not isinstance(page.get("source_page"), str):
+            raise InvalidPageData("쪽 이름이 없는 쪽이 있습니다.")
+        bubbles = page.get("speech_bubbles", [])
+        freeforms = page.get("freeform_texts", [])
+        if not isinstance(bubbles, list) or not isinstance(freeforms, list):
+            raise InvalidPageData("말풍선·글 목록이 목록이 아닙니다.")
+        if any(not isinstance(bubble, dict) or not box(bubble.get("bubble_box"))
+               or not text(bubble.get("text_element")) for bubble in bubbles):
+            raise InvalidPageData("말풍선 기록이 알맞은 꼴이 아닙니다.")
+        if not all(text(item) for item in freeforms):
+            raise InvalidPageData("말풍선 밖 글 기록이 알맞은 꼴이 아닙니다.")
+
+
+def load_page_data_json(path: str, *, strict: bool = False) -> List[PageData]:
     """JSON 파일에서 PageData 리스트를 복원합니다. 같은 자리를 두 번 잡아 함께 저장된 말풍선 밖 글자와, 번역이 두 번
     찍히는 글(_printed_twice)은 목록에서 빼고 읽는다 (page_structure.drop_duplicate_free_texts — 대사집을 읽는 곳마다 같은
     목록을 보도록 여기서 뺀다)."""
     with open(path, 'r', encoding='utf-8') as f:
         data = json.load(f)
+    if strict:
+        _validate_page_records(data)
     pages = [PageData.from_dict(d) for d in data]
     for page in pages:
         _set_repeats_aside(page)
@@ -137,7 +180,7 @@ def save_translations(book_pages: List[PageData], elements, json_path: str,
     save_page_data_json(saved, json_path)
     missing = len(wanted) - written
     if missing:
-        logger.warning("고친 대사 %d개를 대사집에서 찾지 못해 쓰지 못했습니다: %s", missing, json_path)
+        logger.warning("고친 대사 %d개를 대사집에서 찾지 못해 쓰지 못했습니다.", missing)
     return missing
 
 

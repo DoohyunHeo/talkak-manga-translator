@@ -13,7 +13,7 @@ from src.text_fitting import BubbleRoom, keeps_name_whole
 from src.text_layout import (
     FreeformGeometry, TextRenderPlan, bubble_vertical_rescue, plan_bubble_text, apply_text_look,
     resolve_bubble_style, rewrap_horizontal_at_size, largest_fitting_size, short_word_forced_break,
-    short_word_split,
+    short_word_split, split_column,
 )
 from src.font_strokes import hollow_font, with_stroke_floor
 from src.text_filters import dialogue_size
@@ -530,7 +530,7 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
         target_width, target_height, wide_width = _bubble_target_size(
             bubble, element, None if stretched else page_gray, raw_interior=raw_interior, inner_width=inner_width)
         logger.debug(
-            f"[bubble] '{element.translated_text[:15]}...' "
+            f"[bubble] 글자 {len(element.translated_text)}개 "
             f"bubble=({bubble.bubble_box[2] - bubble.bubble_box[0]}x{bubble.bubble_box[3] - bubble.bubble_box[1]}) "
             f"text_box=({element.text_box[2] - element.text_box[0]:.0f}x{element.text_box[3] - element.text_box[1]:.0f}) "
             f"target=({target_width:.0f}x{target_height:.0f}) pred_font={element.font_size}"
@@ -607,6 +607,13 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
             element, grown = original, False
             plan = _fixed_size_plan(original, plan, target_width, target_height, font_path,
                                     style if plan.vertical else across, int(original.size_choice))
+        x1, y1, x2, y2 = original.text_box[:4]
+        split = None if fixed else split_column(original, plan, (
+            (target_width, target_height), (x2 - x1, y2 - y1)))
+        if split is not None:
+            columns, size, text, column_height = split
+            plan = replace(plan, font_size=size, text=text, vertical_columns=columns, vertical_column_height=column_height)
+            choice_size = float(size)
         name_cut_plan = halved_name_plan = None
         if not fixed and not plan.vertical and has_names(original.translated_text) and not cuts_name(original, plan):
             def spare_plan(names, original=original, anchor=anchor, width=target_width, height=target_height,

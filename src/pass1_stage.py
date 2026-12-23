@@ -12,7 +12,7 @@ from typing import Callable, List, Optional, Sequence
 
 import cv2
 
-from src import apart_texts, config, detection, extractor, page_structure, model_loader, translator
+from src import apart_texts, config, detection, extractor, list_rows, page_structure, model_loader, translator
 from src.data_models import PageData, TranslationStatus
 from src.glossary import load_dictionary, unify_honorifics
 from src.kana_hangul import hangul_for_kana
@@ -57,10 +57,12 @@ class Pass1Stage:
         self.callback = progress_callback or noop_callback
         self.should_stop = should_stop or (lambda: False)
         self._pool = None
+        self._pool_close_attempted = False
         self._jobs: List[_TranslationJob] = []
         self._page_numbers = {}
         self._check = None  # 뒤에서 도는 의심 대사 확인 (start_check가 돌려준 것) — finish_check가 채운다
         self._check_started = 0.0
+        self._manual_name_evidence = {}
         self.clock = StageClock()  # 파이프라인이 실행마다 바꿔 끼운다
         # 번역 답만 남았을 때 그동안 할 식자 준비 (파이프라인이 넣는다) — 책의 쪽 목록을 받는다
         self.while_translating: Optional[Callable[[List[PageData]], None]] = None
@@ -70,8 +72,11 @@ class Pass1Stage:
     def run(self, image_paths: Sequence[str], ckpt) -> List[PageData]:
         # 번역 창구는 실행(책)마다 새로 연다 — 사전은 열 때 파일에서 읽어 그동안 고친 항목도 쓴다
         self._pool = None
+        self._pool_close_attempted = False
         self._jobs = []
         self._check = None
+        self._manual_name_evidence = {}
+        manual_evidence = {}
         self._sent = translator.KeyedItems()  # 이번 실행에서 번역을 보낸 대사 — 다 받은 뒤 의심 대사를 다시 묻는다
         self._stats = Counter()
         self._page_numbers = {os.path.basename(path): number for number, path in enumerate(image_paths, start=1)}
@@ -88,22 +93,25 @@ class Pass1Stage:
             self._collect_translations(ckpt, wait=True, pages=all_page_data)
             if self._pool is not None:
                 self._emit_polished()
-                self._unify_names(all_page_data)
+                self._unify_names(all_page_data, manual_evidence=manual_evidence)
             self._start_check()
-        finally:
             if self._check is None:
                 self._close_pool()
-        if self._check is None:
-            self._emit_summary()  # 확인이 돌고 있으면 finish_check가 확인까지 센 뒤에 알린다
-        if not all_page_data:
-            return []
+                self._emit_summary()  # 확인이 돌고 있으면 finish_check가 확인까지 센 뒤에 알린다
+            if not all_page_data:
+                return []
 
-        json_path = os.path.join(self.output_dir, "translation_data.json")
-        # 중단으로 일부만 처리했으면 미완료로 남겨 다음 실행에서 이어간다.
-        ckpt.replace_pass1_data(all_page_data, complete=not self.should_stop())
-        self.callback(ProgressEvent(PipelinePhase.SAVING_JSON, 1, 1, "JSON 저장 완료"))
-        logger.info(f"번역 데이터를 '{json_path}' 파일로 저장했습니다.")
-        return all_page_data
+            json_path = os.path.join(self.output_dir, "translation_data.json")
+            # 중단으로 일부만 처리했으면 미완료로 남겨 다음 실행에서 이어간다.
+            ckpt.replace_pass1_data(all_page_data, complete=not self.should_stop())
+            self.callback(ProgressEvent(PipelinePhase.SAVING_JSON, 1, 1, "JSON 저장 완료"))
+            logger.info("번역 데이터를 %s에 저장했습니다.", os.path.basename(json_path))
+            if self._check is not None:
+                self._manual_name_evidence = manual_evidence
+            return all_page_data
+        except BaseException:
+            self.abort_review()
+            raise
 
     def _release_read_models(self):
         """배치 크기를 줄여 쓰는 설정이면 쪽을 다 읽은 뒤 탐지·OCR 모델을 내린다 — 지우기와 식자가 그 메모리를 쓴다.
@@ -299,15 +307,13 @@ class Pass1Stage:
         logger.info(message)
         self.callback(ProgressEvent(PipelinePhase.TRANSLATION, 0, 0, message, extras={"polished": self._pool.polished}))
 
-    def _unify_names(self, pages):
+    def _unify_names(self, pages, *, manual_evidence=None):
         """같은 인물의 ちゃん 호칭 꼴(이름만 / 이름 짱)을 책에서 더 많이 쓴 꼴로 맞춘다."""
-        changes = unify_honorifics(pages)
+        changes = unify_honorifics(pages, manual_evidence=manual_evidence)
         if not changes:
             return
-        pairs = Counter(f"{old}→{new}" for _, old, new in changes)
-        message = (f"호칭 꼴을 대사 {len(changes)}곳에서 맞췄습니다 ("
-                   + ", ".join(pair for pair, _ in pairs.most_common(3)) + ")")
-        logger.info(message)
+        message = f"호칭 꼴을 대사 {len(changes)}곳에서 맞췄습니다."
+        logger.info("호칭 꼴을 대사 %d곳에서 맞췄습니다.", len(changes))
         self.callback(ProgressEvent(PipelinePhase.TRANSLATION, 0, 0, message, extras={"names_fixed": len(changes)}))
 
     def _start_check(self):
@@ -334,6 +340,7 @@ class Pass1Stage:
 
     def _close_pool(self):
         if self._pool is not None:
+            self._pool_close_attempted = True
             self._pool.close()
             if self._pool.submitted:
                 logger.info("번역 요청 %d번 (동시에 %d개까지) · 답을 기다린 시간 합 %.0f초 (쪽을 읽는 동안 함께 돌았다)",
@@ -341,6 +348,23 @@ class Pass1Stage:
             if self._pool.polish_seconds:
                 logger.info("번역 다듬기로 대사 %d곳을 고쳤습니다 · 답을 기다린 시간 합 %.0f초 (위 시간에 들어 있다)",
                             self._pool.polished, self._pool.polish_seconds)
+
+    def abort_review(self):
+        """끝내지 못한 확인을 버리고 번역 창구를 닫는다 — 여기서 난 오류는 원래 오류를 가리지 않게 기록만 한다."""
+        self._check = None
+        self._manual_name_evidence.clear()
+        if self._pool is None or self._pool_close_attempted:
+            return
+        try:
+            self._close_pool()
+        except BaseException:
+            # 기록하다 난 오류까지 삼킨다 — 부른 쪽이 원래 오류를 다시 낸다
+            try:
+                logger.error("번역 검토 종료 중 내부 오류가 발생했습니다.")
+            except BaseException:
+                pass
+        finally:
+            self._pool = None
 
     def check_pages(self, pages):
         """뒤에서 도는 의심 대사 확인이 다시 묻는 대사가 있는 쪽 이름들 — 확인이 없으면 None.
@@ -358,27 +382,36 @@ class Pass1Stage:
         대사와, 번역할지가 바뀐 쪽 이름을 돌려준다 — 대사집에 저장하는 것은 부르는 쪽이 한다.
         """
         pending, self._check = self._check, None
-        elements = [element for page in pages for element in page.text_elements()]
-        before = {id(element): (element.translated_text, element.translation_status) for element in elements}
+        manual_evidence, self._manual_name_evidence = self._manual_name_evidence, {}
+        try:
+            elements = [element for page in pages for element in page.text_elements()]
+            before = {id(element): (element.translated_text, element.translation_status) for element in elements}
+            if pending is not None:
+                waited = time.perf_counter()
+                if self._pool.check_waiting(pending):
+                    self.callback(ProgressEvent(PipelinePhase.TRANSLATION, 0, 0, "의심 대사 확인 답을 기다리는 중...",
+                                                extras={"review_waiting": True}))
+                try:
+                    changes = self._pool.finish_check(pending)
+                    self._sent.join_parts({id(self._sent[key]) for key, *_ in changes})
+                except Exception as exc:  # noqa: BLE001 — 확인은 다듬기일 뿐, 실패해도 번역은 그대로 쓴다
+                    logger.warning(f"의심 대사 확인을 하지 못했습니다 — 받은 번역을 그대로 씁니다: {exc}")
+                    changes = []
+        except BaseException:
+            manual_evidence.clear()
+            self.abort_review()
+            raise
         if pending is not None:
-            waited = time.perf_counter()
-            if self._pool.check_waiting(pending):
-                self.callback(ProgressEvent(PipelinePhase.TRANSLATION, 0, 0, "의심 대사 확인 답을 기다리는 중...",
-                                            extras={"review_waiting": True}))
             try:
-                changes = self._pool.finish_check(pending)
-                self._sent.join_parts({id(self._sent[key]) for key, *_ in changes})
-            except Exception as exc:  # noqa: BLE001 — 확인은 다듬기일 뿐, 실패해도 번역은 그대로 쓴다
-                logger.warning(f"의심 대사 확인을 하지 못했습니다 — 받은 번역을 그대로 씁니다: {exc}")
-                changes = []
-            finally:
                 self._close_pool()
-            self._unify_names(pages)
+                self._unify_names(pages, manual_evidence=manual_evidence)
+            finally:
+                manual_evidence.clear()
             now = time.perf_counter()
             self.clock.add("의심 대사 확인", now - waited)  # 글씨체 판정·짧은 번역과 함께 돌고 나서 더 기다린 시간만
             for key, old, new, reason in changes:
-                logger.info(f"의심 대사 확인 {key}: {old if old is not None else '(번역 안 함)'} → "
-                            f"{new if new is not None else '(번역 안 함)'} ({reason})")
+                logger.info("의심 대사 확인: 기존 %d자 → 변경 %d자",
+                            len(old or ""), len(new or ""))
             skipped = sum(1 for change in changes if change[2] is None)
             revived = sum(1 for change in changes if change[1] is None)
             # 대사 집계는 번역을 받을 때 셌다 — 확인이 빼거나 되살린 글자를 옮겨 센다
@@ -390,11 +423,14 @@ class Pass1Stage:
             self.callback(ProgressEvent(PipelinePhase.TRANSLATION, 0, 0, message, elapsed_sec=now - self._check_started,
                                         extras={"review_fixed": len(changes)}))
             self._emit_summary()
+        else:
+            manual_evidence.clear()
         for element in elements:
-            if element.translation_status == TranslationStatus.TRANSLATED and element.translated_text:
+            if (element.translation_status == TranslationStatus.TRANSLATED
+                    and element.translated_text and not element.user_edited):
                 fixed = hangul_for_kana(element.translated_text)
                 if fixed != element.translated_text:
-                    logger.info(f"번역문에 남은 일본 글자를 한글로: {element.translated_text} → {fixed}")
+                    logger.info("번역문에 남은 일본 글자를 한글로 바꿨습니다: %d자 → %d자", len(element.translated_text), len(fixed))
                     element.translated_text = fixed
         changed = [element for element in elements
                    if (element.translated_text, element.translation_status) != before[id(element)]]
@@ -531,7 +567,7 @@ class Pass1Stage:
             failed_names = [
                 os.path.basename(p) for p, img in zip(batch_paths, batch_images_bgr) if img is None
             ]
-            logger.warning(f"{failed_count}개 이미지 로딩 실패: {failed_names}")
+            logger.warning("이미지 %d개를 읽지 못했습니다.", failed_count)
             self.callback(ProgressEvent(
                 PipelinePhase.PASS1_BATCH, batch_idx, total_batches,
                 f"배치 {batch_idx}: {failed_count}개 이미지 로딩 실패 ({', '.join(failed_names[:3])}"
@@ -558,6 +594,7 @@ class Pass1Stage:
         raw_box_count = len(all_text_items)
         bubble_count = sum(len(page_bubbles) for page_bubbles in all_bubbles_by_page)
         merged_text_items = detection.merge_text_boxes(all_text_items)
+        merged_text_items = list_rows.split_listed_boxes(merged_text_items, all_text_items, batch_images_rgb)
         merged_text_items = apart_texts.split_apart_texts(merged_text_items, batch_images_rgb, all_bubbles_by_page)
         merged_box_count = len(merged_text_items)
         detection_elapsed = time.perf_counter() - detection_started_at

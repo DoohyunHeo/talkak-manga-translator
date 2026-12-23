@@ -75,6 +75,14 @@ _analyzer_failed = False
 _pending = None
 
 
+class _AnalysisUnavailable(Exception):
+    """분석기가 답하지 못했다 — partial은 이번에만 쓰는 값이고, 예외로 돌려주어 덜 된 결과가 캐시에 남지 않게 한다."""
+
+    def __init__(self, partial=()):
+        super().__init__()
+        self.partial = partial
+
+
 def start_preparation():
     """책의 서체 계측을 막지 않고 CPU 분석기를 한 번 준비한다."""
     global _pending
@@ -313,25 +321,33 @@ def _run_seams(run):
     if not any(run[at:at + 1] in _AUXILIARY_FIRST_LETTERS for at in range(1, _ATTACH_MAX_VERB_CHARS + 1)):
         return ()
     with _lock:
-        kiwi = _kiwi()
-        if kiwi is None:
-            return ()
         try:
-            tokens = kiwi.tokenize(run)
+            kiwi = _kiwi()
+            tokens = kiwi.tokenize(run) if kiwi is not None else None
         except Exception as e:  # noqa: BLE001 — 분석 실패는 그 말만 이음매 없이
             logger.debug(f"붙여 쓴 보조용언 분석 실패: {e}")
-            return ()
+            tokens = None
+    if tokens is None:
+        raise _AnalysisUnavailable
     return tuple(current.start for previous, current in zip(tokens, tokens[1:])
                  if 0 < current.start <= _ATTACH_MAX_VERB_CHARS and _attached_auxiliary(current) and _connects(previous)
                  and previous.start + previous.len == current.start)
 
 
-@lru_cache(maxsize=8192)
 def auxiliary_seams(word):
     """낱말 안에서 짧은 본용언에 붙여 쓴 보조용언(주다·드리다·보다·버리다·두다)이 시작하는 글자 번호들 — 띄어 썼다면
     띄어쓰기가 있었을 자리다(해|줘, 먹어|봐). 본용언의 길이 기준은 attach_auxiliaries와 같고, 분석기가 한 낱말로 아는
     말(도와주다·알아보다)에는 없다. 분석기를 쓸 수 없으면 빈 튜플."""
+    try:
+        return _auxiliary_seams(word)
+    except _AnalysisUnavailable as e:
+        return e.partial
+
+
+@lru_cache(maxsize=8192)
+def _auxiliary_seams(word):
     seams, i, n = [], 0, len(word)
+    incomplete = False
     while i < n:
         if not "가" <= word[i] <= "힣":
             i += 1
@@ -339,45 +355,81 @@ def auxiliary_seams(word):
         j = i
         while j < n and "가" <= word[j] <= "힣":
             j += 1
-        seams.extend(i + at for at in _run_seams(word[i:j]))
+        try:
+            seams.extend(i + at for at in _run_seams(word[i:j]))
+        except _AnalysisUnavailable:
+            incomplete = True
         i = j
-    return tuple(seams)
+    result = tuple(seams)
+    if incomplete:
+        raise _AnalysisUnavailable(result)
+    return result
 
 
 def seam_spots(text):
     """글에서 붙여 쓴 보조용언 앞 자리들 {자리: 세기} — 자리는 공백을 뺀 누적 글자 수."""
+    try:
+        return _seam_spots(text)
+    except _AnalysisUnavailable as e:
+        return e.partial
+
+
+def _seam_spots(text):
     spots, count = {}, 0
+    incomplete = False
     for word in (text or "").replace("\n", " ").split(" "):
-        for at in auxiliary_seams(word):
+        try:
+            seams = _auxiliary_seams(word)
+        except _AnalysisUnavailable as e:
+            seams, incomplete = e.partial, True
+        for at in seams:
             spots[count + at] = _WEIGHTS["attached"]
         count += len(word)
+    if incomplete:
+        raise _AnalysisUnavailable(spots)
     return spots
 
 
-@lru_cache(maxsize=8192)
 def tight_spots(text):
     """글의 붙여 읽는 자리들 {자리: 세기} — 자리는 공백을 뺀 누적 글자 수, 세기는 0보다 크고 1 이하. 띄어쓰기 자리와
     낱말 안의 붙여 쓴 보조용언 앞(seam_spots)이 든다. 분석기를 쓸 수 없을 때는 빈 dict. 돌려준 dict는 고치지 않는다."""
+    try:
+        return _tight_spots(text)
+    except _AnalysisUnavailable as e:
+        return e.partial
+
+
+@lru_cache(maxsize=8192)
+def _tight_spots(text):
     if not text:
         return {}
-    spots, count = seam_spots(text), 0
-    if " " not in text:
-        return spots
-    with _lock:
-        kiwi = _kiwi()
-        if kiwi is None:
-            return spots
-        for paragraph in text.split("\n"):
-            words = paragraph.split(" ")
+    incomplete = False
+    try:
+        spots = _seam_spots(text)
+    except _AnalysisUnavailable as e:
+        spots, incomplete = e.partial, True
+    if " " in text:
+        count = 0
+        with _lock:
             try:
-                weights = _line_weights(kiwi, words) if len(words) > 1 else []
-            except Exception as e:  # noqa: BLE001 — 분석 실패는 그 문단만 규칙 없이
+                kiwi = _kiwi()
+            except Exception as e:  # noqa: BLE001 — 분석 실패는 규칙 없이
                 logger.debug(f"붙여 읽는 자리 분석 실패: {e}")
-                weights = []
-            for i, word in enumerate(words):
-                count += len(word)
-                if i < len(weights) and weights[i] > 0 and word:
-                    spots[count] = weights[i]
+                kiwi = None
+            if kiwi is None:
+                raise _AnalysisUnavailable(spots)
+            for paragraph in text.split("\n"):
+                words = paragraph.split(" ")
+                try:
+                    weights = _line_weights(kiwi, words) if len(words) > 1 else []
+                except Exception as e:  # noqa: BLE001 — 분석 실패는 그 문단만 규칙 없이
+                    weights, incomplete = [], True
+                for i, word in enumerate(words):
+                    count += len(word)
+                    if i < len(weights) and weights[i] > 0 and word:
+                        spots[count] = weights[i]
+    if incomplete:
+        raise _AnalysisUnavailable(spots)
     return spots
 
 
@@ -416,34 +468,48 @@ def _opens_seam(text, left, right):
 
 @lru_cache(maxsize=4096)
 def _morphs(paragraph):
-    """줄바꿈 없는 글의 형태소들 — 분석기를 쓸 수 없거나 분석에 실패하면 빈 튜플."""
+    """줄바꿈 없는 글의 형태소들."""
     with _lock:
-        kiwi = _kiwi()
-        if kiwi is None:
-            return ()
         try:
-            return tuple(kiwi.tokenize(paragraph))
+            kiwi = _kiwi()
+            if kiwi is not None:
+                return tuple(kiwi.tokenize(paragraph))
         except Exception as e:  # noqa: BLE001 — 분석 실패는 그 글만 형태소 없이
             logger.debug(f"형태소 분석 실패: {e}")
-            return ()
+    raise _AnalysisUnavailable
 
 
-@lru_cache(maxsize=4096)
+def _morphs_or_empty(paragraph):
+    try:
+        return _morphs(paragraph)
+    except _AnalysisUnavailable:
+        return ()
+
+
 def clause_subject_spots(paragraph):
     """줄바꿈 없는 글에서 주어(…이/가)와 바로 뒤 꾸밈절 서술어(관형형) 사이의 띄어쓰기 자리들 — 공백을 뺀 누적 글자 수.
     '내가 만든 집'의 '내가'와 '만든' 사이다. 분석기를 쓸 수 없으면 빈 튜플."""
+    try:
+        return _clause_subject_spots(paragraph)
+    except _AnalysisUnavailable:
+        return ()
+
+
+@lru_cache(maxsize=4096)
+def _clause_subject_spots(paragraph):
     words = paragraph.split(" ")
     if len(words) < 3:
         return ()
     with _lock:
-        kiwi = _kiwi()
-        if kiwi is None:
-            return ()
         try:
-            per_word, _ = _word_morphs(kiwi, words)
+            kiwi = _kiwi()
+            parsed = _word_morphs(kiwi, words) if kiwi is not None else None
         except Exception as e:  # noqa: BLE001 — 분석 실패는 그 글만 규칙 없이
             logger.debug(f"형태소 분석 실패: {e}")
-            return ()
+            parsed = None
+    if parsed is None:
+        raise _AnalysisUnavailable
+    per_word, _ = parsed
     spots, count = [], 0
     for i in range(len(words) - 1):
         count += len(words[i])
@@ -456,21 +522,28 @@ def clause_subject_spots(paragraph):
 def is_predicate_end(paragraph, at):
     """해당 음절이 보조용언이나 종결어미에 속하는지. 축약형은 한 음절에 두 품사가 겹칠 수 있다."""
     return any(t.tag.split("-")[0] in ("VX", "EF") and t.start <= at < t.start + t.len
-               for t in _morphs(paragraph))
+               for t in _morphs_or_empty(paragraph))
 
 
 def spans_one_morph(letters, at):
     """띄어쓰기 없는 글 letters에서 글자 번호 at을 가로지르는 형태소가 있는지 — 그 앞뒤 글자가 한 낱말로 읽힌다는 뜻이다.
     분석기를 쓸 수 없으면 False."""
-    return any(token.start < at < token.start + token.len for token in _morphs(letters))
+    return any(token.start < at < token.start + token.len for token in _morphs_or_empty(letters))
 
 
-@lru_cache(maxsize=4096)
 def name_spans(paragraph):
     """줄바꿈 없는 글에서 이름·지명으로 볼 구간들 ((시작, 끝) 글자 번호, 오름차순).
 
     고유명사와 사전에 없는 명사(처음 보는 이름·지명은 대개 여기에 든다)가 띄어쓰기 없이 이어진 구간이고, 바로 뒤에 붙은
     접미사(-네·-들·-님)까지 넣는다. 띄어쓰기를 넘는 이름은 어절마다 따로 든다. 분석기를 쓸 수 없으면 빈 튜플."""
+    try:
+        return _name_spans(paragraph)
+    except _AnalysisUnavailable:
+        return ()
+
+
+@lru_cache(maxsize=4096)
+def _name_spans(paragraph):
     spans = []
     for token in _morphs(paragraph):
         tag = token.tag.split("-")[0]
@@ -489,7 +562,6 @@ def name_spans(paragraph):
     return tuple((start, end) for start, end in spans)
 
 
-@lru_cache(maxsize=4096)
 def morph_seams(paragraph):
     """줄바꿈 없는 글에서, 낱말 안의 형태소 경계 가운데 갈라도 읽히는 자리의 글자 번호들 (오름차순).
 
@@ -500,8 +572,16 @@ def morph_seams(paragraph):
     - 두 글자 이상 명사끼리 붙은 자리 (여름|방학), 되풀이한 감탄사 사이 (어이|어이), 여는 괄호 앞 (이름|(별명))
     한 음절에 줄어든 형태소 사이(했·립), 수·접두사·관형사 뒤, 이름·지명(name_spans) 안은 들지 않는다. 분석기를 쓸 수
     없으면 빈 튜플."""
+    try:
+        return _morph_seams(paragraph)
+    except _AnalysisUnavailable:
+        return ()
+
+
+@lru_cache(maxsize=4096)
+def _morph_seams(paragraph):
     tokens = _morphs(paragraph)
-    names = name_spans(paragraph)
+    names = _name_spans(paragraph)
     seams = []
     for left, right in zip(tokens, tokens[1:]):
         at = right.start

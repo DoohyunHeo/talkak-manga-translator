@@ -29,6 +29,7 @@ from src.text_fitting import (
     seam_wrap_for_size,
     select_wrap_for_size,
 )
+from src.break_marks import tight_boundaries
 from src.text_renderer import (
     DEFAULT_STYLES, FREEFORM_STYLE, TextStyle, full_cell_marks, measure_text, measure_vertical_text,
 )
@@ -58,6 +59,8 @@ _FREEFORM_MAX_WIDTH_RATIO = 1.1
 _FREEFORM_END_MARGIN = 0.35  # 해설 상자 좌우 끝에 붙지 않게
 # 가로가 세로의 이 배 이상인 말풍선 밖 상자의 가로 글은 원래 상자 가운데에 놓는다 (place_freeform_plan)
 _WIDE_FREEFORM_ASPECT = 2.0
+# 다른 말풍선 밖 글의 상자와 이 몫 넘게 겹친 상자에서는 지워진 글자가 누구 것인지 가릴 수 없어 원문 높이를 쓰지 않는다
+_SOURCE_MAX_SHARED = 0.05
 # 말풍선 밖 글자도 가로가 기본이다. 세로로 길쭉한 상자(세로 ÷ 가로가 _COLUMN_ASPECT 이상 — 원문이 세로 한 단이던 자리)의 글은
 # 가로로 맞춰 원래 단 안에서 놓을 자리를 찾고(_settle_block), 그 가로 계획이 안 될 때만 한 단 세로로 쓴다(_upright_column).
 # 여러 줄이 되거나 원래 상자 밖으로 퍼지는 것만으로는 세로로 바꾸지 않는다
@@ -164,6 +167,9 @@ class FreeformGeometry:
     # 세로로 길쭉한 상자에 놓는 가로 덩어리를 원래 단의 위 끝에서 아래로 내리는 폭 (_settle_block) — 검수가 줄바꿈·크기 대안을
     # 다시 놓을 때도 같은 자리에서 시작한다
     drop: float = 0.0
+    # 원문 글자의 세로 가운데 (쪽 y, glyph_metrics.source_ink_middle) — 세로로 길쭉하지 않은 상자에서만. 가로로 넓은 상자의 글과
+    # 한 줄로 끝나는 글을 위 끝 대신 이 높이에 놓는다
+    source_middle: Optional[float] = None
     frame: Optional[Frame] = None
 
 
@@ -691,6 +697,34 @@ def vertical_candidate(element, target_width, target_height, font_path, style, m
     return find_best_fit_font_vertical(req, max_columns=max_columns)
 
 
+_SPLIT_COLUMN_GAIN = 1.2   # 두 단으로 나눈 세로 글이 한 단보다 이 배 이상 커야 나눈다
+_SPLIT_COLUMN_BOND = 0.35  # 붙여 읽는 세기가 이 이상인 자리는 다른 자리가 없을 때만 나눈다
+
+
+def split_column(element, plan, areas):
+    """(단 수, 크기, 글, 단 높이) — 원문이 두 단 이상이던 자리에서 높이에 걸려 작아진 한 단 세로 글을, 띄어쓴 자리에서 두
+    단으로 나누면 눈에 띄게 커질 때만. 아니면 None. areas는 글이 들어갈 수 있는 (폭, 높이)들."""
+    text = plan.text
+    if (not plan.vertical or plan.vertical_columns != 1 or " " not in text or "  " in text
+            or "\n" in text or "\t" in text or element.keeps_breaks
+            or element.text_box[2] - element.text_box[0] < 2 * float(element.judged_size or element.font_size or 0)):
+        return None
+    tight = tight_boundaries(text)
+    gaps = [(tight.get(len(text[:at].replace(" ", "")), 0), max(at, len(text) - at - 1), at)
+            for at, ch in enumerate(text) if ch == " "]
+    start = min(int(element.font_size or 0), config.MAX_FONT_SIZE)
+    for loose in (True, False):
+        spots = sorted(gap for gap in gaps if (gap[0] < _SPLIT_COLUMN_BOND) == loose)
+        for size in range(start, math.ceil(plan.font_size * _SPLIT_COLUMN_GAIN) - 1, -1):
+            for _, _, at in spots:
+                split = text[:at] + "\n" + text[at + 1:]
+                used = measure_vertical_text(split, plan.font_path, size, plan.style, None, 2)
+                height = max((h for w, h in areas if used[0] <= w and used[1] <= h), default=None)
+                if height is not None:
+                    return 2, size, split, height
+    return None
+
+
 def plan_bubble_text(element, anchor, target_width, target_height, font_path, style, vertical=False, names=None):
     """말풍선 글자를 기준점 anchor (x, y)에 가운데 정렬로 놓은 계획 — 가로와 세로가 같은 기준점을 쓴다 (원문 상자는 한쪽으로
     치우친 일이 많다). vertical이면 한 단 세로로 (안 들어가면 가로) — 말풍선 방향은 page_drawer가 두 계획을 견줘 정한다.
@@ -727,7 +761,7 @@ def _piece_reach(element, neighbors):
     line = element.line_box
     if not line:
         return None
-    x1, y1, x2, y2 = element.text_box[:4]
+    _, y1, x2, y2 = element.text_box[:4]
     after = [float(other[0]) for other in neighbors
              if x2 - 1 <= float(other[0]) <= line[2]
              and min(y2, float(other[3])) - max(y1, float(other[1])) > 0.5 * (y2 - y1)]
@@ -817,6 +851,13 @@ def resolve_freeform_geometry(element, page_gray=None, fit: Optional[FreeformFit
                                 column_span=column_span)
     if attachment == Attachment.NONE and not starts_left:
         geometry = replace(geometry, one_sided=_one_sided(geometry, box_width, wanted_width, clear, rooms))
+    return _resolve_freeform_frame(element, geometry, page_gray, frame_gray, screen_row, starts_left,
+                                   target_width, target_height, box_width, rooms)
+
+
+def _resolve_freeform_frame(element, geometry, page_gray, frame_gray, screen_row, starts_left,
+                            target_width, target_height, box_width, rooms):
+    """실제 틀을 찾되 찾지 못했을 때의 기존 배치 기하는 바꾸지 않는다."""
     # 판과 띠는 식자 전 바탕에서 찾고, 여백과 충돌은 합성판에서 확인한다.
     if frame_gray is None:
         frame_gray = page_gray
@@ -826,17 +867,26 @@ def resolve_freeform_geometry(element, page_gray=None, fit: Optional[FreeformFit
             frame = find_frame(frame_gray, element.text_box, element.font_size, element.angle)
             if frame is None:
                 frame = source_strip(frame_gray, element.text_box, element.angle)
-            if frame:
+            if frame and _holds_source(element, frame):
                 return FreeformGeometry(frame.width, frame.height, Attachment.NONE, frame=frame)
             return geometry
         frame = find_frame(frame_gray, element.text_box, element.font_size)
-        if frame:
+        if frame and _holds_source(element, frame):
             width = min(target_width, frame.width)
             widest = min(frame.width, rooms[0], box_width + rooms[1] + rooms[2]) if rooms else width
             return FreeformGeometry(width, min(target_height, frame.height), Attachment.NONE,
                                     max_width=widest if widest > width else None,
                                     column_span=(frame.rect[1], frame.rect[3]), frame=frame)
     return geometry
+
+
+_FRAME_GLYPH_RATIO = 0.9  # 찾은 가로 판의 높이가 원문 글자 크기의 이 배보다 낮으면 원문이 들어 있던 판이 아니다
+
+
+def _holds_source(element, frame):
+    """찾은 판에 원문 글자가 들어가는지 — 세로 판은 긴 쪽이 글 길이를 정하므로 그대로 쓴다."""
+    return (frame.height > frame.width
+            or frame.height >= _FRAME_GLYPH_RATIO * float(element.judged_size or element.font_size or 0))
 
 
 # 가로로 넓힐 때 막는 것(칸 테두리·옆 글) 앞에 남기는 폭
@@ -995,16 +1045,27 @@ def _column_span(page_gray, text_box, font_size):
     return (top, bottom) if bottom - top >= _SPAN_MIN_SHARE * (y2 - y1) else None
 
 
+def _shared_part(box, others):
+    """상자에서 다른 상자 하나와 겹친 몫 가운데 가장 큰 값."""
+    x1, y1, x2, y2 = box
+    return max((max(0, min(x2, right) - max(x1, left)) * max(0, min(y2, bottom) - max(y1, top))
+                for left, top, right, bottom in others), default=0) / max(1, (x2 - x1) * (y2 - y1))
+
+
 def plan_freeform_text(element, bubble_text_rects, img_size, font_path, style, page_gray=None, screen_row=False,
                        fit: Optional[FreeformFit] = None, neighbors=(), bubbles=(), follow: Optional[float] = None,
-                       frame_gray=None):
+                       frame_gray=None, source_middle: Optional[float] = None):
     """(계획, 목표 영역) — 자리를 넓혔으면 목표 영역 폭은 넓힌 폭이다. screen_row: 화면 글줄 묶음에 든 줄인지
     (FreeformGeometry.screen_row), fit이 없으면 설정값. neighbors는 그 쪽의 다른 말풍선 밖 글 상자, bubbles는 말풍선 상자 —
     자리를 넓힐 때와 세로로 길쭉한 상자의 가로 덩어리를 놓을 때 피한다. follow: 같은 칸의 다른 글이 세로로 쓰일 때, 이 글도
-    세로가 가로 크기의 이 배 이상이면 따라 세로로 쓴다."""
+    세로가 가로 크기의 이 배 이상이면 따라 세로로 쓴다. source_middle: 원문 글자의 세로 가운데
+    (FreeformGeometry.source_middle 값)."""
     fit = fit or FreeformFit.from_config()
     geometry = resolve_freeform_geometry(element, page_gray=page_gray, fit=fit, neighbors=(*neighbors, *bubbles),
                                          screen_row=screen_row, frame_gray=frame_gray)
+    if (source_middle is not None and not screen_row and not is_column_box(element.text_box)
+            and _shared_part(element.text_box, neighbors) <= _SOURCE_MAX_SHARED):
+        geometry = replace(geometry, source_middle=source_middle)
     frame = geometry.frame
     if (frame and frame.angle and frame.height > frame.width and config.ENABLE_VERTICAL_TEXT
             and element.font_size and element.translated_text and not element.size_choice
@@ -1414,13 +1475,17 @@ def _reads_across(box, angle):
 reads_across = _reads_across
 
 
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+FREEFORM_MAX_WIDTH_RATIO = _FREEFORM_MAX_WIDTH_RATIO
+
+
 def _turned_extent(width, height, angle):
     """글 덩어리를 angle도 돌려 그렸을 때 차지하는 (가로, 세로)."""
     cos, sin = math.cos(math.radians(abs(angle))), math.sin(math.radians(abs(angle)))
     return width * cos + height * sin, width * sin + height * cos
 
 
-def _freeform_plan_geometry(element, geometry, text_w, text_h, vertical, attachment, font_size):
+def _freeform_plan_geometry(element, geometry, text_w, text_h, vertical, attachment, font_size, one_line=False):
     """패널과 회전을 고려해 글의 기준점과 겹침 검사 범위를 정한다."""
     x1, y1, x2, y2 = element.text_box
     # 가로로 긴 상자의 가로 글은 위아래·좌우 모두 원래 상자 가운데에 (화면 글줄 묶음에 든 줄은 빼고), 줄을 벽에 맞추지 않는
@@ -1450,6 +1515,9 @@ def _freeform_plan_geometry(element, geometry, text_w, text_h, vertical, attachm
             # 번역문이 박스보다 길면 위아래로 균등하게 넘치게 (top-anchor면
             # 아래로만 넘쳐 페이지 하단 안내문 등이 가장자리에 밀착/잘림)
             center_y = (y1 + y2) / 2
+        elif geometry.source_middle is not None and (one_line or x2 - x1 >= box_h):
+            # 원문 글자가 있던 높이에 — 상자 밖으로는 나가지 않게
+            center_y = min(max(geometry.source_middle, y1 + seat_h / 2), y2 - seat_h / 2)
         else:
             # 위 끝에 놓는다 — 세로로 길쭉한 상자에서는 단 안의 빈 자리를 찾아 내린 만큼 아래에 (geometry.drop)
             center_y = y1 + min(geometry.drop, box_h - seat_h) + seat_h / 2
@@ -1529,7 +1597,7 @@ def place_freeform_plan(element, geometry, wrapped_text, font_size, vertical, co
         text_w, text_h = measure_text(wrapped_text, font_path, font_size, style)
 
     initial_bbox, anchor_x, center_y, angle, align, anchor = _freeform_plan_geometry(
-        element, geometry, text_w, text_h, vertical, attachment, font_size,
+        element, geometry, text_w, text_h, vertical, attachment, font_size, one_line="\n" not in wrapped_text,
     )
 
     # 회전한 줄의 빈 모서리끼리 겹쳐도 원문 자리를 지키고 실제 잉크 충돌은 검수에서 고친다.

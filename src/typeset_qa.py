@@ -48,6 +48,7 @@ from src.text_renderer import (
     line_end_hang,
 )
 from src.text_wrapping import (
+    adds_abbreviation_break,
     count_midword_breaks,
     count_single_char_lines,
     is_layout_equivalent,
@@ -300,6 +301,14 @@ def composite(img_pil: Image.Image, rendered: RenderedText) -> None:
     """확정된 렌더 결과를 이미지에 합성한다."""
     if rendered.layer is not None:
         img_pil.paste(rendered.layer, (rendered.paste_x, rendered.paste_y), rendered.layer)
+
+
+def replay_ordered_layers(ground, layers, make_image, apply_layer):
+    """호출자가 넘긴 이미지 생성·레이어 적용 함수를 쓰며 정렬·합성 방식을 바꾸지 않는다."""
+    image = make_image(ground)
+    for _, _, rendered in layers:
+        apply_layer(image, rendered)
+    return image
 
 
 # 글자색과 밑 바탕의 밝기 차가 이보다 작은 잉크는 바탕에 묻힌 것으로 본다
@@ -598,6 +607,7 @@ def keeps_text_and_look(base: TextRenderPlan, alternative: TextRenderPlan, sourc
     """대안 계획이 글자·글꼴·스타일·세로쓰기·회전을 그대로 두었는지 — 줄바꿈이 나빠지는지는 보지 않는다."""
     return (
         is_layout_equivalent(source_text, alternative.text)
+        and not adds_abbreviation_break(source_text, base.text, alternative.text)
         and alternative.font_path == base.font_path
         # 말풍선 밖 글자의 테두리 두께와 그 테두리를 받치는 획 폭 하한은 배치 크기마다 다시 정하므로
         # (freeform_jobs.follow_rim) 비교에서 뺀다
@@ -654,6 +664,11 @@ def _clear_join(rendered, ctx):
     if _pixels_outside(ink.ink_mask, ink.paste_x, ink.paste_y, (0, 0, *ctx.img_size)):
         return False
     return not any(overlap_pixels(ink, full(other)) for other in ctx.occupied if other.layer is not None)
+
+
+def _accepts_squeeze(result, best_result, allowed):
+    """확정 위반이 항목별로 나빠지지 않고 합계가 줄면서 허용 한도 이내인지 판정한다."""
+    return improves(result, best_result) and result.hard <= allowed
 
 
 def repair(
@@ -723,7 +738,7 @@ def repair(
                 rendered = render_plan(alternative)
                 renders += 1
                 rendered, result = _best_placement(rendered, evaluate(rendered, ctx), ctx, policy)
-                if improves(result, best_result) and result.hard <= allowed:
+                if _accepts_squeeze(result, best_result, allowed):
                     # 남은 위반이 적은 것 → 낱말을 덜 가른 것 → 한 글자 줄이 적은 것 → 큰 것 → 앞선 것
                     rank = (result.hard, count_midword_breaks(source_text, alternative.text),
                             count_single_char_lines(alternative.text), -alternative.font_size, order)

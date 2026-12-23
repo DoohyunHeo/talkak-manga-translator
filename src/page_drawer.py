@@ -25,6 +25,7 @@ from src.text_renderer import page_vertical_work
 from src.data_models import AUTO_WEIGHT, PageData, TextElement
 from src.text_layout import (
     place_freeform_plan, plan_freeform_text, is_column_box, resolve_freeform_geometry, rewrap_horizontal_at_size,
+    split_column,
 )
 from src.speech_groups import WEIGHT_STYLES, joined_bubble_groups, same_size_source, source_px
 from src.font_strokes import OWN_WEIGHT_STYLES
@@ -34,7 +35,8 @@ from src.freeform_groups import (
 )
 from src.bubble_jobs import TextJob, rewrap_allowed, page_dialogue_px, plan_speech_bubbles
 from src.freeform_jobs import (
-    follow_rim, freeform_neighbors, freeform_setup, mark_rim_carriers, multi_column_caption, settle_bare_rims,
+    follow_rim, freeform_neighbors, freeform_setup, keep_source_rows, mark_rim_carriers, multi_column_caption,
+    settle_bare_rims,
 )
 from src.drawn_cap import cap_bubbles, cap_freeform
 from src.body_size import calibrated_freeform, match_bodies, restore_small_captions
@@ -46,8 +48,10 @@ from src.opening_emphasis import emphasize_openings
 from src.speech_lead import place_speech_leads
 from src.stroke_restore import restore_source_strokes
 from src.job_finalize import balance_final_ink, finalize_bubble, finalize_job
-from src.glyph_metrics import freeform_body_angle
+from src.alpha_contact import dark_background_ink_counts as _dark_background_ink_counts
+from src.glyph_metrics import freeform_body_angle, source_ink_middle
 from src.item_lines import split_item_lines
+from src.list_rows import match_listed_rows, split_listed_texts
 from src.freeform_rows import level_row_sizes, place_separate_rows, split_staggered_texts
 from src.page_sizes import (
     apply_dialogue_consistency, grow_dialogue, grow_emphasis, grow_emphasis_at_seams, match_attached_finals,
@@ -453,6 +457,22 @@ def _fit_turned_ink(job, gray):
     return job
 
 
+def _bounded_piece_strip_style(page_data, clean_gray, element, style):
+    # 분리된 조각은 띠 전체가 없어도 중앙의 지운 바탕과 원래 흰 획으로 반전 인쇄를 판별한다.
+    if (element.bounded_piece and not element.look_chosen and page_data.image_rgb is not None
+            and clean_gray is not None and style.outer_color is None and not style.item_colors
+            and not style.hollow_body and not any((element.look or {}).get(k) for k in ("tint", "rim_tint"))):
+        x, y, r, b = map(int, element.text_box)
+        dx, dy = (r-x)//8, (b-y)//4
+        area = np.s_[y+dy:b-dy, x+dx:r-dx]
+        dark = clean_gray[area] < 64
+        if dark.size and dark.mean() >= .98:
+            white = page_data.image_rgb[area].min(axis=2) >= 200
+            if .025 <= (white & dark).mean() <= .45:
+                style = replace(style, color=(255, 255, 255), stroke_width=0., stroke_color=(0, 0, 0))
+    return style
+
+
 def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, finalized, report, clean_gray,
                          screen_sizes=None, screen_rows=(), line_flow=None, row_groups=(), around=(), geometries=None):
     """번역된 말풍선 밖 글자를 계획·검수하고 페이지에 합성한다.
@@ -484,29 +504,24 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
         occupied = occupied_rects + [rendered.bbox for rendered in fixtures]
         element, font_path, style = freeform_setup(img_pil, element, dialogue_px)
         style = source_layers(page_data.image_rgb, clean_gray, element, font_path, style)
-        # 분리된 조각은 띠 전체가 없어도 중앙의 지운 바탕과 원래 흰 획으로 반전 인쇄를 판별한다.
-        if (element.bounded_piece and not element.look_chosen and page_data.image_rgb is not None
-                and clean_gray is not None and style.outer_color is None and not style.item_colors
-                and not style.hollow_body and not any((element.look or {}).get(k) for k in ("tint", "rim_tint"))):
-            x, y, r, b = map(int, element.text_box)
-            dx, dy = (r-x)//8, (b-y)//4
-            area = np.s_[y+dy:b-dy, x+dx:r-dx]
-            dark = clean_gray[area] < 64
-            if dark.size and dark.mean() >= .98:
-                white = page_data.image_rgb[area].min(axis=2) >= 200
-                if .025 <= (white & dark).mean() <= .45:
-                    style = replace(style, color=(255, 255, 255), stroke_width=0., stroke_color=(0, 0, 0))
+        style = _bounded_piece_strip_style(page_data, clean_gray, element, style)
         if index in (line_flow or {}):
             start, width = line_flow[index][:2]
             element = element.copy_with(text_box=[start, element.text_box[1], start + width, element.text_box[3]])
         plan, geometry = plan_freeform_text(element, occupied, img_size, font_path, style, page_gray=page_gray,
                                             screen_row=index in screen_rows, follow=follow.get(index),
-                                            frame_gray=clean_gray, **freeform_neighbors(page_data, index))
+                                            frame_gray=clean_gray, source_middle=source_ink_middle(
+                                                page_data.image_rgb, background, element.text_box),
+                                            **freeform_neighbors(page_data, index))
         if geometries is not None:
             geometries[index] = geometry
         plan = follow_rim(plan, element)
         fixed = bool(element.size_choice)
         rescued = None if fixed else multi_column_caption(element, plan, font_path, style, dialogue_px)
+        if not fixed and plan.vertical:
+            x1, _, x2, _ = element.text_box[:4]
+            split = split_column(element, plan, ((x2 - x1, plan.vertical_column_height or 0),))
+            rescued = split[:3] if split is not None else rescued
         if rescued is not None:
             columns, size, text = rescued
             plan = follow_rim(place_freeform_plan(element, geometry, text, size, True, plan.vertical_column_height,
@@ -548,6 +563,11 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
             if angle != element.angle:
                 element = element.copy_with(angle=angle)
                 plan = _turn_freeform(element, plan, geometry, font_path, style, occupied, img_size)
+            if not (fixed or index in group_of):
+                rows = keep_source_rows(element, plan, geometry, font_path, style, occupied, img_size,
+                                        page_data.image_rgb, background)
+                if rows is not None:
+                    plan = follow_rim(rows, element)
         if geometry.frame and geometry.frame.interior and abs(element.angle) > config.MIN_ROTATION_ANGLE:
             ink = _strip_style(plan.style, element, geometry.frame, page_data.image_rgb, clean_gray)
             if ink != plan.style or plan.vertical:
@@ -777,12 +797,7 @@ def _role_style(plan, role, color):
 
 
 def _role_dark(layer, gray):
-    alpha = np.asarray(layer.layer.getchannel("A"))
-    y, x = np.nonzero((alpha > 0) & (np.asarray(layer.layer.convert("L")) < 100))
-    yy, xx = y + layer.paste_y, x + layer.paste_x
-    valid = (yy >= 0) & (xx >= 0) & (yy < gray.shape[0]) & (xx < gray.shape[1])
-    dark = gray[yy[valid], xx[valid]] < 100
-    return int(dark.sum()), int((dark & (alpha[y[valid], x[valid]] >= 24)).sum())
+    return _dark_background_ink_counts(layer, gray)
 
 
 def _role_trial(old, trial, gray, ctx, protected, reach):
@@ -819,7 +834,7 @@ def _role_trial(old, trial, gray, ctx, protected, reach):
             return placed
 
 
-def _recover_roles(ground, image, report, drawn):
+def _recover_roles(ground, image, report, drawn, *, ground_gray=None):
     import cv2
     from src.freeform_rows import replay
 
@@ -845,7 +860,7 @@ def _recover_roles(ground, image, report, drawn):
         if not new or new == style:
             continue
         if gray is None:
-            gray = cv2.cvtColor(ground, cv2.COLOR_RGB2GRAY)
+            gray = ground_gray() if ground_gray is not None else cv2.cvtColor(ground, cv2.COLOR_RGB2GRAY)
             protected = np.zeros_like(gray)
             for x, y, r, b in (*page.label_boxes, *page.panel_boxes, *page.untouched_boxes):
                 cv2.rectangle(protected, (int(x), int(y)), (int(r), int(b)), 1, -1)
@@ -898,6 +913,7 @@ def _contact_plans(plan, element, width, keep_angle=False):
     """좁은 자리에서는 어절 단위 줄바꿈과 작은 장평 보정을 먼저 비교한다."""
     from src.text_renderer import LINE_HEAD_FORBIDDEN, LINE_TAIL_FORBIDDEN
     from src.text_wrapping import (
+        adds_abbreviation_break,
         count_midword_breaks, count_name_breaks, count_single_char_lines,
         is_layout_equivalent, wrap_text_chars_loose, wrap_text_korean, wrap_text_seams,
     )
@@ -937,6 +953,7 @@ def _contact_plans(plan, element, width, keep_angle=False):
                     texts.append(wrap(source, plan.font_path, size, style, limit))
             for text in dict.fromkeys(texts):
                 if (not is_layout_equivalent(source, text)
+                        or adds_abbreviation_break(source, plan.text, text)
                         or count_name_breaks(source, text) > count_name_breaks(source, plan.text)):
                     continue
                 if keep_angle and (count_midword_breaks(source, text) > midword + 1
@@ -1064,7 +1081,7 @@ def _separate_edge(old, image, gray, page, others, gap):
             return placed, ctx
 
 
-def _resolve_contacts(ground, image, report, drawn, jobs, framed):
+def _resolve_contacts(ground, image, report, drawn, jobs, framed, *, ground_gray=None):
     """최종 알파가 겹친 쌍과 이웃에 붙은 좁은 말풍선의 여백 이탈을 다시 검사한다."""
     import cv2
     from src.alpha_contact import touches
@@ -1120,7 +1137,7 @@ def _resolve_contacts(ground, image, report, drawn, jobs, framed):
         if gray is None:
             if not np.array_equal(np.asarray(replay(ground, drawn)), np.asarray(image)):
                 return image
-            gray = cv2.cvtColor(ground, cv2.COLOR_RGB2GRAY)
+            gray = ground_gray() if ground_gray is not None else cv2.cvtColor(ground, cv2.COLOR_RGB2GRAY)
         others = tuple(o for i, (_, _, o) in enumerate(drawn) if i not in group)
         if len(group) == 1:
             old, e, row, job = items[0]
@@ -1153,6 +1170,28 @@ def _resolve_contacts(ground, image, report, drawn, jobs, framed):
             row.strategy = "separate_ink" if row.strategy == "none" else row.strategy + "+separate_ink"
         changed = True
     return replay(ground, drawn) if changed else image
+
+
+def _final_ground_gray(ground):
+    # 이 쪽의 지운 바탕에서 OpenCV가 변환한 회색조 배열만 그대로 공유한다.
+    if (type(ground) is not np.ndarray or ground.dtype != np.uint8
+            or ground.ndim != 3 or ground.shape[2] != 3 or not ground.flags.c_contiguous
+            or not ground.size):
+        return None
+    base = None
+
+    def read(*, private=False):
+        nonlocal base
+        if base is None:
+            import cv2
+
+            gray = cv2.cvtColor(ground, cv2.COLOR_RGB2GRAY)
+            if not private:
+                base = gray
+            return gray
+        return base.copy() if private else base
+
+    return read
 
 
 def _layout_locks(report, drawn):
@@ -1194,9 +1233,11 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
         if element.weight_choice in _WEIGHT_CHOICE_GAIN and element.font_style not in OWN_WEIGHT_STYLES:
             element.stroke_gain = _WEIGHT_CHOICE_GAIN[element.weight_choice]  # 번역 고치기에서 정한 굵기
     split_item_lines(page_data)
+    split_listed_texts(page_data)
     reclassify_outside_lettering(img_pil, page_data)
     screen_groups = screen_line_groups(page_data)
     unify_screen_styles(page_data, screen_groups)
+    match_listed_rows(page_data, screen_groups)
     screen_rows = {i for group in screen_groups for kind, i in group if kind == "freeform"}
     for i, text in enumerate(page_data.freeform_texts):
         if i not in screen_rows and text.font_style_reason == "pop_size_reference" and not text.user_edited:
@@ -1313,9 +1354,12 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
                                     shaped | locked_b, screen_rows | framed | locked_f)
         img_pil = _settle_plates(inpainted_image, page_gray, img_pil, report, drawn, geometries)
         img_pil = balance_final_ink(inpainted_image, img_pil, report, drawn)
-        img_pil = _recover_roles(inpainted_image, img_pil, report, drawn)
-        img_pil = _resolve_contacts(inpainted_image, img_pil, report, drawn, bubble_jobs, framed | screen_rows)
-        img_pil = _contain_final_layers(inpainted_image, img_pil, report, drawn, bubble_jobs, geometries)
+        ground_gray = _final_ground_gray(inpainted_image)
+        img_pil = _recover_roles(inpainted_image, img_pil, report, drawn, ground_gray=ground_gray)
+        img_pil = _resolve_contacts(inpainted_image, img_pil, report, drawn, bubble_jobs, framed | screen_rows,
+                                    ground_gray=ground_gray)
+        img_pil = _contain_final_layers(inpainted_image, img_pil, report, drawn, bubble_jobs, geometries,
+                                        ground_gray=ground_gray)
     return img_pil, report, drawn
 
 
@@ -1415,7 +1459,7 @@ def _boundary_variants(old, element, row, rect):
                 yield typeset_qa.render_plan(alt)
 
 
-def _contain_final_layers(ground, image, report, drawn, jobs, geometries):
+def _contain_final_layers(ground, image, report, drawn, jobs, geometries, *, ground_gray=None):
     """화면 끝의 옅은 알파까지 살리고 기존 안전 영역과 이웃을 다시 검사한다."""
     import cv2
     from src.alpha_contact import touches
@@ -1455,7 +1499,8 @@ def _contain_final_layers(ground, image, report, drawn, jobs, geometries):
         if not rect and row.final.outside_px:
             continue
         if gray is None:
-            gray = cv2.cvtColor(ground, cv2.COLOR_RGB2GRAY)
+            gray = (ground_gray(private=bool(page.panel_boxes)) if ground_gray is not None
+                    else cv2.cvtColor(ground, cv2.COLOR_RGB2GRAY))
             for box in page.panel_boxes:
                 left, top, right, bottom = map(int, box)
                 gray[max(0, top):max(0, bottom), max(0, left):max(0, right)] = 255

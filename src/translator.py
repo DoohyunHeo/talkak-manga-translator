@@ -253,6 +253,27 @@ _CHECK_CONTEXT = 2
 
 # skip 표시 대신 이 문구를 번역으로 적어 보낸 답도 번역하지 않을 대사로 본다
 _UNTRANSLATABLE_ANSWERS = {"번역 불가", "(번역 불가)"}
+# 깨진 글자 자리에 모델이 말 대신 괄호로 적어 넣은 안내 문구. 원문이 그런 뜻을 적은 글이면 번역이므로 둔다
+_FAILURE_CORE = r"(?:\ubc88\uc5ed|\ud310\ub3c5|\ud574\ub3c5|\uc778\uc2dd|\uc2dd\ubcc4)\s*\ubd88\uac00(?:\ub2a5)?"
+_FAILURE_PAIRS = (("<", ">"), ("\uff1c", "\uff1e"), ("\u3008", "\u3009"), ("\u300a", "\u300b"),
+                  ("[", "]"), ("\uff3b", "\uff3d"), ("\u3010", "\u3011"), ("(", ")"), ("\uff08", "\uff09"))
+_FAILURE_NOTE = re.compile(
+    "|".join(re.escape(left) + rf"\s*{_FAILURE_CORE}\s*" + re.escape(right) for left, right in _FAILURE_PAIRS)
+)
+# 명시적으로 인용된 리터럴을 보호할 때만 느슨한 조건을 쓰고, 삭제에는 쓰지 않는다.
+_FAILURE_LITERAL = re.compile(
+    rf"[{re.escape(''.join(left for left, _ in _FAILURE_PAIRS))}]?\s*{_FAILURE_CORE}\s*"
+    rf"[{re.escape(''.join(right for _, right in _FAILURE_PAIRS))}]?"
+)
+_SOURCE_KOREAN_FAILURE = re.compile(rf"(?<!\w){_FAILURE_CORE}(?!\w)")
+_SOURCE_FAILURE = re.compile("不可|不能|不明")
+
+
+def _is_failure_note(text: str, source: str) -> bool:
+    if not source or not _FAILURE_NOTE.fullmatch(text) or _SOURCE_FAILURE.search(source):
+        return False
+    literal = "".join(text[1:-1].split())
+    return not any("".join(match[0].split()) == literal for match in _SOURCE_KOREAN_FAILURE.finditer(source))
 
 
 def _normalize_ellipsis(text: str) -> str:
@@ -270,11 +291,45 @@ _SOURCE_QUOTES = re.compile("[「」『』\"'“”‘’〝〟]")
 _SOURCE_LATIN_TAIL = re.compile(r"(?:[/／|｜]\s*[A-Za-z]{1,2}|(?<=[ぁ-ゖァ-ヺ一-鿿])[a-vx-z])\s*$")
 
 
-# 한자 본문의 후리가나를 번역문에 괄호로 덧붙인 것 — 괄호 병기는 로마자 약어 뒤에만 둔다
-_HANGUL_GLOSS = re.compile(r"(?<=[가-힣])\s?[(（][가-힣 ]{1,12}[)）]")
+# 번역문 속 한글 괄호 — 한자 후리가나의 소리를 덧붙인 것이면 뺀다 (괄호 병기는 로마자 약어 뒤에만 둔다)
+_HANGUL_GLOSS = re.compile(r"(?<=[가-힣])\s?[(（]([가-힣 ]{1,12})[)）]")
 # 회차 제목 — 글자 인식이 第를 놓쳐도 '제○화'로 (○話 → 제○화)
 _SOURCE_EPISODE = re.compile(r"^[^\w第]*(\d+)\s*話")
 _COLON = re.compile(r"\s*[:：]\s*")
+_COLON_URL = re.compile(
+    r"(?i)(?<![a-z0-9+.-])(?:[a-z][a-z0-9+.-]*[:：]//|(?:mailto|tel|urn)[:：]|www\.)"
+    r"[^\s<>\"'\u2018\u2019\u201c\u201d\u300c-\u300f]+"
+    r"|(?<![a-z0-9.-])(?:[a-z0-9][a-z0-9-]{0,62}\.)+[a-z]{2,63}[:：]\d{1,5}(?!\d)"
+)
+
+
+def _repair_added_colons(text: str) -> str:
+    """원문에 없는 쌍점을 띄어쓰기로 — 시각·비율(3:2)과 주소에 든 쌍점은 둔다."""
+    if not _COLON.search(text):
+        return text
+    urls = tuple(m.span() for m in _COLON_URL.finditer(text))
+
+    def repair(match):
+        begin, end = match.span()
+        if begin and end < len(text) and text[begin - 1].isdecimal() and text[end].isdecimal():
+            return match[0]
+        delimit = begin + len(match[0]) - len(match[0].lstrip())
+        if any(start <= delimit < stop for start, stop in urls):
+            return match[0]
+        return " "
+
+    updated = _COLON.sub(repair, text)
+    return text if updated == text else " ".join(updated.split())
+
+
+def _drop_ruby_gloss(text: str, readings: Sequence[str]) -> str:
+    """한자 후리가나의 소리를 그대로 덧붙인 괄호만 뺀다 — 뜻이나 말버릇을 적은 괄호는 둔다."""
+    pairs = [request_text(str(pair)).partition("(") for pair in readings]
+    sounds = [reading.rstrip(")") for base, _, reading in pairs if reading and not base.isascii()]
+    return _HANGUL_GLOSS.sub(
+        lambda m: "" if any(sounds_like(m[1].replace(" ", ""), sound) for sound in sounds) else m[0], text)
+
+
 # 공백이나 문자열 끝 앞에서 물결표에 붙은 마침표를 제거한다.
 _WAVE_PERIOD = re.compile(r"([~〜～])\.+(?=\s|$)")
 # 공백·닫는 따옴표나 문자열 끝 앞에서 말줄임표에 붙은 마침표를 제거한다 — 만화 대사는 말줄임표로 끝난 말에 마침표를 찍지 않는다.
@@ -295,7 +350,7 @@ def _question_marks(text: str) -> str:
 
 
 # 연속된 느낌표 뒤에 물음표가 붙으면 물음표·느낌표 순으로 바꾸고 각각의 개수는 유지한다.
-_EXCLAIM_QUESTION = re.compile("([!！]+)([?？]+)")
+_EXCLAIM_QUESTION = re.compile(r"[!！][!！?？]*[?？]")
 # 촉음으로 끝난 짧은 가나 원문을 판별한다. 이 조건의 번역에 있는 끝 마침표는 느낌표로 바꾼다.
 _CLIPPED_CRY = re.compile(r"^[ぁ-ゖァ-ヺー〜~]{1,5}[っッ]$")
 _END_PERIOD = re.compile(r"(?<![.…⋯])\.$")
@@ -303,37 +358,55 @@ _END_PERIOD = re.compile(r"(?<![.…⋯])\.$")
 
 def _question_first(text: str) -> str:
     """'!?'·'!!?'처럼 느낌표 뒤에 붙은 물음표를 앞으로 ('?!'·'?!!')."""
-    return _EXCLAIM_QUESTION.sub(lambda m: "?" * len(m.group(2)) + "!" * len(m.group(1)), text)
+    def ordered(match):
+        run = match[0]
+        questions = run.count("?") + run.count("？")
+        return "?" * questions + "!" * (len(run) - questions)
+
+    return _EXCLAIM_QUESTION.sub(ordered, text)
 # 번역문에 섞인 한자 — 소리대로 바꿀 수 없어 의심 대사 확인에만 싣는다 (check_notes)
 _HANJA = re.compile("[㐀-䶿一-鿿々〆]")
 
 
 def clean_translation(original: str, text: str, readings: Sequence[str] = ()) -> str:
-    """번역문을 원문 부호에 맞춘다 — 공백·말줄임표 정리, 전각 물결표는 반각으로, 원문에 없는 감싼 따옴표·끝 로마자 조각·쌍점,
-    한자 후리가나를 옮긴 괄호 병기, 물결표·말줄임표 뒤 마침표, 늘인 소리 뒤 쉼표를 빼고, 묻는 꼴 끝의 마침표를 물음표로,
+    """번역문을 원문 부호에 맞춘다 — 공백·말줄임표 정리, 전각 물결표는 반각으로, 못 읽었다는 안내 문구, 원문에 없는 감싼 따옴표·끝 로마자 조각·
+    쌍점, 한자 후리가나를 옮긴 괄호 병기, 물결표·말줄임표 뒤 마침표, 늘인 소리 뒤 쉼표를 빼고, 묻는 꼴 끝의 마침표를 물음표로,
     '!?'를 '?!'로, 촉음으로 끊긴 짧은 비명 끝의 마침표를 느낌표로, 第가 빠진 회차 제목에 '제'를 붙인다. 짧은 본용언 뒤에
     띄어 쓴 보조용언은 붙인다."""
     text = _WAVE_PERIOD.sub(r"\1", _normalize_ellipsis(" ".join(str(text or "").split()).replace("～", "~")))
     text = _ELLIPSIS_PERIOD.sub("⋯", text)
     text = attach_auxiliaries(_question_first(_question_marks(_MARK_COMMA.sub(r"\1", text))))
     source = request_text(original or "").strip()
+    if text not in _UNTRANSLATABLE_ANSWERS and _is_failure_note(text, source):
+        return ""
     if not text or not source:
         return text
     if _CLIPPED_CRY.match(source):
         text = _END_PERIOD.sub("!", text)
+    before_structure = text
     if not re.search("[:：]", source):
         # 채팅 이름 뒤에 모델이 붙인 쌍점 — 원문은 띄어쓰기로만 가른다
-        text = _COLON.sub(" ", text).strip()
-    if not re.search("[(（]", source) and any(not request_text(str(pair)).split("(")[0].isascii() for pair in readings or ()):
-        text = _HANGUL_GLOSS.sub("", text)
+        text = _repair_added_colons(text)
+    # 원문의 읽기 정보만으로는 번역문 괄호가 어느 말에 딸리는지 알 수 없다.
+    if readings and not re.search("[(（]", source):
+        text = _drop_ruby_gloss(text, readings)
     episode = _SOURCE_EPISODE.match(source)
     if episode:
-        text = re.sub(rf"(?<![제\d]){episode.group(1)}\s*화", f"제{episode.group(1)}화", text, count=1)
+        number = episode.group(1)
+        title = f"제{number}화"
+        text, prefixed = re.subn(rf"(?<![가-힣\d])제\s*{number}\s*화", title, text, count=1)
+        if not prefixed:
+            text = re.sub(rf"(?<![제\d]){number}\s*화", title, text, count=1)
     if not _SOURCE_QUOTES.search(source):
         for left, right in _WRAPPING_QUOTES:
             inner = text[len(left):-len(right)] if len(text) > 2 else ""
             if text.startswith(left) and text.endswith(right) and inner.strip() and left not in inner and right not in inner:
-                text = inner.strip()
+                inner = inner.strip()
+                if _FAILURE_LITERAL.fullmatch(inner):
+                    break
+                if any(inner.startswith(a) and inner.endswith(b) for a, b in _WRAPPING_QUOTES):
+                    break
+                text = inner
                 break
     tail = _SOURCE_LATIN_TAIL.search(source)
     if tail:
@@ -345,6 +418,13 @@ def clean_translation(original: str, text: str, readings: Sequence[str] = ()) ->
             previous = text[-len(letters) - 1] if len(text) > len(letters) else "A"
             if text.endswith(letters) and not (previous.isascii() and previous.isalnum()):
                 text = text[:-len(letters)].rstrip()
+    if text != before_structure:
+        # 위에서 덜어 낸 자리가 말끝이 되었을 수 있어 문장부호를 한 번 더 고른다
+        text = _WAVE_PERIOD.sub(r"\1", _normalize_ellipsis(text))
+        text = _ELLIPSIS_PERIOD.sub("⋯", text)
+        text = _question_first(_question_marks(_MARK_COMMA.sub(r"\1", text)))
+        if _CLIPPED_CRY.match(source):
+            text = _END_PERIOD.sub("!", text)
     return text
 
 
@@ -372,7 +452,7 @@ def _request_with_retry(session: TranslationSession, prompt_builder: Callable[[]
             if attempt == MAX_ATTEMPTS - 1:
                 raise
             delay = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]
-            logger.info(f"번역 요청 오류 (시도 {attempt + 1}/{MAX_ATTEMPTS}): {e}. {delay}초 후 재시도...")
+            logger.info(f"번역 요청 오류 (시도 {attempt + 1}/{MAX_ATTEMPTS}). {delay}초 후 재시도...")
             if callback:
                 callback(ProgressEvent(
                     PipelinePhase.TRANSLATION, 0, 0,
@@ -397,7 +477,7 @@ class KeyedItems(dict):
         self.look = dict(look or {})
         self.groups = []
 
-    def join_parts(self, changed=None):
+    def join_parts(self, changed=None, *, fail_incomplete=True):
         """조각이 모두 끝난 글만 합치고, 빠진 답이 있으면 원래 글을 재시도 대상으로 둔다."""
         for element, parts in self.groups:
             if _has_manual_answer(element):
@@ -407,8 +487,9 @@ class KeyedItems(dict):
                 continue
             if any(p.needs_translation or (p.translation_status == TranslationStatus.TRANSLATED
                                           and not p.translated_text) for p in requested):
-                element.translated_text = None
-                element.translation_status = TranslationStatus.FAILED
+                if fail_incomplete:
+                    element.translated_text = None
+                    element.translation_status = TranslationStatus.FAILED
             elif not requested or any(p.translation_status == TranslationStatus.EXCLUDED for p in requested):
                 # 제외된 조각만 원문으로 다시 그리지 않고, 해당 글 전체의 원래 그림을 남긴다.
                 element.translated_text = None
@@ -509,15 +590,26 @@ def _echoes_original(original: str, text: str) -> bool:
     return bool(source) and not _has_japanese(source) and source.casefold() == _echo_text(text).casefold()
 
 
-def _apply_translations(structured: dict, keyed_items: Dict[str, TextElement], dictionary=None) -> List[str]:
+def _apply_translations(structured: dict, keyed_items: Dict[str, TextElement], dictionary=None, *,
+                        accepted_keys=None) -> List[str]:
     """채택한 답의 번호만 돌려준다. 일본어 원문을 그대로 보낸 답은 기존의 누락 재요청에 맡긴다."""
+    records = structured.get("translations") if isinstance(structured, dict) else None
+    if not isinstance(records, list):
+        return []
     answered = []
     accepted = set()
     unknown = 0
-    for item in (structured or {}).get("translations", []) or []:
-        if not isinstance(item, dict):
+
+    def accept(key):
+        answered.append(key)
+        accepted.add(key)
+        if accepted_keys is not None:
+            accepted_keys.add(key)
+
+    for item in records:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
             continue
-        key = str(item.get("id", "")).strip()
+        key = item["id"].strip()
         element = keyed_items.get(key)
         if element is None:
             unknown += 1
@@ -525,12 +617,16 @@ def _apply_translations(structured: dict, keyed_items: Dict[str, TextElement], d
         if key in accepted:
             continue
         if _has_manual_answer(element):
-            answered.append(key)
-            accepted.add(key)
+            accept(key)
             continue
+        skip = item.get("skip")
         raw = item.get("text")
+        if ((skip is not None and not isinstance(skip, bool))
+                or (raw is not None and not isinstance(raw, str))
+                or ("text" not in item and skip is not True)):
+            continue
         text = clean_translation(element.original_text, raw, element.furigana or ())
-        excluded = (item.get("skip") or not text or text in _UNTRANSLATABLE_ANSWERS
+        excluded = (skip or not text or text in _UNTRANSLATABLE_ANSWERS
                     or _echoes_original(element.original_text, text))
         if not excluded and _japanese_echo(element.original_text, raw, text):
             if not _keeps_dictionary_original(element.original_text, dictionary):
@@ -544,8 +640,7 @@ def _apply_translations(structured: dict, keyed_items: Dict[str, TextElement], d
             element.translation_status = TranslationStatus.TRANSLATED
             element.breaks_choice = None
             element.auto_text = None
-        answered.append(key)
-        accepted.add(key)
+        accept(key)
     if unknown:
         logger.warning(f"번역 응답에 알 수 없는 번호 {unknown}개가 있습니다")
     return answered
@@ -637,10 +732,9 @@ def translate_items(session: TranslationSession, keyed_items: Dict[str, TextElem
     def ask(items, note):
         structured = _request_with_retry(session, lambda: _build_prompt(session, items, note(), dictionary),
                                          callback, should_stop)
-        got = set(_apply_translations(structured, items, dictionary))
+        got = _apply_translations(structured, items, dictionary, accepted_keys=answered)
         if items and not got:
             logger.warning(f"번역 응답 {len(items)}개에 채택할 답이 없습니다")
-        return got
 
     if not isinstance(keyed_items, KeyedItems):
         keyed_items = KeyedItems(keyed_items)
@@ -649,12 +743,12 @@ def translate_items(session: TranslationSession, keyed_items: Dict[str, TextElem
         return
     answered = set()
     try:
-        answered |= ask(waiting, batch_note)
+        ask(waiting, batch_note)
         missing = waiting.subset(key for key, element in waiting.items()
                                  if key not in answered and not _has_manual_answer(element))
         if missing:
             if should_stop and should_stop():
-                return
+                raise _TranslationStopped
             logger.info(f"누락된 번역 {len(missing)}개를 새 대화로 재요청: {list(missing)[:10]}")
             if callback:
                 callback(ProgressEvent(
@@ -663,14 +757,17 @@ def translate_items(session: TranslationSession, keyed_items: Dict[str, TextElem
                     extras={"missing_retry": len(missing)},
                 ))
             # 빠진 대사는 새 대화로 다시 보낸다 (지침·사전·빠진 대사만)
-            answered |= ask(missing, batch_note)
-    except _TranslationStopped:
-        return  # 받은 대사는 이미 반영됨. 남은 것만 다음 실행에서 요청한다.
-    except TranslationUnavailable:
-        raise
+            ask(missing, batch_note)
+    except (_TranslationStopped, TranslationUnavailable) as error:
+        if answered:
+            changed = {id(keyed_items[key]) for key in answered}
+            keyed_items.join_parts(changed, fail_incomplete=False)
+        if isinstance(error, TranslationUnavailable):
+            raise
+        return
     except Exception as e:
         # 첫 응답을 받은 뒤 빠진 항목 요청만 실패했으면 받은 번역은 그대로 둔다
-        logger.error(f"번역 요청 실패 ({MAX_ATTEMPTS}회 시도): {e}")
+        logger.error(f"번역 요청 실패 ({MAX_ATTEMPTS}회 시도)")
 
     failed = [key for key, element in waiting.items() if key not in answered and not _has_manual_answer(element)]
     for key in failed:
@@ -885,7 +982,7 @@ def check_items(session: TranslationSession, keyed_items: KeyedItems, prompt: st
     except TranslationTimeout:
         logger.warning(f"의심 대사 확인이 {limit_sec}초 안에 오지 않아 지금 번역을 그대로 씁니다")
     except Exception as e:  # noqa: BLE001 — 확인은 다듬기일 뿐, 실패해도 번역은 멈추지 않는다
-        logger.warning(f"의심 대사 확인을 받지 못해 지금 번역을 그대로 씁니다: {e}")
+        logger.warning("의심 대사 확인을 받지 못해 지금 번역을 그대로 씁니다")
     return None
 
 
@@ -958,19 +1055,19 @@ def apply_review(structured: dict, keyed_items: KeyedItems, dictionary=None, may
             if _japanese_echo(element.original_text, raw, text):
                 continue
             if before is not None and _adds_content(element.original_text or "", before, text):
-                logger.info(f"{label} {key}:원문에 없는 말을 더한 고침은 받지 않습니다 — {before} → {text}")
+                logger.info("번역 검토: 원문에 없는 말을 더한 고침은 받지 않습니다")
                 continue
             if _adds_question(element.original_text, before, text):
-                logger.info(f"{label} {key}:원문에 없는 물음표를 붙인 고침은 받지 않습니다 — {before} → {text}")
+                logger.info("번역 검토: 원문에 없는 물음표를 붙인 고침은 받지 않습니다")
                 continue
             dropped = [target for _, target in (dictionary_terms(dictionary, [request_text(element.original_text)])
                                                 if before else [])
                        if target in before and target not in text]
             if dropped:
-                logger.info(f"{label} {key}:사전 표기를 뺀 고침은 받지 않습니다({', '.join(dropped)}) — {before} → {text}")
+                logger.info(f"번역 검토: 사전 표기 {len(dropped)}개를 뺀 고침은 받지 않습니다")
                 continue
             if _PRONOUN_SOUND.search(text) and not _PRONOUN_SOUND.search(before or ""):
-                logger.info(f"{label} {key}:대명사를 소리대로 옮긴 고침은 받지 않습니다 — {before} → {text}")
+                logger.info("번역 검토: 대명사를 소리대로 옮긴 고침은 받지 않습니다")
                 continue
             element.translated_text = text
             element.translation_status = TranslationStatus.TRANSLATED
@@ -1012,12 +1109,12 @@ def polish_items(session: TranslationSession, keyed_items: KeyedItems, dictionar
         logger.warning(f"번역 다듬기가 {limit_sec}초 안에 오지 않아 받은 번역을 그대로 씁니다")
         return []
     except Exception as e:  # noqa: BLE001 — 다듬기일 뿐, 실패해도 번역은 멈추지 않는다
-        logger.warning(f"번역 다듬기를 받지 못해 받은 번역을 그대로 씁니다: {e}")
+        logger.warning("번역 다듬기를 받지 못해 받은 번역을 그대로 씁니다")
         return []
     changes = apply_review(structured, done, dictionary, may_exclude=False, label="번역 다듬기")
     keyed_items.join_parts()
     for key, old, new, reason in changes:
-        logger.info(f"번역 다듬기 {key}: {old} → {new} ({reason})")
+        logger.info("번역 다듬기를 적용했습니다")
     return changes
 
 
@@ -1057,7 +1154,7 @@ def request_shorter(session: TranslationSession, items: List[dict], dictionary=N
         logger.warning(f"짧은 번역이 {limit_sec}초 안에 오지 않아 지금 번역을 그대로 씁니다")
         return {}, {"status": "timeout", "seconds": round(time.time() - started, 1)}
     except Exception as e:  # noqa: BLE001 — 다듬기일 뿐, 실패하면 지금 번역을 그대로 쓴다
-        logger.warning(f"짧은 번역을 받지 못해 지금 번역을 그대로 씁니다: {e}")
+        logger.warning("짧은 번역을 받지 못해 지금 번역을 그대로 씁니다")
         return {}, {"status": "failed", "seconds": round(time.time() - started, 1)}
     known = {item["id"]: item["element"] for item in items}
     out: Dict[str, List[str]] = {}
@@ -1100,7 +1197,7 @@ def confirm_shorter(session: TranslationSession, items: List[dict],
         logger.warning(f"줄인 번역 확인이 {limit_sec}초 안에 오지 않아 새 낱말이 든 대안은 쓰지 않습니다")
         return None, {"status": "timeout", "seconds": round(time.time() - started, 1)}
     except Exception as e:  # noqa: BLE001 — 확인을 못 받으면 확인이 필요한 대안은 쓰지 않는다
-        logger.warning(f"줄인 번역 확인을 받지 못해 새 낱말이 든 대안은 쓰지 않습니다: {e}")
+        logger.warning("줄인 번역 확인을 받지 못해 새 낱말이 든 대안은 쓰지 않습니다")
         return None, {"status": "failed", "seconds": round(time.time() - started, 1)}
     verdicts = {str(v.get("id", "")).strip(): str(v.get("verdict", "")).strip().upper().startswith("OK")
                 for v in (structured or {}).get("verdicts", []) or [] if isinstance(v, dict)}
@@ -1131,7 +1228,7 @@ def request_break_marks(session: TranslationSession, texts: Dict[str, str],
         logger.warning(f"끊어 읽기 표시가 {limit_sec}초 안에 오지 않아 이 묶음은 표시 없이 둡니다")
         return {}, {"status": "timeout", "seconds": round(time.time() - started, 1)}
     except Exception as e:  # noqa: BLE001 — 다듬기일 뿐, 실패하면 표시 없이 둔다
-        logger.warning(f"끊어 읽기 표시를 받지 못해 이 묶음은 표시 없이 둡니다: {e}")
+        logger.warning("끊어 읽기 표시를 받지 못해 이 묶음은 표시 없이 둡니다")
         return {}, {"status": "failed", "seconds": round(time.time() - started, 1)}
     out: Dict[str, str] = {}
     changed = 0
@@ -1253,8 +1350,8 @@ class TranslationPool:
     def check(self):
         """번역 CLI와 지침을 미리 확인한다 — 못 찾으면 쪽을 읽기 전에 알린다."""
         session = self._factory()
-        logger.info("번역 CLI 준비: %s — %s (model=%s, effort=%s) · 요청은 동시에 %d개까지",
-                    getattr(session, "name", "번역 CLI"), session.executable, session.model or "기본",
+        logger.info("번역 CLI 준비: %s (model=%s, effort=%s) · 요청은 동시에 %d개까지",
+                    getattr(session, "name", "번역 CLI"), session.model or "기본",
                     session.effort or "기본", self.size)
         session.close()
 
@@ -1315,7 +1412,7 @@ class TranslationPool:
             session.key = f"{key} 다듬기"
             changes = polish_items(session, keyed_items, self.dictionary)
         except Exception as e:  # noqa: BLE001 — 다듬기일 뿐, 실패해도 받은 번역을 그대로 쓴다
-            logger.warning(f"번역 다듬기를 하지 못해 받은 번역을 그대로 씁니다: {e}")
+            logger.warning("번역 다듬기를 하지 못해 받은 번역을 그대로 씁니다")
         finally:
             if session is not None:
                 session.close()
@@ -1368,7 +1465,7 @@ class TranslationPool:
             try:
                 structured = future.result()
             except Exception as e:  # noqa: BLE001 — 확인 실패는 번역을 멈추지 않는다
-                logger.warning(f"의심 대사 확인 실패 — 지금 번역을 그대로 씁니다: {e}")
+                logger.warning("의심 대사 확인 실패 — 지금 번역을 그대로 씁니다")
                 continue
             if not structured:
                 continue
@@ -1381,7 +1478,7 @@ class TranslationPool:
             fixed = {change[0] for change in applied}
             for key, (text, status) in later.items():
                 if key in fixed:
-                    logger.info(f"의심 대사 확인 {key}: 짧은 번역 '{text}' 대신 확인이 고친 번역을 씁니다")
+                    logger.info("의심 대사 확인에서 고친 번역을 짧은 대안 대신 씁니다")
                 else:
                     subset[key].translated_text, subset[key].translation_status = text, status
             changes += applied

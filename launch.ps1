@@ -40,6 +40,28 @@ $Clis = [ordered]@{
     agy    = @{ Menu = 'Gemini (Antigravity)'; Name = 'Antigravity CLI'; Account = '구글'; Mb = 270; Login = @(); Check = @('models') }
 }
 
+function Open-LauncherAnchor([string]$path) {
+    return [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+}
+
+function Enter-LauncherLock([string]$path) {
+    $lease = Open-LauncherAnchor $path
+    try {
+        # 패키지 파일 끝을 넘는 고정 바이트를 잠가 일반 읽기를 막지 않는다.
+        $offset = [long]1048576
+        if ($lease.Length -ge $offset) { throw 'The launcher lock anchor is unexpectedly large.' }
+        $lease.Lock($offset, [long]1)
+        return $lease
+    } catch {
+        $cause = $_.Exception
+        while ($null -ne $cause.InnerException) { $cause = $cause.InnerException }
+        try { $lease.Dispose() } catch {}
+        # ERROR_LOCK_VIOLATION은 잠금이 이미 잡혀 있음을 뜻한다. 다른 I/O 오류는 그대로 올려 실행을 막는다.
+        if ($cause -is [IO.IOException] -and ($cause.HResult -band 0xffff) -eq 33) { return $null }
+        throw
+    }
+}
+
 function Write-Step([string]$text) {
     Write-Host ''
     Write-Host $text -ForegroundColor Cyan
@@ -331,27 +353,39 @@ function Confirm-Install {
     }
 }
 
+$installLease = $null
 try {
-    if (-not (Confirm-Install)) {
-        Write-Host '설치하지 않고 닫습니다.'
-        exit 0
+    try {
+        $installLease = Enter-LauncherLock $Requirements
+        if ($null -eq $installLease) {
+            Write-Host '이 설치 경로에서 프로그램이 이미 준비 또는 실행 중입니다. 기존 창을 이용해 주세요.'
+            exit 2
+        }
+        if (-not (Confirm-Install)) {
+            Write-Host '설치하지 않고 닫습니다.'
+            exit 0
+        }
+        $choice = ''
+        if (-not @(Get-InstalledClis).Count) {
+            $choice = Select-Cli @($Clis.Keys) '번역에 쓸 AI를 고르세요. 고른 AI의 구독 계정이 있어야 합니다.'
+        }
+        Initialize-Python
+        Install-Packages
+        Initialize-TranslationCli $choice
+    } catch {
+        Write-Host ''
+        Write-Host "문제가 생겨 멈췄습니다: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host '다시 실행하면 끝난 단계는 건너뛰고 이어서 합니다.'
+        exit 1
     }
-    $choice = ''
-    if (-not @(Get-InstalledClis).Count) {
-        $choice = Select-Cli @($Clis.Keys) '번역에 쓸 AI를 고르세요. 고른 AI의 구독 계정이 있어야 합니다.'
-    }
-    Initialize-Python
-    Install-Packages
-    Initialize-TranslationCli $choice
-} catch {
-    Write-Host ''
-    Write-Host "문제가 생겨 멈췄습니다: $($_.Exception.Message)" -ForegroundColor Red
-    Write-Host '다시 실행하면 끝난 단계는 건너뛰고 이어서 합니다.'
-    exit 1
-}
 
-Write-Step '[4/4] 시작합니다. 브라우저에 화면이 열립니다.'
-Write-Note '이 창을 닫으면 프로그램도 꺼집니다.'
-Write-Host ''
-& $Python (Join-Path $PSScriptRoot 'main.py')
-exit $LASTEXITCODE
+    Write-Step '[4/4] 시작합니다. 브라우저에 화면이 열립니다.'
+    Write-Note '이 창을 닫으면 프로그램도 꺼집니다.'
+    Write-Host ''
+    & $Python (Join-Path $PSScriptRoot 'main.py')
+    exit $LASTEXITCODE
+} finally {
+    if ($null -ne $installLease) {
+        try { $installLease.Dispose() } catch {}
+    }
+}

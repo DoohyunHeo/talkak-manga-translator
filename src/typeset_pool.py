@@ -80,6 +80,9 @@ def _send(stream, obj):
     stream.flush()
 
 
+RESULT_STOPPED = object()  # 멈춰 달라고 해서 식자하지 않은 쪽
+
+
 _Token = namedtuple("_Token", ("form", "tag", "start", "len", "oov"))
 
 
@@ -234,7 +237,8 @@ class TypesetPool:
                 continue
         return jobs
 
-    def result(self, jobs, page, image):
+    def result(self, jobs, page, image, *, should_stop=None):
+        """쪽의 (그림, 보고) — 작업자가 하지 못한 쪽은 여기서 그리고, 그 전에 멈춰 달라고 했으면 RESULT_STOPPED."""
         from src import break_marks, page_drawer
 
         if id(page) in jobs:
@@ -260,6 +264,8 @@ class TypesetPool:
             if valid:
                 report.log()
                 return final, report
+        if should_stop is not None and should_stop():
+            return RESULT_STOPPED
         return page_drawer.render_page_text(image, page, final_ground=True)
 
     def close(self):

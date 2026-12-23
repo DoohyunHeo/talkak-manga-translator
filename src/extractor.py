@@ -147,6 +147,7 @@ def extract_text_properties(models, batch_images_rgb, text_items, stats=None, cl
         all_ocr_results = models["ocr"](crops_for_ocr)
         split, confidence = [False] * len(crops_for_ocr), [None] * len(crops_for_ocr)
     unsure_below = config.UNSURE_READING_LEVELS[config.ARTWORK_FILTER]
+    lone_kana = config.LONE_KANA_LEVELS[config.ARTWORK_FILTER]
     ocr_elapsed = time.perf_counter() - started
     # 뒤의 두 모델에는 남길 조각만, 본문 판독과 같은 순서로 보낸다.
     # 모델 오류 시 종전처럼 통계를 건드리지 않도록 성공한 뒤에 합친다.
@@ -169,14 +170,19 @@ def extract_text_properties(models, batch_images_rgb, text_items, stats=None, cl
             # 컬러 일러스트를 텍스트로 오인하면 그림을 지우고 글자를 식자하는
             # 사고가 난다. 만화 글자는 컬러 페이지에서도 저채도이므로
             # 고채도 크롭은 그림으로 판정해 버린다.
-            logger.info(f"Filtered high-saturation (artwork-like) text box: '{ocr_text[:12]}'")
+            logger.info("채도가 높아 그림으로 판정한 글자 상자를 뺍니다")
             dropped["artwork"] += 1
             continue
         # 탐지 점수가 설정의 문턱(ARTWORK_FILTER)보다 낮고 세 판독(CPT·Supernova·VL)이 모두 엇갈린 상자는 그림
         # 선·낙서·효과음을 글자로 잡은 것으로 본다 — 번역하면 그림을 지우고 엉뚱한 글을 얹는다. 점수가 낮아도 둘 이상이
         # 같거나 닮게 읽은 상자(작은 대사·이름표·손글씨)는 둔다 (ocr_ensemble.readings_split)
         if split[i] and item.get("score", 1.0) < config.ARTWORK_FILTER_LEVELS[config.ARTWORK_FILTER]:
-            logger.info(f"탐지 점수 {item['score']:.2f}에 판독이 모두 엇갈린 상자를 그림으로 보고 뺍니다: '{ocr_text[:12]}'")
+            logger.info(f"탐지 점수 {item['score']:.2f}에 판독이 모두 엇갈린 상자를 그림으로 보고 뺍니다")
+            dropped["artwork"] += 1
+            continue
+        if (read is not None and item.get("score", 1.0) < lone_kana[0] and _lone_kana(ocr_text)
+                and (confidence[i] is None or confidence[i] < lone_kana[1]) and not _beside_text(item, text_items)):
+            logger.info(f"탐지 점수 {item['score']:.2f}에 가나 한 글자로 흐리게 읽힌 상자를 그림으로 보고 뺍니다")
             dropped["artwork"] += 1
             continue
         kept.append((item, ocr_text, split[i], confidence[i]))
@@ -248,6 +254,28 @@ def _unsure_reading(confidence, split, score, below):
     if confidence is None:
         return False
     return confidence < below[0] or (split and score < _UNSURE_SPLIT_MAX_SCORE and confidence < below[1])
+
+
+def _lone_kana(text):
+    """부호와 장음을 빼면 가나 한 글자만 남는 판독인가 — 눈·코·귀·얼굴의 짧은 선은 셋 모두 같은 가나로 읽히기도 해,
+    판독이 엇갈리는지만으로는 가릴 수 없다."""
+    letters = [ch for ch in unicodedata.normalize("NFKC", text) if ch.isalnum() and ch != "ー"]
+    return len(letters) == 1 and "ぁ" <= letters[0] <= "ヺ"
+
+
+def _beside_text(item, items):
+    """글자 하나 안쪽 거리에 다른 글자 상자가 있는가 — 한 대사에서 떨어져 잡힌 첫 글자·끝 글자는 그림이 아니다.
+    같은 자리를 말풍선 안·밖 두 분류로 다 잡은 상자는 세지 않는다."""
+    x1, y1, x2, y2 = (float(v) for v in item["box"])
+    reach = max(x2 - x1, y2 - y1)
+    for other in items:
+        if other is item or other["page_idx"] != item["page_idx"]:
+            continue
+        left, top, right, bottom = (float(v) for v in other["box"])
+        same = x1 < (left + right) / 2 < x2 and y1 < (top + bottom) / 2 < y2
+        if not same and max(left - x2, x1 - right, top - y2, y1 - bottom) < reach:
+            return True
+    return False
 
 
 def _is_probably_artwork(crop_pil):

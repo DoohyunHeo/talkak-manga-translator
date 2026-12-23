@@ -133,7 +133,7 @@ export type FontChoice = {
 }
 
 export type Settings = {
-  translation_backend: string // auto / antigravity / claude / codex
+  translation_backend: string // 선택값: auto / antigravity / claude / codex
   translation_choices: Choice[]
   translation_active: string | null // 지금 실제로 쓰는 CLI
   translation_models: Record<string, string>

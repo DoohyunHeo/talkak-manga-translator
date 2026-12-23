@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useRef, useState, type FormEvent } from 'react'
 import { Prose } from '../Prose'
 import { ApiError, post, type Book } from '../api'
 import { useApp } from '../App'
@@ -13,30 +13,38 @@ export function Home({ manual }: { manual: boolean }) {
   const [path, setPath] = useState('')
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
+  const importing = useRef(false)
   const [naming, setNaming] = useState(false)
   useDocumentTitle(books.length || shelfFolders.length ? '책장' : '')
 
-  const submit = async (event: FormEvent) => {
-    event.preventDefault()
-    if (!path.trim()) {
-      setError('원고 폴더 경로를 입력하세요.')
-      return
-    }
+  const runImport = async (action: () => Promise<void>, onError: (error: unknown) => void) => {
+    if (importing.current) return
+    importing.current = true
     setBusy(true)
     try {
-      await openFolder(path.trim())
+      await action()
     } catch (e) {
-      setError((e as Error).message)
+      onError(e)
     } finally {
+      importing.current = false
       setBusy(false)
     }
   }
 
-  const pick = async () => {
-    setBusy(true)
-    await pickAndOpen()
-    setBusy(false)
+  const showImportError = (e: unknown) => setError((e as Error).message)
+  const toastImportError = (e: unknown) => toast((e as Error).message, 'error')
+  const submit = (event: FormEvent) => {
+    event.preventDefault()
+    if (importing.current) return
+    const folder = path.trim()
+    if (!folder) {
+      setError('원고 폴더 경로를 입력하세요.')
+      return
+    }
+    return runImport(() => openFolder(folder), showImportError)
   }
+
+  const pick = () => runImport(pickAndOpen, toastImportError)
 
   // 상위 폴더 하나 → 그림이 든 하위 폴더마다 책 한 권. 책장에 넣고 그 폴더를 연다 (한 권뿐이면 그 책)
   const addMany = async (parent: string) => {
@@ -46,34 +54,22 @@ export function Home({ manual }: { manual: boolean }) {
     else if (result.books.length) go(`folder/${result.books[0].folder_id}`)
   }
 
-  const pickMany = async () => {
-    if (busy) return
-    setBusy(true)
-    try {
-      const picked = await post<{ path: string | null }>('/api/dialog/folder', {})
-      if (picked.path) await addMany(picked.path)
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 501) setTyping(true) // 폴더 고르기 창을 못 띄우면 경로를 적게
-      toast((e as Error).message, 'error')
-    } finally {
-      setBusy(false)
-    }
-  }
+  const pickMany = () => runImport(async () => {
+    const picked = await post<{ path: string | null }>('/api/dialog/folder', {})
+    if (picked.path) await addMany(picked.path)
+  }, (e) => {
+    if (e instanceof ApiError && e.status === 501) setTyping(true) // 폴더 고르기 창을 못 띄우면 경로를 적게
+    toastImportError(e)
+  })
 
-  const typedMany = async () => {
-    if (busy) return
-    if (!path.trim()) {
+  const typedMany = () => {
+    if (importing.current) return
+    const folder = path.trim()
+    if (!folder) {
       setError('여러 권이 든 폴더의 경로를 입력하세요.')
       return
     }
-    setBusy(true)
-    try {
-      await addMany(path.trim())
-    } catch (e) {
-      setError((e as Error).message)
-    } finally {
-      setBusy(false)
-    }
+    return runImport(() => addMany(folder), showImportError)
   }
 
   // 책 목록을 받기 전에는 그리지 않는다 — 첫 방문 인사말이 잠깐 떴다가 바뀌지 않게 (받는 데 보통 0.1초 안)
@@ -104,10 +100,10 @@ export function Home({ manual }: { manual: boolean }) {
           spellCheck={false}
           autoFocus
         />
-        <button className="btn" type="submit" aria-disabled={busy}>
+        <button className="btn" type="submit" disabled={busy}>
           열기
         </button>
-        <button className="btn" type="button" onClick={typedMany} aria-disabled={busy}>
+        <button className="btn" type="button" onClick={typedMany} disabled={busy}>
           하위 폴더를 한 권씩
         </button>
       </div>
@@ -131,11 +127,11 @@ export function Home({ manual }: { manual: boolean }) {
             권별 폴더가 모여 있는 상위 폴더를 고르세요.
           </Prose></p>
           <div className="row">
-            <button className="btn primary" onClick={pick} aria-disabled={busy}>
+            <button className="btn primary" onClick={pick} disabled={busy}>
               {busy ? <span className="spinner" aria-hidden="true" /> : <FolderIcon />}
               폴더 고르기
             </button>
-            <button className="btn" onClick={pickMany} aria-disabled={busy}>
+            <button className="btn" onClick={pickMany} disabled={busy}>
               <FolderIcon />
               여러 권 추가…
             </button>
@@ -166,11 +162,11 @@ export function Home({ manual }: { manual: boolean }) {
           <button className="btn" onClick={() => setNaming(true)}>
             새 폴더…
           </button>
-          <button className="btn" onClick={pickMany} aria-disabled={busy}>
+          <button className="btn" onClick={pickMany} disabled={busy}>
             <FolderIcon />
             여러 권 추가…
           </button>
-          <button className="btn primary" onClick={pick} aria-disabled={busy}>
+          <button className="btn primary" onClick={pick} disabled={busy}>
             {busy ? <span className="spinner" aria-hidden="true" /> : <PlusIcon />}
             새 책 추가
           </button>

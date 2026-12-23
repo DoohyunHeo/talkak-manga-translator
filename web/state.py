@@ -38,7 +38,7 @@ class AppState:
             try:
                 self.pipeline.preload_models()
             except Exception as e:  # noqa: BLE001 — 미리 읽기는 곁들이는 일
-                logger.warning("모델을 미리 읽지 못했습니다 (번역을 시작할 때 다시 읽습니다): %s", e)
+                logger.warning("읽기 모델을 미리 준비하지 못했습니다.")
             finally:
                 with self._lock:
                     self._preloading = False

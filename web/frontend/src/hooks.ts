@@ -96,7 +96,12 @@ export function useRoute(): string[] {
     window.addEventListener('hashchange', onChange)
     return () => window.removeEventListener('hashchange', onChange)
   }, [])
-  return hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent)
+  try {
+    return hash.replace(/^#\/?/, '').split('/').filter(Boolean).map(decodeURIComponent)
+  } catch (error) {
+    if (!(error instanceof URIError)) throw error
+    return []
+  }
 }
 
 export const go = (path: string) => {

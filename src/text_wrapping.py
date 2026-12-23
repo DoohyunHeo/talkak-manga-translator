@@ -153,6 +153,38 @@ def balanced_tail_wraps(source, wrapped):
     return ()
 
 
+# 말이 끊기는 부호 — 쉼표와 문장 끝 부호. 말을 끄는 부호(…~—)는 뒷말과 이어 읽는다
+_PAUSE_MARKS = ",.!?！？"
+
+
+def _pauses_after(word, following):
+    """word 끝의 부호에서 말이 끊기는가 — 한글 뒤의 부호만 보고(숫자·약자는 뺀다), 첫소리를 되풀이하는 더듬기는 뒷말에 잇는다."""
+    core = word.rstrip(_PAUSE_MARKS)
+    if core == word or not core or not _is_hangul(core[-1]):
+        return False
+    return not (len(core) == 1 and following.startswith(core))
+
+
+def pause_rewraps(source, wrapped_text):
+    """부호로 말이 끊긴 뒤의 어절이 같은 줄에 이어지고 그 말이 다음 줄로 넘어간 자리마다, 부호 뒤의 어절들을 다음 줄로 내린
+    (줄 번호, 배치) — 줄 수는 그대로다. 한 글자만 남는 줄은 첫 줄의 짧은 부름·감탄일 때만 만든다."""
+    rows = _line_tokens(wrapped_text)
+    out = []
+    for i, row in enumerate(rows[:-1]):
+        for at in range(len(row) - 1, 0, -1):
+            if not _pauses_after(row[at - 1], row[at]):
+                continue
+            if _pauses_after(row[-1], rows[i + 1][0]):
+                continue  # 내린 말도 부호로 끝나면 다음 줄에서 또 이어진다
+            if i and sum(ch.isalnum() for word in row[:at] for ch in word) < 2:
+                continue
+            text = _join_lines(rows[:i] + [row[:at], row[at:] + rows[i + 1]] + rows[i + 2:])
+            if is_layout_equivalent(source, text):  # 낱말 안에서 갈린 줄은 옮기지 않는다
+                out.append((i, text))
+            break
+    return out
+
+
 def whole_word_rewraps(source_text, wrapped_text):
     """낱말 가운데에서 바뀐 줄마다, 갈린 낱말을 통째로 한 줄에 둔 배치들 — 그 낱말이 앞줄이나 뒷줄을 다른 낱말과 같이 쓸
     때만이다. 앞 토막을 다음 줄로 내린 배치를 먼저, 뒤 토막을 앞줄로 올린 배치를 그다음에 낸다. 두 줄 넘게 걸친 낱말과
@@ -340,7 +372,7 @@ def worsens_line_breaks(source, base_text, candidate_text):
 def wrap_text_korean(text, font_path, font_size, style, max_width):
     lines = []
     for paragraph in text.split('\n'):
-        tokens = break_tokens(paragraph.split())
+        tokens = wrap_tokens(paragraph.split())
         if not tokens:
             continue
 
@@ -398,7 +430,7 @@ def wrap_text_balanced(text, font_path, font_size, style, max_width, target_line
     paragraph_offset = 0
 
     for paragraph in text.split('\n'):
-        tokens = break_tokens(paragraph.split())
+        tokens = wrap_tokens(paragraph.split())
         if not tokens:
             continue
 
@@ -413,7 +445,7 @@ def wrap_text_balanced(text, font_path, font_size, style, max_width, target_line
         # 조각마다 그 뒤 자리 — 붙여 읽는 자리에서 끝나는 줄을 깎는다
         ends, count = [paragraph_offset], paragraph_offset
         for _, piece in tokens:
-            count += len(piece)
+            count += len(piece.replace(" ", ""))
             ends.append(count)
 
         for start in range(token_count):
@@ -486,7 +518,7 @@ def wrap_text(text, font_path, font_size, style, max_width):
     """공백으로 나뉜 어절을 채우고, 문장 부호 토큰의 연결 방식을 반영해 줄을 바꾼다."""
     lines = []
     for paragraph in text.split('\n'):
-        tokens = break_tokens(re.findall(r'(·+|[!?]+|\S+)', paragraph))
+        tokens = wrap_tokens(re.findall(r'(·+|[!?]+|\S+)', paragraph))
         if not tokens:
             continue
         current_line = tokens[0][1]
@@ -834,10 +866,16 @@ def _cached_wrap_clusters(paragraph, verb_tails, names=None, wide=frozenset()):
     # 느슨한 후보는 긴 늘임이 한 줄에 도저히 안 들어갈 때를 위해 남긴다.
     tails = _verb_tail_clusters(paragraph) | _stretch_clusters(paragraph) if verb_tails else {}
     name_ends = dict(_name_spans(paragraph)) if names else {}
+    abbreviation_ends = dict(abbreviation_spans(paragraph))
     units = []
     i = 0
     while i < n:
         ch = paragraph[i]
+        if i in abbreviation_ends:
+            end = abbreviation_ends[i]
+            units.append(paragraph[i:end])
+            i = end
+            continue
         if ch == ' ':
             units.append(' ')
             i += 1
@@ -1015,7 +1053,7 @@ def aggressive_wrap(text, font_path, font_size, style, max_width):
     lines = []
     for paragraph in text.split('\n'):
         current = ""
-        for joiner, word in break_tokens(paragraph.split(' ')):
+        for joiner, word in wrap_tokens(paragraph.split(' ')):
             if not current:
                 current = word
             elif measure_line(current + joiner + word, font_path, font_size, style) <= max_width:
@@ -1048,8 +1086,16 @@ def _seam_units(paragraph):
     _SEAM_MIN_LETTERS개 이상일 때만 쓴다."""
     seams = phrase_rules.morph_seams(paragraph)
     units = []
+    abbreviation_ends = dict(abbreviation_spans(paragraph))
+    covered = 0
     for match in _WORD_RUN.finditer(paragraph):
         word, start = match.group(), match.start()
+        if start < covered:
+            continue
+        if start in abbreviation_ends:
+            covered = abbreviation_ends[start]
+            units.append((" ", (paragraph[start:covered],)))
+            continue
         cuts = dict.fromkeys(_inner_breaks(word), True)  # 자리 → 어절 경계처럼 줄을 바꾸는 자리인지
         for at in (seam - start for seam in seams if start < seam < match.end()):
             if at in cuts:
@@ -1115,7 +1161,7 @@ def wrap_keep_determiners(text, font_path, font_size, style, max_width):
     lines = []
     for paragraph in text.split("\n"):
         current = []
-        for token in break_tokens(paragraph.split(" ")):
+        for token in wrap_tokens(paragraph.split(" ")):
             if current and measure_line(join_tokens(current + [token]), font_path, font_size, style) > max_width:
                 carry = [current.pop()] if len(current) > 1 and is_determiner(current[-1][1]) else []
                 lines.append(join_tokens(current))
@@ -1139,7 +1185,7 @@ def wrap_keep_phrases(text, font_path, font_size, style, max_width):
     count = 0
     for paragraph in text.split("\n"):
         current = []  # (앞 조각과 잇는 문자열, 조각, 조각 앞 자리)
-        for joiner, piece in break_tokens(paragraph.split(" ")):
+        for joiner, piece in wrap_tokens(paragraph.split(" ")):
             token = (joiner, piece, count)
             if current and measure_line(_join_placed(current + [token]), font_path, font_size, style) > max_width:
                 carry, following = [], token
@@ -1153,7 +1199,7 @@ def wrap_keep_phrases(text, font_path, font_size, style, max_width):
                 lines.append(_join_placed(current))
                 current = carry
             current.append(token)
-            count += len(piece)
+            count += len(piece.replace(" ", ""))
         if current:
             lines.append(_join_placed(current))
     return "\n".join(lines)
@@ -1240,6 +1286,80 @@ def break_tokens(words):
     return list(chain.from_iterable(_break_word_tokens(word, _inner_breaks(word)) for word in words if word))
 
 
+_NUMBER_ABBREVIATIONS = frozenset(("no.", "vol.", "ch.", "lv.", "ep.", "p.", "pp.", "fig.", "sec."))
+_NAME_ABBREVIATIONS = frozenset(("Mr.", "Ms.", "Mrs.", "Dr.", "St."))
+_ABBR_NUMBER = re.compile(r"[0-9]+(?:[.,][0-9]+)*[a-zA-Z]?[,.!?;:)\]”’」』]*\Z")
+_ABBR_NAME = re.compile(r"[A-Z][a-z]{0,11}[,.!?;:)\]”’」』]*\Z")
+
+
+@lru_cache(maxsize=4096)
+def abbreviation_pair(left, right):
+    """허용한 영문 약어와 그 번호·이름만 같은 줄에 둔다. 일반 문장의 점은 손대지 않는다."""
+    if left != "NO." and left.lower() in _NUMBER_ABBREVIATIONS:
+        return _ABBR_NUMBER.fullmatch(right) is not None
+    if left in _NAME_ABBREVIATIONS:
+        return _ABBR_NAME.fullmatch(right) is not None
+    return left in ("vs.", "Vs.") and (_ABBR_NAME.fullmatch(right) is not None
+                                        or _ABBR_NUMBER.fullmatch(right) is not None)
+
+
+@lru_cache(maxsize=4096)
+def abbreviation_spans(paragraph):
+    """명시 개행을 넘지 않는 원문 위치의 (시작, 끝)만 보존한다."""
+    if "." not in paragraph:
+        return ()
+    words = list(re.finditer(r"\S+", paragraph))
+    return tuple((x.start(), y.end()) for x, y in zip(words, words[1:])
+                 if paragraph[x.end():y.start()] == " " and abbreviation_pair(x.group(), y.group()))
+
+
+@lru_cache(maxsize=4096)
+def _abbreviation_cut_points(source):
+    points = set()
+    offset = 0
+    for paragraph in source.split("\n"):
+        for start, end in abbreviation_spans(paragraph):
+            cut = paragraph.index(" ", start, end)
+            points.add(offset + len(paragraph[:cut].replace(" ", "")))
+        offset += len(paragraph.replace(" ", ""))
+    return frozenset(points)
+
+
+def adds_abbreviation_break(source, before, after):
+    # 기존 보정에서 없던 약어 분리 위치를 새로 만들지 않는다.
+    points = _abbreviation_cut_points(source or "")
+    if not points or before == after:
+        return False
+
+    def cuts(text):
+        offset = 0
+        active = set()
+        for line in (text or "").split("\n")[:-1]:
+            offset += len(line.replace(" ", ""))
+            if offset in points:
+                active.add(offset)
+        return active
+
+    return bool(cuts(after) - cuts(before))
+
+
+def wrap_tokens(words):
+    """기존 어절 토큰의 렌더용 보기에서만 약어 쌍을 하나로 묶는다."""
+    words = tuple(words)
+    tokens = []
+    i = 0
+    while i < len(words):
+        word = words[i]
+        if i + 1 < len(words) and abbreviation_pair(word, words[i + 1]):
+            tokens.append((" ", word + " " + words[i + 1]))
+            i += 2
+            continue
+        if word:
+            tokens.extend(_break_word_tokens(word, _inner_breaks(word)))
+        i += 1
+    return tokens
+
+
 def join_tokens(tokens):
     """break_tokens 조각들을 한 줄로 잇는다."""
     return tokens[0][1] + "".join(joiner + piece for joiner, piece in tokens[1:])
@@ -1250,7 +1370,7 @@ def wrap_text_phrases(text, font_path, font_size, style, max_width):
     phrases = []
     for paragraph in text.split("\n"):
         current = []
-        for token in break_tokens(paragraph.split()):
+        for token in wrap_tokens(paragraph.split()):
             current.append(token)
             if token[1][-1] in PHRASE_END_MARKS:
                 phrases.append(join_tokens(current))
@@ -1281,7 +1401,9 @@ def build_wrap_candidates(text, bubble_ratio, names=None):
         *_CHAR_WRAPS.get(names, (wrap_text_chars, wrap_text_chars_loose)),
     ]
     joined_after_mark = bool(_mark_break_ends(text))
-    if joined_after_mark or any(word[-1] in PHRASE_END_MARKS for word in text.split()[:-1]):
+    words = text.split()
+    if joined_after_mark or any(left[-1] in PHRASE_END_MARKS and not abbreviation_pair(left, right)
+                                for left, right in zip(words, words[1:])):
         candidates.insert(1, wrap_text_phrases)
     if carries_phrases(text):  # 붙여 읽는 말이 있는 글만
         candidates.insert(candidates.index(wrap_keep_determiners), wrap_keep_phrases)

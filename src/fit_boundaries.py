@@ -3,7 +3,7 @@
 import re
 from functools import lru_cache
 
-from src.text_wrapping import PHRASE_END_MARKS, break_tokens, is_determiner, word_break_offsets
+from src.text_wrapping import PHRASE_END_MARKS, abbreviation_pair, break_tokens, is_determiner, word_break_offsets
 
 # 뒤 어절과 붙여 읽는 한 글자 부사. 그 밖의 한 글자 어절은 일반 어절 경계로 다룬다.
 _CLINGING_ADVERBS = ("안", "못", "잘", "다", "더", "또", "꼭", "좀", "참", "막", "딱", "쭉", "늘", "곧", "꽤", "확", "푹", "싹")
@@ -48,8 +48,10 @@ PHRASE_END = _PHRASE_END
 
 def count_phrase_joins(wrapped_text):
     """문장 부호로 끝난 어절 조각 뒤에서 줄을 바꾸지 않고 같은 줄에 뒷말을 이은 곳의 수 (띄어쓰기 없이 이은 곳도)."""
-    return sum(1 for line in (wrapped_text or "").split("\n") for _, word in break_tokens(line.split())[:-1]
-               if word[-1] in PHRASE_END_MARKS)
+    return sum(1 for line in (wrapped_text or "").split("\n")
+               for tokens in [break_tokens(line.split())]
+               for (_, left), (_, right) in zip(tokens, tokens[1:])
+               if left[-1] in PHRASE_END_MARKS and not abbreviation_pair(left, right))
 
 
 _SENTENCE_END_MARKS = ".!?！？"
@@ -60,8 +62,10 @@ SENTENCE_END_MARKS = _SENTENCE_END_MARKS
 
 def count_sentence_joins(wrapped_text):
     """문장을 끝내는 부호(.!?)로 끝난 어절 뒤에서 줄을 바꾸지 않고 같은 줄에 다음 문장의 첫말을 이은 곳의 수."""
-    return sum(1 for line in (wrapped_text or "").split("\n") for _, word in break_tokens(line.split())[:-1]
-               if word[-1] in _SENTENCE_END_MARKS)
+    return sum(1 for line in (wrapped_text or "").split("\n")
+               for tokens in [break_tokens(line.split())]
+               for (_, left), (_, right) in zip(tokens, tokens[1:])
+               if left[-1] in _SENTENCE_END_MARKS and not abbreviation_pair(left, right))
 
 
 def _clings_forward(word):
@@ -124,7 +128,7 @@ def _glued_boundaries(source_text):
         cum = paragraph_offset
         for left, right in zip(words, words[1:]):
             cum += len(left)
-            if left and right and _keep_together(left, right):
+            if left and right and (_keep_together(left, right) or abbreviation_pair(left, right)):
                 boundaries.add(cum)
     return frozenset(boundaries)
 
@@ -231,7 +235,8 @@ def _lead_stands_alone(source_text, lines):
     """첫 줄이 그것만으로 한 줄에 서는 말인지 — 문장 부호로 끝난 낱말('아!'·'응,')이고, 낱말 안의 부호 뒤에서 끊긴 것('농~/담')도
     다음 말의 첫머리를 되풀이한 더듬는 말('그, / 그게')도 아닐 때."""
     first = lines[0].strip()
-    if first[-1] not in PHRASE_END_MARKS or len(first.replace(" ", "")) not in _space_boundaries(source_text or ""):
+    if (first[-1] not in PHRASE_END_MARKS or len(first.replace(" ", "")) not in _space_boundaries(source_text or "")
+            or abbreviation_pair(first.split()[-1], lines[1].split()[0])):
         return False
     head = _letters(first)
     return not (head and _letters(lines[1]).startswith(head))

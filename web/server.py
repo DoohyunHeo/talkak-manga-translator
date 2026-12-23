@@ -954,10 +954,10 @@ async def job_events(request: Request):
     async def stream():
         last, idle = None, 0
         while not await request.is_disconnected():
-            version = jobs.version()
-            if version != last:
-                last, idle = version, 0
-                yield f"data: {json.dumps(jobs.snapshot() or {}, ensure_ascii=False)}\n\n"
+            revision, payload = jobs.snapshot_with_revision(after_revision=last)
+            if revision != last:
+                last, idle = revision, 0
+                yield f"data: {json.dumps(payload or {}, ensure_ascii=False)}\n\n"
             else:
                 idle += 1
                 if idle % 40 == 0:

@@ -24,7 +24,7 @@ LAYERS = [
         "kana_hangul"]),
     ("그림·글을 재는 도구", ["bubble_contours", "bubble_shape", "reading_order", "glyph_bands", "glyph_metrics",
         "text_filters", "artwork_guard", "freeform_frame", "source_rim", "ocr_spaces", "phrase_worker",
-        "phrase_rules", "break_marks", "color_stats", "font_attributes", "word_readings", "apart_texts", "numeric_rows",
+        "phrase_rules", "break_marks", "color_stats", "font_attributes", "word_readings", "apart_texts", "list_rows", "numeric_rows",
         "freeform_row_geometry", "alpha_contact"]),
     ("원고·식자·저장 공용 구조", ["page_block_geometry", "page_structure", "speech_groups"]),
     ("글자 그리기", ["text_renderer", "font_strokes"]),

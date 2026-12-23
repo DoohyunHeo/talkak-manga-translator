@@ -60,6 +60,15 @@ _CORNER_MARK_GLYPHS = {"，": ",", "．": "."}
 _VERTICAL_MARK_ADVANCE = 0.5
 _VERTICAL_MARK_TOP = 0.10
 _VERTICAL_MARK_SHIFT = 0.30
+# 세로쓰기에서 짝이 맞는 따옴표는 낫표로 그린다 — 가로쓰기용 따옴표는 글자에서 떨어진 자리에 작게 떠서 쉼표나 점처럼 보인다.
+# 로마자·숫자에 붙은 작은따옴표(줄임표·연도)는 따옴표로 치지 않는다
+_VERTICAL_QUOTES = (
+    re.compile(r"(?<![A-Za-z0-9])(?:‘([^‘’]+)’|'([^']+)')(?![A-Za-z0-9])"),
+    re.compile(r'[“”]([^“”]+)”|"([^"]+)"'),
+)
+# 낫표는 반 칸만 쓰고 안쪽 글에 붙인다 — 글리프가 한 칸의 절반에만 그려져 있어 한 칸을 다 주면 바깥쪽이 띄어 쓴 것처럼 빈다
+_VERTICAL_OPENERS, _VERTICAL_CLOSERS = frozenset("「『"), frozenset("」』")
+_VERTICAL_BRACKET_ADVANCE = 0.5
 _FULL_CELL_MARKS = contextvars.ContextVar("full_cell_marks", default=False)
 _VERTICAL_WORK = contextvars.ContextVar("vertical_work", default=None)
 
@@ -977,20 +986,29 @@ def _tokenize_vertical_text(text: str) -> list:
     return re.findall(r'[!?]+|.', text, flags=re.DOTALL)
 
 
+def _corner_quotes(match):
+    inner = next(filter(None, match.groups()))
+    left, right = "『』" if "「" in inner else "「」"
+    return left + inner + right
+
+
 def _vertical_forms(text: str) -> str:
-    """세로 단을 짤 꼴 — 글자 칸의 오른쪽 위에 놓을 쉼표·마침표만 전각 꼴이 되게 한다."""
+    """세로 단을 짤 꼴 — 글자 칸의 오른쪽 위에 놓을 쉼표·마침표는 전각 꼴로, 짝이 맞는 따옴표는 낫표로 바꾼다. 글자 수는 그대로다."""
     text = text.replace("，", ",").replace("．", ".")
+    for quotes in _VERTICAL_QUOTES:
+        text = quotes.sub(_corner_quotes, text)
     return _VERTICAL_PERIOD.sub("．", _VERTICAL_COMMA.sub("，", text))
 
 
 def has_corner_marks(text: str) -> bool:
-    """세로로 쓰면 글자 칸의 오른쪽 위에 놓일 쉼표·마침표가 든 글인지."""
-    return any(ch in VERTICAL_CORNER_MARKS for ch in _vertical_forms(text or ""))
+    """세로로 쓰면 한 칸을 다 쓰지 않는 부호(글자 칸의 오른쪽 위에 놓일 쉼표·마침표, 낫표)가 든 글인지."""
+    short = VERTICAL_CORNER_MARKS | _VERTICAL_OPENERS | _VERTICAL_CLOSERS
+    return any(ch in short for ch in _vertical_forms(text or ""))
 
 
 @contextlib.contextmanager
 def full_cell_marks():
-    """이 안에서 재는 세로 글은 쉼표·마침표가 글자 한 칸을 다 쓴다. 가로로 쓸지 세로로 쓸지를 고를 때의 잣대다 — 부호 칸을
+    """이 안에서 재는 세로 글은 쉼표·마침표·낫표가 글자 한 칸을 다 쓴다. 가로로 쓸지 세로로 쓸지를 고를 때의 잣대다 — 부호 칸을
     줄여 얻는 크기는 세로를 고를 까닭이 아니다. 그릴 글을 맞출 때는 쓰지 않는다."""
     token = _FULL_CELL_MARKS.set(True)
     try:
@@ -1055,6 +1073,8 @@ def _vertical_token_size(token: str, font_path: str, font_size: int, style: Text
     if token.isspace():
         return 0.0, font_size * _VERTICAL_SPACE_RATIO, False
     w, h = measure_text(token, font_path, font_size, style)
+    if token in _VERTICAL_OPENERS or token in _VERTICAL_CLOSERS:
+        return h, font_size * _VERTICAL_ADVANCE if _FULL_CELL_MARKS.get() else min(w, font_size * _VERTICAL_BRACKET_ADVANCE), True
     if _should_rotate_token(token):
         return h, w, True
     if token in VERTICAL_CORNER_MARKS:
@@ -1139,6 +1159,7 @@ def _layout_vertical_columns(
     gap = font_size * _VERTICAL_COLUMN_GAP_RATIO
     columns: List[List[Tuple[str, float, float, bool]]] = []
     forced = 0  # '\n'으로 나뉜 단 수
+    paragraph_ends: List[int] = []
 
     paragraphs, slots = _vertical_inputs(text, font_path, font_size, style)
     for tokens in paragraphs:
@@ -1169,15 +1190,26 @@ def _layout_vertical_columns(
             current_h += h
         if current:
             columns.append(current)
+        paragraph_ends.append(len(columns))
 
     limit = max(max_columns, forced) if max_columns is not None and max_columns > 0 else None
     if limit is not None and len(columns) > limit:
-        # 단 수 상한 초과분은 마지막 단에 이어붙인다 (fits 판정은 호출부 책임).
-        merged = columns[:limit - 1]
-        tail: List[Tuple[str, float, float, bool]] = []
-        for col in columns[limit - 1:]:
-            tail.extend(col)
-        merged.append(tail)
+        # 각 문단에 단 하나를 남겨 두고, 초과분은 같은 문단의 마지막 단에만 합친다.
+        merged: List[List[Tuple[str, float, float, bool]]] = []
+        start = 0
+        for index, end in enumerate(paragraph_ends):
+            reserve = forced - index - 1
+            budget = limit - len(merged) - reserve
+            if end - start <= budget:
+                merged.extend(columns[start:end])
+            else:
+                last = start + budget - 1
+                merged.extend(columns[start:last])
+                tail: List[Tuple[str, float, float, bool]] = []
+                for col in columns[last:end]:
+                    tail.extend(col)
+                merged.append(tail)
+            start = end
         columns = merged
 
     col_widths = [
@@ -1291,6 +1323,10 @@ def compose_vertical_text_layer(
                 # 본체가 칠해진 범위로 맞춘다 — 부호 글리프가 제 칸 어디에 그려져 있든, 외곽선이 얼마나 두껍든 같은 자리에 온다
                 paste_x = int(round(col_center_x + _VERTICAL_MARK_SHIFT * col_w - (painted[0] + painted[2]) / 2))
                 paste_y = int(round(cur_y + _VERTICAL_MARK_TOP * font_size - painted[1]))
+            elif token in _VERTICAL_OPENERS or token in _VERTICAL_CLOSERS:
+                # 줄어든 칸만큼 글리프의 빈 쪽을 바깥으로 내보낸다
+                spare = max(0.0, measure_text(token, font_path, font_size, style)[0] - slot_h) / 2
+                paste_y += int(round(-spare if token in _VERTICAL_OPENERS else spare))
             elif slot_index in centered:
                 paste_x = _center_vertical_ellipsis_x(layers, col_center_x, col_w, paste_x)
                 if _CENTER_NATIVE_ELLIPSIS.get():

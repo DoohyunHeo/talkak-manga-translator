@@ -99,6 +99,12 @@ def bubble_interior(gray, bubble_box, text_box, bridged=False):
     return cv2.distanceTransform(region.astype(np.uint8), cv2.DIST_L2, 3), x1, y1
 
 
+def shows_through(gray, bubble_box, text_box):
+    """글을 지운 그림에서 속에 그림이 비치는 말풍선인가 — 안쪽을 잴 수 없으면(먹칠·톤 말풍선) 거짓."""
+    interior = bubble_interior(gray, bubble_box, text_box)
+    return interior is not None and _shows_through(gray, bubble_box, interior[0] > 0)
+
+
 # 안쪽 흰 폭(inner_width)은 가운데를 지나는 흰 구간만 재므로, 속에 톤·무늬·비치는 그림이 깔린 말풍선에서는 그 틈의 폭이 재진다.
 # 그런 말풍선은 구멍을 메운 안쪽 흰 영역(bubble_interior)의 폭으로 다시 재고, 그것도 잴 수 없을 때 가운데가 흰 종이가 아니면
 # 안쪽 폭을 잴 수 없는 말풍선으로 본다

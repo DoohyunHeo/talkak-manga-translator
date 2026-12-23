@@ -7,7 +7,10 @@ import time
 from typing import List, Optional
 
 from src.data_models import PageData
-from src.serialization import load_page_data_json, append_page_data_json, save_page_data_json, save_translations
+from src.serialization import (
+    InvalidPageData, load_page_data_json, append_page_data_json, save_page_data_json,
+    save_translations,
+)
 from src.utils import replace_file
 
 logger = logging.getLogger(__name__)
@@ -28,6 +31,65 @@ def _file_fingerprint(path: str) -> str:
 file_fingerprint = _file_fingerprint
 
 
+class CheckpointUnreadable(RuntimeError):
+    """저장된 진행 기록이나 번역을 읽을 수 없어 이어서 할 수 없다 — 글은 화면에 그대로 보인다."""
+
+
+def _restore_checkpoint_names(archived):
+    """백업으로 옮긴 파일들을 원래 이름으로 되돌린다."""
+    for path, backup in reversed(archived):
+        try:
+            os.rename(backup, path)
+        except OSError:
+            logger.error("백업한 체크포인트를 되돌리지 못했습니다.")
+
+
+def _archive_checkpoint(paths, suffix):
+    """파일들을 아직 없는 백업 이름으로 옮긴다 — 하나라도 못 옮기면 옮긴 것을 되돌리고 오류를 낸다."""
+    serial = 0
+    while True:
+        tag = suffix if not serial else f"{suffix}.{serial}"
+        if not any(os.path.lexists(path + tag) for path in paths):
+            break
+        serial += 1
+    archived = []
+    try:
+        for path in paths:
+            os.rename(path, path + tag)
+            archived.append((path, path + tag))
+    except OSError:
+        _restore_checkpoint_names(archived)
+        raise
+    return archived
+
+
+def _checkpoint_metadata_valid(meta):
+    """이어하기에 쓰는 항목들이 저장할 때의 꼴 그대로인지."""
+    for name in ("pass1_completed_pages", "pass2_completed_pages", "provisional_style_pages"):
+        values = meta.get(name, [] if name == "provisional_style_pages" else None)
+        if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+            return False
+    if any(name in meta and type(meta[name]) is not bool
+           for name in ("pass1_complete", "pass2_complete")):
+        return False
+    if any(name in meta and not isinstance(meta[name], str) for name in ("input_dir", "output_dir")):
+        return False
+    if "total_images" in meta and type(meta["total_images"]) is not int:
+        return False
+    fingerprints = meta.get("page_fingerprints")
+    return fingerprints is None or (
+        isinstance(fingerprints, dict)
+        and all(isinstance(key, str) and isinstance(value, str) for key, value in fingerprints.items())
+    )
+
+
+def _checkpoint_has_progress(meta):
+    """한 쪽이라도 끝난 기록이 있는지."""
+    return bool(meta and any(meta.get(name) for name in (
+        "pass1_completed_pages", "pass2_completed_pages", "pass1_complete", "pass2_complete",
+    )))
+
+
 class CheckpointManager:
     """파이프라인 체크포인트 관리자. 중단된 작업을 재개할 수 있도록 메타데이터를 관리합니다."""
 
@@ -38,25 +100,42 @@ class CheckpointManager:
         self.json_path = os.path.join(output_dir, "translation_data.json")
         self._meta: Optional[dict] = None
 
-    def load_or_create(self, total_images: int) -> dict:
+    def load_or_create(self, total_images: int, restart: bool = False) -> dict:
         """기존 체크포인트를 로드하거나 새로 생성합니다.
 
-        스키마 버전이 다른 체크포인트는 조용히 로드하면 미묘한 오동작을
-        일으키므로, 백업해 두고 새로 시작한다.
+        스키마 버전이 다르면 백업해 두고 새로 시작한다. 읽을 수 없는 기록 옆에 번역이 남아 있으면 그대로 두고
+        CheckpointUnreadable을 내며, 처음부터 다시 할 때(restart)만 둘 다 백업하고 새로 시작한다.
         """
-        if os.path.exists(self.meta_path):
-            try:
-                with open(self.meta_path, 'r', encoding='utf-8') as f:
-                    meta = json.load(f)
-            except (json.JSONDecodeError, OSError) as e:
-                logger.warning("체크포인트 메타를 읽지 못했습니다 (%s) — 백업하고 새로 시작합니다.", e)
-                meta = {"version": "unreadable"}
-            if meta.get("version") == CHECKPOINT_VERSION:
+        archived = []
+        try:
+            stream = open(self.meta_path, 'r', encoding='utf-8')
+        except FileNotFoundError:
+            stream = None
+        if stream is not None:
+            with stream:
+                try:
+                    meta = json.load(stream)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    meta = None
+            version = meta.get("version") if isinstance(meta, dict) else None
+            if type(version) is int and version >= 0 and version != CHECKPOINT_VERSION:
+                archived = self._backup_incompatible(version)
+            elif type(version) is int and version == CHECKPOINT_VERSION and _checkpoint_metadata_valid(meta):
                 self._meta = meta
-                logger.info(f"기존 체크포인트를 로드했습니다: {self.meta_path}")
+                self._saved_checkpoint_progress = _checkpoint_has_progress(meta)
+                logger.info("기존 체크포인트를 로드했습니다.")
                 return self._meta
-            self._backup_incompatible(meta.get("version"))
+            else:
+                paths = self._active_paths()
+                if len(paths) > 1 and not restart:
+                    raise CheckpointUnreadable(
+                        "저장된 진행 기록을 읽을 수 없어 멈췄습니다. 받아 둔 번역은 그대로 있습니다. "
+                        "‘처음부터 다시 번역’을 누르면 지금 파일을 백업해 두고 새로 시작합니다."
+                    )
+                archived = _archive_checkpoint(paths, ".vunreadable.bak")
+                logger.warning("체크포인트 메타를 읽지 못해 백업하고 새로 시작합니다.")
 
+        previous_meta = self._meta
         self._meta = {
             "version": CHECKPOINT_VERSION,
             "input_dir": self.input_dir,
@@ -67,20 +146,33 @@ class CheckpointManager:
             "pass2_completed_pages": [],
             "pass2_complete": False,
         }
-        self._save_meta()
+        try:
+            self._save_meta()
+        except OSError:
+            self._meta = previous_meta
+            _restore_checkpoint_names(archived)
+            raise
+        self._saved_checkpoint_progress = False
         logger.info("새 체크포인트를 생성했습니다.")
         return self._meta
 
+    def _active_paths(self):
+        """백업할 파일들 — 도중에 꺼져도 번역만 새 기록 옆에 남지 않게 번역 파일부터 옮긴다."""
+        try:
+            os.stat(self.json_path)
+        except FileNotFoundError:
+            return [self.meta_path]
+        return [self.json_path, self.meta_path]
+
     def _backup_incompatible(self, found_version):
         """버전이 맞지 않는 체크포인트 파일들을 .bak으로 옮겨 수동 복구 여지를 남긴다."""
-        suffix = f".v{found_version if found_version is not None else 'unknown'}.bak"
-        for path in (self.meta_path, self.json_path):
-            if os.path.exists(path):
-                os.replace(path, path + suffix)
+        suffix = f".v{found_version}.bak" if 0 <= found_version <= 9999 else ".vincompatible.bak"
+        archived = _archive_checkpoint(self._active_paths(), suffix)
         logger.warning(
-            "체크포인트 버전 불일치 (파일=%s, 현재=%s): 기존 체크포인트를 '%s' 백업으로 옮기고 새로 시작합니다.",
-            found_version, CHECKPOINT_VERSION, suffix,
+            "체크포인트 버전 불일치 (파일=%s, 현재=%s): 기존 체크포인트를 백업으로 옮기고 새로 시작합니다.",
+            found_version, CHECKPOINT_VERSION,
         )
+        return archived
 
     def _save_meta(self):
         """메타데이터를 디스크에 저장합니다."""
@@ -110,7 +202,7 @@ class CheckpointManager:
                 self._meta[key] = [name for name in self._meta.get(key, []) if name not in dropped]
             self._meta["pass1_complete"] = False
             self._meta["pass2_complete"] = False
-            logger.warning("내용이 바뀐 입력 %d페이지는 처음부터 다시 처리합니다: %s", len(changed), changed[:5])
+            logger.warning("내용이 바뀐 입력 %d페이지는 처음부터 다시 처리합니다.", len(changed))
         # 앞서 책 기준 일부를 읽지 못한 채 그린 쪽은 다시 판정한다. 번역 기록은 그대로 둔다.
         provisional = self._meta.pop("provisional_style_pages", None)
         if isinstance(provisional, list) and provisional:
@@ -146,15 +238,28 @@ class CheckpointManager:
             save_translations(pages, received, self.json_path)
 
     def load_pass1_data(self) -> List[PageData]:
-        """저장된 Pass 1 결과를 JSON에서 로드합니다. 읽을 수 없으면 옆으로 옮기고 빈 목록."""
-        if not os.path.exists(self.json_path):
-            return []
+        """저장된 Pass 1 결과를 JSON에서 로드합니다. 읽을 수 없을 때 끝난 쪽이 없으면 옆으로 옮기고 빈 목록, 있으면 그대로
+        두고 CheckpointUnreadable."""
         try:
-            return load_page_data_json(self.json_path)
-        except (json.JSONDecodeError, KeyError, TypeError, ValueError) as e:
-            broken = self.json_path + ".corrupt"
-            os.replace(self.json_path, broken)
-            logger.warning("대사집을 읽지 못해 '%s'로 옮기고 새로 시작합니다: %s", broken, e)
+            return load_page_data_json(self.json_path, strict=True)
+        except FileNotFoundError:
+            return []
+        except (json.JSONDecodeError, UnicodeDecodeError, InvalidPageData):
+            has_progress = getattr(self, "_saved_checkpoint_progress", False) or _checkpoint_has_progress(self._meta)
+            if self._meta is None:
+                try:
+                    os.stat(self.meta_path)
+                except FileNotFoundError:
+                    pass
+                else:
+                    has_progress = True
+            if has_progress:
+                raise CheckpointUnreadable(
+                    "저장된 번역을 읽을 수 없어 멈췄습니다. 파일은 그대로 두었습니다. "
+                    "‘처음부터 다시 번역’을 누르면 지금 파일을 백업해 두고 새로 시작합니다."
+                ) from None
+            _archive_checkpoint([self.json_path], ".corrupt")
+            logger.warning("대사집을 읽지 못해 백업으로 옮기고 새로 시작합니다.")
             return []
 
     def replace_pass1_data(self, page_data_list: List[PageData], complete: bool):
@@ -196,7 +301,7 @@ class CheckpointManager:
         stamp = time.strftime("%Y%m%d-%H%M%S")
         backup = os.path.join(self.output_dir, f"translation_data.{stamp}.bak.json")
         shutil.copy2(self.json_path, backup)
-        logger.info("기존 대사집을 '%s'로 백업했습니다.", backup)
+        logger.info("기존 대사집을 백업했습니다.")
 
     # --- Pass 2 ---
 

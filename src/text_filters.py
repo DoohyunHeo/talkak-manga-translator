@@ -157,7 +157,7 @@ def split_logo_parts(page, dialogue_size_px):
                 and exclusion_reason(t.original_text or "", False) not in ("영문", "숫자")]
     keep = set()
     for text in big:
-        if text.translation_status != TranslationStatus.TRANSLATED:
+        if text.translation_status != TranslationStatus.TRANSLATED or text.user_edited:
             continue
         if _LATIN_LOGO.fullmatch(unicodedata.normalize("NFKC", text.original_text or "").strip()):
             keep.add(id(text))

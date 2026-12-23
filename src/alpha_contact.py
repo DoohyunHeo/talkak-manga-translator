@@ -25,3 +25,16 @@ def touches(layer, others):
             if (a & b).any():
                 return True
     return False
+
+
+def dark_background_ink_counts_at(alpha, y, x, paste_x, paste_y, gray):
+    yy, xx = y + paste_y, x + paste_x
+    valid = (yy >= 0) & (xx >= 0) & (yy < gray.shape[0]) & (xx < gray.shape[1])
+    dark = gray[yy[valid], xx[valid]] < 100
+    return int(dark.sum()), int((dark & (alpha[y[valid], x[valid]] >= 24)).sum())
+
+
+def dark_background_ink_counts(layer, gray):
+    alpha = np.asarray(layer.layer.getchannel("A"))
+    y, x = np.nonzero((alpha > 0) & (np.asarray(layer.layer.convert("L")) < 100))
+    return dark_background_ink_counts_at(alpha, y, x, layer.paste_x, layer.paste_y, gray)

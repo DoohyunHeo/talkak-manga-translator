@@ -30,21 +30,26 @@ def hangul_for_kana(text: str) -> str:
     text = re.sub("[ｦ-ﾟ]+", lambda m: unicodedata.normalize("NFKC", m.group()), text)  # 반각 가타카나
     chars = [chr(ord(ch) + 0x60) if "ぁ" <= ch <= "ゖ" else ch for ch in text]  # 히라가나 → 가타카나
     out = []
+    # 받침(ン·ッ)은 가나에서 나온 글자에만 붙인다 — 본래 있던 한글은 건드리지 않는다
+    kana_syllable = False
     for i, ch in enumerate(chars):
         prev = out[-1] if out else ""
-        open_syllable = bool(prev) and "가" <= prev <= "힣" and (ord(prev) - 0xAC00) % 28 == 0  # 받침 없는 앞 글자
+        open_syllable = kana_syllable and (ord(prev) - 0xAC00) % 28 == 0  # 받침 없는 앞 글자
         if ch == "ー":
             out.append("—")
+            kana_syllable = False
         elif ch == "・":
             out.append("·")
+            kana_syllable = False
         elif ch == "ン":
             if open_syllable:
                 out[-1] = chr(ord(prev) + 4)
             else:
                 out.append("응")
+            kana_syllable = True
         elif ch == "ッ":
             following = chars[i + 1] if i + 1 < len(chars) else ""
-            if open_syllable and (following in _KANA_SOUNDS or "가" <= following <= "힣"):
+            if open_syllable and following in _KANA_SOUNDS:
                 out[-1] = chr(ord(prev) + 19)
         elif ch in _SMALL_KANA:
             medial = _SMALL_KANA[ch]
@@ -59,10 +64,13 @@ def hangul_for_kana(text: str) -> str:
                 out[-1] = _syllable(initial, medial)
             else:
                 out.append(_syllable(11, medial))
+            kana_syllable = True
         elif ch in _KANA_SOUNDS:
             out.append(_syllable(*_KANA_SOUNDS[ch]))
+            kana_syllable = True
         else:
             out.append(ch)
+            kana_syllable = False
     return "".join(out)
 
 

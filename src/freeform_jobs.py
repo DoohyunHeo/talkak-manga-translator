@@ -1,19 +1,23 @@
 """말풍선 밖 글의 식자 준비 — 글자 모양과 테두리를 정하고, 이웃 글과 긴 세로 캡션을 살핀다."""
+import math
 from dataclasses import replace
 import cv2
 import numpy as np
 from src import config
 from src.data_models import AUTO_WEIGHT
+from src.glyph_metrics import slanted_row_count
 from src.text_layout import (
-    rewrap_horizontal_at_size,
+    FREEFORM_MAX_WIDTH_RATIO, place_freeform_plan, reads_across, rewrap_horizontal_at_size,
     apply_text_look, color_lightness, resolve_freeform_style, vertical_candidate,
 )
+from src.text_renderer import measure_text
+from src.text_wrapping import count_midword_breaks
 from src.font_strokes import glyph_stroke_px, with_stroke_floor
 from src.speech_groups import WEIGHT_STYLES, linked_groups, same_size_px, size_clusters, source_px
 from src.freeform_groups import freeform_panels
 from src.bubble_jobs import (
     DARK_BACKGROUND_LUMA, EXCLAMATION_SLANT, element_font_path, look_for_font, prepare_element,
-    page_dialogue_px,
+    page_dialogue_px, rewrap_allowed,
 )
 
 # 말풍선 밖 제목·큰 해설 글씨(쪽 대사 중앙 크기의 이 배 이상)는 흰 테두리를 글자 크기에 맞춰 두껍게 — 고정 2px은
@@ -416,6 +420,8 @@ _CAPTION_MIN_ASPECT = 4.0
 _CAPTION_MIN_GAIN = 1.2
 _CAPTION_MAX_COLUMNS = 8
 
+_ROW_KEEP_RATIO = 0.65  # 기운 가로 글을 원문 줄 수로 되돌릴 때 원문 크기의 이 배까지만 줄인다
+
 
 def multi_column_caption(element, plan, font_path, style, dialogue_px):
     """(단 수, 크기, 글) 또는 None — 긴 세로 캡션을 여러 단으로 살릴 때만."""
@@ -435,6 +441,43 @@ def multi_column_caption(element, plan, font_path, style, dialogue_px):
     if best is None or best[1] < _CAPTION_MIN_GAIN * plan.font_size:
         return None
     return best
+
+
+def keep_source_rows(element, plan, geometry, font_path, style, occupied, img_size, original, background):
+    """기운 가로 글이 원문보다 여러 줄이면, 띠·줄 칸을 벗어나지 않게 원문 줄 수에 가깝게 다시 나눈 계획. 그럴 수 없으면 None.
+
+    기운 글의 상자는 기운 만큼 높아 줄을 더 넣어도 들어가는 것처럼 보인다. 폭은 상자를 되돌려 세운 줄 폭으로 재고, 크기는
+    원문의 _ROW_KEEP_RATIO배까지만 줄인다."""
+    lines = plan.text.count("\n") + 1
+    if (lines < 2 or plan.vertical or geometry.frame or geometry.screen_row or abs(plan.angle) < 3
+            or element.look_chosen or "\n" in element.translated_text or not rewrap_allowed(element)
+            or not reads_across(element.text_box, plan.angle)):
+        return None
+    judged = element.judged_size or element.font_size
+    rows = slanted_row_count(original, background, element.text_box, plan.angle, judged)
+    if rows is None or rows >= lines:
+        return None
+    x1, y1, x2, y2 = element.text_box
+    cos, sin = math.cos(math.radians(plan.angle)), abs(math.sin(math.radians(plan.angle)))
+    width = ((x2 - x1) * cos - (y2 - y1) * sin) / (cos * cos - sin * sin) * FREEFORM_MAX_WIDTH_RATIO
+    floor = max(config.MIN_FONT_SIZE, math.ceil(_ROW_KEEP_RATIO * judged))
+    for allowed in range(rows, lines):
+        pushed = None
+        for size in range(plan.font_size, floor - 1, -1):
+            height = measure_text("\n".join(["가"] * allowed), font_path, size, style)[1]
+            text, fits = rewrap_horizontal_at_size(element, width, height + 1, font_path, style, size, in_bubble=False)
+            if (fits and text.count("\n") < allowed
+                    and count_midword_breaks(element.translated_text, text)
+                    <= count_midword_breaks(element.translated_text, plan.text)):
+                trial = place_freeform_plan(element, geometry, text, size, False, None, font_path, style,
+                                            occupied, img_size)
+                # 쪽 끝이나 이웃 글에 밀려 원문 자리에서 벗어나면 더 줄여 본다
+                if math.hypot(trial.center_x - (x1 + x2) / 2, trial.center_y - (y1 + y2) / 2) <= 0.1 * size:
+                    return trial
+                pushed = pushed or trial
+        if pushed:
+            return pushed
+    return None
 
 
 def freeform_neighbors(page_data, index):

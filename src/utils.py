@@ -1,6 +1,7 @@
 import hashlib
 import os
 import re
+import tempfile
 import time
 import unicodedata
 
@@ -71,10 +72,24 @@ def write_image_bgr(path, image_bgr) -> bool:
     ok, buffer = cv2.imencode(os.path.splitext(path)[1] or ".png", image_bgr)
     if not ok:
         return False
+    temp_path = None
     try:
-        buffer.tofile(path)
+        target = os.path.abspath(os.fsdecode(path))
+        with tempfile.NamedTemporaryFile(mode="wb", dir=os.path.dirname(target),
+                                         prefix=".image-", suffix=".tmp", delete=False) as temp:
+            temp_path = temp.name
+            if temp.write(memoryview(buffer).cast("B")) != buffer.nbytes:
+                return False
+        replace_file(temp_path, target)
+        temp_path = None
     except OSError:
         return False
+    finally:
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
     return True
 
 

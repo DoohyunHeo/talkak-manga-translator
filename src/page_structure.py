@@ -19,6 +19,7 @@ import numpy as np
 from src import config
 from src.bubble_shape import bubble_interior
 from src.data_models import PageData, SpeechBubble, TranslationStatus
+from src.list_rows import holds_list
 from src.utils import is_box_inside, nfkc_without_whitespace as _nfkc_without_whitespace
 from src.page_block_geometry import (
     MERGE_MAX_GAP_FONT_RATIO, area as _area, assign_bubble as _assign_bubble, box_gap as _box_gap,
@@ -40,6 +41,8 @@ DUPLICATE_OVERLAP = 0.6
 SAME_READING_RATIO = 0.9
 # 긴 글의 한 토막을 따로 다시 읽은 조각은 글자의 이 비율까지 달리 읽혀도 그 글의 일부로 본다 — 탁점·닮은 글자
 MISREAD_PART_RATIO = 1 / 3
+# 말풍선 글을 몇 글자 달리 다시 읽은 말풍선 밖 글은 짧은 쪽이 이 글자 수 이상일 때만 같은 글로 본다
+_MISREAD_MIN_LETTERS = 6
 # 말풍선 안 글자 없이 말풍선 밖 글자만 품은 말풍선은 탐지 점수가 이 이상일 때만 그 글자를 말풍선 대사로 끌어온다 —
 # 점수가 낮은 말풍선 상자는 테두리 없는 글·간판·제목 띠를 감싼 헛잡이가 많다
 PULL_MIN_BUBBLE_SCORE = 0.5
@@ -233,9 +236,14 @@ def _letters(text):
 
 
 def _misread_part(a, b):
-    """a가 b의 한 토막을 몇 글자 달리 읽은 것인가 — 같은 길이의 토막과 다른 글자가 a의 MISREAD_PART_RATIO 이하."""
-    return any(sum(x != y for x, y in zip(a, b[start:start + len(a)])) <= MISREAD_PART_RATIO * len(a)
-               for start in range(len(b) - len(a) + 1))
+    """a가 b의 한 토막을 몇 글자 달리 읽은 것인가 — 달리 읽거나 빠뜨리거나 더 읽은 글자가 a의 MISREAD_PART_RATIO 이하."""
+    costs = [0] * (len(b) + 1)          # b의 어느 자리에서 시작하고 끝나도 된다
+    for i, mine in enumerate(a, 1):
+        row = [i]
+        for j, other in enumerate(b, 1):
+            row.append(min(costs[j - 1] + (mine != other), costs[j] + 1, row[-1] + 1))
+        costs = row
+    return min(costs) <= MISREAD_PART_RATIO * len(a)
 
 
 def _rereads_part(part, whole):
@@ -274,6 +282,13 @@ def drop_partial_rereads(page_texts, free_texts):
             [text for text in free_texts if not any(text is part for part in partial)])
 
 
+def _misreads_again(free, text):
+    """말풍선 밖 글 free가 말풍선 글 text와 같은 자리를 몇 글자 달리 읽은 것인가 — 짧은 쪽이 _MISREAD_MIN_LETTERS자 이상일 때만."""
+    short, long = sorted((_letters(free.original_text), _letters(text.original_text)), key=len)
+    return (len(short) >= _MISREAD_MIN_LETTERS
+            and _overlap_of_smaller(free.text_box, text.text_box) >= DUPLICATE_OVERLAP and _misread_part(short, long))
+
+
 def drop_duplicate_free_texts(page_texts, free_texts):
     """말풍선 안 글자, 또는 앞서 남긴 말풍선 밖 글자와 같은 자리·같은 판독의 말풍선 밖 글자를 버린다 (먼저 것을 남긴다).
 
@@ -286,10 +301,10 @@ def drop_duplicate_free_texts(page_texts, free_texts):
     kept = []
     for free in free_texts:
         if not free.user_edited and any(
-                _reads_again(free, other)
+                (_reads_again(free, other) or (i < len(page_texts) and _misreads_again(free, other)))
                 and (free.translation_status != TranslationStatus.TRANSLATED
                      or other.translation_status == TranslationStatus.TRANSLATED or other.user_emptied)
-                for other in list(page_texts) + kept):
+                for i, other in enumerate(list(page_texts) + kept)):
             continue
         kept.append(free)
     return kept
@@ -340,17 +355,20 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
                 by_bubble.setdefault(index, []).append(element)
 
         gray = None
-        detached = []
+        detached, titles = [], []
         for index, bubble_box in enumerate(page_bubbles):
             members = by_bubble.get(index)
             if not members:
                 # 말풍선 안 글자가 '말풍선 밖 글자'로 탐지된 경우 — 확신한 말풍선일 때만 끌어온다
                 if page_scores is not None and page_scores[index] < PULL_MIN_BUBBLE_SCORE:
                     continue
-                members = [ft for ft in free_texts if is_box_inside(ft.text_box, bubble_box)]
+                members = [ft for ft in free_texts if not ft.line_box and is_box_inside(ft.text_box, bubble_box)]
                 if not members:
                     continue
                 free_texts = [ft for ft in free_texts if not any(ft is m for m in members)]
+            elif holds_list(bubble_box, free_texts):
+                titles.extend(members)  # 목록 창의 제목은 창 한가운데가 아니라 제자리에 놓는다
+                continue
             if len(members) > 1 and any(short_reading(m.original_text) for m in members):
                 if gray is None and batch_images_rgb[page_idx] is not None:
                     gray = cv2.cvtColor(batch_images_rgb[page_idx], cv2.COLOR_RGB2GRAY)
@@ -375,7 +393,7 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
         free_texts.extend(detached)
         kept = [ft for ft in free_texts if not (_stray_fragment(ft) or _unsure_fragment(ft))]
         _add(stats, "stray_fragments", len(free_texts) - len(kept))
-        free_texts = kept
+        free_texts = kept + titles
 
         new_sizes = harmonize_text_sizes(free_texts, lambda ft: ft.font_size)
         for free_text, new_size in zip(free_texts, new_sizes):

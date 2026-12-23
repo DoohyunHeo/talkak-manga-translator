@@ -141,7 +141,7 @@ def _read_record(path: str) -> dict:
             with open(path, encoding="utf-8") as f:
                 return json.load(f)
         except ValueError:
-            logger.warning("짧은 번역 처리 이력이 깨져 새로 씁니다: %s", path)
+            logger.warning("짧은 번역 처리 이력이 깨져 새로 씁니다")
     return {"requested": 0, "adopted": {}, "kept": {}}
 
 
@@ -363,8 +363,8 @@ def _note(pages, candidates, record):
         if c.get("dropped"):
             entry["dropped"] = c["dropped"]
         if c.get("best"):
-            score, text, size = c["best"]
+            _, text, size = c["best"]
             record["adopted"][c["key"]] = dict(entry, adopted=text, new_size=size)
-            logger.info(f"짧은 번역 {c['key']}: {c['original']} → {text} ({c['size']}→{size}px)")
+            logger.info(f"짧은 번역을 채택했습니다 ({c['size']}→{size}px)")
         else:
             record["kept"][c["key"]] = entry
