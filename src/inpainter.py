@@ -629,6 +629,134 @@ def _gap_sealed(paper):
     return None
 
 
+# 굵은 획이 테두리까지 닿아 여러 조각으로 갈린 흰 바탕 — 획을 메워 한 말풍선으로 잇는다. 배수는 모두 글자 크기 기준
+_SPLIT_STROKE = 0.35         # 조각 사이의 먹을 이 배의 두 배 폭까지 획으로 보고 메운다
+_SPLIT_SOLID = 0.16          # 반지름이 이 배를 넘게 두꺼운 먹은 획이 아니라 검은 배경이라 메우지 않는다
+_SPLIT_TOUCH = 0.3           # 가운데 조각의 볼록한 범위 밖에 있는 조각은 둘레의 이 비율 이상이 글자에 닿아야 잇는다
+_SPLIT_LINE = 1.5            # 두른 선 굵기의 이 배 안으로 붙은 조각은 선 너머에 있는 조각이다
+_SPLIT_MIN_TEXT = 0.7        # 이은 바탕 안에 들어야 하는 글자의 비율 하한 (글자 모양에는 두른 선도 조금 섞인다)
+_SPLIT_SEALED = 0.9          # 선의 틈을 막은 뒤에도 가장 넓은 조각이 글자 상자 안에서 이 비율 넘게 남아야 한다
+_SPLIT_MIN_LIGHT = 0.5       # 이은 바탕에서 흰 화소의 비율 하한 — 굵은 글자라 보통 말풍선보다 낮다
+
+
+def _white_pieces(light, own):
+    """흰 조각들의 (번호 그림, 넓이, 글자 상자(own) 안 넓이, 크롭 가장자리에 닿았는가)."""
+    count, labels = cv2.connectedComponents(light.astype(np.uint8), connectivity=4)
+    total = np.bincount(labels.ravel(), minlength=count)
+    inside = np.bincount(labels[own], minlength=count)
+    total[0] = inside[0] = 0
+    edge = np.zeros(count, dtype=bool)
+    edge[np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]])] = True
+    return labels, total, inside, edge
+
+
+def _leak_sealed(light, own):
+    """글자 상자에서 가장 넓은 흰 조각이 크롭 가장자리에 닿지 않는 _white_pieces. 선의 가는 틈으로 새면 틈을 막아 본다."""
+    pieces = _white_pieces(light, own)
+    widest = pieces[2].max()
+    if not widest:
+        return None
+    if not pieces[3][pieces[2].argmax()]:
+        return pieces
+    for px in _SEAL_PX:
+        kernel = np.ones((2 * px + 1, 2 * px + 1), np.uint8)
+        _, labels = cv2.connectedComponents(cv2.erode(light.astype(np.uint8), kernel), connectivity=4)
+        edge = np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))
+        pieces = _white_pieces(light & ~(cv2.dilate(np.isin(labels, edge[edge > 0]).astype(np.uint8), kernel) > 0), own)
+        if np.where(pieces[3], 0, pieces[2]).max() >= _SPLIT_SEALED * widest:
+            return pieces
+    return None
+
+
+def _filled_outline(area):
+    contours, _ = cv2.findContours(area.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    filled = np.zeros(area.shape, np.uint8)
+    cv2.drawContours(filled, contours, -1, 1, thickness=cv2.FILLED)
+    return filled > 0
+
+
+def _inner_rim(area):
+    return area & (cv2.erode(area.astype(np.uint8), np.ones((3, 3), np.uint8), borderValue=0) == 0)
+
+
+def _near_quartile(away, rim, reach):
+    """rim 화소에서 reach 안쪽 거리(away)의 아래쪽 4분의 1 값. 잴 화소가 모자라면 None."""
+    near = away[rim]
+    near = near[near <= reach]
+    return float(np.percentile(near, 25)) if near.size >= _OUTLINE_MIN_EDGE else None
+
+
+def _split_paper(image_rgb, text_box, bubble_box, glyph, font_size):
+    """굵은 획으로 갈린 흰 조각을 획째 이은 흰 바탕(_BubblePaper). 닫힌 말풍선으로 이어지지 않으면 None.
+
+    글자 상자에서 가장 넓은 흰 조각에, 획을 사이에 두고 떨어진 조각만 잇는다. 두른 선의 굵기만큼만 떨어진 조각은 선 너머의
+    바탕이다. 두른 선과 두껍게 칠한 검은 배경은 메우지 않는다. 상자째 지울 글에만 쓰므로 바탕 안의 먹은 모두 글자로 본다."""
+    pad = _PAPER_CROP_PAD
+    crop_box = _bubble_crop_box(image_rgb, (min(bubble_box[0], text_box[0]) - pad, min(bubble_box[1], text_box[1]) - pad,
+                                            max(bubble_box[2], text_box[2]) + pad, max(bubble_box[3], text_box[3]) + pad))
+    if crop_box is None or not font_size:
+        return None
+    bx1, by1, bx2, by2 = crop_box
+    light = cv2.cvtColor(image_rgb[by1:by2, bx1:bx2], cv2.COLOR_RGB2GRAY) >= _PAPER_LIGHT
+    own = np.zeros(light.shape, dtype=bool)
+    # 사각 마스크는 오른쪽과 아래 끝점도 포함한다
+    own[text_box[1] - by1:text_box[3] - by1 + 1, text_box[0] - bx1:text_box[2] - bx1 + 1] = True
+    seen = _glyph_in_crop(image_rgb, text_box, glyph, crop_box, own)
+    letters = None if seen is None else seen & ~light
+    if letters is None or not letters.any():
+        return None
+    pieces = _leak_sealed(light, own)
+    if pieces is None:
+        return None
+    labels, total, inside, edge = pieces
+    main = int(np.where(edge, 0, inside).argmax())
+
+    def spread(area):  # 그 밖의 흰 바탕까지의 거리와 두른 선의 굵기
+        beyond = cv2.morphologyEx((light & ~area).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) == 0
+        away = cv2.distanceTransform(beyond.astype(np.uint8), cv2.DIST_L2, 5)
+        line = _near_quartile(away, _inner_rim(area), _OUTLINE_MAX_PX)
+        return away, line or _PAPER_LINE_PX
+
+    core = labels == main
+    _, line = spread(core)
+    hull = np.zeros(light.shape, np.uint8)
+    cv2.fillConvexPoly(hull, cv2.convexHull(cv2.findNonZero(core.astype(np.uint8))), 1)
+    within = np.bincount(labels[hull > 0], minlength=len(total))
+    rims = _inner_rim(labels > 0)
+    rim = np.bincount(labels[rims], minlength=len(total))
+    touch = np.bincount(labels[rims & (cv2.dilate(letters.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)],
+                        minlength=len(total))
+    to_core = cv2.distanceTransform((~core).astype(np.uint8), cv2.DIST_L2, 5)
+    joined = core.copy()
+    for piece in np.nonzero(~edge & (inside > 0) & (inside >= 0.5 * total))[0]:
+        if piece == main:
+            continue
+        area = labels == piece
+        if within[piece] < 0.5 * total[piece]:
+            if touch[piece] < _SPLIT_TOUCH * rim[piece]:
+                continue
+            gap = _near_quartile(to_core, rims & area, 2 * _SPLIT_STROKE * font_size)
+            if gap is None or gap <= _SPLIT_LINE * line:
+                continue
+        joined |= area
+    if not (joined & ~_filled_outline(core)).any():  # 글자 속 구멍만 더해졌으면 갈린 말풍선이 아니다
+        return None
+    away, line = spread(joined)
+    reach, thick = (max(3, round(share * font_size)) for share in (_SPLIT_STROKE, _SPLIT_SOLID))
+    rounded = [cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * size + 1, 2 * size + 1)) for size in (reach, thick)]
+    room = np.s_[reach + 1:-reach - 1, reach + 1:-reach - 1]
+    bridged = cv2.morphologyEx(np.pad(joined.astype(np.uint8), reach + 1), cv2.MORPH_CLOSE, rounded[0])[room] > 0
+    solid = cv2.morphologyEx(np.pad((~light).astype(np.uint8), reach + 1, constant_values=1), cv2.MORPH_OPEN,
+                             rounded[1])[room] > 0
+    interior = (joined | (bridged & letters & ~solid & (away > line))).astype(np.uint8)
+    _, parts = cv2.connectedComponents(interior, connectivity=4)
+    hull = _filled_outline(parts == np.bincount(parts[core]).argmax())
+    if (not _paper_closed(hull) or light[hull].mean() < _SPLIT_MIN_LIGHT
+            or np.count_nonzero(letters & hull) < _SPLIT_MIN_TEXT * np.count_nonzero(letters)):
+        return None
+    return _BubblePaper(crop_box, own, light, (hull & light).astype(np.uint8), hull, hull & ~light)
+
+
 def _tone_parted(image_rgb, paper):
     """옅은 톤까지 이어진 흰 바탕을 종이색 가까운 밝기로 다시 갈라 종이만 남긴다. 닫힌 종이에 글자가 다 들지 않으면 None."""
     if paper.text is None or not paper.text.any():
@@ -846,6 +974,30 @@ def _bubble_paper_fill(image_rgb, full_page_mask, paper, spill=False, absorbed=N
     return page_fill, color
 
 
+def _split_paper_fill(image_rgb, full_page_mask, paper, absorbed, other_boxes, font_size):
+    """획으로 갈렸다가 이은 흰 바탕(_split_paper)을 칠한다 (_bubble_paper_fill과 같은 값). 테두리와 거기서 이어진 선은 글자
+    조각으로 잘못 주웠어도 지울 곳에서 뺀다. 칠하지 않은 다른 글의 상자(other_boxes)와 겹친 곳은 그대로 둔다."""
+    if paper is None:
+        return None
+    bx1, by1, bx2, by2 = paper.crop_box
+    region = full_page_mask[by1:by2, bx1:bx2]
+    before = region.copy()
+    fill = _bubble_paper_fill(image_rgb, full_page_mask, paper, spill=True, absorbed=absorbed, font_size=font_size)
+    if fill is None:
+        return None
+    size = 2 * _PAPER_LINE_PX + 1
+    edge = (cv2.dilate(paper.hull.astype(np.uint8), np.ones((size, size), np.uint8)) > 0) & (
+        cv2.dilate((~paper.light).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+    picked = _in_paper_crop(paper, absorbed)
+    region[(edge if picked is None else edge | picked) & ~paper.hull] = 0
+    held = np.zeros(region.shape, dtype=bool)
+    for x1, y1, x2, y2 in other_boxes:  # 사각 마스크는 오른쪽과 아래 끝점도 포함한다
+        held[max(0, y1 - by1):max(0, y2 - by1 + 1), max(0, x1 - bx1):max(0, x2 - bx1 + 1)] = True
+    held &= ~paper.hull
+    region[held] = before[held]
+    return fill
+
+
 def _in_paper_crop(paper, absorbed):
     """주운 조각(absorbed — (왼쪽 x, 위 y, 말풍선 상자 크기 bool))을 흰 바탕 크롭 크기(bool)로 옮긴다. 없으면 None."""
     if absorbed is None:
@@ -879,12 +1031,12 @@ def _narrow_to_letters(image_rgb, mask, box, glyph, other_boxes):
 
     글자 모양이 상자 속 먹을 거의 다 잡은 글만 줄인다. 글자 모양 밖의 먹은 절반 이상이 지우지 않는 곳에 있는 덩어리면 그림으로
     두고, 나머지는 놓친 글자 조각이나 끝토막만 남을 선이라 함께 지운다. 남길 그림이 없으면 줄이지 않는다.
-    다른 글의 상자(other_boxes)와 겹친 곳은 그대로 둔다.
+    다른 글의 상자(other_boxes)와 겹친 곳은 그대로 둔다. 줄였는지를 돌려준다.
     """
     shape = None if glyph is None else _freeform_erase_masks(image_rgb, [box], [glyph])[0]
     x1, y1, x2, y2 = box
     if shape is None or not _glyph_explains_ink(cv2.cvtColor(image_rgb[y1:y2, x1:x2], cv2.COLOR_RGB2GRAY), glyph):
-        return
+        return False
     reach = max(x2 - x1, y2 - y1) // 2
     left, top = max(0, x1 - reach), max(0, y1 - reach)
     around = np.s_[top:y2 + reach, left:x2 + reach]
@@ -900,11 +1052,12 @@ def _narrow_to_letters(image_rgb, mask, box, glyph, other_boxes):
     cut = np.bincount(labels[cv2.dilate(erase.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0], minlength=count) > 0
     stray = (inside > 0) & ((total >= _PAPER_DOT_AREA) | cut) & (total - inside < _RUNNING_OUT_SHARE * total)
     if not ((inside > 0) & ~stray & (total >= _PAPER_DOT_AREA)).any():
-        return
+        return False
     keep = own & ~erase & (cv2.dilate(stray[labels].astype(np.uint8), np.ones((5, 5), np.uint8)) == 0)
     for l, t, r, b in (other for other in other_boxes if other is not None):
         keep[max(0, t - top):max(0, b - top + 1), max(0, l - left):max(0, r - left + 1)] = False
     region[keep] = 0
+    return True
 
 
 def _ink_running_out(paper, stray, mask):
@@ -2955,6 +3108,8 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
     # 흰 바탕 말풍선은 지울 곳을 흰 바탕 안으로 줄인다 — 글자 모양으로 지우는 말풍선은 삐져나온 곳을 따로 다루지 않는다
     erase_text_boxes = ([b.text_element.text_box for b in page_data.speech_bubbles]
                         + [t.text_box for t in page_data.freeform_texts])
+    boxed = []  # 칠하지도 글자 모양으로 줄이지도 못해 상자째 지울 글
+    unpainted = {index: box for index, box in enumerate(bubble_boxes + freeform_boxes) if box is not None}
     for index, (paper, bubble_mask, absorbed) in enumerate(zip(papers, bubble_masks, absorbed_pieces)):
         fill = None
         expanded_box, bubble_box = bubble_erase_entries[index]
@@ -2985,13 +3140,25 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
         if bubble_mask is None and index not in rim_fills:
             others = bubble_boxes[:index] + bubble_boxes[index + 1:] + freeform_boxes
             if fill is None and bubble_boxes[index] is not None:
-                _narrow_to_letters(page_data.image_rgb, full_page_mask, bubble_boxes[index], glyph_of.get(index), others)
+                if not _narrow_to_letters(page_data.image_rgb, full_page_mask, bubble_boxes[index], glyph_of.get(index),
+                                          others):
+                    boxed.append(index)
             _keep_crossing_ink(page_data.image_rgb, paper, bubble_crops[index], crop_masks[index],
                                full_page_mask, fill, others, absorbed)
         if index not in rim_fills:
             _add_mark_strokes(page_data.image_rgb, full_page_mask, page_data.speech_bubbles[index].text_element,
                               bubble_boxes[index], glyph_of.get(index), fill)
         if fill is not None:
+            fills.append(fill)
+            unpainted.pop(index, None)
+    for index in boxed:  # 굵은 획이 말풍선을 갈라 흰 바탕을 찾지 못한 글 — 상자째 지우면 테두리까지 사라진다
+        element, box = page_data.speech_bubbles[index].text_element, unpainted.pop(index)
+        split = _split_paper(page_data.image_rgb, box, bubble_erase_entries[index][1], glyph_of.get(index), element.font_size)
+        fill = _split_paper_fill(page_data.image_rgb, full_page_mask, split, absorbed_pieces[index], unpainted.values(),
+                                 element.font_size)
+        if fill is None:
+            unpainted[index] = box
+        else:
             fills.append(fill)
     for index, rim_fill in rim_fills.items():
         if bubble_boxes[index] is not None:  # 메우고 나면 글자 상자 안에는 지우기 모델이 지울 것이 없다
