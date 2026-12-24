@@ -76,8 +76,10 @@ STRAY_FRAGMENT_LEVELS = {"off": 0.0, "weak": 0.1, "normal": 0.15, "strong": 0.2}
 UNSURE_READING_LEVELS = {"off": (float("-inf"), float("-inf")), "weak": (-0.8, -0.8), "normal": (-0.7, -0.4),
                          "strong": (-0.4, -0.3)}
 # 같은 설정이 고르는 넷째 문턱 — 부호를 빼면 가나 한 글자뿐인 판독은 (탐지 점수, 다시 읽은 확신)이 둘 다 이보다 낮으면 그림으로
-# 본다. 같은 점수대에 한 글자 대사도 있어 확신을 함께 보고, 세기를 올려도 더 넓히지 않는다 (extractor)
-LONE_KANA_LEVELS = {"off": (0.0, float("-inf")), "weak": (0.2, -0.5), "normal": (0.3, -0.3), "strong": (0.3, -0.3)}
+# 본다. 같은 점수대에 한 글자 대사도 있어 확신을 함께 보고, 세기를 올려도 더 넓히지 않는다 (extractor). 셋째 값은 부호 없이
+# 홀로 남은 한 글자가 쪽의 대사보다 작기까지 할 때 쓰는 확신 문턱이다 (text_filters.faint_mark)
+LONE_KANA_LEVELS = {"off": (0.0, float("-inf"), float("-inf")), "weak": (0.2, -0.5, -0.3),
+                    "normal": (0.3, -0.3, -0.1), "strong": (0.3, -0.3, -0.1)}
 # 쪽의 대사보다 훨씬 크게 그린 가나 한두 글자는 탐지 점수가 이보다 낮으면 번역하지 않고 원문을 둔다 (text_filters.torn_lettering)
 TORN_LETTERING_LEVELS = {"off": 0.0, "weak": 0.2, "normal": 0.3, "strong": 0.35}
 # 화면에서 고친 번역 지침의 최대 글자 수

@@ -89,6 +89,8 @@ class TextElement:
     source_angle: Optional[float] = field(default=None, init=False, compare=False, repr=False)   # angle_choice로 바꾸기 전의 기울기
     # 글자 읽기(extractor)가 붙이고 쪽 구조화(page_structure)가 읽는다 — 두 판독이 달라 다시 읽었는데 그 판독의 확신이 낮다
     unsure_reading: bool = field(default=False, init=False, compare=False, repr=False)
+    # 글자 읽기가 붙이고 번역할 대사 모으기(translator.prepare_items)가 읽는다 — 부호 없는 가나 한 글자인데 탐지 점수도 확신도 낮다
+    faint_kana: bool = field(default=False, init=False, compare=False, repr=False)
     # 말풍선 밖 크기를 맞추기 전의 측정값. 옛 대사집에 없으면 저장된 크기를 그대로 쓴다.
     freeform_raw_size: Optional[int] = None
     # 검증을 마친 여러 역할 분리에서 본문이 아닌 보조 머리말은 본문 크기의 근거로 쓰지 않는다.

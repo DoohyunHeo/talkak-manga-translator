@@ -200,6 +200,12 @@ def torn_lettering(texts, dialogue_size_px: Optional[float], max_score: float):
     return found
 
 
+def faint_mark(element, size_ratio: Optional[float]) -> bool:
+    """얼굴·손·무늬의 짧은 선을 가나 한 글자로 읽은 작은 그림인가 — 흐리게 읽힌 한 글자(TextElement.faint_kana)가 쪽의 대사보다
+    작다. 흘려 쓴 외마디 대사도 흐리게 읽히지만 대사보다 크게 쓴다. size_ratio는 exclusion_reason과 같고, 모르면 글로 본다."""
+    return element.faint_kana and size_ratio is not None and size_ratio < 1.0
+
+
 # 도안 로고가 여러 조각으로 잡혀 일부만 번역되면 반쪽만 한국어가 된다. 말풍선 밖의 큰 글자(쪽 말풍선 대사의 2배 이상)
 # 조각 둘이 같은 줄에 붙어 있고 (세로 겹침 60% 이상, 틈이 작은 쪽 높이의 30% 이하, 크기 비 2배 이내) 한쪽이 번역
 # 제외면 무리 전체를 원문으로 둔다. 로마자만이라 원문으로 둔 조각은 그 한쪽으로 치지 않는다 — 제목 글의 로마자 토막

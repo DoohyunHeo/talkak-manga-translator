@@ -227,6 +227,7 @@ def extract_text_properties(models, batch_images_rgb, text_items, stats=None, cl
         )
         # 어떤 조각을 글로 치지 않을지는 말풍선 안팎이 정해진 뒤에 가린다 (page_structure)
         element.unsure_reading = _unsure_reading(level, disputed, item.get("score", 1.0), unsure_below)
+        element.faint_kana = read is not None and _faint_kana(ocr_text, item.get("score", 1.0), level, lone_kana)
         processed_text_elements.append({
             "element": element,
             "page_idx": item["page_idx"],
@@ -261,6 +262,13 @@ def _lone_kana(text):
     판독이 엇갈리는지만으로는 가릴 수 없다."""
     letters = [ch for ch in unicodedata.normalize("NFKC", text) if ch.isalnum() and ch != "ー"]
     return len(letters) == 1 and "ぁ" <= letters[0] <= "ヺ"
+
+
+def _faint_kana(text, score, confidence, below):
+    """부호 없는 가나 한 글자인데 탐지 점수도 다시 읽은 확신도 낮은가 (below = config.LONE_KANA_LEVELS의 값). 작은 그림인지는
+    쪽의 대사 크기를 아는 자리에서 가린다 (text_filters.faint_mark)."""
+    return (score < below[0] and _lone_kana(text) and len(unicodedata.normalize("NFKC", text).strip()) == 1
+            and (confidence is None or confidence < below[2]))
 
 
 def _beside_text(item, items):
