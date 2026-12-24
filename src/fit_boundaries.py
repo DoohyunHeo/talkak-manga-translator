@@ -24,6 +24,10 @@ _HONORIFICS = ("짱", "쨩", "씨", "군", "님", "선배", "양", "공")
 
 # 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
 HONORIFICS = _HONORIFICS
+# 뒤 서술어와 떨어지면 뜻이 거꾸로 읽히는 부사('안 / 돼')와, 앞 이름에서 떨어지면 홀로 남는 한 글자 호칭('이름 / 씨').
+# 다른 뜻으로도 흔한 '양·공'은 뺀다
+_NEGATIONS = ("안", "못")
+_SHORT_HONORIFICS = ("짱", "쨩", "씨", "군", "님")
 # 앞말에 붙어 읽히는 한 글자 명사 — 의존명사와 때를 가리키는 말(하루 전·다음 날). '걸·건·게'는 '거'에
 # 조사가 줄어 붙은 꼴이다 (거를·거는·것이)
 _BOUND_NOUNS = ("거", "것", "걸", "건", "게", "수", "때", "적", "줄", "데", "뿐", "전", "후", "날", "뒤", "쯤", "째")
@@ -176,6 +180,23 @@ def _determiner_boundaries(source_text):
 
 # 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
 determiner_boundaries = _determiner_boundaries
+
+
+@lru_cache(maxsize=4096)
+def close_pair_offsets(source_text):
+    """부정 부사와 뒷말 사이, 이름과 한 글자 호칭 사이의 자리들 — 공백을 뺀 누적 글자 수."""
+    boundaries = set()
+    for paragraph_offset, paragraph in _paragraph_offsets(source_text or ""):
+        words = paragraph.split(" ")
+        cum = paragraph_offset
+        for left, right in zip(words, words[1:]):
+            cum += len(left)
+            head = _EDGE_MARKS.sub("", right)
+            if head and not _PHRASE_END.search(left) and (
+                    _EDGE_MARKS.sub("", left) in _NEGATIONS
+                    or (_KO_PARTICLE_TAIL.sub("", head) or head) in _SHORT_HONORIFICS):
+                boundaries.add(cum)
+    return frozenset(boundaries)
 
 
 def count_glued_breaks(source_text, wrapped_text):

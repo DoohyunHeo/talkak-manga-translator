@@ -1,6 +1,7 @@
 """식자 일감을 검수해 확정한다 — 검수가 고를 대안(줄바꿈·크기·자리)을 만들고 결과를 보고서에 적는다."""
 from dataclasses import replace
 from itertools import combinations
+import math
 import re
 
 import cv2
@@ -14,7 +15,10 @@ from src.alpha_contact import (
     touches,
 )
 from src.break_marks import tight_boundaries
-from src.fit_boundaries import count_glued_breaks, count_phrase_joins, count_single_word_breaks
+from src.fit_boundaries import (
+    breaks_at as _breaks_at, close_pair_offsets, count_glued_breaks, count_phrase_joins, count_single_word_breaks,
+    glued_boundaries,
+)
 from src.text_fitting import (
     GLUED_BREAK_PENALTY, PHRASE_JOIN_PENALTY, SHORT_RUN_CHARS, SHORT_RUN_PENALTY, TIGHT_BREAK_PENALTY, keeps_name_whole,
     policy_floor_size, tight_break_weight, worsens_phrasing,
@@ -595,6 +599,46 @@ def _joined_phrases(plan, source):
     return [option[2:] for option in sorted(ranked, key=lambda option: option[:2])]
 
 
+_PAIR_MIN_SCALE = 0.9     # 갈린 부정 부사와 호칭을 붙이려고 글자를 줄이는 한도
+
+
+def _joined_pairs(plan, source, across, floor):
+    """줄 사이에서 갈린 부정 부사와 뒷말('안 / 돼'), 이름과 한 글자 호칭을 한 줄에 붙인 배치를 큰 크기부터 낸다. across는
+    말풍선에서 가장 넓은 곳의 폭.
+
+    줄은 낱말을 가르지 않는 곳과 이미 끊겨 있던 곳에서만 바꾸고, 새로 끊는 곳은 붙여 읽는 자리가 아니어야 한다. 줄 수는
+    하나까지만 다르게 하고 한 글자 줄은 늘리지 않는다."""
+    pairs = close_pair_offsets(source)
+    spaces, whole, now = _row_cuts(source, plan.text)
+    if not now & pairs:
+        return
+    bonds, glued, compact = tight_boundaries(source), glued_boundaries(source), "".join(source.split())
+    cuts = sorted(now | {at for at in whole if at not in glued and bonds.get(at, 0.) < _PHRASE_MIN_BOND})
+    if len(cuts) > _PHRASE_MAX_CUTS:
+        return
+    lone = lambda text: sum(sum(map(str.isalnum, row)) <= 1 for row in text.splitlines())
+    options = []
+    for count in range(max(0, len(now) - 1), len(now) + 2):
+        for chosen in map(set, combinations(cuts, count)):
+            if len(chosen & pairs) >= len(now & pairs):
+                continue
+            text = "".join(("\n" if at in chosen else " " if at in spaces else "") + char for at, char in enumerate(compact))
+            if (lone(text) <= lone(plan.text) and _keeps_front(source, plan.text, text)
+                    and typeset_qa.is_safe_alternative(plan, replace(plan, text=text, line_join=None), source)
+                    and not worsens_phrasing(source, plan.text, text)
+                    and count_inside_breaks(source, text) <= count_inside_breaks(source, plan.text)):
+                options.append((_reading_cost(source, text), text))
+    least = max(floor, math.ceil(plan.font_size * _PAIR_MIN_SCALE))
+    for size in range(plan.font_size, least - 1, -1):
+        ranked = []
+        for cost, text in options:
+            widths = [measure_line(row, plan.font_path, size, plan.style) for row in text.splitlines()]
+            if max(widths) < across:
+                ranked.append((cost + 2 * np.std(widths) / size, text))
+        for _, text in sorted(ranked)[:_PHRASE_TRIALS]:
+            yield replace(plan, text=text, font_size=size, line_join=None)
+
+
 def _dark_counts_at(alpha, y, x, paste_x, paste_y, gray):
     return _dark_background_ink_counts_at(alpha, y, x, paste_x, paste_y, gray)
 
@@ -825,6 +869,19 @@ def balance_final_ink(ground, image, report, drawn):
                 if trial is not None:
                     ctx, current, final = inside, trial, typeset_qa.evaluate(trial, inside)
                     applied.append("joined_phrases")
+                    break
+        if can_wrap and bubble and _breaks_at(close_pair_offsets(source), current.plan.text):
+            paper = 255 - gray if min(plan.style.color[:3]) > 200 else gray
+            room = bubble_shape.bubble_interior(paper, rect, element.text_box)
+            across = np.ptp(np.flatnonzero(room[0].max(axis=0) > 0)) if room is not None else 0
+            inside = replace(ctx, interior=room, interior_margin_ratio=_PHRASE_MARGIN)
+            floor = policy_floor_size(element.font_size or plan.font_size)
+            for option in _joined_pairs(current.plan, source, across, floor):
+                trial = _fit_even_rows(current, option, inside, protected, gray)
+                renders += 1
+                if trial is not None:
+                    ctx, current, final = inside, trial, typeset_qa.evaluate(trial, inside)
+                    applied.append("joined_pairs")
                     break
         if can_wrap and not applied and not bubble:
             options = list(_wider_rows(initial, source, ctx, gray, protected))

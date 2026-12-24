@@ -19,6 +19,7 @@ from src import config
 from src.freeform_frame import Frame, find_frame, source_strip
 from src.text_fitting import (
     FitRequest,
+    count_attached_breaks,
     find_best_fit_font,
     fits_target,
     find_best_fit_font_vertical,
@@ -28,14 +29,17 @@ from src.text_fitting import (
     score_wrap_for_size,
     seam_wrap_for_size,
     select_wrap_for_size,
+    worsens_phrasing,
 )
+from src.fit_boundaries import count_glued_breaks
 from src.break_marks import tight_boundaries
 from src.text_renderer import (
     DEFAULT_STYLES, FREEFORM_STYLE, TextStyle, full_cell_marks, measure_text, measure_vertical_text,
 )
 from src.text_wrapping import (
-    TALL_BUBBLE_MIN_CHARS, TALL_BUBBLE_RATIO, count_midword_breaks, join_predicate_end, subject_down_rewraps,
-    count_single_char_lines, is_layout_equivalent, text_density, visible_len, whole_word_rewraps,
+    TALL_BUBBLE_MIN_CHARS, TALL_BUBBLE_RATIO, count_midword_breaks, count_tail_breaks, join_predicate_end,
+    subject_down_rewraps, count_single_char_lines, is_layout_equivalent, text_density, visible_len, whole_word_rewraps,
+    worsens_line_breaks,
 )
 from src.utils import rects_intersect
 from src.font_strokes import full_embolden_amount, with_font_stroke_floor, synthetic_bold_amount
@@ -1418,7 +1422,39 @@ def _upright_column(element, geometry, plan, font_path, style, yield_ratio):
 _WIDEN_PRECISION_PX = 4.0
 
 
+_TAIL_WIDEN_STEP_PX = 2   # 활용 꼬리를 붙이려고 자리를 넓혀 볼 간격
+_TAIL_WIDEN_WRAPS = 6     # 폭마다 점수순으로 살필 줄바꿈 수
+
+
+def _tail_splits(source, text):
+    """낱말 안 활용 꼬리 앞과 붙여 쓴 보조용언 앞에서 줄이 갈린 곳의 수."""
+    return count_tail_breaks(source, text) + count_attached_breaks(source, text)
+
+
+def _widened_for_tails(element, geometry, fitted, font_path, style):
+    """낱말 안 활용 꼬리나 붙여 쓴 보조용언 앞에서 줄이 갈렸으면, 글자 크기는 그대로 두고 그 낱말이 한 줄에 놓이는 가장
+    좁은 폭으로 자리를 넓힌다. 넓혀도 되는 폭(max_width) 안에서 붙일 수 없거나 다른 줄바꿈이 나빠지면 그대로 둔다."""
+    source, (text, size) = element.translated_text or "", fitted
+    splits = _tail_splits(source, text)
+    if not splits or geometry.max_width is None or geometry.screen_row or geometry.line_piece:
+        return geometry, fitted
+    for width in range(math.floor(geometry.target_width) + 1, math.floor(geometry.max_width) + 1, _TAIL_WIDEN_STEP_PX):
+        req = _horizontal_fit_request(element, width, geometry.target_height, font_path, style, in_bubble=False)
+        for _, option in rank_wraps_for_size(req, size)[:_TAIL_WIDEN_WRAPS]:
+            if (_tail_splits(source, option) < splits and fits_target(req, option, size)
+                    and not worsens_line_breaks(source, text, option)
+                    and not worsens_phrasing(source, text, option)
+                    and count_glued_breaks(source, option) <= count_glued_breaks(source, text)):
+                return replace(geometry, target_width=width), (option, size)
+    return geometry, fitted
+
+
 def _fit_freeform(element, geometry, font_path, style, fit: FreeformFit):
+    """자리와 글자 크기를 정한 뒤(_fit_widened) 활용 꼬리 앞에서 갈린 낱말을 붙일 만큼만 자리를 더 넓힌다."""
+    return _widened_for_tails(element, *_fit_widened(element, geometry, font_path, style, fit), font_path, style)
+
+
+def _fit_widened(element, geometry, font_path, style, fit: FreeformFit):
     """(목표 영역, (줄바꿈 텍스트, 글자 크기)) — 가로 글이 원래 자리에서 fit.goal_size보다 작아지거나 낱말 중간에서 끊기면
     자리를 넓혀, 그 크기로 끊김 없이 들어가는 가장 좁은 폭으로 다시 맞춘다. 가장 넓게 넓혀도 안 되면 가장 넓은 폭의 결과,
     넓혀도 나아지지 않으면(끊김이 줄지 않고 커지지도 않으면) 원래 결과. 가운데에 놓고는 그렇게 안 되면 한쪽으로만 넓히는 자리
