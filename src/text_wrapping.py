@@ -1237,11 +1237,14 @@ _STRETCH_MARKS = frozenset("—~〜")
 
 
 def _stretched_word(text, match, following):
-    """부호(match)가 한 낱말의 가운데를 늘여 적은 것인지 — 부호를 뺀 앞뒤 한글이 한 형태소로 읽힐 때다."""
+    """부호(match)가 한 낱말의 가운데를 늘여 적은 것인지 — 부호를 뺀 앞뒤 한글이 한 형태소로 읽히거나, 부호 뒤가 말을 맺는 한
+    글자뿐일 때다('어—이.')."""
     if not set(match.group()) <= _STRETCH_MARKS:
         return False
     if text[match.end() + len(following):match.end() + len(following) + 1] in _STRETCH_MARKS:
         return False
+    if len(following) == 1 and not re.match(r"[^가-힣]*[가-힣]", text[match.end() + 1:]):
+        return True
     before = re.search(r"[가-힣]+$", text[:match.start()])
     return bool(before) and phrase_rules.spans_one_morph(before.group() + following, len(before.group()))
 

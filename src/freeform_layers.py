@@ -12,7 +12,7 @@ def _sections(ink, ground, labels, spans, size):
     """양쪽 바깥 띠가 한 덩어리로 이어지는 획 단면을 안쪽부터 읽는다."""
     rows, cuts = np.where(np.diff(ink >= 140, axis=1))
     if len(cuts) < 6:
-        return np.empty((0, 5))
+        return np.empty((0, 6))
     edges = np.lib.stride_tricks.sliding_window_view(cuts + 1, 6)
     y = rows[:-5]
     outer_l, rim_l, body, rim_r, outer_r = np.diff(edges, axis=1).T
@@ -28,7 +28,20 @@ def _sections(ink, ground, labels, spans, size):
              & (values[:, ::2].min(axis=1) >= 185) & (values[:, 1::2].max(axis=1) <= 90)
              & (change[:, ::2].min(axis=1) >= 50))
     return np.column_stack((values[:, 2], values[:, 1::2].mean(axis=1), values[:, [0, 4]].mean(axis=1),
-                            (rim_l + rim_r)[keep] / 4, (outer_l + outer_r)[keep] / 4))[match]
+                            (rim_l + rim_r)[keep] / 4, (outer_l + outer_r)[keep] / 4, left))[match]
+
+
+def _open_letters(labels, band, size):
+    """띠가 에워싼 글자마다 안이 비어 있는지 본다. 획 사이만 빈 글자는 획이 곧 글자다."""
+    _, letters, stats, _ = cv2.connectedComponentsWithStats((~band).astype(np.uint8), connectivity=4)
+    x, y, width, height, area = stats.T
+    whole = ((np.maximum(width, height) >= size) & (x > 0) & (y > 0)
+             & (x + width < band.shape[1]) & (y + height < band.shape[0]))
+    whole[0] = False
+    if not whole.any():
+        return True
+    hollow = np.bincount(letters[(labels > 0) & ~band], minlength=len(stats)) / area
+    return np.median(hollow[whole]) >= .3
 
 
 def _double(ink, ground, size):
@@ -36,9 +49,9 @@ def _double(ink, ground, size):
     spans = stats[:, 2:4].max(axis=1)
     samples = np.vstack((_sections(ink, ground, labels, spans, size),
                          _sections(ink.T, ground.T, labels.T, spans, size)))
-    if len(samples) >= max(24, 1.25 * size):
-        return np.median(samples, axis=0)
-    return None
+    if len(samples) < max(24, 1.25 * size) or not _open_letters(labels, np.isin(labels, samples[:, 5]), size):
+        return None
+    return np.median(samples[:, :5], axis=0)
 
 
 def _screen_tone(gray, ground):
