@@ -38,7 +38,7 @@ from src.freeform_jobs import (
 )
 from src.drawn_cap import cap_bubbles, cap_freeform
 from src.body_size import calibrated_freeform, match_bodies, restore_small_captions
-from src.outside_pop import pull_in_spilled, settle_outside_pop
+from src.outside_pop import keep_off_originals, pull_in_spilled, settle_outside_pop
 from src.bubble_rows import place_bubble_rows
 from src.bubble_position import avoid_ink, balance_source_center, ease_contacts, settle_asides
 from src.freeform_layers import source_layers
@@ -582,6 +582,8 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
             framed.add(index)
         else:
             rendered = typeset_qa.nearer_home(rendered, bubble_text_rects, drawn + fixtures, img_size)
+            if index not in screen_rows and index not in group_of:
+                rendered = keep_off_originals(background, clean_gray, report, index, rendered, tuple(others))
         members, angle = group_of.get(index, ((), None))
         if members and (element.offset_choice or angle):
             waiting.setdefault(members[0], (element.offset_choice, angle, []))[2].append(len(finalized))

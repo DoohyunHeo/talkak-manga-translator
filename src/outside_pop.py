@@ -452,9 +452,10 @@ _SPILL_GAP = 0.06        # 다시 놓을 때 넘으면 안 되는 곳과 둘 틈
 _SPILL_GROUND = 60, 225  # 바탕 전체가 앞 값보다 어두우면, 뒤 값보다 밝은 곳은 그 바탕의 밖이다
 
 
-def _off_limits(element, panels, bubbles, gray):
-    """글이 넘어가면 안 되는 곳 (제 칸의 밖과 원고 글이 닿지 않던 말풍선 안, 거기에 어두운 바탕에 쓴 글이면 그 옆의 흰 곳을
-    더한 것). 원고 글이 있던 자리는 뺀다."""
+def _off_limits(element, panels, bubbles, gray, kept=()):
+    """글이 넘어가면 안 되는 곳 (제 칸의 밖과 원고 글이 닿지 않던 말풍선 안, 거기에 원문으로 남겨 둔 것을 더한 것). 남겨 둔 것은
+    번역하지 않은 글 상자(kept)와, 어두운 바탕에 쓴 글이면 원고 글이 닿지 않던 흰 덩어리(효과음의 말풍선)다. 원고 글이 걸쳐
+    있던 흰 덩어리는 글을 얹은 그림이라 막지 않는다. 원고 글이 있던 자리는 뺀다."""
     height, width = gray.shape
     x, y, r, b = element.text_box[:4]
     left, top, right, bottom = max(0, int(x)), max(0, int(y)), min(width, round(r)), min(height, round(b))
@@ -473,16 +474,61 @@ def _off_limits(element, panels, bubbles, gray):
             center = round((u + s) / 2), round((v + t) / 2)
             cv2.ellipse(area, center, (max(1, round((s - u) / 2)), max(1, round((t - v) / 2))), 0, 0, 360, 1, -1)
     area[top:bottom, left:right] = 0
-    whole = area
+    whole = area.copy()
+    for u, v, s, t in (box[:4] for box in kept):
+        if not (u <= (x + r) / 2 <= s and v <= (y + b) / 2 <= t):
+            whole[max(0, int(v)):max(0, round(t)), max(0, int(u)):max(0, round(s))] = 1
     dark, white = _SPILL_GROUND
     if np.mean(gray[top:bottom, left:right] < dark) >= 0.9:
-        whole = area.copy()
-        whole[gray > white] = 1
-        whole[top:bottom, left:right] = 0
+        _, blobs = cv2.connectedComponents((gray > white).astype(np.uint8))
+        whole[(blobs > 0) & ~np.isin(blobs, blobs[top:bottom, left:right])] = 1
+    whole[top:bottom, left:right] = 0
     return area, whole
 
 
 def _pull_in(old, area, drawing, occupied, floor):
+    """넘친 글을 가까이 옮기거나 줄여 area를 비운 배치, 한도까지 줄여도 다 비울 수 없으면 가장 적게 넘치는 배치."""
+    clear = _clear_spot(old, area, drawing, occupied, floor)
+    return _least_spilled(old, area, drawing, occupied, floor) if clear is None else clear
+
+
+def _least_spilled(old, area, drawing, occupied, floor):
+    """다른 글에 닿지 않으면서 area를 가장 적게 밟는 배치 — 밟는 몫이 1% 단위로 같으면 큰 글자를 고른다. 그래도 _SPILL_SHARE
+    넘게 밟으면 줄여도 나아지지 않으므로 None."""
+    height, width = area.shape
+    taken = np.zeros(area.shape, np.float32)
+    for other in occupied:
+        if other.layer is not None:
+            y, x = np.nonzero(alpha_mask(other))
+            y, x = y + other.paste_y, x + other.paste_x
+            seen = (y >= 0) & (x >= 0) & (y < height) & (x < width)
+            taken[y[seen], x[seen]] = 1
+    x, y, r, b = old.ink_bbox
+    reach = max(2, round(_SPILL_REACH * old.plan.font_size))
+    share, best = _SPILL_SHARE, None
+    for size in range(old.plan.font_size, floor - 1, -1):
+        layer = old if size == old.plan.font_size else qa.render_plan(replace(old.plan, font_size=size, line_join=None))
+        if layer.ink_bbox is None:
+            continue
+        u, v, s, t = layer.ink_bbox
+        ink = alpha_mask(layer)[v - layer.paste_y:t - layer.paste_y, u - layer.paste_x:s - layer.paste_x].astype(np.float32)
+        left, top = max(0, round((x + r - (s - u)) / 2) - reach), max(0, round((y + b - (t - v)) / 2) - reach)
+        window = np.s_[top:top + t - v + 2 * reach, left:left + s - u + 2 * reach]
+        if not ink.any() or any(a < n for a, n in zip(area[window].shape, ink.shape)):
+            continue
+        spilled, covered, met = (cv2.matchTemplate(where[window].astype(np.float32), ink, cv2.TM_CCORR) / ink.sum()
+                                 for where in (area, drawing, taken))
+        ys, xs = np.nonzero((met * ink.sum() < 0.5) & (np.round(spilled, 2) < share))
+        far = np.hypot(xs + left - (x + r - (s - u)) / 2, ys + top - (y + b - (t - v)) / 2)
+        ys, xs, far = ys[far <= reach], xs[far <= reach], far[far <= reach]
+        if len(ys):
+            i = np.lexsort((far, np.round(covered[ys, xs], 2), np.round(spilled[ys, xs], 2)))[0]
+            share = np.round(spilled[ys[i], xs[i]], 2)
+            best = layer.shifted(int(xs[i]) + left - u, int(ys[i]) + top - v)
+    return best
+
+
+def _clear_spot(old, area, drawing, occupied, floor):
     """넘친 글을 가까이 옮기거나 줄여 area를 비운 배치 — 줄바꿈은 그대로 둔다. 진한 그림을 가장 덜 덮는 크기를 고른다."""
     plan, best = old.plan, None
     height, width = area.shape
@@ -522,45 +568,63 @@ def _pull_in(old, area, drawing, occupied, floor):
     return best and best[1]
 
 
-def pull_in_spilled(ground, gray, image, report, drawn, skip):
-    """칸 밖이나 옆 말풍선, 어두운 바탕 옆의 흰 곳으로 넘친 말풍선 밖 글을 안쪽으로 옮기거나 들어갈 때까지 줄인다. 원고 글이 있던
-    자리와 칸 안의 그림에 겹친 것은 넘친 것으로 보지 않는다."""
+def _back_inside(ground, gray, report, i, old, others, first=False):
+    """말풍선 밖 글 i의 배치 old가 넘어가면 안 되는 곳(_off_limits)으로 넘쳤으면 안쪽으로 옮기거나 들어갈 때까지 줄인 배치,
+    넘치지 않았거나 되돌릴 수 없으면 None. 원고 글이 있던 자리와 칸 안의 그림에 겹친 것은 넘친 것으로 보지 않는다.
+    first: 처음 놓는 때 — 원문으로 남겨 둔 것을 밟은 글만 본다 (칸과 말풍선은 뒤의 맞춤이 끝난 다음에 본다)."""
     page = report.page
+    element, plan = page.freeform_texts[i], old.plan
+    if (not old.ink_bbox or element.user_edited or element.look_chosen or element.size_choice or element.offset_choice
+            or element.line_box or element.keeps_breaks or plan.style.item_colors or not element.font_size
+            or page.line_keys.get(id(element)) in report.pieces):
+        return None
+    panels = find_panels(ground, [b.bubble_box for b in page.speech_bubbles]
+                         + [text.text_box for text in page.freeform_texts])
+    limits = _off_limits(element, panels, page.speech_bubbles, gray, page.untouched_boxes)
+    if limits is None:
+        return None
+    beyond, area = limits
+    ys, xs = np.nonzero(alpha_mask(old))
+    ys, xs = np.clip(ys + old.paste_y, 0, area.shape[0] - 1), np.clip(xs + old.paste_x, 0, area.shape[1] - 1)
+    if (area[ys, xs] > beyond[ys, xs] if first else area[ys, xs]).mean() < _SPILL_SHARE:
+        return None
+    light = max(plan.style.color[:3]) > 128
+    drawing = gray > _SPILL_GROUND[1] if light else gray < 100
+    ratio = _SPILL_FLOOR if beyond[ys, xs].mean() >= _SPILL_SHARE else _SPILL_FLOOR_GROUND
+    floor = max(config.MIN_READABLE_TEXT_SIZE, round(ratio * (element.judged_size or element.font_size)))
+    gap = 2 * max(2, round(_SPILL_GAP * element.font_size)) + 1
+    return _pull_in(old, cv2.dilate(area, np.ones((gap, gap), np.uint8)), drawing, others, floor)
+
+
+def _record(row, new, others, img_size):
+    row.plan_after, row.strategy = new.plan, "pull_in"
+    row.final = qa.evaluate(new, qa.QAContext(img_size, None, occupied=others))
+
+
+def keep_off_originals(ground, gray, report, i, old, others):
+    """말풍선 밖 글 i를 처음 놓을 때 원문으로 남겨 둔 효과음과 그 말풍선을 밟았으면 비켜 놓은 배치, 아니면 old 그대로."""
+    row = next((row for row in report.elements if row.kind == "freeform" and row.index == i), None)
+    new = _back_inside(ground, gray, report, i, old, others, first=True) if row is not None else None
+    if new is None:
+        return old
+    _record(row, new, others, (gray.shape[1], gray.shape[0]))
+    return new
+
+
+def pull_in_spilled(ground, gray, image, report, drawn, skip):
+    """모든 맞춤이 끝난 뒤에도 넘쳐 있는 말풍선 밖 글을 되돌린다 (_back_inside)."""
     rows = {row.index: row for row in report.elements if row.kind == "freeform"}
-    panels = None
     layers, changed = drawn.copy(), False
     for at, (kind, i, old) in enumerate(drawn):
-        if kind != "freeform" or i in skip or i not in rows or not old.ink_bbox:
+        if kind != "freeform" or i in skip or i not in rows:
             continue
-        element, plan = page.freeform_texts[i], old.plan
-        if (element.user_edited or element.look_chosen or element.size_choice or element.offset_choice
-                or element.line_box or element.keeps_breaks or plan.style.item_colors or not element.font_size
-                or page.line_keys.get(id(element)) in report.pieces):
-            continue
-        if panels is None:
-            panels = find_panels(ground, [b.bubble_box for b in page.speech_bubbles]
-                                 + [text.text_box for text in page.freeform_texts])
-        limits = _off_limits(element, panels, page.speech_bubbles, gray)
-        if limits is None:
-            continue
-        beyond, area = limits
-        ys, xs = np.nonzero(alpha_mask(old))
-        ys, xs = np.clip(ys + old.paste_y, 0, area.shape[0] - 1), np.clip(xs + old.paste_x, 0, area.shape[1] - 1)
-        if area[ys, xs].mean() < _SPILL_SHARE:
-            continue
-        light = max(plan.style.color[:3]) > 128
-        drawing = gray > _SPILL_GROUND[1] if light else gray < 100
-        ratio = _SPILL_FLOOR if beyond[ys, xs].mean() >= _SPILL_SHARE else _SPILL_FLOOR_GROUND
-        floor = max(config.MIN_READABLE_TEXT_SIZE, round(ratio * (element.judged_size or element.font_size)))
         others = tuple(layer for n, (_, _, layer) in enumerate(layers) if n != at)
-        gap = 2 * max(2, round(_SPILL_GAP * element.font_size)) + 1
-        new = _pull_in(old, cv2.dilate(area, np.ones((gap, gap), np.uint8)), drawing, others, floor)
+        new = _back_inside(ground, gray, report, i, old, others)
         if new is None:
             continue
         if not changed and not np.array_equal(np.asarray(_replay(ground, drawn)), np.asarray(image)):
             return image, drawn
         layers[at] = kind, i, new
-        rows[i].plan_after, rows[i].strategy = new.plan, "pull_in"
-        rows[i].final = qa.evaluate(new, qa.QAContext(image.size, None, occupied=others))
+        _record(rows[i], new, others, image.size)
         changed = True
     return (_replay(ground, layers), layers) if changed else (image, drawn)
