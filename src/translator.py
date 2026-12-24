@@ -883,10 +883,13 @@ def _one_kana_off(a: str, b: str) -> bool:
 
 
 # 말풍선 안의 긴 글인데 번역 모델이 '번역 불가'로 돌려준 줄은 한 번 더 묻는다 — 한자가 든 긴 글은 효과음이나 그림 조각보다
-# 인물의 말일 때가 많다(같은 말을 여러 번 되풀이한 대사를 깨진 판독으로 보고 건너뛴다). 짧은 글(옷·모자·간판의 한자)은
-# 책의 다른 말풍선에서 옮긴 말일 때만 묻고, 탐지 점수가 낮은 글(그림을 말풍선으로 잡은 것)은 묻지 않는다
+# 인물의 말일 때가 많다(같은 말을 여러 번 되풀이한 대사를 깨진 판독으로 보고 건너뛴다). 한자가 없으면 히라가나가 들고 같은
+# 소리의 되풀이가 아닌 것만 말로 본다(가타카나나 되풀이로만 된 글은 효과음). 짧은 글(옷·모자·간판의 한자)은 책의 다른
+# 말풍선에서 옮긴 말일 때만 묻고, 탐지 점수가 낮은 글(그림을 말풍선으로 잡은 것)은 묻지 않는다
 _SKIPPED_SPEECH_MIN_LETTERS = 8
 _SKIPPED_SPEECH_MIN_SCORE = 0.7
+_SKIPPED_SPEECH_KINDS = 0.5   # 한자 없는 글은 서로 다른 글자가 글자 수의 이 배를 넘어야 되풀이가 아닌 말로 본다
+_HIRAGANA = re.compile("[%s-%s]" % (chr(0x3041), chr(0x3096)))
 _SKIPPED_REPEAT_NOTE = "책의 다른 말풍선에서는 옮긴 말인데 번역하지 않음 — 인물이 하는 말이면 옮기기"
 _SKIPPED_SPEECH_NOTE = "말풍선 안의 긴 글인데 번역하지 않음 — 인물이 하는 말이면 옮기기(같은 말을 되풀이한 대사는 되풀이를 살려서)"
 
@@ -901,12 +904,16 @@ def _skipped_speech(key: str, element: TextElement, keyed_items: KeyedItems, ans
     때만, 아니면 None."""
     if element.translation_status != TranslationStatus.EXCLUDED or key in keyed_items.free:
         return None
-    text = request_text(element.original_text)
-    if not _HANJA.search(text) or (element.detection_score or 0.0) < _SKIPPED_SPEECH_MIN_SCORE:
+    if (element.detection_score or 0.0) < _SKIPPED_SPEECH_MIN_SCORE:
         return None
-    if _letters(text) >= _SKIPPED_SPEECH_MIN_LETTERS:
+    text, spoken = request_text(element.original_text), _spoken_text(element)
+    long = _letters(text) >= _SKIPPED_SPEECH_MIN_LETTERS
+    if not _HANJA.search(text):
+        said = _HIRAGANA.search(text) and len(set(spoken)) > _SKIPPED_SPEECH_KINDS * len(spoken)
+        return _SKIPPED_SPEECH_NOTE if long and said else None
+    if long:
         return _SKIPPED_SPEECH_NOTE
-    return _SKIPPED_REPEAT_NOTE if _spoken_text(element) in answered else None
+    return _SKIPPED_REPEAT_NOTE if spoken in answered else None
 
 
 def _book_readings(keyed_items: KeyedItems) -> Dict[str, str]:

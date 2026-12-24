@@ -217,6 +217,11 @@ def _source_size(element):
     return size
 
 
+def _dark_letter_size(element):
+    """검은 글자의 원문 크기, 흰 글자면 None."""
+    return None if (element.look or {}).get("polarity") == "light" else _source_size(element)
+
+
 def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=None, font_size=None):
     """말풍선 안에서 탐지 박스 곁에 붙은 미탐지 글자 조각을 마스크로 흡수합니다.
 
@@ -361,7 +366,8 @@ _GLYPH_ABSORB_MAX_AREA_RATIO = 0.35  # 박스 넓이의 이 비율을 넘는 덩
 _GLYPH_ABSORB_LIGHT_AREA = 0.25
 _GLYPH_ABSORB_LIGHT_OVERLAP = 0.1
 # 함께 지우는 검은 획이 글자 크기의 _RIM_LENGTH배보다 길고(줄표·긴소리표), 둘레의 흰 띠가 글자 크기의 _RIM_REACH배 안에서
-# 끝나면 흰 테두리를 두른 획이다 — 그 띠도 지운다. 띠는 흰 화소가 _RIM_LIGHT 이상인 거리까지, 그 바깥은 _RIM_OUTER 이하여야 한다
+# 끝나면 흰 테두리를 두른 획이다 — 그 띠도 지운다. 띠는 흰 화소가 _RIM_LIGHT 이상인 거리까지, 그 바깥은 _RIM_OUTER 이하여야 한다.
+# 바탕이 옅은 톤이면 흰 바탕의 기준을 테두리와 바탕의 가운데 밝기로 올린다
 _RIM_LENGTH = 1.5
 _RIM_REACH = 0.2
 _RIM_LIGHT = 0.6
@@ -373,10 +379,17 @@ def _bubble_crop_box(image_rgb, bubble_box):
     return _from_bubble_crop_box(image_rgb, bubble_box)
 
 
-def _stroke_rim(component, light, mask, font_size):
+def _stroke_rim(component, gray, mask, font_size):
     """검은 획을 두른 얇은 흰 테두리(bool). 흰 바탕에 놓였거나 테두리가 없는 획이면 None."""
     away = cv2.distanceTransform((~component).astype(np.uint8), cv2.DIST_L2, 5)
     limit = max(3, round(_RIM_REACH * font_size))
+    near, beyond = ((away > 1) & (away <= limit) & ~mask, (away > limit) & (away <= 2 * limit) & ~mask)
+    level = _PAPER_LIGHT
+    if near.any() and beyond.any():
+        white, ground = np.percentile(gray[near], 75), np.median(gray[beyond])
+        if white - ground >= _PAPER_TONE_GAP:
+            level = max(level, (white + ground) / 2)
+    light = gray >= level
     bands = [light[(away > step) & (away <= step + 1) & ~mask] for step in range(1, 2 * limit)]
     shares = [band.mean() if band.size else 0.0 for band in bands]
     width = next((i for i, share in enumerate(shares) if share < _RIM_LIGHT), len(shares))
@@ -414,7 +427,7 @@ def _absorb_freeform_ink(crop, mask, font_size=None):
                 continue
             added[roi][component] = 255
             if candidates is dark and font_size and max(bw, bh) >= _RIM_LENGTH * font_size:
-                rim = _stroke_rim(labels == label, gray >= _PAPER_LIGHT, mask > 0, font_size)
+                rim = _stroke_rim(labels == label, gray, mask > 0, font_size)
                 if rim is not None:
                     added[rim] = 255
     if not added.any():
@@ -437,6 +450,12 @@ _HALO_MAX_AREA = 1.5  # (글자 크기)² 의 이 배
 _HALO_SIZE_CAP = 20
 _HALO_LONE_MIN_AREA = 150
 _HALO_LONE_MAX_OUTSIDE = 0.2
+# 덩어리를 둘러싼 흰 바탕이 선에 막혀 지울 글의 자리와 이어지지 않으면(겹친 곳이 그 바탕의 _HALO_ROOM_TOUCH 미만) 옆 말풍선이나 옆 칸의
+# 것이다. 글자에 두른 흰 테두리는 바탕이 아니므로, 덩어리에서 _HALO_ROOM_BAND(px)만큼 떨어진 띠의 _HALO_ROOM_SHARE 이상이 그 흰
+# 바탕일 때만 그렇게 본다
+_HALO_ROOM_TOUCH = 0.05
+_HALO_ROOM_BAND = (6, 12)
+_HALO_ROOM_SHARE = 0.6
 
 
 def _ink_outside_share(gray, component, current):
@@ -455,6 +474,23 @@ def _ink_outside_share(gray, component, current):
     members = np.isin(labels, touching)
     allowed = (cv2.dilate(component.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) | current
     return float((members & ~allowed).sum()) / float(members.sum())
+
+
+def _in_other_room(light, component, current):
+    """덩어리가 지금 지울 곳과 선으로 갈린 다른 흰 바탕(옆 말풍선·옆 칸) 안에 있는가."""
+    _, labels = cv2.connectedComponents((light & ~component).astype(np.uint8), connectivity=4)
+    ring = (cv2.dilate(component.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0) & ~component
+    around = np.bincount(labels[ring])
+    around[0] = 0
+    if around.sum() < 0.5 * np.count_nonzero(ring):
+        return False
+    room = labels == int(around.argmax())
+    if (around.max() < 0.9 * around.sum()
+            or np.count_nonzero(room & current) >= _HALO_ROOM_TOUCH * np.count_nonzero(room)):
+        return False
+    away = cv2.distanceTransform((~component).astype(np.uint8), cv2.DIST_L2, 5)
+    inner, outer = _HALO_ROOM_BAND
+    return room[(away > inner) & (away <= outer)].mean() >= _HALO_ROOM_SHARE
 
 
 def _absorb_freeform_halo(image_rgb, full_page_mask, box, font_size, text_mask_model, keep_out):
@@ -482,7 +518,7 @@ def _absorb_freeform_halo(image_rgb, full_page_mask, box, font_size, text_mask_m
     count, labels, stats, _ = cv2.connectedComponentsWithStats((glyph & ~current).astype(np.uint8), connectivity=8)
     added = np.zeros_like(current)
     max_area = _HALO_MAX_AREA * min(size, _HALO_SIZE_CAP) ** 2
-    gray = None
+    gray = cv2.cvtColor(image_rgb[hy1:hy2, hx1:hx2], cv2.COLOR_RGB2GRAY)
     for label in range(1, count):
         area = stats[label, cv2.CC_STAT_AREA]
         if area > max_area:
@@ -494,10 +530,10 @@ def _absorb_freeform_halo(image_rgb, full_page_mask, box, font_size, text_mask_m
         if not near[component].any() or blocked[component].any():
             continue
         if area >= _HALO_LONE_MIN_AREA:
-            if gray is None:
-                gray = cv2.cvtColor(image_rgb[hy1:hy2, hx1:hx2], cv2.COLOR_RGB2GRAY)
             if _ink_outside_share(gray, component, current) > _HALO_LONE_MAX_OUTSIDE:
                 continue
+        if _in_other_room(gray >= _PAPER_LIGHT, component, current):
+            continue
         added |= component
     if not added.any():
         return None
@@ -562,8 +598,9 @@ _PAPER_TEXT_OUT = 0.1         # 넓혀 찾은 흰 바탕에서, 글자 가운데
 
 
 # 말풍선에서 글자 상자 밑의 흰 바탕 — 크롭 상자(쪽 좌표)와 그 크롭 크기의 배열들: 글자 상자 자리(bool), 흰 화소(bool),
-# 흰 바탕(글자 상자의 흰 화소가 가장 많이 속한 흰 덩어리, uint8), 윤곽 안(흰 바탕과 그 속 글자, bool), 글자 모양(bool, 모르면 None)
-_BubblePaper = namedtuple("_BubblePaper", "crop_box own light interior hull text")
+# 흰 바탕(글자 상자의 흰 화소가 가장 많이 속한 흰 덩어리, uint8), 윤곽 안(흰 바탕과 그 속 글자, bool), 글자 모양(bool, 모르면 None),
+# 톤 위의 글자를 떼어 낸 바탕인가(_without_rims)
+_BubblePaper = namedtuple("_BubblePaper", "crop_box own light interior hull text parted", defaults=(False,))
 
 
 def _box_overhang(text_box, bubble_box):
@@ -623,6 +660,47 @@ def _bubble_paper(image_rgb, text_box, bubble_box, glyph=None, wide=False):
     if dots > _PAPER_MAX_DOTS * area:
         return None  # 스크린톤 바탕
     return _BubblePaper(crop_box, own, light, interior, hull, _glyph_in_crop(image_rgb, text_box, glyph, crop_box, own))
+
+
+# 흰 테두리를 두른 글자가 흰 바탕과 톤에 걸쳐 놓이면 테두리끼리 이어져 톤 위의 글자까지 흰 바탕으로 잡힌다. 글자마다 테두리가
+# 놓일 만큼(글자 크기의 _RIM_REACH배)을 건너뛴 바깥 띠에서 흰 화소가 _RIM_PAPER 미만이면 톤 위의 글자다. 띠의 _RIM_LINE 이상이 먹이면
+# 말풍선 선이나 검은 그림에 붙은 글자라 그대로 둔다. 점·짧은 획은 넓이가 글자 크기 제곱의 _RIM_MIN_INK배 이상일 때만 따로 본다
+_RIM_PAPER = 0.2
+_RIM_LINE = 0.5
+_RIM_MIN_INK = 0.05
+_RIM_BLACK = 60
+
+
+def _without_rims(image_rgb, paper, font_size):
+    """흰 바탕에서 글자의 흰 테두리로만 이어진 자리를 뺀다. 뺀 자리는 글자 모양에 넣어 글자와 함께 지우게 한다."""
+    if paper is None or paper.text is None or not font_size:
+        return paper
+    x1, y1, x2, y2 = paper.crop_box
+    black = cv2.cvtColor(image_rgb[y1:y2, x1:x2], cv2.COLOR_RGB2GRAY) < _RIM_BLACK
+    ink = paper.hull & paper.own & ~paper.light
+    reach = max(3, round(_RIM_REACH * font_size))
+    kernel, wide = (cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * size + 1,) * 2) for size in (reach, 2 * reach))
+    rims = cv2.dilate(ink.astype(np.uint8), kernel) > 0
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    height, width = ink.shape
+    toned = np.zeros_like(ink)
+    for label in range(1, count):
+        x, y, w, h, area = stats[label]
+        if area < _RIM_MIN_INK * font_size ** 2:
+            continue
+        pad = 2 * reach + 1
+        roi = np.s_[max(0, y - pad):min(height, y + h + pad), max(0, x - pad):min(width, x + w + pad)]
+        letter = (labels[roi] == label).astype(np.uint8)
+        beyond = (cv2.dilate(letter, wide) > 0) & ~rims[roi]
+        if (np.count_nonzero(beyond) >= font_size and paper.light[roi][beyond].mean() < _RIM_PAPER
+                and black[roi][beyond].mean() < _RIM_LINE):
+            toned[roi] |= letter > 0
+    if not toned.any():
+        return paper
+    cut = (cv2.dilate(toned.astype(np.uint8), kernel) > 0) & paper.hull
+    hull = paper.hull & ~cut
+    return paper._replace(interior=(paper.interior > 0).astype(np.uint8) * hull, hull=hull, text=paper.text | (cut & paper.own),
+                          parted=True)
 
 
 def _holds_text(paper):
@@ -1013,8 +1091,8 @@ def _bubble_paper_fill(image_rgb, full_page_mask, paper, spill=False, absorbed=N
     interior, hull = paper.interior, paper.hull
     neighbours = _neighbour_text(paper, text_boxes) & ~hull
     color = _paper_beside_text(crop, paper)
-    # 흰 바탕이 말풍선 상자 밖으로 이어지면 닫힌 말풍선이 아니다
-    closed = _paper_closed(interior)
+    # 흰 바탕이 말풍선 상자 밖으로 이어지거나 톤 위의 글자를 떼어 낸 바탕이면 닫힌 말풍선이 아니다
+    closed = _paper_closed(interior) and not paper.parted
     if closed and keep_text_outside and paper.text is not None \
             and np.count_nonzero(paper.text & ~hull) > _PAPER_TEXT_OUT * np.count_nonzero(paper.text):
         closed = False
@@ -1123,12 +1201,28 @@ def _narrow_to_letters(image_rgb, mask, box, glyph, other_boxes):
     return True
 
 
-def _narrow_to_floating(image_rgb, mask, box, glyph, font_size, other_boxes):
+def _hollows(dark, own, grounds):
+    """글자 속에 갇힌 흰 화소 — own 안에 다 든 먹 덩어리 하나에만 닿은 흰 바탕(grounds는 흰 바탕마다의 번호, 먹은 0)."""
+    inks = cv2.connectedComponents(dark.astype(np.uint8), connectivity=8)[1].astype(np.float32)
+    kernel, far = np.ones((3, 3), np.uint8), float(dark.size)
+    highest, lowest = cv2.dilate(inks, kernel), cv2.erode(np.where(dark, inks, far).astype(np.float32), kernel)
+    edge = ~dark & (highest > 0)
+    first, last = np.full(grounds.max() + 1, far), np.zeros(grounds.max() + 1)
+    np.minimum.at(first, grounds[edge], lowest[edge])
+    np.maximum.at(last, grounds[edge], highest[edge])
+    closed = (first == last) & ~np.isin(last, np.unique(inks[~own]))
+    for side in (grounds[0], grounds[-1], grounds[:, 0], grounds[:, -1]):
+        closed[side] = False
+    return closed[grounds] & ~dark
+
+
+def _narrow_to_floating(image_rgb, mask, box, glyph, font_size, other_boxes, other_shapes):
     """글자 모양을 일부만 찾아 상자째 지울 글의 지울 곳을 흰 바탕에 떠 있는 획으로 줄이고 (칠할 픽셀, 색)을 돌려준다.
 
-    상자에서 가장 넓은 흰 바탕에 둘러싸이고 상자 밖으로 나가지 않는 먹이 획이다. 상자 밖으로 이어진 먹에서는 가는 선을 걷어 내고
-    남은 굵은 조각과, 그 조각을 뺐을 때 떨어져 나오는 끝토막만 같은 기준으로 고른다. 남길 먹이 없거나 획으로 고르지 못한 글자가
-    많거나 고른 획에 글자로 본 먹이 적으면 None."""
+    상자에서 가장 넓은 흰 바탕에 둘러싸이고(글자 속에 갇힌 흰 화소는 세지 않는다) 상자 밖으로 나가지 않는 먹이 획이다. 상자 밖으로
+    이어진 먹에서는 가는 선을 걷어 내고 남은 굵은 조각과, 그 조각을 뺐을 때 떨어져 나오는 끝토막만 같은 기준으로 고른다. 남길 먹이
+    없거나 획으로 고르지 못한 글자가 많거나 고른 획에 글자로 본 먹이 적으면 None. 다른 글의 상자(other_boxes)와, 글자 모양으로 지우는
+    다른 글의 지울 곳(other_shapes)은 줄이지 않는다."""
     x1, y1, x2, y2 = box
     pad = _PAPER_CROP_PAD
     left, top = max(0, x1 - pad), max(0, y1 - pad)
@@ -1143,6 +1237,7 @@ def _narrow_to_floating(image_rgb, mask, box, glyph, font_size, other_boxes):
     if glyph is None or not font_size or not share.any() or share.max() < _FLOATING_PAPER * share.sum():
         return None
     paper = grounds == share.argmax()
+    hollow = _hollows(dark, own, grounds) & ~paper
     seen = np.zeros(dark.shape, bool)
     seen[y1 - top:y2 - top, x1 - left:x2 - left] = glyph
     kernel = np.ones((3, 3), np.uint8)
@@ -1150,7 +1245,7 @@ def _narrow_to_floating(image_rgb, mask, box, glyph, font_size, other_boxes):
     def floating(ink, reach, by):  # 점만 한 조각은 by에 닿은 것만 고른다
         count, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
         ring = cv2.dilate(labels.astype(np.float32), np.ones((5, 5), np.uint8)).astype(np.int32)
-        white, near = (np.bincount(ring[area], minlength=count) for area in (~dark, paper))
+        white, near = (np.bincount(ring[area], minlength=count) for area in (~dark & ~hollow, paper))
         found = (stats[:, cv2.CC_STAT_AREA] >= _PAPER_DOT_AREA) | (np.bincount(labels[by], minlength=count) > 0)
         found &= stats[:, 2:4].max(axis=1) >= reach
         found &= (np.bincount(labels[~own], minlength=count) == 0) & (near >= _FLOATING_RING * white)
@@ -1172,7 +1267,7 @@ def _narrow_to_floating(image_rgb, mask, box, glyph, font_size, other_boxes):
     size = 2 * _GLYPH_DILATE_PX + 1
     erase = cv2.dilate(letters.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))) > 0
     erase &= cv2.dilate(kept.astype(np.uint8), kernel) == 0
-    free = own.copy()
+    free = own & (other_shapes[around] == 0)
     for l, t, r, b in (other for other in other_boxes if other is not None):
         free[max(0, t - top):max(0, b - top + 1), max(0, l - left):max(0, r - left + 1)] = False
     region[free & ~erase] = 0
@@ -1180,7 +1275,7 @@ def _narrow_to_floating(image_rgb, mask, box, glyph, font_size, other_boxes):
     pieces = cv2.connectedComponents(erase.astype(np.uint8), connectivity=8)[1]
     crossing = np.isin(pieces, np.unique(pieces[letters & ~apart & erase]))
     fill = np.zeros(mask.shape, bool)
-    fill[around] = erase & free & (paper | dark) & ~crossing
+    fill[around] = erase & free & (paper | hollow | dark) & ~crossing
     return fill, np.median(crop[paper & own], axis=0).astype(np.uint8)
 
 
@@ -2042,15 +2137,17 @@ def _glyph_explains_ink(gray, glyph):
     return (dark & near).sum() >= _SHAPED_MIN_INK * dark.sum()
 
 
-def _off_paper_erase_masks(image_rgb, erase_entries, boxes, glyphs, papers):
+def _off_paper_erase_masks(image_rgb, erase_entries, boxes, glyphs, papers, font_sizes):
     """말풍선마다 글자 모양 지울 마스크(상자 크기 uint8), 상자째 지울 말풍선은 None.
 
     erase_entries는 말풍선마다 (넓힌 글 상자, 말풍선 상자), boxes는 쪽 안으로 자른 글 상자(쪽 밖이면 None),
-    glyphs는 None이 아닌 상자 차례의 글자 모양 마스크, papers는 말풍선마다 글자 상자 밑의 흰 바탕(없으면 None).
+    glyphs는 None이 아닌 상자 차례의 글자 모양 마스크, papers는 말풍선마다 글자 상자 밑의 흰 바탕(없으면 None),
+    font_sizes는 말풍선마다 원문 글자 크기(흰 글자는 None).
     """
     masks = [None] * len(boxes)
     inside = [index for index, box in enumerate(boxes) if box is not None]
-    shaped = _freeform_erase_masks(image_rgb, [boxes[index] for index in inside], glyphs)
+    shaped = _freeform_erase_masks(image_rgb, [boxes[index] for index in inside], glyphs,
+                                   [font_sizes[index] for index in inside])
     if all(mask is None for mask in shaped):
         return masks
     gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
@@ -3170,8 +3267,7 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
     _, bubble_arts = _glyphs_without_art(page_data.image_rgb, bubble_entries, bubble_glyphs, painted=True)
     # 말풍선 밖 글자와 흰 종이 위가 아닌 말풍선 글자는 글자 모양으로, 그 밖의 말풍선 글자는 박스로 지운다 (글자를 못 찾으면 박스)
     glyph_masks = _freeform_erase_masks(page_data.image_rgb, freeform_boxes, shaped_glyphs,
-                                        [None if (element.look or {}).get("polarity") == "light" else _source_size(element)
-                                         for element, _ in freeform_entries])
+                                        [_dark_letter_size(element) for element, _ in freeform_entries])
     glyph_of = dict(zip((index for index, box in enumerate(bubble_boxes) if box is not None), bubble_glyphs))
     # 흰 테두리를 두른 검은 글자가 검게 칠한 상자에 들었으면 테두리째 상자 색으로 메운다 — 흰 바탕 말풍선으로 다루지 않는다
     rim_fills = {}
@@ -3188,9 +3284,12 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
                   and not _lined_paper(page_data.image_rgb, expanded_box, bubble_box)):
                 off_paper.add(index)
     papers = [None if index in rim_fills or index in off_paper
-              else _bubble_paper(page_data.image_rgb, expanded_box, bubble_box, glyph_of.get(index))
+              else _without_rims(page_data.image_rgb,
+                                 _bubble_paper(page_data.image_rgb, expanded_box, bubble_box, glyph_of.get(index)),
+                                 _source_size(page_data.speech_bubbles[index].text_element))
               for index, (expanded_box, bubble_box) in enumerate(bubble_erase_entries)]
-    bubble_masks = _off_paper_erase_masks(page_data.image_rgb, bubble_erase_entries, bubble_boxes, bubble_glyphs, papers)
+    bubble_masks = _off_paper_erase_masks(page_data.image_rgb, bubble_erase_entries, bubble_boxes, bubble_glyphs, papers,
+                                          [_dark_letter_size(bubble.text_element) for bubble in page_data.speech_bubbles])
     box_coords = [expanded_box for (expanded_box, _), mask in zip(bubble_erase_entries, bubble_masks) if mask is None]
     box_coords += [box for box, glyph_mask in zip(freeform_boxes, glyph_masks) if glyph_mask is None]
     full_page_mask = create_mask_from_coords(page_data.image_rgb, box_coords)
@@ -3251,6 +3350,7 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
             # 말풍선 일부만 탐지돼 글자 상자가 말풍선 상자 밖으로 나간 글 — 밖으로 나간 자리도 같은 흰 바탕이면 칠해서 지운다.
             # 넓혀 찾은 흰 바탕으로 칠할 수 없으면 말풍선 상자 안만 보는 원래 방식으로 돌아간다
             wide_paper = _bubble_paper(page_data.image_rgb, expanded_box, bubble_box, glyph_of.get(index), wide=True)
+            wide_paper = _without_rims(page_data.image_rgb, wide_paper, font_size)
             fill = _bubble_paper_fill(page_data.image_rgb, full_page_mask, wide_paper, spill=True, absorbed=absorbed,
                                       keep_text_outside=True, text_boxes=erase_text_boxes, font_size=font_size)
         if fill is None:
@@ -3291,8 +3391,11 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
         fill = _split_paper_fill(page_data.image_rgb, full_page_mask, split, absorbed_pieces[index], unpainted.values(),
                                  _source_size(element))
         if fill is None:
-            fill = _narrow_to_floating(page_data.image_rgb, full_page_mask, box, glyph_of.get(index),
-                                       _source_size(element), unpainted.values())
+            shapes = np.zeros_like(full_page_mask)
+            _merge_shaped_erase_masks(shapes, freeform_boxes, glyph_masks, [], [])
+            shaped = {len(bubble_boxes) + i for i, glyph_mask in enumerate(glyph_masks) if glyph_mask is not None}
+            fill = _narrow_to_floating(page_data.image_rgb, full_page_mask, box, glyph_of.get(index), _source_size(element),
+                                       [other for i, other in unpainted.items() if i not in shaped], shapes)
         if fill is None:
             unpainted[index] = box
         else:

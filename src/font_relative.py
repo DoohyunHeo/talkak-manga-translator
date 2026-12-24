@@ -99,6 +99,10 @@ _MATE_MIN_PROB = 0.4
 _MATE_FROM = {"round": ("shouting", "semibold"), "brush": ("shouting", "semibold"), "pop": ("shouting", "semibold"),
               "scared": ("standard", "semibold", "shouting"),
               "handwriting": ("standard", "narration", "semibold", "shouting")}
+# 같은 쪽에서 되풀이한 대사 — 부호를 뺀 글자가 _SAME_LINE_CHARS 이상 똑같고 획 굵기가 _SAME_LINE_STROKE배 안이면 같은 글씨로 쓴
+# 말이다. 모양 모델은 한 줄만 보고 가르므로, 한쪽만 굵은 장식 글씨로 확신하면 다른 쪽도 그 글꼴에 맞춘다 (_join_same_lines)
+_SAME_LINE_CHARS = 4
+_SAME_LINE_STROKE = 1.15
 # 한 글자 대사는 획이 적어 활자도 손글씨·떨리는 글씨로 확신할 때가 있다. 그런 글씨로 따로 쓴 한 글자는 작은 말풍선을 채우거나 크게
 # 쓴 것이라, 글 폭이 말풍선 짧은 변의 이 몫에 못 미치고 같은 쪽에 같은 글씨가 없으면 보통 대사로 본다 (_plain_lone_letters)
 _LONE_LETTER_FILL = 0.49
@@ -116,6 +120,9 @@ _THIN_LONG_CHARS = 8
 _THIN_MIN_GAP = 0.1
 # 명조로 확신한 대사가 없는 쪽은 앞뒤 쪽 대사가 모두 명조일 때만(글자 수로 이 비율 이상) 그 굵기에 견준다
 _THIN_PAGE_SHARE = 0.75
+# 네모 상자는 인물의 속말을 담기도 한다. 해설 상자는 문장으로 이어지고 굵은 글이 끼어도 이름·제목이지만, 속말 상자는 놀란 말이
+# 굵거나 꾸민 글씨로 섞이고 말끝에 이 부호가 붙는다
+_CAPTION_VOICE = re.compile(r"[!?！？…]\s*$")
 _CAPTION_SHORT_CHARS = 3   # 해설 상자에 홀로 손글씨로 판정된 글을 다른 상자에 맞출 글자 수 상한
 _CAPTION_RULE = 2          # 네모 상자를 가리는 규칙의 번호 — 규칙을 고치면 올려, 저장해 둔 옛 판정을 다시 재게 한다
 _COMMON_BANDWIDTH = 0.04   # 가장 흔한 굵기를 찾을 때 로그 굵기마다 씌우는 가우스 띠 폭
@@ -1244,6 +1251,27 @@ def _join_page_mates(choices, elements, names, loose, typeset):
         choices[key] = (slot, "page_mate")
 
 
+def _join_same_lines(page, choices, elements, typeset):
+    """한 쪽에서 똑같이 되풀이한 말풍선 대사가 굵은 장식 글꼴과 굵은 보통체로 갈렸으면 장식 글꼴로 맞춘다 (이유 page_mate).
+    choices: {열쇠: (글꼴 설정 키, 이유)}는 그 자리에서 고친다. typeset: 번역해 식자할 조각의 열쇠."""
+    lines = {}
+    for bubble in page.speech_bubbles:
+        element = bubble.text_element
+        key = _key(page.source_page, element)
+        if key in typeset and key in choices and elements[key].get("w") and _char_count(element) >= _SAME_LINE_CHARS:
+            lines.setdefault(_PUNCT.sub("", element.original_text), []).append(key)
+    for keys in lines.values():
+        for sure in keys:
+            slot, reason = choices[sure]
+            if reason != "shape_model" or slot not in ("round", "brush", "pop"):
+                continue
+            for key in keys:
+                strokes = elements[sure]["w"], elements[key]["w"]
+                if (choices[key][0] in _MATE_FROM[slot] and not elements[key].get("hollow")
+                        and max(strokes) <= _SAME_LINE_STROKE * min(strokes)):
+                    choices[key] = (slot, "page_mate")
+
+
 def _plain_lone_letters(page, choices, elements, bold_rule, typeset):
     """여유 있는 말풍선에 든 한 글자 대사만 그 쪽에서 홀로 꾸밈 글씨로 판정됐으면 대사로 되돌린다 (이유 lone_letter, 굵으면 굵기 칸의 이유).
     choices: {열쇠: (글꼴 설정 키, 이유)}는 그 자리에서 고친다. typeset: 번역해 식자할 조각의 열쇠."""
@@ -1489,6 +1517,7 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
         _plain_lone_letters(page, choices, elements, bold_rule, typeset)
         _join_page_mates(choices, elements, names,
                          {_key(page.source_page, text) for text in page.freeform_texts}, typeset)
+        _join_same_lines(page, choices, elements, typeset)
         number = order_of.get(page.source_page)
         if match_mincho and number is not None:
             _join_mincho_mates(choices, _thin_speech(page, elements, names, bold_rule),
@@ -1592,7 +1621,9 @@ def _match_line_pieces(pages):
 
 def _caption_boxes_in_narration(pages, input_dir, captions=None):
     """꼬리 없는 네모 해설 상자에 든 보통체 대사를 해설 글꼴로 쓴다. 조건을 다 채운 상자를 해설 글꼴로 쓰는 쪽에서는 이어 붙었거나
-    테두리가 거친 상자의 보통체와, 홀로 손글씨로 판정된 짧은 상자도 맞춘다. 바꾼 수를 돌려준다."""
+    테두리가 거친 상자의 보통체와, 홀로 손글씨로 판정된 짧은 상자도 맞춘다. 속말 상자가 있는 쪽(굵거나 꾸민 글씨의 네모 상자가
+    _CAPTION_VOICE로 끝난다)은 모양 모델이 명조로 본 상자가 없으면 그대로 둔다 — 이어지는 속말이 명조와 굵은 고딕으로 갈린다.
+    바꾼 수를 돌려준다."""
     changed = 0
     for page in pages:
         candidates = [b for b in page.speech_bubbles
@@ -1605,7 +1636,12 @@ def _caption_boxes_in_narration(pages, input_dir, captions=None):
         tried = False
         # 시작 뒤 원고가 바뀌었을 수 있다. 유효한 캡션이 있는 쪽만 압축 데이터 지문으로 재확인한다.
         checked, digest = False, None
-        for bubble in candidates:
+        voices = [b for b in page.speech_bubbles
+                  if b.text_element.font_style not in ("standard", "narration", "handwriting")
+                  and (b.text_element.translated_text or "").strip()
+                  and _CAPTION_VOICE.search(b.text_element.original_text or "")]
+        voice_ids, voiced = {id(b) for b in voices}, False
+        for bubble in candidates + voices:
             item = (captions or {}).get(_key(page.source_page, bubble.text_element))
             cached = (isinstance(item, list) and len(item) == 3 and item[0] == _caption_key(bubble)
                       and type(item[1]) is int and item[2])
@@ -1627,10 +1663,14 @@ def _caption_boxes_in_narration(pages, input_dir, captions=None):
                 if boxed is None:
                     continue
                 level = boxed[id(bubble.text_element)]
-            if level:
+            if id(bubble) in voice_ids:
+                voiced |= level == 2
+            elif level:
                 levels.setdefault(bubble.text_element.font_style == "handwriting", []).append((level, bubble.text_element))
         plain, odd = levels.get(False, []), levels.get(True, [])
         if not any(level == 2 for level, _ in plain):
+            continue
+        if voiced and not any(element.font_style == "narration" for _, element in plain):
             continue
         for _, element in plain:
             if element.font_style == "standard":

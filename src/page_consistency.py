@@ -12,7 +12,8 @@
   무리를 그 중앙값 쪽으로 당긴다 — 요소별 ±MAX_ADJUST_RATIO, 그리고 원문 크기 허용 오차 창 안
 - 그 뒤(합의가 없어도) 무리 밖 대사까지 쪽 중앙 몸통 높이의 ±BAND_RATIO 띠 끝으로 당긴다 (_band_adjustments) —
   원문 크기 허용 오차 창 안에서, 몸통이 쪽 중앙의 BAND_HARD_FLOOR배보다 작은 대사는 창 위 끝을 MAX_FONT_SIZE까지
-  연다. 원문 크기가 쪽 대사들의 원문 크기 중앙의 BAND_KEEP_BIG배 이상인 줄은 끌어내리지 않는다
+  연다. 원문 크기가 쪽 대사들의 원문 크기 중앙의 BAND_KEEP_BIG배 이상인 줄과, 그 줄과 원문 크기가 비슷한 대사는
+  끌어내리지 않는다
 - 키운 글이 목표 영역에 안 들어가면 그 요소의 조정은 포기 (이후 검수가 재검증)
 글꼴·스타일(굵기 포함)·회전·세로쓰기는 바꾸지 않는다. 줄바꿈은 새 크기에서
 기존 전략으로 다시 고른다.
@@ -44,6 +45,9 @@ BAND_HARD_FLOOR = 0.7
 # 원문 크기가 쪽 대사들의 원문 크기 중앙보다 이 배 이상 큰 줄은 띠 위 끝으로 끌어내리지 않는다 — 해설 상자처럼 원문에서
 # 일부러 크게 쓴 줄이다
 BAND_KEEP_BIG = 1.25
+# 그렇게 남긴 큰 줄과 원문 크기가 이 배 안인 대사도 끌어내리지 않는다 — 비슷한 크기로 쓴 두 대사가 기준값 양쪽에 놓여
+# 하나만 작아지지 않게
+BAND_KEEP_NEAR = 1.1
 # 겉보기 글자 크기를 잴 기준 문자열. 실제 대사 대신 고정 문자열을 쓰는 이유:
 # 글자 몸통 높이는 어떤 음절이 들어 있느냐에 따라 같은 글꼴·크기에서도 10~15%
 # 흔들리므로, 글꼴·스타일·크기만의 함수가 되도록 고정한다 (글꼴 간 비교 가능).
@@ -193,12 +197,15 @@ def _band_adjustments(by_key, bodies, rewrap, adjustments):
                     for key, body in bodies.items()}
     center = float(np.median(list(current_body.values())))
     low_body, high_body = center * (1.0 - BAND_RATIO), center * (1.0 + BAND_RATIO)
-    predicted_center = float(np.median([float(by_key[key].predicted_size or 0) for key in current_body]))
+    predicted = {key: float(by_key[key].predicted_size or 0) for key in current_body}
+    predicted_center = float(np.median(list(predicted.values())))
+    big = [size for size in predicted.values() if size >= BAND_KEEP_BIG * predicted_center > 0]
+    keep_from = min(big) / BAND_KEEP_NEAR if big else math.inf
     for key, body in current_body.items():
         if low_body <= body <= high_body or body <= 0.0:
             continue
         member = by_key[key]
-        if body > high_body and float(member.predicted_size or 0) >= BAND_KEEP_BIG * predicted_center > 0:
+        if body > high_body and predicted[key] >= keep_from:
             continue
         plan = adjustments[key][0] if key in adjustments else member.plan
         current = int(plan.font_size)
