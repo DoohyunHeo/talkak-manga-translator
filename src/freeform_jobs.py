@@ -207,8 +207,11 @@ def follow_rim(plan, element):
 # 흰 띠가 획을 덮는다. 키우는 양은 원문 굵기와 상관없이 테두리를 받칠 만큼뿐이다: 굵기 칸을 올리는 일은 굵기 판정의 몫이고,
 # 보통 굵기 해설이 굵은 대사처럼 보이면 안 된다. 테두리가 보이는 바탕인지는 지운 글자 상자에서 종이보다 어두운(밝기
 # _CARRY_GROUND_LUMA 미만) 화소가 _CARRY_GROUND_SHARE 이상인가로 본다. 흰 종이 위에만 놓인 무리, 굵기로 고른 글씨체(중간
-# 굵기·굵은 대사), 속 빈 글꼴, 흰 글자는 그대로 둔다
+# 굵기·굵은 대사), 속 빈 글꼴, 흰 글자는 그대로 둔다. 원문 테두리가 테두리 하한보다 두껍게 재진 글은 바쁜 그림에서 글을 떼어
+# 놓으려고 두껍게 두른 것이다 — 그 폭까지 두르고(크기의 _RIM_FOLLOW_MAX_RATIO배까지) 획도 그 폭의 _SOURCE_RIM_SHARE배는 되게
+# 한다. 한 무리는 잰 폭의 가운데 값을 함께 쓴다 (look["carry_rim"], 원문 글자 크기에 견준 값)
 _CARRY_RIM_SHARE = 0.6
+_SOURCE_RIM_SHARE = 0.5
 _CARRY_GROUND_LUMA = 200
 _CARRY_GROUND_SHARE = 0.15
 
@@ -223,18 +226,33 @@ def _carry_rim(style, element, font_path, font_size):
     (mark_rim_carriers). font_size는 그릴 크기."""
     if not (element.look or {}).get("carry") or not _dark_rimmed(style) or style.min_stroke_px <= 0:
         return style
-    floor = _rim_floor(element.font_size) * float(config.FREEFORM_RIM_SCALE)
-    style = with_stroke_floor(style, _CARRY_RIM_SHARE * floor)
+    scale = float(config.FREEFORM_RIM_SCALE)
+    floor = _rim_floor(element.font_size) * scale
+    source = scale * float(font_size) * min(_RIM_FOLLOW_MAX_RATIO, element.look.get("carry_rim") or 0.0)
+    style = with_stroke_floor(style, max(_CARRY_RIM_SHARE * floor, _SOURCE_RIM_SHARE * source))
+    if source > floor:
+        floor = source
+        style = replace(style, stroke_width=max(style.stroke_width, 2.0 * source))
     limit = max(floor, glyph_stroke_px(font_path, font_size, style) / _CARRY_RIM_SHARE)
     return replace(style, stroke_width=2.0 * limit) if style.stroke_width > 2.0 * limit else style
 
 
+def _source_rim_ratio(text):
+    """원문의 흰 테두리 폭 ÷ 원문 글자 크기 — 재지 못했으면 None."""
+    look = text.look or {}
+    if look.get("rim_px") and look.get("rim_polarity") == "dark":
+        return max(0.0, float(look["rim_px"]) - _RIM_FOLLOW_BIAS_PX) / float(text.font_size)
+    if look.get("outline") and look.get("outline_px") and look.get("polarity") == "dark":
+        return float(look["outline_px"]) / float(text.font_size)
+    return None
+
+
 def mark_rim_carriers(img_pil, page_data):
-    """테두리를 받칠 만큼 획을 키울 말풍선 밖 글에 표시한다 (look["carry"])."""
+    """테두리를 받칠 만큼 획을 키울 말풍선 밖 글과, 그 무리의 원문 테두리 폭을 표시한다 (look["carry"], look["carry_rim"])."""
     texts = page_data.freeform_texts
     for text in texts:
         if text.look and "carry" in text.look:
-            text.look = {key: value for key, value in text.look.items() if key != "carry"}
+            text.look = {key: value for key, value in text.look.items() if key not in ("carry", "carry_rim")}
     dialogue_px = page_dialogue_px(page_data)
     paths, seeds = {}, set()
     for i, text in enumerate(texts):
@@ -252,7 +270,7 @@ def mark_rim_carriers(img_pil, page_data):
                 seeds.add(i)
     if not seeds:
         return
-    marked = set(seeds)
+    marked = {i: [i] for i in seeds}
     keys = list(paths)
     if len(keys) > 1:
         panel = freeform_panels(img_pil, page_data, keys)
@@ -262,9 +280,10 @@ def mark_rim_carriers(img_pil, page_data):
             lambda i: source_px(texts[i]))
         for group in groups:
             if seeds & set(group):
-                marked.update(group)
-    for i in marked:
-        texts[i].look = {**(texts[i].look or {}), "carry": True}
+                marked.update((i, group) for i in group)
+    for i, group in marked.items():
+        rims = [rim for rim in map(_source_rim_ratio, (texts[j] for j in group)) if rim is not None]
+        texts[i].look = {**(texts[i].look or {}), "carry": True, **({"carry_rim": float(np.median(rims))} if rims else {})}
 
 
 # 원문 색으로 그리는 글은 테두리가 글자 둘레에서 드러나면(테두리색과 둘레의 밝기 차 _TINT_RIM_SHOWS 이상) 획 폭 하한을 글자

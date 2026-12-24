@@ -31,7 +31,7 @@
 """
 import copy
 import hashlib
-from collections import deque
+from collections import Counter, deque
 from fractions import Fraction
 from functools import lru_cache, wraps
 from threading import RLock
@@ -99,6 +99,10 @@ _MATE_MIN_PROB = 0.4
 _MATE_FROM = {"round": ("shouting", "semibold"), "brush": ("shouting", "semibold"), "pop": ("shouting", "semibold"),
               "scared": ("standard", "semibold", "shouting"),
               "handwriting": ("standard", "narration", "semibold", "shouting")}
+# 한 글자 대사는 획이 적어 활자도 손글씨·떨리는 글씨로 확신할 때가 있다. 그런 글씨로 따로 쓴 한 글자는 작은 말풍선을 채우거나 크게
+# 쓴 것이라, 글 폭이 말풍선 짧은 변의 이 몫에 못 미치고 같은 쪽에 같은 글씨가 없으면 보통 대사로 본다 (_plain_lone_letters)
+_LONE_LETTER_FILL = 0.49
+_LONE_LETTER_STYLES = ("handwriting", "scared", "pop", "angry")
 # 명조로 확신한 대사가 있는 쪽에서 해설 글꼴로 맞출 보통체 대사의 조건 (_join_mincho_mates). 명조 대사는 고딕 대사보다 획이 가늘어,
 # 모양 모델이 갈피를 못 잡는 짧은 글도 굵기로는 갈린다. 명조 대사 굵기의 가운데 값에서 그 쪽의 고딕 대사 굵기까지의 거리 가운데
 # _THIN_REACH 안에 드는 글만 맞춘다 (_THIN_SHORT_CHARS자까지는 굵기가 높게 재지므로 _THIN_SHORT_REACH). 고딕 대사 굵기는 책의
@@ -113,6 +117,7 @@ _THIN_MIN_GAP = 0.1
 # 명조로 확신한 대사가 없는 쪽은 앞뒤 쪽 대사가 모두 명조일 때만(글자 수로 이 비율 이상) 그 굵기에 견준다
 _THIN_PAGE_SHARE = 0.75
 _CAPTION_SHORT_CHARS = 3   # 해설 상자에 홀로 손글씨로 판정된 글을 다른 상자에 맞출 글자 수 상한
+_CAPTION_RULE = 2          # 네모 상자를 가리는 규칙의 번호 — 규칙을 고치면 올려, 저장해 둔 옛 판정을 다시 재게 한다
 _COMMON_BANDWIDTH = 0.04   # 가장 흔한 굵기를 찾을 때 로그 굵기마다 씌우는 가우스 띠 폭
 # 보통 대사의 굵기로 볼 수 있는 범위 — 책마다 가장 흔한 굵기는 0.10~0.15에 모인다. 외침이 대부분인 짧은 화처럼 굵은 글씨
 # 무리가 가장 흔한 책은 가장 흔한 굵기가 위쪽 끝을 넘는다 — 그때는 이 범위 안에서 가장 흔한 굵기를 보통 대사 굵기로 본다
@@ -303,7 +308,7 @@ def _box_values(box):
 
 def _caption_key(bubble):
     # 글자 상자의 int 절삭과 말풍선 면적 계산은 반올림 전 좌표에도 의존한다.
-    return repr((_box_values(bubble.bubble_box), _box_values(bubble.text_element.text_box)))
+    return repr((_CAPTION_RULE, _box_values(bubble.bubble_box), _box_values(bubble.text_element.text_box)))
 
 
 def _caption_bubbles(page, gray):
@@ -1239,6 +1244,23 @@ def _join_page_mates(choices, elements, names, loose, typeset):
         choices[key] = (slot, "page_mate")
 
 
+def _plain_lone_letters(page, choices, elements, bold_rule, typeset):
+    """여유 있는 말풍선에 든 한 글자 대사만 그 쪽에서 홀로 꾸밈 글씨로 판정됐으면 대사로 되돌린다 (이유 lone_letter, 굵으면 굵기 칸의 이유).
+    choices: {열쇠: (글꼴 설정 키, 이유)}는 그 자리에서 고친다. typeset: 번역해 식자할 조각의 열쇠."""
+    used = Counter(choices[key][0] for key in typeset if key in choices)
+    for bubble in page.speech_bubbles:
+        element = bubble.text_element
+        key = _key(page.source_page, element)
+        style, reason = choices.get(key, ("", ""))
+        if (key not in typeset or reason != "shape_model" or used[style] > 1 or _char_count(element) != 1
+                or style not in _LONE_LETTER_STYLES):
+            continue
+        (x1, y1, x2, y2), (left, top, right, bottom) = element.text_box[:4], bubble.bubble_box[:4]
+        if x2 - x1 < _LONE_LETTER_FILL * min(right - left, bottom - top):
+            tier = _speech_tier(elements[key], bold_rule, 1, True, _kanji_share(element))
+            choices[key] = tier or ("standard", "lone_letter")
+
+
 def _thin_speech(page, elements, names, bold_rule):
     """쪽의 말풍선 대사마다 {열쇠: (보통 대사에 견준 굵기, 글자 수, 모델이 1위로 본 분류, 그 확률)} — 굵기를 잴 수 없는 글과 어두운
     바탕의 흰 글자는 뺀다."""
@@ -1464,6 +1486,7 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
             choices[key] = (style, reason)
             if element.translation_status == TranslationStatus.TRANSLATED:
                 typeset.add(key)
+        _plain_lone_letters(page, choices, elements, bold_rule, typeset)
         _join_page_mates(choices, elements, names,
                          {_key(page.source_page, text) for text in page.freeform_texts}, typeset)
         number = order_of.get(page.source_page)

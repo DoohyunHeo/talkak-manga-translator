@@ -74,9 +74,10 @@ TONED_PAPER_LUMA = _TONED_PAPER_LUMA
 
 # 글 상자가 말풍선 상자 옆으로 크게 나가 있으면 탐지 상자가 말풍선의 일부만 잡은 것이다 — 쪽을 가로지르는 넓은 해설 띠, 괘선으로
 # 나뉜 상자. 글 상자가 상자 폭의 _STRETCH_MIN배 넘게 옆으로 나가 있고, 글 상자의 좌우 끝까지 넓힌 상자에서 새로 든 곳이 지운
-# 그림에서 흰 종이(밝기 _TONED_PAPER_LUMA 이상인 화소가 _STRETCH_PAPER 이상)이면 넓힌 상자를 그 말풍선의 상자로 쓴다. 말풍선에
-# 걸친 효과음이나 그림이 글 상자에 딸려 온 곳은 흰 종이가 아니라 탐지 상자 그대로 둔다. 넓힌 상자는 안쪽 흰 영역과 안쪽 흰 폭에
-# 맞추지 않고 상자 기준으로 식자한다 — 괘선으로 나뉜 상자에서는 그 값들이 괘선 사이의 띠 하나를 가리킨다
+# 그림에서 흰 종이(밝기 _TONED_PAPER_LUMA 이상인 화소가 _STRETCH_PAPER 이상)이면 넓힌 상자를 그 말풍선의 상자로 쓴다. 검게 칠한
+# 해설 상자는 새로 든 곳도 같은 몫만큼 검어야 한다. 말풍선에 걸친 효과음이나 그림이 글 상자에 딸려 온 곳은 바탕이 달라 탐지 상자
+# 그대로 둔다. 넓힌 상자는 안쪽 흰 영역과 안쪽 흰 폭에 맞추지 않고 상자 기준으로 식자한다 — 괘선으로 나뉜 상자에서는 그 값들이
+# 괘선 사이의 띠 하나를 가리킨다
 _STRETCH_MIN = 1 / 3
 
 # 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
@@ -104,7 +105,11 @@ def _box_around_text(page_gray, bubble):
         return box
     added = np.ones((y2 - y1, x2 - x1), dtype=bool)
     added[max(0, int(box[1]) - y1):max(0, int(box[3]) - y1), max(0, int(box[0]) - x1):max(0, int(box[2]) - x1)] = False
-    if not added.any() or float((page_gray[y1:y2, x1:x2][added] >= _TONED_PAPER_LUMA).mean()) < _STRETCH_PAPER:
+    ground = page_gray[y1:y2, x1:x2][added]
+    if not ground.size:
+        return box
+    same = bubble_shape.dark_pixels(ground) if bubble_shape.is_dark_bubble(page_gray, box) else ground >= _TONED_PAPER_LUMA
+    if float(same.mean()) < _STRETCH_PAPER:
         return box
     return [x1, y1, x2, y2]
 

@@ -163,13 +163,18 @@ _DARK_BOX_GROW_MIN = 4    # 탐지 상자의 변에서 이 픽셀 넘게 나가�
 _DARK_BUBBLE_SHARE = 0.6  # 탐지 상자 안의 이 비율 이상이 어두우면 검게 칠한 말풍선·상자
 
 
+def dark_pixels(gray):
+    """검게 칠한 바탕으로 볼 만큼 어두운 화소."""
+    return gray < _DARK_BOX_LUMA
+
+
 def is_dark_bubble(gray, bubble_box):
     """말풍선 상자 안이 대부분 어두운가 (검게 칠한 말풍선·해설 상자)."""
     if gray is None:
         return False
     x1, y1, x2, y2 = (max(0, int(round(v))) for v in bubble_box[:4])
     crop = gray[y1:y2, x1:x2]
-    return bool(crop.size) and float((crop < _DARK_BOX_LUMA).mean()) >= _DARK_BUBBLE_SHARE
+    return bool(crop.size) and float(dark_pixels(crop).mean()) >= _DARK_BUBBLE_SHARE
 
 
 def _outline_step(lines):
@@ -369,11 +374,18 @@ _OUTLINE_PAD = 6
 _OUTLINE_STRAIGHT = 0.95
 _OUTLINE_LINE = 0.9
 _OUTLINE_CLEAN = 0.9
+# 바탕에 톤이 깔렸거나 그림이 비치는 상자, 글자가 가득 찬 작은 이름표 상자는 흰 바탕으로 가릴 수 없다 — 말풍선 상자 네 변에서
+# _OUTLINE_PAD 안에 변 길이의 _RULED_LINE 이상 곧게 이어진 선이 있고, 그 선 바로 안쪽 _RULED_BAND 폭에 어두운 점이 _RULED_DARK를
+# 넘지 않으면 네모 상자로 친다. 어두운 바탕의 둥근 말풍선은 선 안쪽도 어둡다
+_RULED_LINE = 0.95
+_RULED_BAND = 4
+_RULED_DARK = 0.5
 
 
 def caption_boxes(gray, bubble_boxes, text_boxes):
     """쪽의 말풍선마다 네모 해설 상자인가 (gray: 원본 흑백 쪽) — [2: 조건을 다 채운 상자(is_caption_box), 1: 이어 붙었거나 테두리가
-    조금 거친 네모 상자, 0: 아님]. 1은 2가 있는 쪽에서만 찾는다 — 한 쪽의 해설 상자가 서로 다른 글꼴로 갈리지 않게 맞추는 데 쓴다."""
+    조금 거친 상자, 바탕이 희지 않거나 글자로 가득 찬 상자, 0: 아님]. 1은 2가 있는 쪽에서만 찾는다 — 한 쪽의 해설 상자가 서로
+    다른 글꼴로 갈리지 않게 맞추는 데 쓴다."""
     found = [2 if is_caption_box(gray, box, text) else 0 for box, text in zip(bubble_boxes, text_boxes)]
     if not any(found) or all(found):
         return found
@@ -404,7 +416,29 @@ def caption_boxes(gray, bubble_boxes, text_boxes):
                 for i in left.intersection(members):
                     found[i] = 1
             left.difference_update(members)
-    return found
+    return [caption or int(_is_ruled_box(gray, box, text)) for caption, box, text in zip(found, bubble_boxes, text_boxes)]
+
+
+def _is_ruled_box(gray, bubble_box, text_box):
+    """말풍선 상자의 네 변 곁에 곧은 선이 끝까지 이어지고 그 안쪽은 어둡지 않은가."""
+    x1, y1, x2, y2 = (int(round(v)) for v in bubble_box[:4])
+    tx1, ty1, tx2, ty2 = (int(round(v)) for v in text_box[:4])
+    pad, dark = _OUTLINE_PAD, gray < _CAPTION_LINE
+    rows = dark[max(0, y1 + pad):max(0, y2 - pad)]
+    columns = dark[:, max(0, x1 + pad):max(0, x2 - pad)].T
+    for band, near, far, first in ((rows, x1 - pad, min(x1 + pad, tx1) + 1, True), (columns, y1 - pad, min(y1 + pad, ty1) + 1, True),
+                                   (rows, max(x2 - pad, tx2) - 1, x2 + pad, False),
+                                   (columns, max(y2 - pad, ty2) - 1, y2 + pad, False)):
+        near, far = max(0, near), min(band.shape[1], far)
+        if near >= far or not band.shape[0]:
+            return False
+        lines = np.flatnonzero(band[:, near:far].mean(axis=0) >= _RULED_LINE) + near
+        if not lines.size:
+            return False
+        inner = band[:, lines[-1] + 1:lines[-1] + 1 + _RULED_BAND] if first else band[:, max(0, lines[0] - _RULED_BAND):lines[0]]
+        if not inner.size or inner.mean() > _RULED_DARK:
+            return False
+    return True
 
 
 def _padded(box, pad, w, h):

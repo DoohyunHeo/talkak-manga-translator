@@ -258,8 +258,8 @@ def subject_down_rewraps(source_text, wrapped_text):
 
 def word_break_offsets(source_text):
     """어절 경계 자리들 — 공백·줄바꿈 자리, 띄어쓰기 없이 문장 부호 뒤에 말이 이어진 자리('아⋯/그래'), 짧은 본용언에
-    붙여 쓴 보조용언 앞('해/줘'). 공백을 뺀 누적 글자 수로 센다. 같은 글을 줄바꿈 후보마다 다시 묻기 때문에 글마다 한
-    번만 셈한다."""
+    붙여 쓴 보조용언 앞('해/줘'), 되풀이한 말의 마디 사이. 공백을 뺀 누적 글자 수로 센다. 같은 글을 줄바꿈 후보마다 다시
+    묻기 때문에 글마다 한 번만 셈한다."""
     return _word_break_offsets(source_text or "")
 
 
@@ -274,7 +274,7 @@ def _word_break_offsets(source_text):
             n += 1
     offset = 0
     for paragraph in source_text.split("\n"):
-        for end in _mark_break_ends(paragraph):
+        for end in (*_mark_break_ends(paragraph), *_repeat_seams(paragraph)):
             offsets.add(offset + len(paragraph[:end].replace(" ", "")))
         offset += len(paragraph.replace(" ", ""))
     return frozenset(offsets)
@@ -1271,6 +1271,17 @@ def pause_offsets(source_text):
             if not phrase_rules.clings(source_text, at)}
 
 
+# 두세 글자나 네 글자 말을 띄어 쓰지 않고 세 번 이상 되풀이한 낱말 — 되풀이 사이는 어절 경계처럼 줄을 바꿀 수 있다
+_REPEATED = re.compile(r"([가-힣]{2,4}?)\1{2,}")
+
+
+@lru_cache(maxsize=4096)
+def _repeat_seams(text):
+    """되풀이한 말의 둘째 마디부터 마디가 시작하는 자리(글자 번호)들. 한 글자를 되풀이한 소리는 뺀다."""
+    return tuple(at for match in _REPEATED.finditer(text) if len(set(match.group(1))) > 1
+                 for at in range(match.end(1), match.end(), len(match.group(1))))
+
+
 def _prolongs(before, after):
     """after가 before의 모음을 소리만 끌어 잇는 글자인지 ('저'→'어'·'으'→'음')."""
     if not (_is_hangul(before) and _is_hangul(after)):
@@ -1281,8 +1292,9 @@ def _prolongs(before, after):
 
 @lru_cache(maxsize=8192)
 def _inner_breaks(word):
-    """어절 안에서 줄을 바꿀 수 있는 자리들(글자 번호, 오름차순) — 문장 부호 뒤에 말이 이어진 자리와 붙여 쓴 보조용언 앞."""
-    return tuple(sorted({*_mark_break_ends(word), *phrase_rules.auxiliary_seams(word)}))
+    """어절 안에서 줄을 바꿀 수 있는 자리들(글자 번호, 오름차순) — 문장 부호 뒤에 말이 이어진 자리, 붙여 쓴 보조용언 앞, 되풀이한
+    말의 마디 사이."""
+    return tuple(sorted({*_mark_break_ends(word), *phrase_rules.auxiliary_seams(word), *_repeat_seams(word)}))
 
 
 @lru_cache(maxsize=8192)
@@ -1306,11 +1318,17 @@ _NUMBER_ABBREVIATIONS = frozenset(("no.", "vol.", "ch.", "lv.", "ep.", "p.", "pp
 _NAME_ABBREVIATIONS = frozenset(("Mr.", "Ms.", "Mrs.", "Dr.", "St."))
 _ABBR_NUMBER = re.compile(r"[0-9]+(?:[.,][0-9]+)*[a-zA-Z]?[,.!?;:)\]”’」』]*\Z")
 _ABBR_NAME = re.compile(r"[A-Z][a-z]{0,11}[,.!?;:)\]”’」』]*\Z")
+# 어림수를 쉼표로 이은 말 ('2, 3일') — 쉼표에서 줄이 갈리면 앞의 수만 따로 읽힌다. 뒤의 수에 세는 말이 붙은 것만 — 하나씩 세는
+# 말('3, 2, 1!')은 쉼표에서 줄을 바꿔도 된다
+_LISTED_NUMBER = re.compile(r"[0-9]{1,2},")
+_LISTED_COUNT = re.compile(r"[0-9]{1,2}[가-힣]\S*")
 
 
 @lru_cache(maxsize=4096)
 def abbreviation_pair(left, right):
-    """허용한 영문 약어와 그 번호·이름만 같은 줄에 둔다. 일반 문장의 점은 손대지 않는다."""
+    """허용한 영문 약어와 그 번호·이름, 쉼표로 이은 두 어림수만 같은 줄에 둔다. 일반 문장의 점은 손대지 않는다."""
+    if _LISTED_NUMBER.fullmatch(left):
+        return _LISTED_COUNT.fullmatch(right) is not None
     if left != "NO." and left.lower() in _NUMBER_ABBREVIATIONS:
         return _ABBR_NUMBER.fullmatch(right) is not None
     if left in _NAME_ABBREVIATIONS:
@@ -1322,7 +1340,7 @@ def abbreviation_pair(left, right):
 @lru_cache(maxsize=4096)
 def abbreviation_spans(paragraph):
     """명시 개행을 넘지 않는 원문 위치의 (시작, 끝)만 보존한다."""
-    if "." not in paragraph:
+    if "." not in paragraph and "," not in paragraph:
         return ()
     words = list(re.finditer(r"\S+", paragraph))
     return tuple((x.start(), y.end()) for x, y in zip(words, words[1:])
@@ -1425,7 +1443,8 @@ def build_wrap_candidates(text, bubble_ratio, names=None):
         candidates.insert(candidates.index(wrap_keep_determiners), wrap_keep_phrases)
 
     density = text_density(text)
-    if (" " in text or joined_after_mark or attached_seam_offsets(text)) and bubble_ratio <= 1.0 and density >= 8:
+    if (" " in text or joined_after_mark or attached_seam_offsets(text) or _repeat_seams(text)) \
+            and bubble_ratio <= 1.0 and density >= 8:
         line_targets = [2]
         if density >= 14 or bubble_ratio <= 0.75:
             line_targets.append(3)

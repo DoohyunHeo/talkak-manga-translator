@@ -248,7 +248,8 @@ def _split_chain(chain):
 
 def _unify_weight_chains(page_data):
     """같은 쪽에서 원문 굵기가 _CHAIN_LINK배 안으로 이어지고 원문 글자 크기가 비슷한 대사 무리에서, 무리의 굵기 칸보다 한 칸
-    가는 대사를 그 칸으로 올린다 (그 칸보다 굵은 대사는 그대로 둔다)."""
+    가는 대사를 그 칸으로 올린다 (그 칸보다 굵은 대사는 그대로 둔다). 짧은 조각의 굵기는 높게 재지기 쉬우니, 획 굵기를 믿을 수
+    있는 대사가 하나도 없는 무리는 가장 굵은 칸에 들 때만 올린다."""
     items = [bubble.text_element for bubble in page_data.speech_bubbles]
     items = [element for element in items
              if element.font_style in WEIGHT_STYLES and not element.style_choice
@@ -276,6 +277,8 @@ def _unify_weight_chains(page_data):
             if len(part) < 2:
                 continue
             style = weight_tier(math.exp(sum(math.log(element.boldness) for element in part) / len(part)))
+            if style != WEIGHT_STYLES[-1] and not any(getattr(element, "stroke_weight", None) for element in part):
+                continue
             for element in part:
                 if rank(style) - rank(element.font_style) == 1:
                     element.font_style, element.font_style_reason = style, CHAIN_REASONS[style]
