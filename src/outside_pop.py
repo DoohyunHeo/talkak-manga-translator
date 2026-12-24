@@ -7,6 +7,7 @@ import numpy as np
 from src import config, typeset_qa as qa
 from src.alpha_contact import alpha_mask, touches
 from src.body_size import letter_heights as _letter_heights
+from src.bubble_shape import bubble_interior as _bubble_interior
 from src.font_attributes import is_hollow_lettering_wide
 from src.font_relative import SHAPE_MIN_PROB
 from src.font_strokes import hollow_font, synthetic_bold_amount, with_font_stroke_floor
@@ -443,7 +444,9 @@ def settle_outside_pop(ground, image, report, drawn, screen_groups, geometries):
     return _replay(ground, result), result
 
 
-_SPILL_SHARE = 0.05      # 글자 화소 가운데 넘친 몫이 이 이상일 때만 다시 맞춘다
+_SPILL_SHARE = 0.05      # 글자 화소 가운데 넘친 몫이 이 이상일 때만 다시 맞춘다 (원고의 획이 말풍선에 닿았는지도 이 몫으로 본다)
+_LINE_MAX = 8            # 말풍선을 두른 선으로 볼 굵기의 상한 (px)
+_ERASED_CHANGE = 40      # 원고와 지운 그림의 채널 차이가 이보다 크면 지워진 획
 _SPILL_FLOOR = 0.6       # 넘친 글을 줄이는 한도 ÷ 원문 글자 크기
 _SPILL_FLOOR_GROUND = 0.85  # 칸이나 말풍선은 넘지 않고 어두운 바탕 옆의 흰 곳에만 걸친 글의 한도
 _SPILL_EASY = 0.7        # 진한 그림을 덜 덮으려고 더 줄여 보는 한도 ÷ 지금 크기
@@ -452,10 +455,45 @@ _SPILL_GAP = 0.06        # 다시 놓을 때 넘으면 안 되는 곳과 둘 틈
 _SPILL_GROUND = 60, 225  # 바탕 전체가 앞 값보다 어두우면, 뒤 값보다 밝은 곳은 그 바탕의 밖이다
 
 
-def _off_limits(element, panels, bubbles, gray, kept=()):
+def _source_strokes(original, ground, home, bubble):
+    """원고의 글 상자(home) 안에서 지워진 획 — 말풍선 bubble의 대사가 지워진 자리는 뺀다. 지워진 획이 없으면 상자 전체."""
+    top, left = home[0].start, home[1].start
+    strokes = np.zeros(ground[home].shape[:2], bool)
+    if original is not None and original.shape == ground.shape:
+        strokes = cv2.absdiff(original[home], ground[home]).max(axis=2) > _ERASED_CHANGE
+        u, v, s, t = (max(0, round(n)) for n in np.subtract(bubble.text_element.text_box[:4], (left, top, left, top)))
+        strokes[v:t, u:s] = False
+    return strokes if strokes.any() else ~strokes
+
+
+def _bubble_shapes(bubble, gray):
+    """쪽 크기의 (말풍선 안쪽, 안쪽에 두른 선을 더한 것). 흰 안쪽을 잴 수 없으면 둘 다 말풍선 상자에 꼭 맞는 타원이고, 끊긴 테두리로
+    흰 바탕이 새면 그 타원 안의 흰 안쪽이다. 선은 안쪽에서 한 화소씩 넓혀 어두운 동안만 더하고, 끝이 보이지 않는 검은 배경이면 더하지 않는다."""
+    u, v, s, t = bubble.bubble_box[:4]
+    center = round((u + s) / 2), round((v + t) / 2)
+    oval = cv2.ellipse(np.zeros(gray.shape, np.uint8), center, (max(1, round((s - u) / 2)), max(1, round((t - v) / 2))), 0, 0, 360, 1, -1)
+    room = _bubble_interior(gray, bubble.bubble_box, bubble.text_element.text_box)
+    if room is None:
+        return oval, oval
+    shape, left, top = (room[0] > 0).astype(np.uint8), room[1], room[2]
+    inside = np.zeros_like(oval)
+    inside[top:top + shape.shape[0], left:left + shape.shape[1]] = shape
+    if shape[0].any() or shape[-1].any() or shape[:, 0].any() or shape[:, -1].any():
+        return inside & oval, inside & oval
+    lined = inside
+    for _ in range(_LINE_MAX):
+        wider = cv2.dilate(lined, np.ones((3, 3), np.uint8))
+        if np.median(gray[wider > lined]) >= 128:
+            return inside, lined
+        lined = wider
+    return inside, inside
+
+
+def _off_limits(element, panels, bubbles, original, ground, gray, kept=()):
     """글이 넘어가면 안 되는 곳 (제 칸의 밖과 원고 글이 닿지 않던 말풍선 안, 거기에 원문으로 남겨 둔 것을 더한 것). 남겨 둔 것은
     번역하지 않은 글 상자(kept)와, 어두운 바탕에 쓴 글이면 원고 글이 닿지 않던 흰 덩어리(효과음의 말풍선)다. 원고 글이 걸쳐
-    있던 흰 덩어리는 글을 얹은 그림이라 막지 않는다. 원고 글이 있던 자리는 뺀다."""
+    있던 흰 덩어리는 글을 얹은 그림이라 막지 않는다. 원고 글이 있던 상자는 뺀다 — 기운 글의 상자는 모서리가 옆 말풍선 안까지
+    들어가므로, 말풍선은 상자가 아니라 획이 닿았는지로 가르고 닿지 않은 말풍선은 상자 안에서도 막는다."""
     height, width = gray.shape
     x, y, r, b = element.text_box[:4]
     left, top, right, bottom = max(0, int(x)), max(0, int(y)), min(width, round(r)), min(height, round(b))
@@ -468,21 +506,22 @@ def _off_limits(element, panels, bubbles, gray, kept=()):
         if x >= u - slack and y >= v - slack and r <= s + slack and b <= t + slack:
             area[:] = 1
             area[v:t, u:s] = 0
+    home = np.s_[top:bottom, left:right]
+    area[home] = 0
     for bubble in bubbles:
-        u, v, s, t = bubble.bubble_box[:4]
-        if min(r, s) <= max(x, u) or min(b, t) <= max(y, v):
-            center = round((u + s) / 2), round((v + t) / 2)
-            cv2.ellipse(area, center, (max(1, round((s - u) / 2)), max(1, round((t - v) / 2))), 0, 0, 360, 1, -1)
-    area[top:bottom, left:right] = 0
+        inside, lined = _bubble_shapes(bubble, gray)
+        strokes = _source_strokes(original, ground, home, bubble)
+        if inside[home][strokes].mean() < _SPILL_SHARE:
+            area |= lined
     whole = area.copy()
     for u, v, s, t in (box[:4] for box in kept):
         if not (u <= (x + r) / 2 <= s and v <= (y + b) / 2 <= t):
             whole[max(0, int(v)):max(0, round(t)), max(0, int(u)):max(0, round(s))] = 1
     dark, white = _SPILL_GROUND
-    if np.mean(gray[top:bottom, left:right] < dark) >= 0.9:
+    if np.mean(gray[home] < dark) >= 0.9:
         _, blobs = cv2.connectedComponents((gray > white).astype(np.uint8))
-        whole[(blobs > 0) & ~np.isin(blobs, blobs[top:bottom, left:right])] = 1
-    whole[top:bottom, left:right] = 0
+        whole[(blobs > 0) & ~np.isin(blobs, blobs[home])] = 1
+    whole[home] = area[home]
     return area, whole
 
 
@@ -580,7 +619,7 @@ def _back_inside(ground, gray, report, i, old, others, first=False):
         return None
     panels = find_panels(ground, [b.bubble_box for b in page.speech_bubbles]
                          + [text.text_box for text in page.freeform_texts])
-    limits = _off_limits(element, panels, page.speech_bubbles, gray, page.untouched_boxes)
+    limits = _off_limits(element, panels, page.speech_bubbles, page.image_rgb, ground, gray, page.untouched_boxes)
     if limits is None:
         return None
     beyond, area = limits
