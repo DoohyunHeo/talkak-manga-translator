@@ -351,7 +351,8 @@ def measure_text_look(crop_rgb, glyph_mask, font_size, freeform=False):
     # 흰 종이 위 검은 글자를 '검은 면 위 흰 글자'로 뒤집는다. 말풍선 밖 글자의 '검은 채움+흰 외곽선' 가설만은 바탕 표본
     # 없이 글자 영역 안의 모양으로 검사할 수 있어 그것만 본다
     if outside.sum() < max(_MIN_OUTSIDE_PX, _MIN_OUTSIDE_SHARE * outside.size):
-        if freeform:
+        # 말풍선 속 글자도 보이는 바탕이 거의 다 검으면 그 가설만은 검사한다
+        if freeform or on_dark and float(dark[outside].mean()) >= _PLAIN_BACKGROUND:
             found, _ = outlined("dark")
             if found is not None:
                 return found

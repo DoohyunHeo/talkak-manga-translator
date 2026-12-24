@@ -1355,7 +1355,8 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
         img_pil, drawn = avoid_ink(inpainted_image, page_gray, img_pil, report, drawn, bubble_jobs,
                                     shaped | locked_b, screen_rows | framed | locked_f)
         img_pil = _settle_plates(inpainted_image, page_gray, img_pil, report, drawn, geometries)
-        img_pil = balance_final_ink(inpainted_image, img_pil, report, drawn)
+        img_pil = balance_final_ink(inpainted_image, img_pil, report, drawn,
+                                    {job.index: job.whole_words for job in bubble_jobs if job.whole_words})
         ground_gray = _final_ground_gray(inpainted_image)
         img_pil = _recover_roles(inpainted_image, img_pil, report, drawn, ground_gray=ground_gray)
         img_pil = _resolve_contacts(inpainted_image, img_pil, report, drawn, bubble_jobs, framed | screen_rows,

@@ -71,6 +71,7 @@ _STRAY_GAP = 0.2         # 나머지 글자 모양까지의 거리(글자 크기
 _STRAY_MAX_SHARE = 0.2   # 글자 모양 전체에서 조각의 몫
 _STRAY_MIN_OUTSIDE = 0.6 # 조각 밑 먹 덩어리의 넓이 가운데 글자 상자 밖에 있는 몫
 _STRAY_MIN_DRAWN = 0.9   # 조각의 먹 가운데 그런 그림에 속한 몫
+_STRAY_STAND_OUT = 40    # 짙은 바탕 위의 글자는 둘레의 가운데 밝기보다 이만큼 어둡다
 _KANJI = re.compile("[\u3005\u3400-\u4dbf\u4e00-\u9fff]")
 
 
@@ -211,6 +212,14 @@ def _joined_to_edge(art):
     return joined | art & (reach > 0)
 
 
+def _on_dark_ground(gray, part):
+    """조각이 짙은 바탕 위에 따로 선 글자인가 — 둘레보다 뚜렷이 어둡고, 그만큼 어두운 화소가 조각 밖으로 이어지지 않는다."""
+    grown = lambda reach: cv2.dilate(part.astype(np.uint8), np.ones((2 * reach + 1,) * 2, np.uint8)) > 0
+    ink, around = np.median(gray[part & (gray < 128)]), gray[grown(4) & ~grown(2)]
+    ground = np.median(around)
+    return ground - ink >= _STRAY_STAND_OUT and not (around < min(128, (ink + ground) / 2)).any()
+
+
 def stray_art(gray, box, glyph, font_size):
     """글자 모양에서 나머지 글자와 떨어진 채 상자 밖의 그림으로 이어지는 조각 → 상자 크기 bool. 없으면 None."""
     if glyph is None or not font_size:
@@ -223,9 +232,9 @@ def stray_art(gray, box, glyph, font_size):
     x1, y1, x2, y2 = box
     reach = max(x2 - x1, y2 - y1) // 2
     left, top = max(0, x1 - reach), max(0, y1 - reach)
-    dark = gray[top:y2 + reach, left:x2 + reach] < 128
+    near = gray[top:y2 + reach, left:x2 + reach]
     own = np.s_[y1 - top:y2 - top, x1 - left:x2 - left]
-    _, labels, stats, _ = cv2.connectedComponentsWithStats(dark.astype(np.uint8), connectivity=8)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((near < 128).astype(np.uint8), connectivity=8)
     inner, area = labels[own], stats[:, 4]
     inside = np.bincount(inner.ravel(), minlength=len(stats))
     drawn = ((area - inside >= _STRAY_MIN_OUTSIDE * area) & (np.maximum(stats[:, 2], stats[:, 3]) >= _ART_MIN_LENGTH * font_size)
@@ -238,7 +247,10 @@ def stray_art(gray, box, glyph, font_size):
         ink[0] = 0
         if ink.sum() < ART_MIN_INK or ink[drawn].sum() < _STRAY_MIN_DRAWN * ink.sum():
             continue
-        if cv2.distanceTransform((part | ~glyph).astype(np.uint8), cv2.DIST_L2, 5)[part].min() >= _STRAY_GAP * font_size:
+        whole = np.zeros(near.shape, bool)
+        whole[own] = part
+        if (cv2.distanceTransform((part | ~glyph).astype(np.uint8), cv2.DIST_L2, 5)[part].min() >= _STRAY_GAP * font_size
+                and not _on_dark_ground(near, whole)):
             stray |= part
     return stray if stray.any() else None
 

@@ -777,7 +777,8 @@ def count_name_halvings(source_text, wrapped_text):
 
 @lru_cache(maxsize=4096)
 def _verb_tail_clusters(paragraph):
-    """문단 안 활용 꼬리의 {시작 위치: 한 덩어리로 묶을 길이}. 이름·지명 한가운데에서 시작하는 것은 꼬리로 보지 않는다.
+    """문단 안 활용 꼬리의 {시작 위치: 한 덩어리로 묶을 길이}. 이름·지명이나 한 명사의 한가운데('할아버지'의 '지')에서
+    시작하는 것은 꼬리로 보지 않는다.
     문단마다 한 번만 셈해 같은 dict를 돌려주므로 받은 쪽은 고치지 않는다."""
     tails = {}
     names = _name_spans(paragraph)
@@ -791,7 +792,7 @@ def _verb_tail_clusters(paragraph):
             j += 1
         word = paragraph[i:j]
         for start in _verb_tail_starts(word):
-            if any(begin < i + start < end for begin, end in names):
+            if any(begin < i + start < end for begin, end in names) or phrase_rules.inside_noun(paragraph, i + start):
                 continue
             tail = word[start:]
             if len(tail) <= _VERB_TAIL_MAX_CHARS:

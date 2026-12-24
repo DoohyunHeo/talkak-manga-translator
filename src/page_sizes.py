@@ -11,7 +11,8 @@ from src.text_layout import (
 from src.text_renderer import compose_text_layer, measure_text, measure_vertical_text
 from src.text_fitting import SEAM_WORD_GAIN, count_determiner_breaks, count_glued_breaks, worsens_phrasing
 from src.text_wrapping import (
-    count_inside_breaks, count_lone_middle_lines, count_midword_breaks, count_name_breaks, worsens_line_breaks,
+    count_inside_breaks, count_lone_middle_lines, count_midword_breaks, count_name_breaks, count_tail_breaks,
+    worsens_line_breaks,
 )
 from src.speech_groups import (
     WEIGHT_STYLES, attached_boxes, box_area, bubble_panels, joined_bubble_groups, linked_groups, same_size_px,
@@ -72,6 +73,8 @@ _MIN_SIZE_OF_PAGE = 0.7
 
 
 def grow_dialogue(jobs, dialogue_px):
+    """대사를 _DIALOGUE_GROW배까지 키운다. 쪽 대사 크기를 넘겨 키우느라 온전하던 낱말을 새로 갈랐으면 키우기 전
+    줄바꿈과 크기를 적어 둔다(TextJob.whole_words) — 마지막 손질이 그 줄바꿈으로 되돌려 볼 수 있게."""
     for job in jobs:
         if job.emphasis or job.fixed_size:
             continue
@@ -90,6 +93,10 @@ def grow_dialogue(jobs, dialogue_px):
         for size in range(top, current, -1):
             candidate = _resized(job, size)
             if candidate is not None:
+                source = job.element.translated_text
+                if size > (dialogue_px or 0) and (count_tail_breaks(source, candidate.text)
+                                                  > count_tail_breaks(source, job.plan.text)):
+                    job.whole_words = job.plan.text, current
                 job.plan = candidate
                 break
 
@@ -688,11 +695,23 @@ def match_attached_finals(jobs, finalized, groups, img_size, report):
                 break
 
 
+# 같은 칸의 평문 무리에서 가장 작은 글이 가장 큰 글의 이 배보다 작으면, 저만 좁은 자리에 막혀 작아진 글로 본다
+_CRAMPED_RATIO = 0.8
+
+
+def _panel_size(sizes):
+    """같은 칸의 평문 무리(sizes: 저마다 들어가는 크기)를 맞출 크기 — 가장 작은 크기. 가장 작은 글만 자리에 막혀 뚝
+    떨어졌으면(_CRAMPED_RATIO) 넉넉한 글까지 끌어내리지 않게, 가장 큰 크기의 _APART_SHRINK_FLOOR배에서 멈춘다."""
+    low, high = min(sizes), max(sizes)
+    return low if low >= _CRAMPED_RATIO * high else max(low, math.ceil(_APART_SHRINK_FLOOR * high))
+
+
 def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=(), *, page_gray=None, line_flow=None):
     """같은 칸 말풍선 밖 평문 무리와 한 글씨로 쓴 큰 글씨 무리(lettering — unify_panel_lettering)마다 가장 작은 식자 크기로 —
-    {번호: 크기}. 가로 글은 가로 글끼리, 세로 글은 세로 글끼리. 한 줄에서 갈라 낸 조각은 줄 단위로 정한 크기(line_flow)로
-    견준다. 세로획까지 보아 굵게 올린 글(raise_by_stem)은 올리기 전 글씨체가 평문이면 평문처럼 맞춘다 — 굵기만 바뀌고
-    나란히 놓인 글의 크기가 벌어지지 않게."""
+    {번호: 크기} (평문 무리에서 저만 자리에 막힌 글은 따로 둔다 — _panel_size). 가로 글은 가로 글끼리, 세로 글은
+    세로 글끼리. 한 줄에서 갈라 낸 조각은 줄 단위로 정한 크기(line_flow)로 견준다. 세로획까지 보아 굵게 올린
+    글(raise_by_stem)은 올리기 전 글씨체가 평문이면 평문처럼 맞춘다 — 굵기만 바뀌고 나란히 놓인 글의 크기가 벌어지지
+    않게."""
     texts = page_data.freeform_texts
     # 같은 칸의 글씨와 평문 모두 보조 머리말을 빼고 최소 크기를 정한다.
     def eligible(i):
@@ -700,6 +719,7 @@ def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=(), *, page_
 
     groups = [members for members in ([i for i in group if eligible(i)] for group in lettering)
               if len(members) > 1]
+    letterings = len(groups)
     keys = [i for i, text in enumerate(texts)
             if text.translated_text and (text.plain_style or text.font_style) in ("standard", "narration")
             and eligible(i)]
@@ -714,7 +734,7 @@ def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=(), *, page_
         page_gray = np.asarray(img_pil.convert("L"))
     img_size = (img_pil.width, img_pil.height)
     sizes = {}
-    for group in groups:
+    for at, group in enumerate(groups):
         planned = {False: {}, True: {}}
         for i in group:
             if i in (line_flow or {}):
@@ -729,7 +749,7 @@ def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=(), *, page_
         for same_direction in planned.values():
             if len(same_direction) < 2:
                 continue
-            size = min(same_direction.values())
+            size = min(same_direction.values()) if at < letterings else _panel_size(same_direction.values())
             sizes.update({i: size for i, current in same_direction.items() if current > size})
     return sizes
 

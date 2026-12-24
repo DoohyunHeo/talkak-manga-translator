@@ -88,6 +88,8 @@ class TextJob:
     # 말풍선만: 말풍선 안쪽 모양으로 키운 글의 키우기 전 크기 — 검수를 거친 결과가 키우기 전 크기로 검수한 결과보다 크지 않거나
     # 줄바꿈이 나빠지면 키우기 전 크기로 되돌린다 (job_finalize.finalize_bubble)
     grown_from: Optional[int] = field(default=None, compare=False)
+    # 말풍선만: 키우느라 온전하던 낱말을 가른 글의 키우기 전 (줄바꿈한 글, 크기) — 마지막 손질이 낱말을 다시 붙일 때 쓴다
+    whole_words: Optional[Tuple[str, int]] = field(default=None, compare=False)
 
 
 _HANGUL = re.compile(r"[\uac00-\ud7a3\u3131-\u318e]")

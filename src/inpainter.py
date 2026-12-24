@@ -568,6 +568,9 @@ def _absorb_freeform_halo(image_rgb, full_page_mask, box, font_size, text_mask_m
 # 글자의 절반 넘게가 윤곽 밖에 있으면 그 글의 종이가 아니다 (줄무늬 톤의 흰 줄, 글자 하나를 두른 흰 동그라미)
 _PAPER_LIGHT = 170            # 이 밝기 이상 = 흰 바탕
 _PAPER_COVERED = 0.9          # 닫힌 흰 바탕 윤곽 중 지우는 비율이 이 이상이면 윤곽 안으로 줄인다
+_RIM_AREA = 0.5               # 글자 모양에 테가 함께 잡힌 판을 살필 때 윤곽 넓이 하한의 몫
+_RIM_STRAY = 0.02             # 그 판과 테 밖에 있어도 되는 글자 모양의 몫
+_RIM_DARK = 110               # 테 바로 밖의 절반이 이보다 어두우면 선이 아니라 칠한 바탕이다
 _PAPER_MIN_LIGHT = 0.55       # 흰 바탕 윤곽 중 흰 픽셀 비율 하한 (나머지는 글자)
 _PAPER_MAX_DOTS = 0.02        # 윤곽 안 작은 먹 점(스크린톤) 픽셀 비율 상한
 _PAPER_CROP_PAD = 8           # 흰 바탕을 찾을 때 말풍선 상자 밖으로 더 보는 폭
@@ -2222,19 +2225,34 @@ def _restore_pins(page, bubble, glyph, box, result, direct=None):
     result[y:b, x:r][keep] = src[keep]
 
 
+def _thin_rim_holds(inside, gray, ink, pieces, rim, glyph):
+    """글자 모양에 함께 잡힌 테를 빼면 글이 모두 흰 판(inside) 안에 있고, 그 테가 얇은 선인가."""
+    kernel = lambda reach: np.ones((2 * reach + 1,) * 2, np.uint8)
+    near = cv2.dilate(inside.astype(np.uint8), kernel(_GLYPH_DILATE_PX)) > 0
+    beyond = (cv2.dilate(inside.astype(np.uint8), kernel(_GLYPH_DILATE_PX + 1)) > 0) & ~near
+    letters = glyph & (ink > 0) & (pieces != rim)
+    return (letters.any() and (letters & ~inside).sum() <= (1 - _PAPER_COVERED) * letters.sum()
+            and (glyph & ~near).sum() <= _RIM_STRAY * glyph.sum() and (gray[beyond] < _RIM_DARK).mean() < .5
+            and not (inside & (ink > 0) & (pieces != rim) & ~glyph).any())
+
+
 def _framed_paper_fill(image_rgb, full_page_mask, box, grown, glyph, keep_out):
-    """글을 감싼 사각 흰 판에서 부풀린 마스크와 곁 조각을 안쪽 테에서 끊는다."""
+    """글을 감싼 사각 흰 판이나 작은 말풍선에서 부풀린 마스크와 곁 조각을 안쪽 테에서 끊는다."""
     x1, y1, x2, y2 = box
     pad = 2 * _GLYPH_DILATE_PX
     l, t = max(0, x1 - pad), max(0, y1 - pad)
     crop = image_rgb[t:y2 + pad, l:x2 + pad]
     gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
-    contours, _ = cv2.findContours((gray < _PAPER_LIGHT).astype(np.uint8), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    ink = (gray < _PAPER_LIGHT).astype(np.uint8)
+    contours, _ = cv2.findContours(ink, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    _, pieces = cv2.connectedComponents(ink)
+    letters = np.zeros(gray.shape, bool)
+    letters[y1-t:y2-t, x1-l:x2-l] = glyph
     # 먹 테 안쪽의 닫힌 윤곽만 작은 것부터 본다. 겹테는 가장 안쪽 선을 남긴다.
     minimum = _PAPER_COVERED * int(glyph.sum())
     for contour in sorted(contours, key=cv2.contourArea):
         area = cv2.contourArea(contour, oriented=True)
-        if area < minimum:
+        if area < _RIM_AREA * minimum:
             continue
         x, y, w, h = cv2.boundingRect(contour)
         if x == 0 or y == 0 or x + w >= gray.shape[1] or y + h >= gray.shape[0]:
@@ -2242,22 +2260,28 @@ def _framed_paper_fill(image_rgb, full_page_mask, box, grown, glyph, keep_out):
         hull = cv2.convexHull(contour)
         if area < _PAPER_COVERED * cv2.contourArea(hull):
             continue
-        if len(cv2.approxPolyDP(hull, 0.025 * cv2.arcLength(hull, True), True)) != 4:
-            continue
+        square = len(cv2.approxPolyDP(hull, 0.025 * cv2.arcLength(hull, True), True)) == 4
         # 글자의 획이 테에 닿아 파인 곳은 이어 붙이고 윤곽에 포함된 먹 한 화소는 뺀다.
         inside = cv2.fillConvexPoly(np.zeros_like(gray), hull, 1)
         inside = cv2.erode(inside, np.ones((3, 3), np.uint8)) > 0
-        if (inside[y1-t:y2-t, x1-l:x2-l] & glyph).sum() < minimum:
+        if (not square or area < minimum or (inside & letters).sum() < minimum) and not _thin_rim_holds(
+                inside, gray, ink, pieces, pieces[contour[0][0][1], contour[0][0][0]], letters):
             continue
         white = inside & (gray >= _FLAT_LIGHT)
         if white.sum() < _PAPER_MIN_LIGHT * inside.sum():
             continue
-        a, b, c, d = grown
-        if any(min(c, r) > max(a, p) and min(d, s) > max(b, q) for p, q, r, s in keep_out):
+        # 다른 글이 판 안에 들었으면 손대지 않고, 판 밖에서 걸친 곳은 그 글의 몫으로 둔다.
+        others = np.zeros_like(inside)
+        for p, q, r, s in keep_out:
+            others[max(0, int(q) - t):max(0, int(s) + 1 - t), max(0, int(p) - l):max(0, int(r) + 1 - l)] = True
+        if (others & inside).sum() > (1 - _PAPER_COVERED) * inside.sum():
             return None
+        a, b, c, d = grown
         mask = full_page_mask[t:t + gray.shape[0], l:l + gray.shape[1]]
+        near = cv2.dilate(inside.astype(np.uint8), np.ones((2 * _GLYPH_DILATE_PX + 1,) * 2, np.uint8)) > 0
         own = np.zeros_like(inside)
         own[max(0, b-t):d-t, max(0, a-l):c-l] = True
+        own &= near | ~others
         active = own & (mask > 0)
         if not (active & ~inside).any():
             return None
@@ -2697,9 +2721,10 @@ def _art_lines(image_rgb, mask, fills, entries):
         if glyph is not None:
             glyphs[y:b, x:r] |= glyph
     lines_to_check = []
-    for (_, box), glyph in entries:
+    for (element, box), glyph in entries:
         if glyph is None or glyph.mean() < _MIN_GLYPH_RATIO:
             continue
+        dashes = _dash_stroke(image_rgb, mask, element)
         x, y, r, b = box
         left, top = max(0, x - 24), max(0, y - 24)
         roi = np.s_[top:b + 24, left:r + 24]
@@ -2767,6 +2792,13 @@ def _art_lines(image_rgb, mask, fills, entries):
                 continue
             sizes = cv2.connectedComponentsWithStats(part.astype(np.uint8), connectivity=4)[2][1:, 4]
             if sizes.max() < .90 * area:
+                continue
+            # 글에 적힌 줄표는 그림 선이 아니다
+            yy, xx = np.where(part)
+            yy, xx = yy + top + v, xx + left + u
+            if any(((yy >= t) & (yy < d) & (xx >= a) & (xx < c)).any()
+                   and stroke[np.clip(yy - t, 0, d - t - 1), np.clip(xx - a, 0, c - a - 1)].mean() >= .5
+                   for (a, t, c, d), stroke in dashes):
                 continue
 
             window = np.s_[max(0, v - 5):v + h + 5, max(0, u - 5):u + w + 5]
@@ -3237,6 +3269,146 @@ def _trailing_dash(image, mask, element, box, glyph, others):
     return None
 
 
+# 원문 글의 처음이나 끝에 적힌 줄표의 획을 원고에서 따라가는 기준 (_dash_stroke, 길이는 글자 크기의 배)
+_DASH_CHARS = "ー―—─━–−－-"
+_DASH_STROKE = (0.045, 0.25)  # 획의 굵기
+_DASH_SHORTEST = 0.5          # 획의 길이 하한
+_DASH_LEAN = 0.45             # 글줄에서 옆으로 기우는 몫의 상한 (약 24도)
+_DASH_BEND = 0.08             # 획이 곧은 선에서 벗어나는 폭의 상한
+_DASH_GAP = 0.15              # 획을 가로지르는 그림 선의 굵기 상한
+_DASH_SIDE = (0.2, 1.2)       # 줄표가 든 글줄 쪽 상자 변에서 떨어진 거리
+_DASH_OFF = 0.3               # 곁 글자의 가운데에서 비켜난 거리의 상한
+_DASH_DARK = 110              # 획은 이 밝기 이하이고
+_DASH_CONTRAST = 50           # 양옆이 이만큼 더 밝다
+
+
+def _dash_chains(dark, widest, gap):
+    """위에서 아래로 이어지는 고른 굵기의 획들 [(첫 줄, 줄마다 (왼쪽, 오른쪽))] — widest보다 넓은 줄에서 끊고, 가로지르는 그림 선에
+    끊긴 획은 gap줄 안에서 곧게 이어지면 하나로 잇는다."""
+    chains, live = [], []
+    for row, line in enumerate(dark):
+        edges = np.flatnonzero(np.diff(np.r_[0, line.astype(np.int8), 0])).reshape(-1, 2)
+        grown = []
+        for a, b in edges:
+            if b - a > widest:
+                continue
+            chain = max((c for c in live if c[1][-1][0] <= b and a <= c[1][-1][1]
+                         and .5 <= (b - a) / np.median([r - q for q, r in c[1][-9:]]) <= 1.8),
+                        key=lambda c: len(c[1]), default=None)
+            if chain is None:
+                chain = (row, [])
+                chains.append(chain)
+            else:
+                live = [c for c in live if c is not chain]
+            chain[1].append((int(a), int(b)))
+            grown.append(chain)
+        live = grown
+    joined = []
+    for row, runs in chains:
+        a, b = np.array(runs).T
+        for start, before in joined:
+            skipped = row - start - len(before)
+            if not 0 <= skipped <= gap or len(before) < gap or len(runs) < gap // 2:
+                continue
+            tail = np.array(before[-4 * gap:])
+            lean, base = np.polyfit(np.arange(len(tail)), tail.mean(axis=1), 1)
+            width, middle = np.median(tail[:, 1] - tail[:, 0]), base + lean * (len(tail) + skipped)
+            if abs(middle - (a[0] + b[0]) / 2) <= max(1.5, .5 * width) and .5 <= np.median(b - a) / width <= 1.8:
+                path = [int(round(base + lean * (len(tail) + i) - width / 2)) for i in range(skipped)]
+                path = [(left, left + max(1, int(round(width)))) for left in path]
+                if all(dark[row - skipped + i, max(0, p):q].mean() >= .5 for i, (p, q) in enumerate(path)):
+                    before.extend(path + runs)
+                    break
+        else:
+            joined.append((row, runs))
+    return joined
+
+
+def _dash_stroke(image, mask, element):
+    """원문이 줄표로 시작하거나 끝나는 글에서, 지울 글자 곁에서 시작해 글줄 방향으로 곧게 뻗은 줄표 획의 자리 [(칸, 획)].
+
+    굵기가 고르고 양옆보다 뚜렷이 어두운 획이 지울 곳(mask) 안에서, 첫 줄이나 마지막 줄 글자의 가운데에 맞춰 시작하고, 그 너머로
+    지울 글자가 더 없을 때만 줄표로 본다."""
+    text, em = (element.original_text or "").strip(), _source_size(element)
+    if not em or em < 5 or (element.look or {}).get("polarity") == "light" or not text.strip(_DASH_CHARS + "。"):
+        return []
+    x, y, r, b = (int(round(v)) for v in element.text_box[:4])
+    upright, found = b - y > r - x, []
+    for leading, here in ((True, text[0] in _DASH_CHARS), (False, text.rstrip("。")[-1] in _DASH_CHARS)):
+        if not here:
+            continue
+        far, side = int(_DASH_MAX * em), int(em)
+        before, after = (far, 0) if leading else (0, far)
+        box = (x - side, y - before, r + side, b + after) if upright else (x - before, y - side, r + after, b + side)
+        window = _clip_coords_to_image(image, box)
+        if window is None:
+            continue
+        left, top, right, bottom = window
+        roi = np.s_[top:bottom, left:right]
+        turn = lambda a: (a if upright else a.T)[::-1 if leading else 1]
+        gray = turn(cv2.cvtColor(image[roi], cv2.COLOR_RGB2GRAY))
+        cover = turn(mask[roi]) > 0
+        dark = gray < _DASH_DARK + _DASH_CONTRAST // 2
+        low, high = (x - left, r - left) if upright else (y - top, b - top)
+        best = None
+        for start, runs in _dash_chains(dark, _DASH_STROKE[1] * em, max(4, int(_DASH_GAP * em))):
+            n, (a, z) = len(runs), np.array(runs).T
+            width, rows, middle = float(np.median(z - a)), np.arange(len(runs)), (a + z) / 2
+            if not max(2, _DASH_STROKE[0] * em) <= width or not max(_DASH_SHORTEST * em, 4 * width) <= n <= far:
+                continue
+            apart = middle[0] - low if upright != leading else high - middle[0]
+            lean, base = np.polyfit(rows, middle, 1)
+            if (not _DASH_SIDE[0] * em <= apart <= _DASH_SIDE[1] * em or abs(lean) > _DASH_LEAN
+                    or np.abs(middle - lean * rows - base).max() > max(2.5, _DASH_BEND * em)):
+                continue
+            first = max(0, int(middle[0] - .7 * em))
+            above = np.s_[max(0, start - int(.9 * em)):start, first:int(middle[0] + .7 * em)]
+            letter = np.flatnonzero((dark[above] & cover[above]).any(axis=0))
+            if not len(letter) or abs(first + (letter[0] + letter[-1] + 1) / 2 - middle[0]) > _DASH_OFF * em:
+                continue
+            stroke = np.zeros(gray.shape, bool)
+            for i, (p, q) in enumerate(runs):
+                stroke[start + i, p:q] = True
+            head = cover[max(0, start - int(.3 * em)):start + max(3, int(.1 * em)), a[0]:z[0]]
+            if head.mean() < .5:
+                continue
+            end, reach = start + n, int(.5 * em)
+            beyond = cover[end + int(.3 * em):end + int(1.5 * em), max(0, a[-1] - reach):z[-1] + reach]
+            rims = [gray[start + rows, np.clip(v, 0, gray.shape[1] - 1)] for v in (a - 4, z + 3)]
+            ink = float(np.median(gray[stroke]))
+            if beyond.any() or ink > _DASH_DARK or min(np.median(rim) for rim in rims) - ink < _DASH_CONTRAST:
+                continue
+            if best is None or stroke.sum() > best.sum():
+                best = stroke
+        if best is not None:
+            best = best[::-1 if leading else 1]
+            found.append(((left, top, right, bottom), best if upright else best.T))
+    return found
+
+
+def _erase_whole_dash(image, mask, element, others):
+    """글자 모양 모델이 덜 덮은 줄표를 끝까지 지울 곳에 더하고, 더한 자리의 상자들을 돌려준다. 다른 글의 상자(others)에 걸치면
+    그대로 둔다."""
+    added = []
+    for (left, top, right, bottom), stroke in _dash_stroke(image, mask, element):
+        roi = np.s_[top:bottom, left:right]
+        if (mask[roi][stroke] > 0).all():
+            continue
+        rows, cols = np.nonzero(stroke)
+        pad = _GLYPH_DILATE_PX
+        area = _clip_coords_to_image(image, (left + cols.min() - pad, top + rows.min() - pad,
+                                             left + cols.max() + 1 + pad, top + rows.max() + 1 + pad))
+        if any(area[0] < c and a < area[2] and area[1] < d and t < area[3] for a, t, c, d in others):
+            continue
+        near = cv2.dilate(stroke.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1,) * 2)
+        grown = cv2.dilate(stroke.astype(np.uint8), disc) > 0
+        gray = cv2.cvtColor(image[roi], cv2.COLOR_RGB2GRAY)
+        mask[roi][near | (grown & (gray >= _DASH_DARK))] = 255
+        added.append(list(area))
+    return added
+
+
 def _arrow_head(part):
     """가운데의 긴 축 한쪽 끝에서만 양옆으로 갈라지는 화살촉을 찾는다."""
     h, w = part.shape
@@ -3605,6 +3777,10 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
         if dash is not None:
             whole = grown or box
             whole = [min(whole[0], dash[0]), min(whole[1], dash[1]), max(whole[2], dash[2]), max(whole[3], dash[3])]
+            all_coords_to_erase[slot], own_regions[slot] = whole, list(whole)
+        for area in _erase_whole_dash(page_data.image_rgb, full_page_mask, ff_text, keep_out):
+            whole = all_coords_to_erase[slot]
+            whole = [min(whole[0], area[0]), min(whole[1], area[1]), max(whole[2], area[2]), max(whole[3], area[3])]
             all_coords_to_erase[slot], own_regions[slot] = whole, list(whole)
         if fill is not None:
             fills.append(fill)

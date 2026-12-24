@@ -15,7 +15,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
-from src import config
+from src import config, phrase_rules
 from src.freeform_frame import Frame, find_frame, leaning_slat, source_strip
 from src.text_fitting import (
     FitRequest,
@@ -566,10 +566,11 @@ def short_word_split(element, horizontal_text):
 
 
 def _lone_word(word):
-    """글 전체가 띄어쓰기 없는 짧은 한글 낱말 하나인지 — 이런 말은 가운데를 갈라 두 줄로 쓰면 다른 두 낱말처럼 읽힌다."""
+    """글 전체가 띄어쓰기 없는 짧은 한글 낱말 하나인지 — 이런 말은 가운데를 갈라 두 줄로 쓰면 다른 두 낱말처럼 읽힌다.
+    한 글자를 길게 되풀이한 비명은 그렇지 않아 뺀다."""
     letters = [ch for ch in word if ch.isalnum()]
     return (" " not in word and 2 <= len(letters) <= _LONE_WORD_MAX_LETTERS
-            and all("가" <= ch <= "힣" for ch in letters))
+            and all("가" <= ch <= "힣" for ch in letters) and not phrase_rules.cry_middles(word))
 
 
 def short_word_forced_break(element, horizontal_text, target_width, target_height, font_path, style, font_size,

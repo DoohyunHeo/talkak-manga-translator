@@ -6,8 +6,8 @@
   (_EXTRA_SHAPE_TO_FONT_KEY). 둥근 글씨는 쪽 단위로 정한다 (_round_lines).
 - 가는명조는 확신할 때만(MINCHO_MIN_PROB) 해설 글꼴로, 아니면 보통체. 말풍선 밖 보통체(굵지 않은 평문)도 어두운 바탕의 흰
   글자가 아니면, 꼬리 없는 네모 해설 상자(bubble_shape.caption_boxes)의 보통체도 해설 글꼴로 쓴다. 명조로 쓴 대사가 있는 쪽의 가는
-  보통체는 명조로 쓴 다른 대사로 본다(_join_mincho_mates). 설정 '나레이션체를 평문체로'(NARRATION_AS_STANDARD)를 켜면 모두
-  보통체로 그린다.
+  보통체는 명조로 쓴 다른 대사로 보고(_join_mincho_mates), 명조 확신이 조금 모자란 글도 같은 쪽의 비슷한 명조 글에 맞춘다
+  (_join_near_mincho). 설정 '나레이션체를 평문체로'(NARRATION_AS_STANDARD)를 켜면 모두 보통체로 그린다.
 - 설정에서 따로 글꼴을 쓰지 않기로 한 글씨체 칸(PLAIN_STYLES)은 보통체로 보고 굵기 판정에 맡긴다.
 - 굵기 = 크기·굵기 모델(src/size_model.py)이 잰 획 두께 ÷ 글자 칸 — 원문 획만으로 정한다 (대사집의 stroke_per_em, 없으면
   여기서 모델로 잰다). 글자 폭(세로쓰기 열 폭)과 흰 바탕 여부는 잉크로 잰다(measure_glyph). 보통체 조각의 굵기를 책의 보통
@@ -120,6 +120,10 @@ _THIN_LONG_CHARS = 8
 _THIN_MIN_GAP = 0.1
 # 명조로 확신한 대사가 없는 쪽은 앞뒤 쪽 대사가 모두 명조일 때만(글자 수로 이 비율 이상) 그 굵기에 견준다
 _THIN_PAGE_SHARE = 0.75
+# 모델이 명조를 1위로 보았지만 MINCHO_MIN_PROB에 못 미친 보통체 글은, 확률이 _MATE_MIN_PROB 이상이고 같은 쪽에 글자색이 같고 글자
+# 폭이 _NEAR_MINCHO_GLYPH배 안인 확실한 명조 글이 있으면 같은 글씨로 본다 (_join_near_mincho). 가는 고딕도 이만한 명조 확률이
+# 나올 때가 있지만, 그런 글은 곁의 명조 글과 크기가 다르다
+_NEAR_MINCHO_GLYPH = 1.2
 # 네모 상자는 인물의 속말을 담기도 한다. 해설 상자는 문장으로 이어지고 굵은 글이 끼어도 이름·제목이지만, 속말 상자는 놀란 말이
 # 굵거나 꾸민 글씨로 섞이고 말끝에 이 부호가 붙는다
 _CAPTION_VOICE = re.compile(r"[!?！？…]\s*$")
@@ -1337,6 +1341,24 @@ def _join_mincho_mates(choices, speech, around):
             choices[key] = ("narration", "mincho_mate")
 
 
+def _join_near_mincho(page, choices, elements, names):
+    """모양 모델이 명조로 조금 덜 확신해 보통체로 둔 글을, 같은 쪽에 같은 글자색·비슷한 크기로 쓴 확실한 명조 글이 있으면 해설 글꼴로
+    맞춘다 (이유 mincho_mate, 기준은 _NEAR_MINCHO_GLYPH의 설명). choices: {열쇠: (글꼴 설정 키, 이유)}는 그 자리에서 고친다."""
+    if "mincho" not in names:
+        return
+    mincho = names.index("mincho")
+    keys = [key for key in (_key(page.source_page, element) for element in page.text_elements())
+            if key in choices and int(np.argmax(elements[key]["p"])) == mincho and elements[key].get("g")]
+    sure = [elements[key] for key in keys
+            if elements[key]["p"][mincho] >= MINCHO_MIN_PROB and choices[key][0] == "narration"]
+    for key in keys:
+        r = elements[key]
+        if (choices[key] == ("standard", "mincho_threshold") and r["p"][mincho] >= _MATE_MIN_PROB
+                and any(bool(r.get("inv")) == bool(mate.get("inv"))
+                        and max(r["g"], mate["g"]) <= _NEAR_MINCHO_GLYPH * min(r["g"], mate["g"]) for mate in sure)):
+            choices[key] = ("narration", "mincho_mate")
+
+
 def _speech_tier(r, bold_rule, chars, in_bubble, kanji):
     """대사로 쓸 조각의 굵기에 맞는 (글꼴 설정 키, 이유) — 보통 굵기이거나 굵기를 판정할 수 없으면 None. 인수는 _choose와
     같다."""
@@ -1522,6 +1544,8 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
         if match_mincho and number is not None:
             _join_mincho_mates(choices, _thin_speech(page, elements, names, bold_rule),
                                lambda number=number: (thin_speech(number - 1), thin_speech(number + 1)))
+        if not narration_as_standard and "narration" not in config.PLAIN_STYLES:
+            _join_near_mincho(page, choices, elements, names)
         for element in page.text_elements():
             key = _key(page.source_page, element)
             r = elements.get(key)

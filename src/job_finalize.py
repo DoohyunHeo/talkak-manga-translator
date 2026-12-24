@@ -452,12 +452,13 @@ def _lone_rows(text):
     return sum(len(re.findall(r"[가-힣]", row)) == 1 for row in text.splitlines()[1:])
 
 
-def _whole_words(plan, source, across, floor):
+def _whole_words(plan, source, across, floor, kept=None):
     """줄 사이에서 갈린 낱말을 한 줄에 붙인 배치를 나은 것부터 낸다. across는 말풍선에서 가장 넓은 곳의 폭.
 
     줄은 낱말을 가르지 않는 곳과 이미 끊겨 있던 곳에서만 바꾸고 줄 수는 하나까지만 다르게 한다. 지금 크기로 들어가지 않으면
     글자를 조금 줄인다. 붙일 수 없으면 형태소 한가운데 대신 갈라도 읽히는 자리로 옮기고, 그것도 안 되면 floor까지 더 줄인다.
-    반으로 가른 이름은 더 줄이지 않는다."""
+    반으로 가른 이름은 더 줄이지 않는다. kept는 키우느라 낱말을 가른 글의 키우기 전 (줄바꿈한 글, 크기) — 그 줄바꿈도 보고,
+    붙일 때 그 크기까지 줄인다."""
     spaces, whole, now = _row_cuts(source, plan.text)
     seams, torn = _seam_cuts(source)
     cuts, compact = sorted(whole | now), "".join(source.split())
@@ -486,7 +487,13 @@ def _whole_words(plan, source, across, floor):
     mended = [option for option in options if option[0][0] < deep]
     least = max(floor, round(plan.font_size * _WHOLE_WORDS_DEEP_SCALE))
     bit, tail = (round(plan.font_size * scale) for scale in (_WHOLE_WORDS_MIN_SCALE, _WHOLE_WORDS_TAIL_SCALE))
-    for group, low in ((split, bit), (joined, max(bit, min(floor, tail))), (options, tail), (mended, least)):
+    near = max(bit, min(floor, tail))
+    if kept:
+        near, cut = min(near, kept[1]), _row_cuts(source, kept[0])[2]
+        if all(text != kept[0] for *_, text in joined):
+            broken = len(cut & torn), count_midword_breaks(source, kept[0]), len(cut - whole)
+            joined.append((broken, len(cut ^ now), kept[0]))
+    for group, low in ((split, bit), (joined, near), (options, tail), (mended, least)):
         for size in range(plan.font_size, low - 1, -1):
             ranked = []
             for broken, moved, text in group:
@@ -748,8 +755,9 @@ def _approve_marks(old, trial, ctx, gray, protected):
 
 
 
-def balance_final_ink(ground, image, report, drawn):
-    """이웃 배치를 마친 뒤 줄 균형과 말줄임표 후보의 실제 획을 다시 검사한다."""
+def balance_final_ink(ground, image, report, drawn, whole_words=None):
+    """이웃 배치를 마친 뒤 줄 균형과 말줄임표 후보의 실제 획을 다시 검사한다. whole_words는 키우느라 낱말을 가른 말풍선의
+    {번호: 키우기 전 (줄바꿈한 글, 크기)}."""
     page = report.page
     original = page.image_rgb
     if (original is None or original.shape != ground.shape or original.dtype != np.uint8
@@ -831,7 +839,8 @@ def balance_final_ink(ground, image, report, drawn):
             room = bubble_shape.bubble_interior(paper, rect, element.text_box)
             across = np.ptp(np.flatnonzero(room[0].max(axis=0) > 0)) if room is not None else 0
             inside = replace(ctx, interior=_room_in_page(room, image.size)) if across else ctx
-            for option in _whole_words(plan, source, across, policy_floor_size(element.font_size or plan.font_size)):
+            for option in _whole_words(plan, source, across, policy_floor_size(element.font_size or plan.font_size),
+                                       (whole_words or {}).get(index)):
                 lift = (_lone_rows(option.text) < _lone_rows(plan.text) and option.text.count("\n") < plan.text.count("\n")
                         and option.font_size >= round(plan.font_size * _WHOLE_WORDS_MIN_SCALE))
                 trial = _fit_even_rows(current, option, inside, protected, gray, lift)

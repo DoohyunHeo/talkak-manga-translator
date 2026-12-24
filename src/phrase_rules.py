@@ -22,6 +22,7 @@
 형태소가 새 덩어리를 여는 자리다. 낱말 안을 끊지 않을 이름·지명(name_spans)도 찾는다.
 """
 import logging
+import re
 import threading
 from functools import lru_cache
 
@@ -531,6 +532,18 @@ def spans_one_morph(letters, at):
     return any(token.start < at < token.start + token.len for token in _morphs_or_empty(letters))
 
 
+_LONG_NOUN = 5  # 글자 수가 이 이상인 명사는 대개 두 낱말을 이은 말이라 두 글자 이상씩 갈라도 읽힌다
+
+
+def inside_noun(paragraph, at):
+    """줄바꿈 없는 글의 글자 번호 at이 한 명사의 한가운데인지 (할아버|지). 긴 명사(_LONG_NOUN)는 양쪽에 두 글자 이상
+    남는 자리(중앙|도서관)를 한가운데로 보지 않는다. 분석기를 쓸 수 없으면 False."""
+    for token in _morphs_or_empty(paragraph):
+        if token.tag == "NNG" and token.start < at < token.start + token.len:
+            return token.len < _LONG_NOUN or min(at - token.start, token.start + token.len - at) < 2
+    return False
+
+
 def name_spans(paragraph):
     """줄바꿈 없는 글에서 이름·지명으로 볼 구간들 ((시작, 끝) 글자 번호, 오름차순).
 
@@ -570,6 +583,7 @@ def morph_seams(paragraph):
     - 체언·어근 뒤 용언 앞 (공부|하는데, 부탁|드립니다), 연결 어미 뒤 동사·보조용언 앞 (뛰어|내렸다)
     - 제 꼴대로 적힌 두 글자 이상 줄기와 두 글자 이상 어미 사이 (모르|잖아)
     - 두 글자 이상 명사끼리 붙은 자리 (여름|방학), 되풀이한 감탄사 사이 (어이|어이), 여는 괄호 앞 (이름|(별명))
+    - 한 글자를 길게 되풀이한 비명·웃음의 가운데 (cry_middles)
     한 음절에 줄어든 형태소 사이(했·립), 수·접두사·관형사 뒤, 이름·지명(name_spans) 안은 들지 않는다. 분석기를 쓸 수
     없으면 빈 튜플."""
     try:
@@ -595,6 +609,14 @@ def particle_seams(paragraph):
                  and not any(start < second.start < end for start, end in names))
 
 
+_CRY = re.compile(r"([가-힣])\1{4,}")  # 한 글자를 네 번 넘게 되풀이한 비명·웃음
+
+
+def cry_middles(paragraph):
+    """한 글자를 길게 되풀이한 비명·웃음의 가운데 자리들 (아아아|아아) — 어디를 갈라도 다른 낱말로 읽히지 않는다."""
+    return [(cry.start() + cry.end() + 1) // 2 for cry in _CRY.finditer(paragraph)]
+
+
 @lru_cache(maxsize=4096)
 def _morph_seams(paragraph):
     tokens = _morphs(paragraph)
@@ -612,4 +634,4 @@ def _morph_seams(paragraph):
             continue
         if _opens_seam(paragraph, left, right):
             seams.append(at)
-    return tuple(seams)
+    return tuple(sorted({*seams, *cry_middles(paragraph)}))
