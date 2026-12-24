@@ -445,6 +445,7 @@ def settle_outside_pop(ground, image, report, drawn, screen_groups, geometries):
 
 _SPILL_SHARE = 0.05      # 글자 화소 가운데 넘친 몫이 이 이상일 때만 다시 맞춘다
 _SPILL_FLOOR = 0.6       # 넘친 글을 줄이는 한도 ÷ 원문 글자 크기
+_SPILL_FLOOR_GROUND = 0.85  # 칸이나 말풍선은 넘지 않고 어두운 바탕 옆의 흰 곳에만 걸친 글의 한도
 _SPILL_EASY = 0.7        # 진한 그림을 덜 덮으려고 더 줄여 보는 한도 ÷ 지금 크기
 _SPILL_REACH = 1.0       # 넘친 글을 옮기는 한도 ÷ 지금 글자 크기
 _SPILL_GAP = 0.06        # 다시 놓을 때 넘으면 안 되는 곳과 둘 틈 ÷ 원문 글자 크기
@@ -452,8 +453,8 @@ _SPILL_GROUND = 60, 225  # 바탕 전체가 앞 값보다 어두우면, 뒤 값�
 
 
 def _off_limits(element, panels, bubbles, gray):
-    """글이 넘어가면 안 되는 곳 — 제 칸의 밖, 원고 글이 닿지 않던 말풍선 안, 어두운 바탕에 쓴 글이면 그 옆의 흰 곳. 원고 글이
-    있던 자리는 뺀다."""
+    """글이 넘어가면 안 되는 곳 (제 칸의 밖과 원고 글이 닿지 않던 말풍선 안, 거기에 어두운 바탕에 쓴 글이면 그 옆의 흰 곳을
+    더한 것). 원고 글이 있던 자리는 뺀다."""
     height, width = gray.shape
     x, y, r, b = element.text_box[:4]
     left, top, right, bottom = max(0, int(x)), max(0, int(y)), min(width, round(r)), min(height, round(b))
@@ -471,11 +472,14 @@ def _off_limits(element, panels, bubbles, gray):
         if min(r, s) <= max(x, u) or min(b, t) <= max(y, v):
             center = round((u + s) / 2), round((v + t) / 2)
             cv2.ellipse(area, center, (max(1, round((s - u) / 2)), max(1, round((t - v) / 2))), 0, 0, 360, 1, -1)
+    area[top:bottom, left:right] = 0
+    whole = area
     dark, white = _SPILL_GROUND
     if np.mean(gray[top:bottom, left:right] < dark) >= 0.9:
-        area[gray > white] = 1
-    area[top:bottom, left:right] = 0
-    return area
+        whole = area.copy()
+        whole[gray > white] = 1
+        whole[top:bottom, left:right] = 0
+    return area, whole
 
 
 def _pull_in(old, area, drawing, occupied, floor):
@@ -536,16 +540,18 @@ def pull_in_spilled(ground, gray, image, report, drawn, skip):
         if panels is None:
             panels = find_panels(ground, [b.bubble_box for b in page.speech_bubbles]
                                  + [text.text_box for text in page.freeform_texts])
-        area = _off_limits(element, panels, page.speech_bubbles, gray)
-        if area is None:
+        limits = _off_limits(element, panels, page.speech_bubbles, gray)
+        if limits is None:
             continue
+        beyond, area = limits
         ys, xs = np.nonzero(alpha_mask(old))
         ys, xs = np.clip(ys + old.paste_y, 0, area.shape[0] - 1), np.clip(xs + old.paste_x, 0, area.shape[1] - 1)
         if area[ys, xs].mean() < _SPILL_SHARE:
             continue
         light = max(plan.style.color[:3]) > 128
         drawing = gray > _SPILL_GROUND[1] if light else gray < 100
-        floor = max(config.MIN_READABLE_TEXT_SIZE, round(_SPILL_FLOOR * (element.judged_size or element.font_size)))
+        ratio = _SPILL_FLOOR if beyond[ys, xs].mean() >= _SPILL_SHARE else _SPILL_FLOOR_GROUND
+        floor = max(config.MIN_READABLE_TEXT_SIZE, round(ratio * (element.judged_size or element.font_size)))
         others = tuple(layer for n, (_, _, layer) in enumerate(layers) if n != at)
         gap = 2 * max(2, round(_SPILL_GAP * element.font_size)) + 1
         new = _pull_in(old, cv2.dilate(area, np.ones((gap, gap), np.uint8)), drawing, others, floor)

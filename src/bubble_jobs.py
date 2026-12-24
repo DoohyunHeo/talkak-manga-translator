@@ -511,6 +511,7 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
     boxes, interiors, raw_interior, inner_width = _page_speech_geometry(page_data, page_gray)
     slanted_bubbles = _slanted_bubbles(page_data, interiors, page_gray)
     bubble_rims = _bubble_rims(page_data, page_gray)
+    page_height = page_data.image_rgb.shape[0] if page_data.image_rgb is not None else math.inf
     for index, bubble in enumerate(page_data.speech_bubbles):
         element = bubble.text_element
         if not element.translated_text:
@@ -559,6 +560,11 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
         upright_args = (original, anchor, target_width, target_height, font_path, style, dialogue_px)
         upright = (_final_bubble_plan(*upright_args, vertical=True, ref_size=ref_size)
                    if config.ENABLE_VERTICAL_TEXT else None)
+        if upright is not None:
+            # 원문 상자가 말풍선보다 길면 세로 단도 그만큼 길어진다 — 기준점에 놓았을 때 쪽 밖으로 나가는 단은 쓰지 않는다
+            half = text_extent(upright[1])[1] / 2
+            if anchor[1] < half or anchor[1] + half > page_height:
+                upright = None
         # 세로로 넘길지는 쉼표·마침표를 한 칸으로 친 세로 계획의 크기로 견준다 — 그렇게는 들어가지 않는 세로는 고르지 않는다
         upright_size = upright[1].font_size if upright is not None else 0
         if upright is not None and has_corner_marks(original.translated_text):

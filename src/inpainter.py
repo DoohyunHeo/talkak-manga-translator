@@ -217,6 +217,16 @@ def _source_size(element):
     return size
 
 
+_BOX_TIGHT = 1.2  # 글 상자가 글자들의 넓이의 이 배 이하면 글자로 꽉 찬 상자 (보통은 줄 사이 때문에 1.6배쯤)
+
+
+def _box_is_tight(element):
+    """글 상자가 글자로 꽉 차 있는가 — 그러면 상자 안의 먹을 모두 글로 본다. 크게 기울거나 띄엄띄엄 놓인 글의 상자에는 그림도 든다."""
+    x1, y1, x2, y2 = element.text_box[:4]
+    size = _source_size(element)
+    return bool(size) and (x2 - x1) * (y2 - y1) <= _BOX_TIGHT * size ** 2 * len((element.original_text or "").strip())
+
+
 def _dark_letter_size(element):
     """검은 글자의 원문 크기, 흰 글자면 None."""
     return None if (element.look or {}).get("polarity") == "light" else _source_size(element)
@@ -693,9 +703,15 @@ def _without_rims(image_rgb, paper, font_size):
         pad = 2 * reach + 1
         roi = np.s_[max(0, y - pad):min(height, y + h + pad), max(0, x - pad):min(width, x + w + pad)]
         letter = (labels[roi] == label).astype(np.uint8)
-        beyond = (cv2.dilate(letter, wide) > 0) & ~rims[roi]
-        if (np.count_nonzero(beyond) >= font_size and paper.light[roi][beyond].mean() < _RIM_PAPER
-                and black[roi][beyond].mean() < _RIM_LINE):
+        near = cv2.dilate(letter, wide) > 0
+        beyond = near & ~rims[roi]
+        if (np.count_nonzero(beyond) < font_size or paper.light[roi][beyond].mean() >= _RIM_PAPER
+                or black[roi][beyond].mean() >= _RIM_LINE):
+            continue
+        # 글자 곁의 바탕이 검은 선에서 끝나면 글자의 테두리가 아니라 좁은 말풍선의 바탕이다
+        hull = paper.hull[roi]
+        edge = near & ~hull & (cv2.dilate(hull.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)
+        if not edge.any() or black[roi][edge].mean() < _RIM_LINE:
             toned[roi] |= letter > 0
     if not toned.any():
         return paper
@@ -1059,6 +1075,45 @@ def _letters_on_outline(paper, font_size):
     return erase
 
 
+_THICK_MIN_PX = 3    # 굵은 획의 속은 이 반지름의 원이 들어가는 먹이다
+_THICK_RANGE = 1.8   # 놓친 획의 반 굵기 상한 (글자로 본 획의 배)
+_THICK_REACH = 0.3   # 글자로 본 획에서 글자 크기의 이 배 안에 있어야 한다
+_THICK_WITHIN = 0.9  # 굵은 속이 파인 자리와 글 상자 안에 드는 비율의 하한
+
+
+def _thick_strokes_on_outline(paper, font_size):
+    """글자 모양 모델이 놓친, 흰 바탕의 윤곽을 파고든 굵은 획과 그 둘레(bool). 없으면 None.
+
+    글자로 본 획만큼 굵고(_THICK_RANGE), 글자로 본 획 곁에 있으며, 굵은 속이 파인 자리와 글 상자 안에서 끝나는 획만 고른다.
+    말풍선에 걸친 머리카락이나 옷은 굵은 속이 윤곽 밖으로 이어진다."""
+    dark = ~paper.light
+    seen = np.zeros(dark.shape, bool) if paper.text is None else paper.text & dark
+    if not font_size or not seen.any():
+        return None
+    inside = cv2.distanceTransform(np.pad(seen, 1).astype(np.uint8), cv2.DIST_L2, 5)[1:-1, 1:-1]
+    half = float(np.percentile(inside[seen], 95))
+    radius = max(_THICK_MIN_PX, round(0.5 * half))
+    core = cv2.morphologyEx(dark.astype(np.uint8), cv2.MORPH_OPEN,
+                            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)))
+    pad = max(1, round(_OUTLINE_LINE_GAP * font_size))
+    inner = cv2.dilate(_notches_filled(paper.hull, pad), np.ones((3, 3), np.uint8))[pad + 1:-pad - 1, pad + 1:-pad - 1] > 0
+    count, labels = cv2.connectedComponents(core, connectivity=8)
+    total = np.maximum(1, np.bincount(labels.ravel(), minlength=count))
+    within, own, hull, read = (np.bincount(labels[area], minlength=count) / total
+                               for area in (inner, paper.own, paper.hull, seen))
+    reach = cv2.distanceTransform((~seen).astype(np.uint8), cv2.DIST_L2, 5)
+    depth = cv2.distanceTransform(core, cv2.DIST_L2, 5)
+    found = [label for label in range(1, count)
+             if within[label] >= _THICK_WITHIN and own[label] >= _THICK_WITHIN and hull[label] < _THICK_WITHIN
+             and read[label] < 0.5 and depth[labels == label].max() <= _THICK_RANGE * half
+             and reach[labels == label].min() <= _THICK_REACH * font_size]
+    if not found:
+        return None
+    size = 2 * radius + 3
+    strokes = dark & (cv2.dilate(np.isin(labels, found).astype(np.uint8), np.ones((size, size), np.uint8)) > 0)
+    return (cv2.dilate(strokes.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0) & inner
+
+
 def _paper_beside_text(crop, paper):
     """칠할 종이색 — 흰 바탕 전체의 중앙값. 말풍선 밖의 옅은 톤까지 이어진 바탕이면 그 톤의 색이 될 수 있어, 글자 상자 안의
     종이가 그보다 _PAPER_TONE_GAP 넘게 밝으면 글자 상자 안의 색을 쓴다."""
@@ -1078,7 +1133,7 @@ def _bubble_paper_fill(image_rgb, full_page_mask, paper, spill=False, absorbed=N
 
     spill=True면 흰 바탕을 거의 다 덮지 않는 말풍선도 다룬다 (글자 모양을 알아야 한다). absorbed는 글자 상자 곁에서 주워
     지울 곳에 더한 조각 (_absorb_residual_ink가 돌려준 값). keep_text_outside=True면 글자의 _PAPER_TEXT_OUT 넘게가
-    흰 바탕 윤곽 밖에 있을 때 닫힌 말풍선이어도 윤곽 밖 글자를 지울 곳에 남긴다. text_boxes는 쪽의 지울 글자 상자 전부 —
+    흰 바탕 윤곽 밖에 있을 때 닫힌 말풍선이어도 윤곽 밖 글자를 지울 곳에 남긴다. text_boxes는 쪽의 지울 글자 상자들 —
     크롭 안에 들어온 다른 글의 지울 곳은 줄이지 않는다. letters_only=True면 고르지 않은 종이는 칠하지 않고 글자만 지운다.
     font_size를 주면 닫힌 말풍선의 선에 닿아 윤곽 밖으로 밀려난 글자(_letters_on_outline)도 지울 곳에 남긴다.
     """
@@ -1100,13 +1155,15 @@ def _bubble_paper_fill(image_rgb, full_page_mask, paper, spill=False, absorbed=N
         closed = False
     if closed and np.count_nonzero(hull & mask) >= _PAPER_COVERED * np.count_nonzero(hull):
         beyond = ~hull & ~neighbours  # 테두리와 그 밖은 선에 닿은 글자만 지운다
-        letters = _letters_on_outline(paper, font_size)
+        letters, thick = _letters_on_outline(paper, font_size), _thick_strokes_on_outline(paper, font_size)
         mask_crop[beyond if letters is None else beyond & ~letters] = 0
+        if thick is not None:
+            mask_crop[thick & ~neighbours] = 255
         fill = hull & mask
     elif spill and paper.text is not None:
         kept = np.where(neighbours, mask_crop, 0)
         fill = _spilled_paper_fill(crop, mask_crop, paper, color, _in_paper_crop(paper, absorbed),
-                                   letters_only)
+                                   letters_only, font_size)
         np.maximum(mask_crop, kept, out=mask_crop)
         if fill is None:
             return None
@@ -1224,7 +1281,7 @@ def _narrow_to_floating(image_rgb, mask, box, glyph, font_size, other_boxes, oth
     상자에서 가장 넓은 흰 바탕에 둘러싸이고(글자 속에 갇힌 흰 화소는 세지 않는다) 상자 밖으로 나가지 않는 먹이 획이다. 상자 밖으로
     이어진 먹에서는 가는 선을 걷어 내고 남은 굵은 조각과, 그 조각을 뺐을 때 떨어져 나오는 끝토막만 같은 기준으로 고른다. 남길 먹이
     없거나 획으로 고르지 못한 글자가 많거나 고른 획에 글자로 본 먹이 적으면 None. 다른 글의 상자(other_boxes)와, 글자 모양으로 지우는
-    다른 글의 지울 곳(other_shapes)은 줄이지 않는다."""
+    다른 글의 지울 곳(other_shapes)은 줄이지 않는다. 고른 획에 둘러싸인 점은 함께 고른다."""
     x1, y1, x2, y2 = box
     pad = _PAPER_CROP_PAD
     left, top = max(0, x1 - pad), max(0, y1 - pad)
@@ -1259,6 +1316,10 @@ def _narrow_to_floating(image_rgb, mask, box, glyph, font_size, other_boxes, oth
     thick = cv2.morphologyEx(joined.astype(np.uint8), cv2.MORPH_OPEN, kernel) > 0
     letters |= (cv2.dilate(floating(thick, _FLOATING_STROKE * font_size, seen).astype(np.uint8), kernel) > 0) & joined & own
     letters |= floating(dark & ~letters, 1, cv2.dilate(letters.astype(np.uint8), kernel) > 0)
+    # 고른 획에 통째로 둘러싸인 조각은 그 글자의 점이다
+    rest = cv2.connectedComponents((dark & ~letters).astype(np.uint8), connectivity=8)[1]
+    enclosed = _filled_outline(letters)
+    letters |= (rest > 0) & enclosed & ~np.isin(rest, np.unique(rest[~enclosed]))
     chosen, read = np.count_nonzero(letters), seen & dark
     if (np.count_nonzero(read & letters) < _FLOATING_SEEN * chosen
             or np.count_nonzero(read & ~letters) > _FLOATING_MISSED * chosen):
@@ -1465,6 +1526,91 @@ def _keep_crossing_ink(image_rgb, paper, crop_box, glyph, mask, fill, other_boxe
         _spare(keep, paper.crop_box, mask, fill, other_boxes)
 
 
+_DRAWN_AWAY = 0.5     # 확실한 글자에서 글자 크기의 이 배 넘게 떨어진 먹만 그림으로 본다
+_DRAWN_RULE = 0.15    # 글자 크기보다 길면서 폭이 이 배 이하인 먹은 곧은 줄이다
+_DRAWN_SPECK = 0.01   # 글자 크기 제곱의 이 배보다 작은 먹은 그림으로 세지 않는다
+_DRAWN_BESIDE = 0.3   # 남는 먹까지의 거리가 글자 크기의 이 배 안이어야 그 그림의 일부다
+_ROOM_JOIN = 0.5      # 남길 흰 바탕 둘레의 잔 조각은 글자 크기의 이 배 안까지 메운다
+_ROOM_MAX_SEEN = 0.3  # 다른 흰 바탕을 두른 선과 그 안의 먹 가운데 글자로 본 비율이 이 이상이면 글의 일부다
+
+
+def _side_rooms(paper, wide, lost, font_size):
+    """글자가 놓인 흰 바탕과 가는 틈으로만 이어진 다른 흰 바탕(말풍선에 걸친 얼굴의 살)의 안쪽(bool).
+
+    글자 크기의 제곱보다 넓은 곳만 본다. 두른 선이나 그 안에 통째로 든 먹의 _ROOM_MAX_SEEN 이상이 말풍선 전체를 본 글자
+    모양(wide)에 들거나 글자가 놓인 흰 바탕까지 두르면 글자 획이 가른 자리이거나 글이 놓인 자리라 뺀다. 지워질 먹(lost)이
+    없는 곳은 셈하지 않는다. 남길 곳에 붙은 잔 조각(눈과 얼굴선 사이)은 함께 메운다."""
+    size = np.ones((3, 3), np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        cv2.erode((paper.light & paper.hull).astype(np.uint8), size), connectivity=4)
+    within = np.bincount(labels[paper.own], minlength=count)
+    within[0] = 0
+    rooms = np.zeros(labels.shape, bool)
+    main = int(within.argmax())
+    dark = ~paper.light
+    pieces = cv2.connectedComponents(dark.astype(np.uint8), connectivity=8)[1]
+    for label in np.flatnonzero((within > 0) & (stats[:, cv2.CC_STAT_AREA] >= font_size ** 2)):
+        if label == main:
+            continue
+        room = _filled_outline(cv2.dilate((labels == label).astype(np.uint8), size))
+        if np.count_nonzero(room & lost) < _PAPER_DOT_AREA or (room & (labels == main)).any():
+            continue
+        ink = room & dark & ~np.isin(pieces, np.unique(pieces[~room]))
+        wall = (cv2.dilate(room.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & ~room & dark
+        if all(np.count_nonzero(part & wide) < _ROOM_MAX_SEEN * max(1, np.count_nonzero(part)) for part in (ink, wall)):
+            rooms |= room
+    if rooms.any():
+        reach = int(_ROOM_JOIN * font_size)
+        padded = np.pad(rooms.astype(np.uint8), reach + 1)
+        joined = cv2.morphologyEx(padded, cv2.MORPH_CLOSE,
+                                  cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * reach + 1, 2 * reach + 1)))
+        inner = np.s_[reach + 1:-reach - 1]
+        rooms = (joined[inner, inner] > 0) & (cv2.dilate((labels == main).astype(np.uint8), size) == 0)
+    return rooms
+
+
+def _keep_drawings(paper, crop_box, glyph, mask, fill, other_boxes, font_size):
+    """종이색으로 칠할 말풍선에서 글자가 아닌 그림(걸친 얼굴, 머리카락, 땀 표시)을 지울 곳과 칠할 곳에서 뺀다.
+
+    글자 상자만 본 글자 모양에도 말풍선 전체를 본 글자 모양(glyph)에도 없고, 어느 모양이든 글자로 본 획에서 글자 크기의
+    _DRAWN_AWAY배 넘게 떨어졌으며, 남는 먹 곁에 있는 먹이 그림이다. 곧고 긴 줄은 글의 곁줄이나 줄표라 뺀다. 가는 틈으로만
+    이어진 다른 흰 바탕(_side_rooms)은 통째로 남긴다. 두 모양이 모두 글자로 본 획이 없는 글은 견줄 것이 없어 그대로 둔다."""
+    if fill is None or paper is None or paper.text is None or glyph is None or crop_box is None or not font_size:
+        return
+    x, y, right, bottom = paper.crop_box
+    roi = np.s_[y:bottom, x:right]
+    dark = ~paper.light
+    wide = np.zeros(dark.shape, bool)
+    wide[crop_box[1] - y:crop_box[3] - y, crop_box[0] - x:crop_box[2] - x] = glyph
+    gone = (mask[roi] > 0) | fill[0][roi]
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(dark.astype(np.uint8), connectivity=8)
+    total, inside, near, far = (np.maximum(np.bincount(labels[dark & area], minlength=count), least)
+                                for area, least in ((dark, 1), (paper.own, 1), (paper.text, 0), (wide, 0)))
+    sure = (near >= 0.5 * inside) & (far >= 0.5 * total)
+    sure[0] = False
+    if not sure.any():
+        return
+    lost = dark & gone & paper.own & paper.hull
+    keep = _side_rooms(paper, wide, lost, font_size)
+    seen = (near >= 0.5 * inside) | (far >= 0.5 * total)
+    seen[0] = False
+    letters, kept = (cv2.distanceTransform((~area).astype(np.uint8), cv2.DIST_L2, 5)
+                     for area in (seen[labels], dark & ~gone))
+    short, long = np.sort(stats[:, [cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT]], axis=1).T
+    drawn = ((near < _DRAWN_MAX_SEEN * inside) & (far < _DRAWN_MAX_SEEN * total)
+             & (total >= max(_PAPER_DOT_AREA, _DRAWN_SPECK * font_size ** 2))
+             & ((long < font_size) | (short > _DRAWN_RULE * font_size)))
+    drawn[0] = False
+    drawn[np.unique(labels[lost & (letters < _DRAWN_AWAY * font_size)])] = False
+    beside = np.unique(labels[lost & (kept <= _DRAWN_BESIDE * font_size)])
+    drawn &= np.isin(np.arange(count), beside)
+    line = lost & drawn[labels]
+    if line.any():
+        keep |= cv2.dilate(line.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    if keep.any():
+        _spare(keep, paper.crop_box, mask, fill, other_boxes)
+
+
 def _dense_dots(shape, stats, centroids):
     """13×13 안에 작은 먹 점이 모인 자리. 점이 모자라면 None."""
     dots = np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] < _PAPER_DOT_AREA) + 1
@@ -1503,7 +1649,55 @@ def _paper_tone(crop, paper, color, near_text):
     return cv2.dilate(tone.astype(np.uint8), np.ones((size, size), np.uint8)) > 0
 
 
-def _spilled_paper_fill(crop, mask_crop, paper, color, absorbed=None, letters_only=False):
+_LINE_SEED = 0.3     # 흰 바탕 밖에서 글자로 본 획은 글자 크기의 이 배 이상이어야 이어 볼 줄의 시작으로 삼는다
+_LINE_GAP = 0.3      # 같은 줄의 다음 획은 글자 크기의 이 배 안에 있다
+_LINE_RIM = 0.75     # 획을 두른 자리가 이 비율 이상 밝아야 흰 테를 두른 글자다
+_LINE_STROKE = 0.02  # 획의 반 굵기 하한 (글자 크기의 배) — 배경의 가는 선을 뺀다
+
+
+def _letters_in_line(paper, font_size):
+    """흰 바탕 윤곽 밖에서 글자로 본 획의 위아래나 양옆에 이어 놓인, 흰 테를 두른 굵은 획(bool).
+
+    글자 모양 모델은 큰 글이 그림 위로 넘어간 곳에서 줄표와 작은 글자를 자주 놓친다. 글 상자 안에 들고, 둘레가 밝고, 글자만큼
+    굵으며, 이미 글자로 본 획과 같은 줄에서 글자 크기의 _LINE_GAP배 안에 있는 획만 차례로 더한다."""
+    dark = ~paper.light & ~paper.hull
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(dark.astype(np.uint8), connectivity=8)
+    inside, seen = (np.bincount(labels[dark & area], minlength=count) for area in (paper.own, paper.text))
+    left, top, width, height, area = stats.T
+    right, bottom = left + width, top + height
+    letters = (seen >= 0.5 * area) & (np.maximum(width, height) >= _LINE_SEED * font_size)
+    letters[0] = False
+    if not letters.any():
+        return np.zeros(dark.shape, bool)
+    # 크롭 끝에 닿은 먹은 밖으로 이어지는 그림이나 효과음일 수 있어 뺀다
+    whole = (left > 0) & (top > 0) & (right < dark.shape[1]) & (bottom < dark.shape[0])
+    waiting = []
+    for label in np.flatnonzero((inside >= 0.9 * area) & (seen < 0.5 * area) & (area >= _PAPER_DOT_AREA)
+                                & (np.minimum(width, height) <= font_size) & whole):
+        if not label:
+            continue
+        around = np.s_[max(0, top[label] - 4):bottom[label] + 4, max(0, left[label] - 4):right[label] + 4]
+        piece = (labels[around] == label).astype(np.uint8)
+        rim = (cv2.dilate(piece, np.ones((7, 7), np.uint8)) > 0) & (cv2.dilate(piece, np.ones((3, 3), np.uint8)) == 0)
+        if (paper.light[around][rim].mean() >= _LINE_RIM
+                and cv2.distanceTransform(np.pad(piece, 1), cv2.DIST_L2, 5).max() >= _LINE_STROKE * font_size):
+            waiting.append(label)
+    linked, found = list(np.flatnonzero(letters)), []
+    while linked:
+        near = linked.pop()
+        for label in list(waiting):
+            aside, down = (abs(first[near] + last[near] - first[label] - last[label]) / 2
+                           for first, last in ((left, right), (top, bottom)))
+            across = max(left[near], left[label]) - min(right[near], right[label])
+            along = max(top[near], top[label]) - min(bottom[near], bottom[label])
+            if min(max(aside, along), max(down, across)) <= _LINE_GAP * font_size:
+                waiting.remove(label)
+                linked.append(label)
+                found.append(label)
+    return np.isin(labels, found)
+
+
+def _spilled_paper_fill(crop, mask_crop, paper, color, absorbed=None, letters_only=False, font_size=None):
     """흰 바탕 윤곽 안의 글자 상자에서 칠할 픽셀(bool)을 돌려준다. 종이색(color)으로 칠하기 어려운 곳이면 None.
 
     윤곽 밖은 글자만 남기고 지울 곳에서 뺀다(mask_crop을 고친다). 글자 상자가 윤곽 밖으로 삐져나오지 않은 말풍선에서는
@@ -1530,7 +1724,10 @@ def _spilled_paper_fill(crop, mask_crop, paper, color, absorbed=None, letters_on
         fill &= ~kept
     if not spilled and absorbed is not None:
         fill |= absorbed & hull & mask
-    text_out = cv2.dilate((text & ~hull).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
+    letters_out = text & ~hull
+    if spilled and font_size:
+        letters_out |= _letters_in_line(paper, font_size)
+    text_out = cv2.dilate(letters_out.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
     deep = cv2.erode(paper.interior, np.ones((5, 5), np.uint8)) > 0  # 글자·테두리 가장자리의 흐린 화소를 뺀 종이
     size = 2 * _PAPER_SEAM_PX + 1
     seam = (cv2.dilate(fill.astype(np.uint8), np.ones((size, size), np.uint8)) > 0) & deep & ~mask
@@ -1771,24 +1968,27 @@ def _glyph_masks(text_mask_model, image_rgb, boxes):
 
 
 def _complete_dots(image, mask, element, box):
-    """세로 말줄임표에서 지우다 만 점이 있으면 같은 간격의 세 점과 밝은 테를 마저 덮는다."""
+    """세로 말줄임표에서 지우다 만 점이 있으면 같은 간격의 세 점과 밝은 테를 마저 덮는다. 지우는 두 점 사이에 같은 간격으로
+    놓인 점은 지울 곳에 들지 않았어도 함께 덮는다."""
     x, y, r, b = box
     if b - y <= r - x or not any(mark in (element.original_text or '') for mark in ('・・・', '...', '…', '⋯')):
         return
     gray = cv2.cvtColor(image[y:b, x:r], cv2.COLOR_RGB2GRAY)
     region = mask[y:b, x:r]
     _, labels, stats, centers = cv2.connectedComponentsWithStats((gray < _PAPER_LIGHT).astype(np.uint8))
-    dots = []
+    dots, missed = [], []
     for i, (u, v, w, h, area) in enumerate(stats):
         if not i or min(w, h) < 5 or min(w, h) < .8 * max(w, h) or not .62 <= area / (w * h) <= .9:
             continue
         if not (0 < u and u + w < r - x and 0 < v and v + h < b - y):
             continue
-        if (region[labels == i] > 0).mean() >= .5:
-            dots.append(i)
+        (dots if (region[labels == i] > 0).mean() >= .5 else missed).append(i)
     if len(dots) > 12:
         return
-    for ids in combinations(dots, 3):
+    runs = [(top, *(i for i in missed if centers[top][1] < centers[i][1] < centers[low][1]
+                    and abs(centers[i][0] - centers[top][0]) <= .2 * stats[top, 2]), low)
+            for top, low in combinations(sorted(dots, key=lambda i: centers[i][1]), 2)]
+    for ids in [*combinations(dots, 3), *(run for run in runs if 3 <= len(run) <= 6)]:
         cols, rows = centers[list(ids)].T
         d = stats[list(ids), 2:4]
         gaps = np.diff(rows)
@@ -2980,6 +3180,63 @@ def _add_mark_strokes(image, mask, element, box, glyph, fill):
         fill[0][y:b, x:r] |= add
 
 
+_DASH_WIDTH = (0.07, 0.25)  # 줄표의 굵기 (글자 크기의 배)
+_DASH_MAX = 6               # 줄표의 길이 상한 (글자 크기의 배)
+_DASH_INK = 96              # 줄표는 이 밝기보다 어둡다
+_DASH_RIM = 0.97            # 줄표의 양옆이 이 비율 이상 밝아야 한다
+
+
+def _trailing_dash(image, mask, element, box, glyph, others):
+    """세로글의 끝 글자 바로 아래에서 글 상자 밖으로 뻗은 줄표를 지울 곳에 더하고 그 상자를 돌려준다. 없으면 None.
+
+    굵기가 고른 검고 곧은 먹이 글줄 가운데에서 시작해 밝은 곳에서 끝나고 양옆에 흰 테를 둘렀을 때만 줄표로 본다 — 배경의
+    세로선은 한쪽이 그림에 닿거나 글줄에서 비켜 있다. 다른 글의 상자(others)에 걸치면 그대로 둔다."""
+    x, y, r, b = (int(round(v)) for v in element.text_box[:4])
+    em = _source_size(element)
+    if glyph is None or not em or em < 5 or b - y <= r - x:
+        return None
+    left, top, right, bottom = _clip_coords_to_image(
+        image, (x, round(b - em), r, round(b + (_DASH_MAX + 1) * em))) or (0, 0, 0, 0)
+    if right - left < 3 or bottom - top < em:
+        return None
+    shade = cv2.cvtColor(image[top:bottom, left:right], cv2.COLOR_RGB2GRAY)
+    light = shade >= _PAPER_LIGHT
+    bars = cv2.morphologyEx((~light).astype(np.uint8), cv2.MORPH_OPEN, np.ones((max(3, int(0.8 * em)), 1), np.uint8),
+                            borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(bars, connectivity=8)
+    for label, (u, v, w, h, area) in enumerate(stats):
+        start, end = top + v, top + v + h
+        if (not label or not _DASH_WIDTH[0] * em <= w <= _DASH_WIDTH[1] * em or not em <= h <= _DASH_MAX * em
+                or area < 0.85 * w * h or not b - 0.7 * em <= start <= b + 0.4 * em or end < b + 0.5 * em
+                or end >= len(image) - 2 or u < 4 or u + w + 4 > right - left):
+            continue
+        tail = light[v + h + 2:v + h + 4, u:u + w]
+        if (min(light[v:v + h, u - 4:u - 2].mean(), light[v:v + h, u + w + 2:u + w + 4].mean()) < _DASH_RIM
+                or np.median(shade[labels == label]) > _DASH_INK or not tail.size or tail.mean() < 0.5):
+            continue
+        middle = left + u + w / 2
+        above = glyph[max(0, round(start - em) - box[1]):max(0, start - box[1]),
+                      max(0, int(middle - 0.6 * em) - box[0]):max(0, int(middle + 0.6 * em) - box[0])]
+        columns = np.flatnonzero(above.any(axis=0)) if above.size else ()
+        if not len(columns) or abs(max(0, int(middle - 0.6 * em) - box[0]) + box[0]
+                                   + (columns[0] + columns[-1] + 1) / 2 - middle) > 0.25 * em:
+            continue
+        pad = 2 * _GLYPH_DILATE_PX
+        area_box = _clip_coords_to_image(image, (left + u - pad, start - pad, left + u + w + pad, end + pad))
+        if any(area_box[0] < c and a < area_box[2] and area_box[1] < d and t < area_box[3] for a, t, c, d in others):
+            continue
+        stroke = np.zeros(mask.shape, np.uint8)
+        stroke[top:bottom, left:right] = labels == label
+        roi = np.s_[area_box[1]:area_box[3], area_box[0]:area_box[2]]
+        disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * _GLYPH_DILATE_PX + 1,) * 2)
+        grown = cv2.dilate(stroke[roi], disc) > 0
+        near = cv2.dilate(stroke[roi], np.ones((3, 3), np.uint8)) > 0
+        gray = cv2.cvtColor(image[roi], cv2.COLOR_RGB2GRAY)
+        mask[roi][near | (grown & (gray >= _PAPER_LIGHT))] = 255
+        return area_box
+    return None
+
+
 def _arrow_head(part):
     """가운데의 긴 축 한쪽 끝에서만 양옆으로 갈라지는 화살촉을 찾는다."""
     h, w = part.shape
@@ -3344,6 +3601,11 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
         _add_mark_strokes(page_data.image_rgb, full_page_mask, ff_text, box, glyph, None)
         fill = _framed_paper_fill(page_data.image_rgb, full_page_mask, box, grown or box, glyph, keep_out)
         fill = _keep_side_lines(page_data.image_rgb, full_page_mask, ff_text, box, grown or box, keep_out, fill)
+        dash = _trailing_dash(page_data.image_rgb, full_page_mask, ff_text, box, glyph, keep_out)
+        if dash is not None:
+            whole = grown or box
+            whole = [min(whole[0], dash[0]), min(whole[1], dash[1]), max(whole[2], dash[2]), max(whole[3], dash[3])]
+            all_coords_to_erase[slot], own_regions[slot] = whole, list(whole)
         if fill is not None:
             fills.append(fill)
     # 박스 곁에 남은 후리가나·첨자 같은 미탐지 글자 조각을 마스크로 흡수 — 글자 모양 모델로 그림 선은 거른다
@@ -3367,31 +3629,34 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
     for index, (paper, bubble_mask, absorbed) in enumerate(zip(papers, bubble_masks, absorbed_pieces)):
         fill = wide_paper = None
         expanded_box, bubble_box = bubble_erase_entries[index]
-        font_size = _source_size(page_data.speech_bubbles[index].text_element)
+        other_texts = erase_text_boxes[:index] + erase_text_boxes[index + 1:]
+        element = page_data.speech_bubbles[index].text_element
+        font_size = _source_size(element)
+        held_texts = erase_text_boxes if _box_is_tight(element) else other_texts
         if bubble_mask is None and index not in rim_fills and _box_overhang(expanded_box, bubble_box) >= _PAPER_WIDE_MIN:
             # 말풍선 일부만 탐지돼 글자 상자가 말풍선 상자 밖으로 나간 글 — 밖으로 나간 자리도 같은 흰 바탕이면 칠해서 지운다.
             # 넓혀 찾은 흰 바탕으로 칠할 수 없으면 말풍선 상자 안만 보는 원래 방식으로 돌아간다
             wide_paper = _bubble_paper(page_data.image_rgb, expanded_box, bubble_box, glyph_of.get(index), wide=True)
             wide_paper = _without_rims(page_data.image_rgb, wide_paper, font_size)
             fill = _bubble_paper_fill(page_data.image_rgb, full_page_mask, wide_paper, spill=True, absorbed=absorbed,
-                                      keep_text_outside=True, text_boxes=erase_text_boxes, font_size=font_size)
+                                      keep_text_outside=True, text_boxes=held_texts, font_size=font_size)
         if fill is None:
             wide_paper = None
             fill = _bubble_paper_fill(page_data.image_rgb, full_page_mask, paper, spill=bubble_mask is None, absorbed=absorbed,
-                                      text_boxes=erase_text_boxes, font_size=font_size)
+                                      text_boxes=held_texts, font_size=font_size)
         if fill is None and paper is not None and not _paper_closed(paper.interior):
             # 테두리 선의 가는 틈으로 흰 바탕이 밖으로 샌 말풍선 — 틈을 막은 흰 바탕으로 한 번 더 본다
             fill = _bubble_paper_fill(page_data.image_rgb, full_page_mask, _gap_sealed(paper), spill=bubble_mask is None,
-                                      absorbed=absorbed, text_boxes=erase_text_boxes, font_size=font_size)
+                                      absorbed=absorbed, text_boxes=held_texts, font_size=font_size)
         if fill is None and bubble_mask is None and bubble_boxes[index] is not None and index not in rim_fills:
-            others = erase_text_boxes[:index] + erase_text_boxes[index + 1:] + list(page_data.untouched_boxes)
+            others = other_texts + list(page_data.untouched_boxes)
             fill = _ruled_paper_fill(page_data.image_rgb, full_page_mask, paper, bubble_boxes[index], others,
                                      page_data.speech_bubbles[index].text_element)
         if fill is None and paper is not None and bubble_mask is None and index not in rim_fills:
             # 종이 밖 옅은 톤까지 흰 바탕으로 이어진 글 — 종이만 갈라 칠하고, 그래도 고르지 않은 종이는 글자만 지운다
             for part, letters_only in ((_tone_parted(page_data.image_rgb, paper), False), (paper, True)):
                 fill = fill or _bubble_paper_fill(page_data.image_rgb, full_page_mask, part, spill=True, absorbed=absorbed,
-                                                  text_boxes=erase_text_boxes, letters_only=letters_only,
+                                                  text_boxes=held_texts, letters_only=letters_only,
                                                   font_size=font_size)
         if bubble_mask is None and index not in rim_fills:
             others = bubble_boxes[:index] + bubble_boxes[index + 1:] + freeform_boxes
@@ -3402,6 +3667,8 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
             _keep_crossing_ink(page_data.image_rgb, paper, bubble_crops[index], crop_masks[index],
                                full_page_mask, fill, others, absorbed)
             _keep_spilled_outline(wide_paper, full_page_mask, fill, others)
+            _keep_drawings(wide_paper or paper, bubble_crops[index], crop_masks[index], full_page_mask, fill, others,
+                           font_size)
         if index not in rim_fills:
             _add_mark_strokes(page_data.image_rgb, full_page_mask, page_data.speech_bubbles[index].text_element,
                               bubble_boxes[index], glyph_of.get(index), fill)
