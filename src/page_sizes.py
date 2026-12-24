@@ -9,11 +9,9 @@ from src.text_layout import (
     horizontal_candidate, piece_line_end, GROW_MIN_GAIN, PIECE_GAP_RATIO,
 )
 from src.text_renderer import compose_text_layer, measure_text, measure_vertical_text
-from src.text_fitting import SEAM_WORD_GAIN, count_determiner_breaks, count_glued_breaks, worsens_phrasing
-from src.text_wrapping import (
-    count_inside_breaks, count_lone_middle_lines, count_midword_breaks, count_name_breaks, count_tail_breaks,
-    worsens_line_breaks,
-)
+from src.fit_boundaries import GROWTH, READING, REFLOW, SPLIT_GROWTH, worsens_breaks
+from src.text_fitting import SEAM_WORD_GAIN
+from src.text_wrapping import count_midword_breaks, count_tail_breaks
 from src.speech_groups import (
     WEIGHT_STYLES, attached_boxes, box_area, bubble_panels, joined_bubble_groups, linked_groups, same_size_px,
     same_size_source, size_clusters, source_px, speech_px,
@@ -426,17 +424,11 @@ def _resized(job, size):
     if size < plan.font_size and wrapped.count("\n") > plan.text.count("\n"):
         return replace(plan, font_size=size)  # 줄여서 줄이 늘어나는 줄바꿈은 쓰지 않는다
     if job.seam_wrapped and size <= plan.font_size:
-        fewer = fits and (count_midword_breaks(source, wrapped) < count_midword_breaks(source, plan.text)
-                          and count_name_breaks(source, wrapped) <= count_name_breaks(source, plan.text)
-                          and not count_inside_breaks(source, wrapped))
+        fewer = (fits and count_midword_breaks(source, wrapped) < count_midword_breaks(source, plan.text)
+                 and not worsens_breaks(source, plan.text, wrapped, READING))
         return replace(plan, text=wrapped, font_size=size) if fewer else replace(plan, font_size=size)
-    if fits and not (count_midword_breaks(source, wrapped) > count_midword_breaks(source, plan.text)
-                     or count_name_breaks(source, wrapped) > count_name_breaks(source, plan.text)
-                     or count_glued_breaks(source, wrapped) > count_glued_breaks(source, plan.text)
-                     or count_determiner_breaks(source, wrapped) > count_determiner_breaks(source, plan.text)
-                     or count_lone_middle_lines(wrapped) > count_lone_middle_lines(plan.text)
-                     or worsens_phrasing(source, plan.text, wrapped)
-                     or (job.seam_wrapped and count_inside_breaks(source, wrapped))):
+    # 형태소 경계에서 가른 글은 형태소 안쪽까지 끊지 않게 더 지킨다
+    if fits and not worsens_breaks(source, plan.text, wrapped, READING if job.seam_wrapped else GROWTH):
         return replace(plan, text=wrapped, font_size=size)
     return _seam_resized(job, size, more=False) if job.seam_wrapped else None
 
@@ -449,15 +441,8 @@ def _seam_resized(job, size, more=True):
     if plan.vertical or not rewrap_allowed(job.element):
         return None
     wrapped = seam_wrap_at_size(job.element, job.target_width, job.target_height, job.font_path, job.style, size)
-    if wrapped is None:
-        return None
-    source = job.element.translated_text
-    if not more and count_midword_breaks(source, wrapped) > count_midword_breaks(source, plan.text):
-        return None
-    if (count_glued_breaks(source, wrapped) > count_glued_breaks(source, plan.text)
-            or count_determiner_breaks(source, wrapped) > count_determiner_breaks(source, plan.text)
-            or count_lone_middle_lines(wrapped) > count_lone_middle_lines(plan.text)
-            or worsens_phrasing(source, plan.text, wrapped)):
+    if wrapped is None or worsens_breaks(job.element.translated_text, plan.text, wrapped,
+                                         SPLIT_GROWTH if more else GROWTH):
         return None
     return replace(plan, text=wrapped, font_size=size)
 
@@ -831,12 +816,9 @@ def apply_dialogue_consistency(jobs: List[TextJob], img_size, report):
             )
         else:
             wrapped, fits = job.plan.text, size <= job.plan.font_size
-        source = job.element.translated_text
-        if fits and (worsens_line_breaks(source, job.plan.text, wrapped)
-                     or count_determiner_breaks(source, wrapped) > count_determiner_breaks(source, job.plan.text)
-                     or worsens_phrasing(source, job.plan.text, wrapped)):
+        if not fits or worsens_breaks(job.element.translated_text, job.plan.text, wrapped, REFLOW):
             return None  # 크기를 맞추려고 단어를 쪼개거나 한 글자 줄을 만들거나 붙여 읽는 말을 가르지 않는다
-        return replace(job.plan, text=wrapped, font_size=size) if fits else None
+        return replace(job.plan, text=wrapped, font_size=size)
 
     proposals = page_consistency.plan_dialogue_consistency(members, rewrap)
     if not proposals:

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Tuple
 import numpy as np
 from src import bubble_shape, config, system_fonts, typeset_qa
+from src.fit_boundaries import KEEP_WORDS, PLACING, worsens_breaks
 from src.text_fitting import BubbleRoom, keeps_name_whole
 from src.text_layout import (
     FreeformGeometry, TextRenderPlan, bubble_vertical_rescue, plan_bubble_text, apply_text_look,
@@ -246,9 +247,7 @@ def _grow_to_fill_bubble(element, plan, anchor, target_width, target_height, fon
                                   vertical=plan.vertical)
     if grown_plan.vertical != plan.vertical:
         return None  # 키우기는 가로·세로를 바꾸지 않는다 (키운 크기로 한 단 세로가 안 들어가면 안 키운다)
-    source = element.translated_text or ""
-    if (count_midword_breaks(source, grown_plan.text) > count_midword_breaks(source, plan.text)
-            or count_name_breaks(source, grown_plan.text) > count_name_breaks(source, plan.text)):
+    if worsens_breaks(element.translated_text, plan.text, grown_plan.text, KEEP_WORDS):
         return None
     return (bigger, grown_plan) if grown_plan.font_size > plan.font_size else None
 
@@ -605,10 +604,8 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
         elif original.room is None and wide_width > target_width + 1 and plan.font_size < _WIDE_RETRY_RATIO * entry_size:
             wide = _final_bubble_plan(original, anchor, wide_width, target_height, font_path, across, dialogue_px,
                                       vertical=False, ref_size=ref_size)
-            source = original.translated_text or ""
             if (wide[1].font_size > plan.font_size and short_word_split(original, wide[1].text) is None
-                    and count_midword_breaks(source, wide[1].text) <= count_midword_breaks(source, plan.text)
-                    and count_name_breaks(source, wide[1].text) <= count_name_breaks(source, plan.text)):
+                    and not worsens_breaks(original.translated_text, plan.text, wide[1].text, PLACING)):
                 element, plan, grown = wide
                 target_width = wide_width
                 margin_ratio = OUTLINE_MARGIN_RATIO

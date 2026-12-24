@@ -24,7 +24,7 @@ from src.text_renderer import (
     measure_vertical_block,
 )
 from src import phrase_rules
-from src.break_marks import carries_phrases, tight_boundaries
+from src.break_marks import carries_phrases
 from src.text_wrapping import (
     FORBIDDEN_LINE_PENALTY,
     LINE_HEAD_FORBIDDEN,
@@ -32,10 +32,8 @@ from src.text_wrapping import (
     PHRASE_END_MARKS,
     TALL_BUBBLE_RATIO,
     abbreviation_pair,
-    adds_abbreviation_break,
     attached_seam_offsets,
     build_wrap_candidates,
-    is_determiner,
     count_lone_middle_lines,
     count_midword_breaks,
     count_name_breaks,
@@ -45,7 +43,6 @@ from src.text_wrapping import (
     has_halvable_names,
     is_layout_equivalent,
     visible_len,
-    word_break_offsets,
     wrap_keep_determiners,
     wrap_keep_phrases,
     wrap_text_korean,
@@ -54,9 +51,9 @@ from src.text_wrapping import (
 )
 from src.fit_boundaries import (
     count_phrase_joins,
-    count_sentence_joins, breaks_at as _breaks_at,
-    glued_boundaries as _glued_boundaries,
-    count_glued_breaks, count_single_word_breaks, count_determiner_breaks,
+    breaks_at as _breaks_at,
+    count_glued_breaks, count_single_word_breaks, count_determiner_breaks, tight_break_weight,
+    worsens_breaks, GROWTH, KEEP_WORDS,
     space_boundaries as _space_boundaries, letters as _letters, lead_stands_alone as _lead_stands_alone,
     whole_word_lines as _whole_word_lines,
 )
@@ -362,33 +359,6 @@ def count_attached_breaks(source_text, wrapped_text):
     return _breaks_at(attached_seam_offsets(source_text or ""), wrapped_text)
 
 
-def tight_break_weight(source_text, wrapped_text, minimum=0.0):
-    """줄 경계가 놓인 붙여 읽는 자리들의 세기 합 (minimum보다 약한 자리는 세지 않는다). 한 글자 관형사·단위처럼 따로 더
-    크게 깎는 자리(_glued_boundaries)는 겹쳐 깎지 않는다."""
-    tight = tight_boundaries(source_text or "")
-    if not tight:
-        return 0.0
-    glued = _glued_boundaries(source_text or "")
-    total, cum = 0.0, 0
-    lines = [line for line in (wrapped_text or "").split("\n") if line.strip()]
-    for line in lines[:-1]:
-        cum += len(line.replace(" ", ""))
-        weight = tight.get(cum, 0.0)
-        if cum not in glued and weight >= minimum:
-            total += weight
-    return total
-
-
-def worsens_phrasing(source_text, base_text, candidate_text):
-    """candidate가 base보다 세게 묶인 말(phrase_rules.GUARD_MIN_WEIGHT 이상)을 더 가르거나, 끝난 문장 뒤에 다음 문장의
-    첫말을 더 이어 붙이는지 — 크기를 키우거나 맞추려고 다시 나눈 줄이 읽기를 해치지 않게 한다. 약하게 묶인 자리는 크기를
-    위해 갈라도 된다."""
-    least = phrase_rules.GUARD_MIN_WEIGHT
-    return (tight_break_weight(source_text, candidate_text, least) > tight_break_weight(source_text, base_text, least) + 1e-6
-            or count_sentence_joins(candidate_text) > count_sentence_joins(base_text)
-            or adds_abbreviation_break(source_text, base_text, candidate_text))
-
-
 def _score_wrapped_candidate(req: FitRequest, wrapped_text, font_size, predicted_size=None):
     text_w, text_h = measure_text(wrapped_text, req.font_path, font_size, req.style)
     lines = [line for line in wrapped_text.split('\n') if line.strip()]
@@ -560,23 +530,24 @@ def _chars_per_line(wrapped_text):
     return sum(visible_len(line) for line in lines) / max(len(lines), 1), len(lines)
 
 
+def _refit(req: FitRequest, candidate: FitCandidate, sizes, name, accepts) -> Optional[FitCandidate]:
+    """앞에서부터 본 크기 가운데 accepts를 지키면서 들어가는 첫 배치 — 같은 크기에서는 점수가 높은 것 (없으면 None)."""
+    for size in sizes:
+        for score, text in rank_wraps_for_size(req, size):
+            if accepts(text) and fits_target(req, text, size):
+                return FitCandidate(score, text, size, name, candidate.width_ratio, True)
+    return None
+
+
 def _fewer_lines_in_narrow_bubble(req: FitRequest, candidate: FitCandidate, floor_size) -> FitCandidate:
     per_line, line_count = _chars_per_line(candidate.wrapped_text)
     if line_count < _NARROW_MIN_LINES or per_line > _NARROW_MAX_CHARS_PER_LINE:
         return candidate
-    midword = _midword_breaks(req, candidate.wrapped_text)
-    for step in _NARROW_SIZE_STEPS:
-        size = int(round(candidate.font_size * step))
-        if size < max(floor_size, config.MIN_FONT_SIZE) or size >= candidate.font_size:
-            continue
-        # 이 크기에서 들어가면서 줄이 줄어드는 배치 가운데 점수가 가장 높은 것 (점수 내림차순)
-        for score, text in rank_wraps_for_size(req, size):
-            if _chars_per_line(text)[1] >= line_count or _midword_breaks(req, text) > midword:
-                continue
-            text_w, text_h = measure_text(text, req.font_path, size, req.style)
-            if fit_overflow_px(req, text, size, text_w, text_h) <= 0.0:
-                return FitCandidate(score, text, size, "narrow_fewer_lines", candidate.width_ratio, True)
-    return candidate
+    sizes = [size for size in (int(round(candidate.font_size * step)) for step in _NARROW_SIZE_STEPS)
+             if max(floor_size, config.MIN_FONT_SIZE) <= size < candidate.font_size]
+    return _refit(req, candidate, sizes, "narrow_fewer_lines", lambda text: (
+        _chars_per_line(text)[1] < line_count
+        and not worsens_breaks(req.text, candidate.wrapped_text, text, KEEP_WORDS))) or candidate
 
 
 # 어절 중간을 끊어야만 들어가는 크기라면, 원문 크기의 이 배까지 줄여서라도 어절 경계만 쓰는 배치를 찾는다.
@@ -592,15 +563,11 @@ def _whole_word_fallback(req: FitRequest, candidate: FitCandidate) -> FitCandida
     """어절 중간 끊김이 있는 배치 대신, 더 작은 크기에서 어절 경계만 쓰는 가장 큰 배치 (없으면 그대로). 말풍선 글은 그
     배치보다 SEAM_WORD_GAIN배 이상 큰, 형태소 경계에서만 가른 배치가 있으면 그것."""
     low = max(config.MIN_FONT_SIZE, math.ceil(req.initial_font_size * WHOLE_WORD_MIN_SIZE_RATIO))
-    for size in range(int(candidate.font_size) - 1, low - 1, -1):
-        for score, text in rank_wraps_for_size(req, size):
-            if _midword_breaks(req, text):
-                continue
-            text_w, text_h = measure_text(text, req.font_path, size, req.style)
-            if fit_overflow_px(req, text, size, text_w, text_h) <= 0.0:
-                whole = FitCandidate(score, text, size, "whole_word", candidate.width_ratio, True)
-                return (_seam_word_layout(req, candidate, whole) if req.in_bubble else None) or whole
-    return candidate
+    whole = _refit(req, candidate, range(int(candidate.font_size) - 1, low - 1, -1), "whole_word",
+                   lambda text: not _midword_breaks(req, text))
+    if whole is None:
+        return candidate
+    return (_seam_word_layout(req, candidate, whole) if req.in_bubble else None) or whole
 
 
 def _seam_word_layout(req: FitRequest, candidate: FitCandidate, whole: FitCandidate) -> Optional[FitCandidate]:
@@ -657,13 +624,9 @@ def _tiny_word_fallback(req: FitRequest, candidate: FitCandidate) -> FitCandidat
             or candidate.font_size >= readable or _midword_breaks(req, candidate.wrapped_text)):
         return candidate
     low = max(config.MIN_FONT_SIZE, math.ceil(SEAM_WORD_GAIN * candidate.font_size))
-    for size in range(readable, low - 1, -1):
-        for score, text in rank_wraps_for_size(req, size):
-            if (_midword_breaks(req, text) <= 1 and not count_name_breaks(req.text, text)
-                    and not count_name_halvings(req.text, text) and _splits_word_cleanly(req.text, text)
-                    and fits_target(req, text, size)):
-                return FitCandidate(score, text, size, "tiny_word", candidate.width_ratio, True)
-    return candidate
+    return _refit(req, candidate, range(readable, low - 1, -1), "tiny_word", lambda text: (
+        _midword_breaks(req, text) <= 1 and not count_name_breaks(req.text, text)
+        and not count_name_halvings(req.text, text) and _splits_word_cleanly(req.text, text))) or candidate
 
 
 # 한 글자 관형사와 꾸미는 말('두 / 분은'·'한 / 명'), 수와 단위, '-아/어'에 붙은 '지다'('귀여워 / 졌네')를 가르는 배치라면, 그
@@ -675,15 +638,9 @@ UNGLUED_MIN_SIZE_RATIO = 0.88
 def _unglued_fallback(req: FitRequest, candidate: FitCandidate) -> FitCandidate:
     """관형사·단위를 가르는 배치 대신, 조금 작은 크기에서 가르지 않는 가장 큰 배치 (없으면 그대로)."""
     low = max(config.MIN_FONT_SIZE, math.ceil(candidate.font_size * UNGLUED_MIN_SIZE_RATIO))
-    midword = _midword_breaks(req, candidate.wrapped_text)
-    for size in range(int(candidate.font_size) - 1, low - 1, -1):
-        for score, text in rank_wraps_for_size(req, size):
-            if count_determiner_breaks(req.text, text) or _midword_breaks(req, text) > midword:
-                continue
-            text_w, text_h = measure_text(text, req.font_path, size, req.style)
-            if fit_overflow_px(req, text, size, text_w, text_h) <= 0.0:
-                return FitCandidate(score, text, size, "unglued", candidate.width_ratio, True)
-    return candidate
+    return _refit(req, candidate, range(int(candidate.font_size) - 1, low - 1, -1), "unglued", lambda text: (
+        not count_determiner_breaks(req.text, text)
+        and not worsens_breaks(req.text, candidate.wrapped_text, text, KEEP_WORDS))) or candidate
 
 
 # 가운데 줄에 한 글자만 남는 배치라면, 그 크기의 이 배까지 줄여서라도
@@ -695,20 +652,9 @@ LONE_LINE_MIN_SIZE_RATIO = 0.88
 def _lone_line_fallback(req: FitRequest, candidate: FitCandidate, floor_size) -> FitCandidate:
     """가운데 한 글자 줄이 있는 배치 대신, 조금 작은 크기에서 그런 줄이 없는 가장 큰 배치 (없으면 그대로)."""
     low = max(int(floor_size), config.MIN_FONT_SIZE, math.ceil(candidate.font_size * LONE_LINE_MIN_SIZE_RATIO))
-    base = (_midword_breaks(req, candidate.wrapped_text), count_glued_breaks(req.text, candidate.wrapped_text),
-            count_determiner_breaks(req.text, candidate.wrapped_text))
-    for size in range(int(candidate.font_size), low - 1, -1):
-        for score, text in rank_wraps_for_size(req, size):
-            if count_lone_middle_lines(text):
-                continue
-            counts = (_midword_breaks(req, text), count_glued_breaks(req.text, text),
-                      count_determiner_breaks(req.text, text))
-            if any(new > old for new, old in zip(counts, base)):
-                continue
-            text_w, text_h = measure_text(text, req.font_path, size, req.style)
-            if fit_overflow_px(req, text, size, text_w, text_h) <= 0.0:
-                return FitCandidate(score, text, size, "no_lone_line", candidate.width_ratio, True)
-    return candidate
+    return _refit(req, candidate, range(int(candidate.font_size), low - 1, -1), "no_lone_line", lambda text: (
+        not count_lone_middle_lines(text)
+        and not worsens_breaks(req.text, candidate.wrapped_text, text, GROWTH))) or candidate
 
 
 # 줄마다 글 수를 고르게 — 같은 크기·같은 줄 수에서 줄 폭을 지금 덩어리 폭부터 그 _EVEN_MIN_WIDTH_RATIO배까지 이분 탐색

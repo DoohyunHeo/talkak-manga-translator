@@ -9,9 +9,9 @@ from src import config, typeset_qa as qa
 from src.bubble_jobs import OUTLINE_MARGIN_RATIO, rewrap_allowed
 from src.freeform_rows import replay as _replay
 from src.page_consistency import DIALOGUE_STYLES
-from src.text_fitting import count_determiner_breaks, count_glued_breaks, worsens_phrasing
+from src.fit_boundaries import worsens_breaks
 from src.text_renderer import render_text_layer as _render_text_layer
-from src.text_wrapping import wrap_text_korean, worsens_line_breaks
+from src.text_wrapping import wrap_text_korean
 
 
 # 원고와 한글의 몸통 차이가 이 배 이상인 글만 다시 맞춘다.
@@ -79,11 +79,7 @@ def _wraps(job, plan):
     if plan.text.split() == source.split():
         yield plan.text
     text = wrap_text_korean(source, plan.font_path, plan.font_size, plan.style, job.target_width)
-    if (text != plan.text and text.split() == source.split()
-            and not worsens_line_breaks(source, plan.text, text)
-            and count_determiner_breaks(source, text) <= count_determiner_breaks(source, plan.text)
-            and count_glued_breaks(source, text) <= count_glued_breaks(source, plan.text)
-            and not worsens_phrasing(source, plan.text, text)):
+    if text != plan.text and text.split() == source.split() and not worsens_breaks(source, plan.text, text):
         yield text
 
 

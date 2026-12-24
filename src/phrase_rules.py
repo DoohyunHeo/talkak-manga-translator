@@ -45,7 +45,7 @@ _AFTER_BOUND = {"modifier": 0.5, "genitive": 0.5, "noun_predicate": 0.5, "bound_
 _KEEPS_MODIFIER = ("like",)
 # 이 값 이상으로 묶인 말은 줄 끝에 홀로 남기지 않고 다음 줄로 넘긴다 (text_wrapping.wrap_keep_phrases)
 CARRY_MIN_WEIGHT = 0.5
-# 이 값 이상으로 묶인 말은 크기를 키우거나 맞추려고 가르지 않는다 (text_fitting.worsens_phrasing) — 사람이 식자한 책이
+# 이 값 이상으로 묶인 말은 크기를 키우거나 맞추려고 가르지 않는다 (fit_boundaries.worsens_breaks) — 사람이 식자한 책이
 # 굳게 지키는 묶임만이다. 그보다 약한 묶임은 책에서도 글자 크기를 위해 절반쯤 가른다
 GUARD_MIN_WEIGHT = 0.8
 # 끊어 읽기 표시를 받은 글에서 표시가 없던 띄어쓰기의 세기 하한 — 품사 규칙이 더 세게 본 자리는 그 세기를 쓴다

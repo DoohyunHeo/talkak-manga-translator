@@ -40,6 +40,7 @@ import numpy as np
 from PIL import Image
 
 from src import config
+from src.fit_boundaries import PLACING, worsens_breaks
 from src.text_layout import TextRenderPlan
 from src.text_renderer import (
     compose_rotated_text_layer,
@@ -52,7 +53,6 @@ from src.text_wrapping import (
     count_midword_breaks,
     count_single_char_lines,
     is_layout_equivalent,
-    worsens_line_breaks,
 )
 
 logger = logging.getLogger(__name__)
@@ -591,16 +591,16 @@ def _best_placement(rendered: RenderedText, result: QAResult, ctx: QAContext, po
     return best, best_result
 
 
-def is_safe_alternative(base: TextRenderPlan, alternative: TextRenderPlan, source_text: str) -> bool:
+def is_safe_alternative(base: TextRenderPlan, alternative: TextRenderPlan, source_text: str, keeps=PLACING) -> bool:
     """대안 계획이 글자·어절 경계·글꼴·스타일·세로쓰기·회전을 그대로 두고
     줄바꿈/크기/위치만 바꿨는지.
 
     source_text(번역 원문)를 기준으로 단락 줄바꿈까지 보존을 요구한다. 어절 공백
-    삭제·삽입과 글자 변경은 거절한다. base보다 단어 중간 줄바꿈이나 한 글자 줄,
-    이름·지명 안 줄바꿈이 늘어나는 대안도 거절한다.
+    삭제·삽입과 글자 변경은 거절한다. base보다 줄바꿈이 나빠지는 대안도 거절한다
+    (fit_boundaries.worsens_breaks — keeps는 줄을 다시 나누는 까닭에 맞는 기준).
     """
     return (keeps_text_and_look(base, alternative, source_text)
-            and not worsens_line_breaks(source_text, base.text, alternative.text))
+            and not worsens_breaks(source_text, base.text, alternative.text, keeps))
 
 
 def keeps_text_and_look(base: TextRenderPlan, alternative: TextRenderPlan, source_text: str) -> bool:

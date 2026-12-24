@@ -379,18 +379,6 @@ def count_lone_middle_lines(text):
     return sum(1 for line in lines[1:-1] if visible_len(line) == 1)
 
 
-def worsens_line_breaks(source, base_text, candidate_text):
-    """candidate가 base보다 단어 중간 줄바꿈·어미 앞 줄바꿈·한 글자 줄·이름 안 줄바꿈을 늘리는지.
-
-    검수·통일이 만드는 줄바꿈 대안은 기존 식자 규칙(단어 중간 줄바꿈은 마지막 수단, 이름·지명은 끊지 않는다)을
-    우회하면 안 되므로, 이 검사에 걸리는 대안은 쓰지 않는다.
-    """
-    return (count_midword_breaks(source, candidate_text) > count_midword_breaks(source, base_text)
-            or count_unnatural_breaks(source, candidate_text) > count_unnatural_breaks(source, base_text)
-            or count_single_char_lines(candidate_text) > count_single_char_lines(base_text)
-            or count_name_breaks(source, candidate_text) > count_name_breaks(source, base_text))
-
-
 def wrap_text_korean(text, font_path, font_size, style, max_width):
     lines = []
     for paragraph in text.split('\n'):
@@ -534,26 +522,6 @@ def _make_balanced_wrap(target_lines):
 
     _wrap.__name__ = f"balanced_{target_lines}"
     return _wrap
-
-
-def wrap_text(text, font_path, font_size, style, max_width):
-    """공백으로 나뉜 어절을 채우고, 문장 부호 토큰의 연결 방식을 반영해 줄을 바꾼다."""
-    lines = []
-    for paragraph in text.split('\n'):
-        tokens = wrap_tokens(re.findall(r'(·+|[!?]+|\S+)', paragraph))
-        if not tokens:
-            continue
-        current_line = tokens[0][1]
-        for joiner, word in tokens[1:]:
-            if re.match(r'^(·+|[!?⋯]+)$', word):
-                joiner = ""
-            if measure_line(current_line + joiner + word, font_path, font_size, style) <= max_width:
-                current_line += joiner + word
-            else:
-                lines.append(current_line)
-                current_line = word
-        lines.append(current_line)
-    return "\n".join(lines)
 
 
 # 강제 개행 시에도 직전 글자에 붙어 함께 움직여야 하는 기호들 (~~!! 등 연속 포함)
@@ -1068,27 +1036,6 @@ def _wrap_by_clusters(text, font_path, font_size, style, max_width, verb_tails, 
     return "\n".join(lines)
 
 
-def aggressive_wrap(text, font_path, font_size, style, max_width):
-    """어절 경계(띄어쓰기·어절 안 문장 부호 뒤)에서만 끊으며 줄을 채운다 — 번역문에 정한 줄바꿈('\\n')에서는 늘 줄을 바꾼다.
-
-    build_wrap_candidates가 항상 포함하는 후보이며, 크기 맞춤 단계에서 다른 전략과 함께 채점한다.
-    """
-    lines = []
-    for paragraph in text.split('\n'):
-        current = ""
-        for joiner, word in wrap_tokens(paragraph.split(' ')):
-            if not current:
-                current = word
-            elif measure_line(current + joiner + word, font_path, font_size, style) <= max_width:
-                current += joiner + word
-            else:
-                lines.append(current)
-                current = word
-        if current:
-            lines.append(current)
-    return "\n".join(lines)
-
-
 # ── 낱말 안의 형태소 경계에서 가르는 줄바꿈 ──────────────────────────────────
 # 형태소 경계에서 가른 조각마다 있어야 하는 글자 수 — 한 글자만 떨어진 줄을 만들지 않는다
 _SEAM_MIN_LETTERS = 2
@@ -1452,8 +1399,6 @@ def build_wrap_candidates(text, bubble_ratio, names=None):
     방식 (_CHAR_WRAPS)."""
     candidates = [
         wrap_text_korean,
-        wrap_text,
-        aggressive_wrap,
         wrap_keep_determiners,
         # 글자 단위 전략은 어절 경계 전략 뒤에 둔다. 일반 크기 탐색은 점수가 더 클 때만 교체하므로
         # 같은 폭 비율의 동점에서는 앞서 평가한 전략을 유지한다. 고정 크기 재줄바꿈은 별도로 텍스트 사전순을 쓴다.
@@ -1473,8 +1418,6 @@ def build_wrap_candidates(text, bubble_ratio, names=None):
         line_targets = [2]
         if density >= 14 or bubble_ratio <= 0.75:
             line_targets.append(3)
-        if density >= 24 and bubble_ratio <= 0.58:
-            line_targets.append(4)
         candidates = [_make_balanced_wrap(target_lines) for target_lines in line_targets] + candidates
 
     return candidates

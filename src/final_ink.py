@@ -190,8 +190,9 @@ def _center_inside(old, source, job, ctx, original, paper, row):
 
 def _whole_words(old, source, job, ctx, original, paper, row):
     from src.body_size import body_height as _body_height
-    from src.text_fitting import count_determiner_breaks, count_glued_breaks, policy_floor_size, worsens_phrasing
-    from src.text_wrapping import count_midword_breaks, count_name_halvings, worsens_line_breaks
+    from src.fit_boundaries import worsens_breaks
+    from src.text_fitting import policy_floor_size
+    from src.text_wrapping import count_midword_breaks, count_name_halvings
 
     p, text = old.plan, source.translated_text
     lines = p.text.splitlines()
@@ -220,9 +221,7 @@ def _whole_words(old, source, job, ctx, original, paper, row):
     for size in range(p.font_size, min(p.font_size, floor) - 1, -1):
         for scale in scales:
             for wrapped in choices:
-                if (worsens_line_breaks(text, p.text, wrapped) or worsens_phrasing(text, p.text, wrapped)
-                        or count_glued_breaks(text, wrapped) > count_glued_breaks(text, p.text)
-                        or count_determiner_breaks(text, wrapped) > count_determiner_breaks(text, p.text)
+                if (worsens_breaks(text, p.text, wrapped)
                         or min(len(s.strip()) for s in wrapped.splitlines()) < 2):
                     continue
                 style = replace(p.style, horizontal_scale=scale)
@@ -384,8 +383,8 @@ def _shout_goal(source, plan, book):
 
 def _shout_layouts(plan, text, width):
     """현재 줄을 먼저 쓴다. 긴 말은 형태소 경계, 짧은 외침은 늘인 끝소리 앞도 살핀다."""
-    from src.text_fitting import count_determiner_breaks, worsens_phrasing
-    from src.text_wrapping import count_name_breaks, is_layout_equivalent, wrap_text_seams
+    from src.fit_boundaries import SHOUTING, worsens_breaks
+    from src.text_wrapping import is_layout_equivalent, wrap_text_seams
 
     yield plan
     if "\n" in text:
@@ -402,8 +401,7 @@ def _shout_layouts(plan, text, width):
         choices.append("\n".join(word.split() + [text[len(word):]]))
     for wrapped in dict.fromkeys(choices):
         if (wrapped != plan.text and is_layout_equivalent(text, wrapped)
-                and not count_name_breaks(text, wrapped) and not worsens_phrasing(text, plan.text, wrapped)
-                and count_determiner_breaks(text, wrapped) <= count_determiner_breaks(text, plan.text)):
+                and not worsens_breaks(text, plan.text, wrapped, SHOUTING)):
             yield replace(across, text=wrapped)
 
 

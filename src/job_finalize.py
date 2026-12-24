@@ -17,11 +17,11 @@ from src.alpha_contact import (
 from src.break_marks import tight_boundaries
 from src.fit_boundaries import (
     breaks_at as _breaks_at, close_pair_offsets, count_glued_breaks, count_phrase_joins, count_single_word_breaks,
-    glued_boundaries,
+    glued_boundaries, guarded_cuts, tight_break_weight, worsens_breaks, PLACING, REFLOW,
 )
 from src.text_fitting import (
     GLUED_BREAK_PENALTY, PHRASE_JOIN_PENALTY, SHORT_RUN_CHARS, SHORT_RUN_PENALTY, TIGHT_BREAK_PENALTY, keeps_name_whole,
-    policy_floor_size, tight_break_weight, worsens_phrasing,
+    policy_floor_size,
 )
 from src.typeset_qa import replay_ordered_layers as _replay_ordered_layers
 from src.text_layout import (
@@ -30,7 +30,7 @@ from src.text_layout import (
 )
 from src.text_wrapping import (
     attached_seam_offsets, balanced_tail_wraps, count_inside_breaks, count_midword_breaks, pause_offsets,
-    worsens_line_breaks, wrap_text_seams,
+    wrap_text_seams,
 )
 from src.text_renderer import center_native_ellipsis, measure_line
 from src.freeform_jobs import follow_rim
@@ -196,9 +196,7 @@ _FINAL_ELLIPSIS = re.compile(r"(?<![.\d])\.{3,}(?![.\d])|(?<!・)・{3}(?!・)|[
 def _balance_rank(source, before, choice, widths):
     """동일 행수·글씨 크기에서 실제 두 행 폭이 더 고른 선택만 고른다."""
     mode, at, trial = choice
-    if (not _keeps_front(source, before, trial) or worsens_line_breaks(source, before, trial)
-            or worsens_phrasing(source, before, trial)
-            or count_inside_breaks(source, trial) > count_inside_breaks(source, before)):
+    if worsens_breaks(source, before, trial, REFLOW):
         return None
     left, right = before.split("\n")[at:at + 2]
     a, b = (widths(row) for row in trial.split("\n")[at:at + 2])
@@ -291,31 +289,6 @@ def _replay_wrap_layers(ground, layers):
                                   lambda image, item: typeset_qa.composite(image, item))
 
 
-def _bound_left(word):
-    from src.text_wrapping import is_determiner
-
-    return is_determiner(word) or word in {"내", "제", "큰", "전", "첫", "긴", "온", "매", "겸"}
-
-
-def _keeps_front(source, old, new):
-    """새로 끊는 줄에서 한 음절 수식어와 네 음절 낱말의 가운데를 피한다."""
-    def cuts(text):
-        pos = 0
-        for line in text.splitlines()[:-1]:
-            pos += len("".join(line.split()))
-            yield pos
-
-    added = set(cuts(new)) - set(cuts(old))
-    offset = 0
-    for word in source.split():
-        if offset+2 in added and re.fullmatch(r"[가-힣]{4}[.!?…⋯‥！？]*", word):
-            return False
-        offset += len(word)
-        if offset in added and _bound_left(word):
-            return False
-    return True
-
-
 def _whole_paragraph(plan, source, widths, width):
     """행수별로 각 어절까지의 누적 폭 편차와 구절 분리 비용이 낮은 경로를 남긴다."""
     from src.phrase_rules import tight_spots
@@ -329,6 +302,7 @@ def _whole_paragraph(plan, source, widths, width):
     old = sum(((w-mean)/size)**2 for w in widths)
     bonds = tight_spots(source)
     offsets = np.cumsum([len(word) for word in words])
+    front = guarded_cuts(source)
     paths = {0: [(0., ())]}
     for row in range(n):
         following = {}
@@ -336,7 +310,7 @@ def _whole_paragraph(plan, source, widths, width):
             for end in range(start+1, len(words)-(n-row-1)+1):
                 if (row == n-1) != (end == len(words)):
                     continue
-                if end < len(words) and _bound_left(words[end-1]):
+                if end < len(words) and offsets[end-1] in front:
                     continue
                 line = " ".join(words[start:end])
                 span = width(line)
@@ -387,9 +361,7 @@ def _even_rows(plan, source):
     ranked = []
     for mode, at, text in dict.fromkeys(choices):
         trial = replace(plan, text=text, line_join=None)
-        if (not _keeps_front(source, plan.text, text) or not typeset_qa.is_safe_alternative(plan, trial, source)
-                or worsens_phrasing(source, plan.text, text)
-                or count_inside_breaks(source, text) > count_inside_breaks(source, plan.text)):
+        if not typeset_qa.is_safe_alternative(plan, trial, source, REFLOW):
             continue
         if mode == -1:
             ranked.append(((mode, at, 0), trial))
@@ -475,11 +447,8 @@ def _whole_words(plan, source, across, floor, kept=None):
             broken = count_midword_breaks(source, text), len(chosen - whole)
             if (broken <= before and broken[1] <= before[1] and _lone_rows(text) <= _lone_rows(plan.text)
                     and (broken < before or len(chosen & torn) < deep)
-                    and _keeps_front(source, plan.text, text)
-                    and typeset_qa.is_safe_alternative(plan, replace(plan, text=text, line_join=None), source)
-                    and not worsens_phrasing(source, plan.text, text)
                     and len(chosen & torn) <= deep
-                    and count_inside_breaks(source, text) <= count_inside_breaks(source, plan.text)):
+                    and typeset_qa.is_safe_alternative(plan, replace(plan, text=text, line_join=None), source, REFLOW)):
                 options.append(((len(chosen & torn), *broken), len(chosen ^ now), text))
                 if broken[1] < before[1] and now - chosen - whole - aids:
                     joined.append(options[-1])
@@ -547,8 +516,7 @@ def _wider_rows(old, source, ctx, gray, protected):
             lengths = [len(re.sub(r"\.{3,}", "…", s.replace(" ", ""))) for s in text.splitlines()]
             if (min(lengths) < 2 or not is_layout_equivalent(source, text)
                     or count_midword_breaks(source, text) >= count_midword_breaks(source, plan.text)
-                    or not _keeps_front(source, plan.text, text) or worsens_line_breaks(source, plan.text, text)
-                    or worsens_phrasing(source, plan.text, text)):
+                    or worsens_breaks(source, plan.text, text, REFLOW)):
                 continue
             choices.append((count_midword_breaks(source, text), max(lengths), text))
     for px in range(size, max(config.MIN_READABLE_TEXT_SIZE, policy_floor_size(size))-1, -1):
@@ -603,9 +571,7 @@ def _joined_phrases(plan, source):
                 continue
             widths = [measure_line(row, plan.font_path, plan.font_size, plan.style) for row in text.splitlines()]
             trial = replace(plan, text=text, line_join=None)
-            if (_keeps_front(source, plan.text, text)
-                    and typeset_qa.is_safe_alternative(plan, trial, source) and not worsens_phrasing(source, plan.text, text)
-                    and count_inside_breaks(source, text) <= count_inside_breaks(source, plan.text)):
+            if typeset_qa.is_safe_alternative(plan, trial, source, REFLOW):
                 ranked.append((cost + 2 * np.std(widths) / plan.font_size, text, trial, max(widths)))
     return [option[2:] for option in sorted(ranked, key=lambda option: option[:2])]
 
@@ -634,10 +600,8 @@ def _joined_pairs(plan, source, across, floor):
             if len(chosen & pairs) >= len(now & pairs):
                 continue
             text = "".join(("\n" if at in chosen else " " if at in spaces else "") + char for at, char in enumerate(compact))
-            if (lone(text) <= lone(plan.text) and _keeps_front(source, plan.text, text)
-                    and typeset_qa.is_safe_alternative(plan, replace(plan, text=text, line_join=None), source)
-                    and not worsens_phrasing(source, plan.text, text)
-                    and count_inside_breaks(source, text) <= count_inside_breaks(source, plan.text)):
+            if (lone(text) <= lone(plan.text)
+                    and typeset_qa.is_safe_alternative(plan, replace(plan, text=text, line_join=None), source, REFLOW)):
                 options.append((_reading_cost(source, text), text))
     least = max(floor, math.ceil(plan.font_size * _PAIR_MIN_SCALE))
     for size in range(plan.font_size, least - 1, -1):
@@ -1044,7 +1008,7 @@ def _line_count(plan):
 
 def _settle_growth(job: TextJob, rendered, img_size, finalized, report):
     """말풍선 안쪽 모양으로 키운 일감(TextJob.grown_from)의 검수 결과를 키우기 전 크기의 검수 결과와 견준다. 키운 쪽이 더 크지
-    않거나, 줄이 늘었거나, 줄바꿈이 나빠졌으면(worsens_line_breaks) 키우기 전 크기로 되돌리고 그 결과를 돌려준다 — 키운
+    않거나, 줄이 늘었거나, 줄바꿈이 나빠졌으면(worsens_breaks) 키우기 전 크기로 되돌리고 그 결과를 돌려준다 — 키운
     글을 검수가 다시 줄이면 키우기 전보다 작아질 수 있다."""
     small, grown_plan = job.grown_from, job.plan
     job.grown_from = None
@@ -1054,7 +1018,7 @@ def _settle_growth(job: TextJob, rendered, img_size, finalized, report):
     job.plan, job.rendered = replace(grown_plan, font_size=small), None
     base = finalize_job(job, img_size, finalized, report)
     if (rendered.plan.font_size <= base.plan.font_size or _line_count(rendered.plan) > _line_count(base.plan)
-            or worsens_line_breaks(job.element.translated_text or "", base.plan.text, rendered.plan.text)):
+            or worsens_breaks(job.element.translated_text or "", base.plan.text, rendered.plan.text, PLACING)):
         return base
     job.plan, job.rendered = grown_plan, None
     report.elements[-1] = grown_report
@@ -1063,7 +1027,7 @@ def _settle_growth(job: TextJob, rendered, img_size, finalized, report):
 
 def _settle_wall_pull(job: TextJob, rendered, img_size, finalized, report):
     """벽 쪽으로 옮긴 일감(TextJob.wall_pull)의 검수 결과를 옮기기 전 자리의 검수 결과와 견준다. 옮긴 자리의 글이 더 작거나,
-    줄이 늘었거나, 줄바꿈이 나빠졌으면(worsens_line_breaks) 일감을 옮기기 전 자리로 되돌리고 그 결과를 돌려준다 — 벽 쪽
+    줄이 늘었거나, 줄바꿈이 나빠졌으면(worsens_breaks) 일감을 옮기기 전 자리로 되돌리고 그 결과를 돌려준다 — 벽 쪽
     옮기기는 자리만 바꾸는 단계다."""
     pull, rect = job.wall_pull
     pulled_plan, pulled_rect, pulled_report = job.plan, job.target_rect, report.elements.pop()
@@ -1071,7 +1035,7 @@ def _settle_wall_pull(job: TextJob, rendered, img_size, finalized, report):
         replace(pulled_plan, center_x=pulled_plan.center_x - pull), rect, None, None)
     base = finalize_job(job, img_size, finalized, report)
     if (rendered.plan.font_size < base.plan.font_size or _line_count(rendered.plan) > _line_count(base.plan)
-            or worsens_line_breaks(job.element.translated_text or "", base.plan.text, rendered.plan.text)):
+            or worsens_breaks(job.element.translated_text or "", base.plan.text, rendered.plan.text, PLACING)):
         return base
     job.plan, job.target_rect, job.rendered, job.wall_pull = pulled_plan, pulled_rect, None, (pull, rect)
     report.elements[-1] = pulled_report

@@ -29,9 +29,8 @@ from src.text_fitting import (
     score_wrap_for_size,
     seam_wrap_for_size,
     select_wrap_for_size,
-    worsens_phrasing,
 )
-from src.fit_boundaries import count_glued_breaks
+from src.fit_boundaries import worsens_breaks
 from src.break_marks import tight_boundaries
 from src.text_renderer import (
     DEFAULT_STYLES, FREEFORM_STYLE, TextStyle, full_cell_marks, measure_text, measure_vertical_text,
@@ -40,7 +39,7 @@ from src.text_wrapping import (
     TALL_BUBBLE_MIN_CHARS, TALL_BUBBLE_RATIO, count_lone_tail_breaks, count_midword_breaks, count_tail_breaks,
     join_predicate_end,
     subject_down_rewraps, count_single_char_lines, is_layout_equivalent, text_density, visible_len, whole_word_rewraps,
-    is_stretched_call, worsens_line_breaks,
+    is_stretched_call,
 )
 from src.utils import rects_intersect
 from src.font_strokes import full_embolden_amount, with_font_stroke_floor, synthetic_bold_amount
@@ -1476,9 +1475,7 @@ def _widened_for_tails(element, geometry, fitted, font_path, style):
         req = _horizontal_fit_request(element, width, geometry.target_height, font_path, style, in_bubble=False)
         for _, option in rank_wraps_for_size(req, size)[:_TAIL_WIDEN_WRAPS]:
             if (_tail_splits(source, option) < splits and fits_target(req, option, size)
-                    and not worsens_line_breaks(source, text, option)
-                    and not worsens_phrasing(source, text, option)
-                    and count_glued_breaks(source, option) <= count_glued_breaks(source, text)):
+                    and not worsens_breaks(source, text, option)):
                 return replace(geometry, target_width=width), (option, size)
     return geometry, fitted
 
@@ -1548,13 +1545,10 @@ def _block_rect(plan):
 
 
 def reads_no_worse(source, before, after):
-    """줄을 다시 나눈 글(after)이 앞의 줄바꿈(before)보다 읽기 나빠지지 않는지 — 줄 수는 그대로이고, 낱말 중간 · 활용 꼬리 ·
-    붙여 읽는 짝의 끊김과 한 글자 줄이 늘지 않아야 한다."""
-    counts = (count_midword_breaks, _tail_splits, count_glued_breaks)
-    return (after.count("\n") == before.count("\n")
-            and all(count(source, after) <= count(source, before) for count in counts)
-            and count_single_char_lines(after) <= count_single_char_lines(before)
-            and not worsens_line_breaks(source, before, after) and not worsens_phrasing(source, before, after))
+    """줄을 다시 나눈 글(after)이 앞의 줄바꿈(before)보다 읽기 나빠지지 않는지 — 줄 수는 그대로이고, 활용 꼬리 앞에서 더 끊지
+    않으며, 줄바꿈이 나빠지지(worsens_breaks) 않아야 한다."""
+    return (after.count("\n") == before.count("\n") and _tail_splits(source, after) <= _tail_splits(source, before)
+            and not worsens_breaks(source, before, after))
 
 
 def _grows_on_plain(page_gray, before, after, size):

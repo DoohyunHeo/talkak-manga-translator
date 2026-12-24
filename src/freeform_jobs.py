@@ -11,7 +11,7 @@ from src.text_layout import (
     apply_text_look, color_lightness, resolve_freeform_style, vertical_candidate,
 )
 from src.text_renderer import measure_text
-from src.text_wrapping import count_midword_breaks
+from src.fit_boundaries import worsens_breaks
 from src.font_strokes import glyph_stroke_px, with_stroke_floor
 from src.speech_groups import WEIGHT_STYLES, linked_groups, same_size_px, size_clusters, source_px
 from src.freeform_groups import freeform_panels
@@ -486,9 +486,7 @@ def keep_source_rows(element, plan, geometry, font_path, style, occupied, img_si
         for size in range(plan.font_size, floor - 1, -1):
             height = measure_text("\n".join(["가"] * allowed), font_path, size, style)[1]
             text, fits = rewrap_horizontal_at_size(element, width, height + 1, font_path, style, size, in_bubble=False)
-            if (fits and text.count("\n") < allowed
-                    and count_midword_breaks(element.translated_text, text)
-                    <= count_midword_breaks(element.translated_text, plan.text)):
+            if fits and text.count("\n") < allowed and not worsens_breaks(element.translated_text, plan.text, text):
                 trial = place_freeform_plan(element, geometry, text, size, False, None, font_path, style,
                                             occupied, img_size)
                 # 쪽 끝이나 이웃 글에 밀려 원문 자리에서 벗어나면 더 줄여 본다
