@@ -19,6 +19,7 @@ library.json
 library_folders.json
 settings_reviewed
 dictionary.json
+*.corrupt
 translation_data.json
 /data
 /ModelTrain

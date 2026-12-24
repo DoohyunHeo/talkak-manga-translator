@@ -6,6 +6,7 @@
 책 목록은 저장소 폴더의 library.json, 책장에서 만든 폴더 목록은 library_folders.json에 두고(설정이 아니라 기록),
 상태는 매번 결과 폴더의 checkpoint_meta.json·translation_data.json과 원고 폴더의 그림 파일로 다시 계산한다.
 """
+import contextlib
 import hashlib
 import json
 import os
@@ -16,7 +17,7 @@ from typing import Dict, List, Optional
 
 from src.data_models import TranslationStatus
 from src.serialization import load_page_data_json
-from src.utils import list_page_images, natural_key, replace_file
+from src.utils import list_page_images, natural_key, read_json_to_rewrite, replace_file
 
 LIBRARY_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "library.json")
 OUTPUT_SUFFIX = "_번역"
@@ -25,6 +26,7 @@ FOLDER_NAME_MAX = 60
 MOVING_SUFFIX = ".옮기는중"
 _FORBIDDEN_NAME_CHARS = '<>:"/\\|?*'
 _lock = threading.Lock()
+_moving = set()  # 폴더를 옮기는 중인 책 번호 — 옮기는 동안에는 번역하거나 고치지 않는다
 
 
 class LibraryError(Exception):
@@ -53,11 +55,19 @@ def output_dir_for(input_dir: str) -> str:
     return os.path.join(os.path.dirname(folder), os.path.basename(folder) + OUTPUT_SUFFIX)
 
 
+def _has_pages(folder: str) -> bool:
+    """만화 그림이 든 폴더인지 — 열 수 없는 폴더(드라이브 맨 위의 시스템 폴더 등)는 아닌 것으로 본다."""
+    try:
+        return bool(list_page_images(folder))
+    except OSError:
+        return False
+
+
 def child_book_dirs(parent_dir: str) -> List[str]:
     """상위 폴더 바로 아래에서 만화 그림이 든 폴더 (이름의 숫자 순). 결과 폴더('<이름>_번역')는 뺀다."""
     parent = _normalize(parent_dir)
     found = [entry.path for entry in os.scandir(parent)
-             if entry.is_dir() and not entry.name.endswith(OUTPUT_SUFFIX) and list_page_images(entry.path)]
+             if entry.is_dir() and not entry.name.endswith(OUTPUT_SUFFIX) and _has_pages(entry.path)]
     return sorted(found, key=lambda path: natural_key(os.path.basename(path)))
 
 
@@ -82,6 +92,15 @@ def _read_list(path: str) -> List[dict]:
         return []
 
 
+def _list_to_edit(path: str) -> List[dict]:
+    """고쳐서 다시 저장할 목록. 파일이 있는데 읽지 못하면 LibraryError — 빈 목록으로 여기고 덮어쓰지 않게."""
+    try:
+        items = read_json_to_rewrite(path)
+    except OSError:
+        raise LibraryError("책장 기록을 읽지 못해 바꾸지 않았습니다. 잠시 뒤에 다시 시도하세요.") from None
+    return items if isinstance(items, list) else []
+
+
 def _write_list(path: str, items: List[dict]):
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -93,17 +112,25 @@ def _parent_dir(book: dict) -> str:
     return os.path.dirname(_normalize(book["input_dir"]))
 
 
+def _books_in(items: List[dict]) -> List[dict]:
+    return [book for book in items if isinstance(book, dict) and book.get("input_dir")]
+
+
 def _load() -> List[dict]:
-    return [book for book in _read_list(LIBRARY_PATH) if isinstance(book, dict) and book.get("input_dir")]
+    return _books_in(_read_list(LIBRARY_PATH))
+
+
+def _load_to_edit() -> List[dict]:
+    return _books_in(_list_to_edit(LIBRARY_PATH))
 
 
 def _save(books: List[dict]):
     _write_list(LIBRARY_PATH, books)
 
 
-def _made_folders() -> List[dict]:
-    """책장에서 만든 폴더 기록 — {"dir", "created_at"}."""
-    return [item for item in _read_list(_folders_path()) if isinstance(item, dict) and item.get("dir")]
+def _made_folders(read=_read_list) -> List[dict]:
+    """책장에서 만든 폴더 기록 — {"dir", "created_at"}. 고쳐서 다시 저장할 때는 read에 _list_to_edit을 준다."""
+    return [item for item in read(_folders_path()) if isinstance(item, dict) and item.get("dir")]
 
 
 def list_books() -> List[dict]:
@@ -145,7 +172,7 @@ def add_book(input_dir: str) -> dict:
     """원고 폴더로 책을 만든다(이미 있으면 그 책). 결과 폴더는 자동으로 정한다. 파일은 제자리에 둔다."""
     input_dir = _normalize(input_dir)
     with _lock:
-        books = _load()
+        books = _load_to_edit()
         book = _put(books, input_dir)
         _save(books)
     return book
@@ -153,7 +180,10 @@ def add_book(input_dir: str) -> dict:
 
 def touch(book_id: str):
     with _lock:
-        books = _load()
+        try:
+            books = _load_to_edit()
+        except LibraryError:  # 최근에 연 순서만 못 남긴다
+            return
         for book in books:
             if book["id"] == book_id:
                 book["opened_at"] = time.time()
@@ -163,7 +193,7 @@ def touch(book_id: str):
 def remove_book(book_id: str):
     """책장에서만 뺀다 — 원고·결과 폴더의 파일은 그대로 둔다."""
     with _lock:
-        _save([b for b in _load() if b["id"] != book_id])
+        _save([b for b in _load_to_edit() if b["id"] != book_id])
 
 
 # ── 책장 폴더 ──
@@ -219,7 +249,7 @@ def create_folder(parent_dir: str, name: str) -> dict:
     except OSError:
         raise LibraryError("폴더를 만들지 못했습니다. 그 위치에 쓸 수 있는지 확인하세요.") from None
     with _lock:
-        made = _made_folders()
+        made = _made_folders(_list_to_edit)
         if not any(_same(item["dir"], folder_dir) for item in made):
             made.append({"dir": folder_dir, "created_at": time.time()})
             _write_list(_folders_path(), made)
@@ -229,8 +259,9 @@ def create_folder(parent_dir: str, name: str) -> dict:
 def remove_folder(folder_id: str):
     """책장 폴더와 그 안의 책을 책장에서 뺀다 — 디스크의 폴더와 파일은 그대로 둔다."""
     with _lock:
-        _write_list(_folders_path(), [item for item in _made_folders() if folder_id_for(item["dir"]) != folder_id])
-        _save([b for b in _load() if folder_id_for(_parent_dir(b)) != folder_id])
+        books, made = _load_to_edit(), _made_folders(_list_to_edit)
+        _write_list(_folders_path(), [item for item in made if folder_id_for(item["dir"]) != folder_id])
+        _save([b for b in books if folder_id_for(_parent_dir(b)) != folder_id])
 
 
 def _move_dir(src: str, dest: str):
@@ -277,6 +308,21 @@ def _bring(folder_dir: str, src: str, src_out: str) -> str:
     return dest
 
 
+@contextlib.contextmanager
+def moving(book_ids):
+    """이 책들을 옮기는 중으로 적어 둔다."""
+    ids = set(book_ids) - _moving
+    _moving.update(ids)
+    try:
+        yield
+    finally:
+        _moving.difference_update(ids)
+
+
+def is_moving(book_id: str) -> bool:
+    return book_id in _moving
+
+
 def bring_books(folder_id: str, sources: List[str]) -> Optional[dict]:
     """원고 폴더들을 그 책장 폴더 안으로 옮겨 책으로 넣는다 (번역 결과 폴더가 있으면 함께). 이미 책장에 있는 책이면 그 책이
     자리를 옮긴다. {"books": 넣은 책들, "failed": [{"title", "message"}]} — 폴더가 없으면 None."""
@@ -303,7 +349,7 @@ def bring_books(folder_id: str, sources: List[str]) -> Optional[dict]:
             failed.append({"title": os.path.basename(src), "message": str(error)})
             continue
         with _lock:
-            books = _load()
+            books = _load_to_edit()
             was = next((b for b in books if _same(b["input_dir"], src)), None)
             if was is not None and dest == src:  # 이미 이 폴더에 든 책 — 기록은 그대로
                 was["opened_at"] = time.time()

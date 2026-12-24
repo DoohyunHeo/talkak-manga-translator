@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import re
 import tempfile
@@ -21,6 +22,24 @@ def replace_file(src: str, dst: str, attempts: int = 20, wait_sec: float = 0.05)
             os.replace(src, dst)
             return
         except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(wait_sec)
+
+
+def read_json_to_rewrite(path: str, attempts: int = 20, wait_sec: float = 0.05):
+    """고쳐서 다시 쓸 JSON 파일을 읽는다 — 없으면 None. 다른 프로그램이 잠깐 잡고 있으면 기다렸다 다시 읽고, 끝내 못
+    읽으면 오류를 그대로 낸다 (빈 내용으로 여기고 저장하면 있던 내용이 모두 사라진다). 깨진 파일은 옆에 옮겨 두고 None."""
+    for attempt in range(attempts):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return None
+        except ValueError:
+            replace_file(path, f"{path}.{time.strftime('%Y%m%d-%H%M%S')}.corrupt")
+            return None
+        except OSError:
             if attempt == attempts - 1:
                 raise
             time.sleep(wait_sec)
@@ -67,9 +86,9 @@ def read_image_bgr(path, *, expected_sha1=None):
     return cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
 
 
-def write_image_bgr(path, image_bgr) -> bool:
+def write_image_bgr(path, image_bgr, params=()) -> bool:
     """cv2.imwrite와 같지만 비ASCII 경로도 쓰고, 성공 여부를 돌려준다."""
-    ok, buffer = cv2.imencode(os.path.splitext(path)[1] or ".png", image_bgr)
+    ok, buffer = cv2.imencode(os.path.splitext(path)[1] or ".png", image_bgr, list(params))
     if not ok:
         return False
     temp_path = None

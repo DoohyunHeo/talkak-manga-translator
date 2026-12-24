@@ -153,7 +153,7 @@ class JobManager:
             waiting = {book_id for book_id, _ in self.queue}
             added = 0
             for book in books:
-                if book["id"] != running and book["id"] not in waiting:
+                if book["id"] != running and book["id"] not in waiting and not library.is_moving(book["id"]):
                     self.queue.append((book["id"], mode))
                     waiting.add(book["id"])
                     added += 1
@@ -227,6 +227,8 @@ class JobManager:
         """책 하나의 작업을 시작한다 (pages를 주면 그 쪽만 식자만 다시). 다른 작업이 돌고 있으면 RuntimeError."""
         job = Job(book, mode, pages)
         with self._lock:
+            if library.is_moving(job.book_id):
+                raise RuntimeError("책을 다른 폴더로 옮기는 중입니다. 끝난 뒤에 다시 시도하세요.")
             if self._claim is not None or not self._activate_locked(job):
                 raise RuntimeError("다른 작업을 하는 중입니다. 끝나거나 멈춘 뒤에 다시 시도하세요.")
         if not self._launch(job, book):

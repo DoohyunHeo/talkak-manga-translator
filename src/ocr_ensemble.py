@@ -174,6 +174,12 @@ def _hayai_files():
     return Path(path).parent
 
 
+def _inference_batch_limit(base):
+    from src.config import scaled_model_batch
+
+    return scaled_model_batch(base)
+
+
 class HayaiOcr:
     """Supernova가 그림 크기에 맞춰 패치 수와 묶음을 정한다."""
 
@@ -196,7 +202,7 @@ class HayaiOcr:
     def __call__(self, images):
         if not images:
             return []
-        texts = self.model.ocr(images, self.processor, max_patches="auto", batch_size=64,
+        texts = self.model.ocr(images, self.processor, max_patches="auto", batch_size=_inference_batch_limit(64),
                                escalate=False, max_new_tokens=128)
         return [preserve_latin_word_spaces(text) for text in texts]
 
@@ -369,8 +375,9 @@ class VlMangaOcr:
     def _read_ordered(self, images):
         order = sorted(range(len(images)), key=lambda i: images[i].width * images[i].height)
         readings = [None] * len(images)
-        for start in range(0, len(order), self.BATCH):
-            indices = order[start:start + self.BATCH]
+        batch_size = _inference_batch_limit(self.BATCH) if order else self.BATCH
+        for start in range(0, len(order), batch_size):
+            indices = order[start:start + batch_size]
             batch = [images[i] for i in indices]
             for i, result in zip(indices, self._read_batch(batch), strict=True):
                 readings[i] = result

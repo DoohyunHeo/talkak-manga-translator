@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 
 from src import config, translation_cli
 from src.font_family import MIDDLE_SHARE
-from src.utils import list_page_images, read_image_bgr
+from src.utils import list_page_images, read_image_bgr, write_image_bgr
 from web import editor, library
 from web.jobs import jobs
 from web.state import app_state
@@ -612,7 +612,7 @@ def book(book_id: str):
 def remove_book(book_id: str):
     _book_or_404(book_id)
     if _busy_with(book_id):
-        _error(409, "번역 중인 책은 책장에서 뺄 수 없습니다.")
+        _error(409, "번역 중이거나 옮기는 중인 책은 책장에서 뺄 수 없습니다.")
     library.remove_book(book_id)
     return {"ok": True}
 
@@ -633,12 +633,15 @@ def _busy_book_ids() -> set:
     return ids
 
 
-def _bring(folder_id: str, sources: list) -> dict:
-    """원고 폴더들을 책장 폴더 안으로 옮겨 넣은 결과 — 넣은 책들의 상태와 못 넣은 책들."""
-    try:
-        result = library.bring_books(folder_id, sources)
-    except library.LibraryError as error:
-        _error(400, str(error))
+def _bring(folder_id: str, sources: list, ids: set) -> dict:
+    """원고 폴더들을 책장 폴더 안으로 옮겨 넣은 결과 — 넣은 책들의 상태와 못 넣은 책들. ids는 그 책들의 번호."""
+    with library.moving(ids):  # 먼저 적어 두고 번역 중인지 본다 — 그사이 시작한 번역도 걸리게
+        if _busy_book_ids() & ids:
+            _error(409, "번역 중이거나 대기 중인 책은 옮길 수 없습니다. 끝난 뒤에 옮기세요.")
+        try:
+            result = library.bring_books(folder_id, sources)
+        except library.LibraryError as error:
+            _error(400, str(error))
     return {"books": [library.book_state(book) for book in result["books"]], "failed": result["failed"]}
 
 
@@ -665,11 +668,8 @@ def import_books(folder_id: str, body: dict = Body(...)):
     sources = library.book_dirs_in(picked)
     if not sources:
         _error(400, "이 폴더에는 만화 그림 파일도, 만화 그림이 든 폴더도 없습니다.")
-    busy = _busy_book_ids()
-    if any(library.book_id_for(library.output_dir_for(path)) in busy for path in sources):
-        _error(409, "번역 중이거나 대기 중인 책은 옮길 수 없습니다. 끝난 뒤에 가져오세요.")
     app_state.preload_models()
-    return _bring(folder_id, sources)
+    return _bring(folder_id, sources, {library.book_id_for(library.output_dir_for(path)) for path in sources})
 
 
 @app.post("/api/folders/{folder_id}/books")
@@ -679,10 +679,8 @@ def move_books(folder_id: str, body: dict = Body(...)):
     ids = body.get("book_ids")
     if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
         _error(400, "옮길 책을 고르세요.")
-    if _busy_book_ids() & set(ids):
-        _error(409, "번역 중이거나 대기 중인 책은 옮길 수 없습니다. 끝난 뒤에 옮기세요.")
     books = [book for book in library.list_books() if book["id"] in set(ids)]
-    return _bring(folder_id, [book["input_dir"] for book in books])
+    return _bring(folder_id, [book["input_dir"] for book in books], set(ids))
 
 
 @app.delete("/api/folders/{folder_id}")
@@ -757,10 +755,10 @@ def _thumbnail(path: str, width: int) -> str:
         h, w = image.shape[:2]
         if w > width:
             image = cv2.resize(image, (width, round(h * width / w)), interpolation=cv2.INTER_AREA)
-        ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 85])
-        if not ok:
+        # 다 쓴 뒤에 제 이름을 붙인다 — 덜 쓴 그림을 내주면 브라우저가 깨진 그림을 오래 붙든다. 같은 그림을 함께 만들던
+        # 다른 요청이 먼저 끝냈으면 그것을 쓴다
+        if not write_image_bgr(target, image, [cv2.IMWRITE_JPEG_QUALITY, 85]) and not os.path.exists(target):
             _error(500, "그림을 줄이지 못했습니다.")
-        encoded.tofile(target)
     return target
 
 
@@ -772,8 +770,9 @@ def _page_or_404(book: dict, name: str):
 
 
 def _busy_with(book_id: str) -> bool:
+    """번역하거나 다시 쓰는 중이거나, 다른 폴더로 옮기는 중인 책."""
     running, _ = jobs.active_book_ids()
-    return running == book_id
+    return running == book_id or library.is_moving(book_id)
 
 
 @app.get("/api/books/{book_id}/lines/{name}")
@@ -791,7 +790,7 @@ def save_page_lines(book_id: str, name: str, body: dict = Body(...)):
     book = _book_or_404(book_id)
     _page_or_404(book, name)
     if _busy_with(book_id):
-        _error(409, "이 책을 번역하거나 다시 쓰는 동안에는 고칠 수 없습니다. 끝난 뒤에 고치세요.")
+        _error(409, "이 책을 번역하거나 다시 쓰거나 옮기는 동안에는 고칠 수 없습니다. 끝난 뒤에 고치세요.")
     edits = body.get("edits") or {}
     if not isinstance(edits, dict):
         _error(400, "수정 내용의 형식이 올바르지 않습니다.")
@@ -854,7 +853,7 @@ def add_dictionary_entry(body: dict = Body(...)):
         for name in extra:
             _page_or_404(book, name)
         if (old or extra) and _busy_with(book["id"]):
-            _error(409, "이 책을 번역하거나 다시 쓰는 동안에는 대사를 바꿀 수 없습니다. 끝난 뒤에 추가하세요.")
+            _error(409, "이 책을 번역하거나 다시 쓰거나 옮기는 동안에는 대사를 바꿀 수 없습니다. 끝난 뒤에 추가하세요.")
     try:
         result = editor.add_dictionary_entry(source, target, book, old, body.get("version"))
     except editor.Conflict:
@@ -876,7 +875,11 @@ def add_dictionary_entry(body: dict = Body(...)):
 def remove_dictionary_entry(body: dict = Body(...)):
     """사전 항목 하나를 지운다 — 이미 번역한 대사는 그대로 둔다."""
     source = body.get("source")
-    if not isinstance(source, str) or not editor.remove_dictionary_entry(source):
+    try:
+        removed = isinstance(source, str) and editor.remove_dictionary_entry(source)
+    except ValueError as e:
+        _error(400, str(e))
+    if not removed:
         _error(404, "사전에 없는 원문입니다.")
     return {"terms": editor.dictionary_entries()}
 
@@ -971,6 +974,11 @@ async def job_events(request: Request):
 @app.exception_handler(HTTPException)
 async def _http_error(request: Request, exc: HTTPException):
     return JSONResponse({"message": exc.detail}, status_code=exc.status_code)
+
+
+@app.exception_handler(library.LibraryError)
+async def _library_error(request: Request, exc: library.LibraryError):
+    return JSONResponse({"message": str(exc)}, status_code=503)
 
 
 if os.path.isdir(DIST_DIR):

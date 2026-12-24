@@ -17,17 +17,24 @@ import os
 import threading
 from typing import Dict, List, Optional, Union
 
-from PIL import Image
+from PIL import ExifTags, Image
 
 from src import config, font_relative, system_fonts
 from src.data_models import AUTO_WEIGHT, TranslationStatus
-from src.glossary import (clean_entry, guess_rendering, load_dictionary, normalize_source, rename, save_dictionary,
-                          term_appears)
+from src.glossary import (clean_entry, dictionary_to_edit, guess_rendering, load_dictionary, normalize_source, rename,
+                          save_dictionary, term_appears)
 from src.pass2_stage import SIZES_FILE, STYLES_FILE
 from src.serialization import load_page_data_json, save_page_data_json
 from src.text_filters import dialogue_size, exclusion_reason
 
 _DICTIONARY_LOCK = threading.Lock()  # 사전 파일을 읽고 고쳐 쓰는 동안
+
+
+def _dictionary_to_edit() -> Dict[str, str]:
+    try:
+        return dictionary_to_edit(config.DICTIONARY_PATH)
+    except OSError:
+        raise ValueError("사전 파일을 읽지 못해 바꾸지 않았습니다. 잠시 뒤에 다시 시도하세요.") from None
 
 
 class Conflict(Exception):
@@ -180,6 +187,8 @@ def page_lines(book: dict, name: str) -> Optional[dict]:
     page = next((p for p in pages if p.source_page == name), None)
     with Image.open(os.path.join(book["input_dir"], name)) as image:
         size = list(image.size)
+        if image.getexif().get(ExifTags.Base.Orientation) in (5, 6, 7, 8):  # 눕혀 찍은 그림 — 번역과 화면은 돌려서 읽는다
+            size.reverse()
     lines = []
     if page is not None:
         reference = dialogue_size(page.speech_bubbles)
@@ -375,7 +384,7 @@ def add_dictionary_entry(source: str, target: str, book: Optional[dict] = None, 
         result["pages"] = [page.source_page for page in pages
                            if any(id(element) in changed for element in page.text_elements())]
     with _DICTIONARY_LOCK:
-        terms = load_dictionary(config.DICTIONARY_PATH)
+        terms = _dictionary_to_edit()
         terms[source] = target
         save_dictionary(config.DICTIONARY_PATH, terms)
     return result
@@ -384,7 +393,7 @@ def add_dictionary_entry(source: str, target: str, book: Optional[dict] = None, 
 def remove_dictionary_entry(source: str) -> bool:
     """사전 항목 하나를 지운다 — 이미 번역한 대사는 그대로 둔다. 없던 원문이면 False."""
     with _DICTIONARY_LOCK:
-        terms = load_dictionary(config.DICTIONARY_PATH)
+        terms = _dictionary_to_edit()
         if source not in terms:
             return False
         del terms[source]

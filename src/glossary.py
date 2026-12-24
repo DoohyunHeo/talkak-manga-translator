@@ -18,7 +18,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 
 from src.data_models import LOOK_CHOICES, TranslationStatus
 from src.kana_hangul import hangul_for_kana, is_hangul_syllable
-from src.utils import replace_file
+from src.utils import read_json_to_rewrite, replace_file
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +177,13 @@ def load_dictionary(path: str) -> Dict[str, str]:
         return {str(source): str(target) for source, target in (data.get("terms") or {}).items()}
     except (OSError, ValueError, AttributeError, TypeError):
         return {}
+
+
+def dictionary_to_edit(path: str) -> Dict[str, str]:
+    """고쳐서 다시 저장할 사전. 파일이 있는데 읽지 못하면 OSError — 빈 사전으로 여기고 덮어쓰지 않게."""
+    data = read_json_to_rewrite(path)
+    terms = data.get("terms") if isinstance(data, dict) else None
+    return {str(source): str(target) for source, target in terms.items()} if isinstance(terms, dict) else {}
 
 
 def save_dictionary(path: str, terms: Dict[str, str]):

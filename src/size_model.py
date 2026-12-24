@@ -25,6 +25,10 @@ EM_PER_FONT_SIZE = 0.953
 _MIN_CROP_PX = 4
 
 
+def _size_model_batch():
+    return config.scaled_model_batch(BATCH)
+
+
 class _SizeNet(nn.Module):
     def __init__(self):
         super().__init__()
@@ -80,9 +84,12 @@ class SizeModel:
         """조각마다 (원문 글자 칸 크기 px, 획 두께 ÷ 글자 칸). 너무 작은 조각은 (None, None)."""
         out = [(None, None)] * len(crops)
         todo = [i for i, c in enumerate(crops) if c is not None and min(c.size) >= _MIN_CROP_PX]
+        BATCH = _size_model_batch() if todo else 1
         if not todo:
             return out
         table = torch.from_numpy(_NORMALIZED).to(self.device)
+        if self.half:
+            table = table.half()
         for start in range(0, len(todo), BATCH):
             chunk = todo[start:start + BATCH]
             # 한 묶음의 바탕을 한 번만 만들고 장치로는 화소당 한 바이트만 보낸다.
@@ -92,7 +99,7 @@ class SizeModel:
             x = table.index_select(0, indices).view(-1, 1, SIZE, SIZE).repeat(1, 3, 1, 1)
             del indices
             with torch.inference_mode():
-                size_logs, weight_logs = self.net(x.half() if self.half else x)
+                size_logs, weight_logs = self.net(x)
             for i, value, weight, scale in zip(chunk, size_logs.float().cpu().numpy(), weight_logs.float().cpu().numpy(), scales):
                 out[i] = (float(np.exp(value)) / scale, float(np.exp(weight)))
         return out

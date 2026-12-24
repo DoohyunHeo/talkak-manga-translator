@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shutil
+import time
 from dataclasses import dataclass, field, fields
 from enum import Enum
 from threading import RLock
@@ -444,8 +445,18 @@ class PipelineConfig:
         """설정을 JSON 파일로 저장합니다. 예전처럼 모든 값을 담은 파일은 처음 한 번 .bak으로 남긴다."""
         path = path or CONFIG_PATH
         _backup_full_config(path)
-        with open(path, 'w', encoding='utf-8') as f:
-            json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
+        tmp_path = path + ".tmp"
+        with _CONFIG_LOCK:  # 다 쓴 뒤에 바꿔치기한다 — 쓰는 도중에 멈춰도 있던 설정이 깨지지 않게
+            with open(tmp_path, 'w', encoding='utf-8') as f:
+                json.dump(self.to_dict(), f, ensure_ascii=False, indent=2)
+            for left in range(19, -1, -1):
+                try:
+                    os.replace(tmp_path, path)
+                    break
+                except PermissionError:  # 다른 프로그램이 설정 파일을 잠깐 열어 둔 때
+                    if not left:
+                        raise
+                    time.sleep(0.05)
 
     def update_from_dict(self, d: dict):
         """딕셔너리에서 사용자 설정만 읽어 현재 설정에 반영합니다 (그 밖의 값은 코드 고정값)."""
@@ -529,6 +540,21 @@ def _get_config() -> PipelineConfig:
             if "_config" not in globals():
                 _config = _load_config()
             return _config
+
+
+def scaled_model_batch(base: int) -> int:
+    """기존 배율을 고정 모델 묶음의 상한에도 적용한다."""
+    if type(base) is not int or base < 1:
+        raise ValueError("모델 묶음의 상한은 양의 정수여야 합니다")
+    settings = globals()
+    chosen = settings["BATCH_SCALE"] if "BATCH_SCALE" in settings else _get_config().BATCH_SCALE
+    try:
+        scale = int(chosen)
+    except (TypeError, ValueError, OverflowError):
+        scale = PipelineConfig.BATCH_SCALE
+    if scale not in BATCH_SCALES:
+        scale = PipelineConfig.BATCH_SCALE
+    return max(1, base * scale // 100)
 
 
 def typeset_settings():

@@ -235,6 +235,9 @@ class MangaTranslationPipeline:
         """출력 폴더의 체크포인트를 열고 입력 그림 지문을 맞춘다 — 내용이 바뀐 입력은 알린다(새로 번역이면 알리지 않는다)."""
         ckpt = CheckpointManager(self.output_dir, config.INPUT_DIR)
         ckpt.load_or_create(len(image_paths), restart=mode == RunMode.FRESH)
+        if mode == RunMode.FRESH:  # 지문을 맞추기 전에 비운다 — 바뀐 쪽이 있으면 읽을 수 없는 대사집을 읽다가 멈춘다
+            logger.info("새로 번역: 기존 대사집은 백업하고 처음부터 시작합니다.")
+            ckpt.reset_for_new_run()
         changed = ckpt.sync_input_fingerprints(image_paths)
         if changed and mode != RunMode.FRESH:
             self.callback(ProgressEvent(
@@ -249,9 +252,6 @@ class MangaTranslationPipeline:
         """(식자할 쪽, 책 전체 쪽). 식자만 다시와 줄바꿈 다듬기는 저장된 대사집을, 그 밖에는 1단계(읽기·번역)를 돌려 얻는다.
         저장된 번역이 없거나, 줄바꿈 다듬기가 표시를 받지 못했거나 멈췄으면 알리고 None."""
         if mode in (RunMode.RESUME, RunMode.FRESH):
-            if mode == RunMode.FRESH:
-                logger.info("새로 번역: 기존 대사집은 백업하고 처음부터 시작합니다.")
-                ckpt.reset_for_new_run()
             all_page_data = self.pass1_stage.run(image_paths, ckpt=ckpt)
             return all_page_data, all_page_data
         rebreak = mode == RunMode.REBREAK

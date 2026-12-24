@@ -99,6 +99,7 @@ class CheckpointManager:
         self.meta_path = os.path.join(output_dir, META_FILENAME)
         self.json_path = os.path.join(output_dir, "translation_data.json")
         self._meta: Optional[dict] = None
+        self._input_names = set()  # 이번 실행에서 지문을 확인한 쪽
 
     def load_or_create(self, total_images: int, restart: bool = False) -> dict:
         """기존 체크포인트를 로드하거나 새로 생성합니다.
@@ -211,7 +212,9 @@ class CheckpointManager:
                 p for p in self._meta.get("pass2_completed_pages", []) if p not in pending
             ]
             self._meta["pass2_complete"] = False
-        self._meta["page_fingerprints"] = current
+        # 지금 폴더에 없는 쪽의 지문도 남긴다 — 다른 그림을 같은 이름으로 다시 넣으면 옛 번역을 쓰지 않게
+        self._meta["page_fingerprints"] = {**stored, **current}
+        self._input_names = set(current)
         self._meta["input_dir"] = self.input_dir
         self._save_meta()
         return changed
@@ -219,7 +222,8 @@ class CheckpointManager:
     @property
     def page_fingerprints(self):
         """이번 실행 시작 때 확인한 입력 지문 사본. 판정에서 같은 원고를 두 번 읽지 않는다."""
-        return dict(self._meta.get("page_fingerprints") or {})
+        return {name: fingerprint for name, fingerprint in (self._meta.get("page_fingerprints") or {}).items()
+                if name in self._input_names}
 
     # --- Pass 1 ---
 

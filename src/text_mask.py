@@ -42,7 +42,7 @@ def _tiles(h, w):
 
 
 class TextMaskModel:
-    """글자 조각 여러 개를 16장씩 묶어 한 번에 본다 (묶어도 한 장씩 볼 때와 마스크가 같다)."""
+    """글자 조각 여러 개를 한 번에 본다. 기본 묶음은 16장이다."""
 
     BATCH = 16
 
@@ -69,8 +69,11 @@ class TextMaskModel:
                 local = p[oy:oy + nh, ox:ox + nw]
                 masks.append(cv2.resize(local, (w, h), interpolation=cv2.INTER_NEAREST) > 0)
 
-        for start in range(0, len(images), self.BATCH):
-            group = images[start:start + self.BATCH]
+        from src.config import scaled_model_batch
+
+        batch_size = scaled_model_batch(self.BATCH) if len(images) else self.BATCH
+        for start in range(0, len(images), batch_size):
+            group = images[start:start + batch_size]
             places = []
             # 한 묶음에 한 번만 할당하고 패딩과 크기 조절 결과를 그 자리에 쓴다.
             host = torch.empty((len(group), self.size, self.size, 3), dtype=torch.uint8,
