@@ -5,8 +5,8 @@ from typing import List
 import numpy as np
 from src import config, page_consistency, typeset_qa
 from src.text_layout import (
-    plan_freeform_text, is_light_text, reads_no_worse, rewrap_horizontal_at_size, seam_wrap_at_size, short_word_split,
-    horizontal_candidate, piece_line_end, GROW_MIN_GAIN, PIECE_GAP_RATIO,
+    plan_freeform_text, is_light_text, reads_no_worse, rewrap_horizontal_at_size, ruins_word, seam_wrap_at_size,
+    horizontal_candidate, least_across, piece_line_end, GROW_MIN_GAIN, PIECE_GAP_RATIO,
 )
 from src.text_renderer import compose_text_layer, measure_text, measure_vertical_text
 from src.fit_boundaries import GROWTH, READING, REFLOW, SPLIT_GROWTH, worsens_breaks
@@ -22,8 +22,8 @@ from src.bubble_jobs import (
     OUTLINE_MARGIN_RATIO, TextJob, ref_cap, rewrap_allowed, text_extent, is_emphasis, logger,
     page_dialogue_px,
 )
-from src.freeform_jobs import freeform_neighbors, freeform_setup, multi_column_caption
-from src.job_finalize import finalize_job
+from src.freeform_jobs import freeform_neighbors, freeform_setup
+from src.job_finalize import finalize_job, loses_to_column
 from src.screen_line_geometry import (
     SCREEN_SIZE_RATIO as _SCREEN_SIZE_RATIO,
     filter_screen_groups, screen_pair_geometry,
@@ -43,19 +43,17 @@ def unify_joined_directions(page_data, jobs, page_gray=None, joined=None):
             continue
         leader = max(members, key=lambda job: box_area(job.element.text_box))
         if leader.plan.vertical:
-            continue  # 가로 조각을 세로 조각 따라 세로로 바꾸지 않는다 — 조각마다 혼자서 구제 시험을 치렀다
+            continue  # 가로 조각을 세로 조각 따라 세로로 바꾸지 않는다 — 조각마다 혼자서 방향을 골랐다
         for job in members:
             if not job.plan.vertical or job.fixed_size:
                 continue
             text, size = horizontal_candidate(job.element, job.target_width, job.target_height,
                                               job.font_path, job.style)
-            # 짧은 말을 글자 하나씩 끊는 가로는 쓰지 않는다 — 세로 구제가 이 끊김을 피하려고 세로를 고른 조각이다
-            upright_size = job.choice_size or job.plan.font_size
-            if size < _JOINED_SWITCH_MIN * upright_size or short_word_split(job.element, text) is not None:
+            # 낱말을 망가뜨리는 가로는 쓰지 않는다 — 그 끊김을 피하려고 세로를 고른 조각이다
+            if size < _JOINED_SWITCH_MIN * job.plan.font_size or ruins_word(job.element, text):
                 continue
             # 자리는 세로 계획이 놓인 기준점 그대로
-            job.plan = replace(job.plan, text=text, font_size=size, vertical=False, vertical_column_height=None,
-                               align="center", anchor="mm")
+            job.plan = replace(job.plan, text=text, font_size=size, vertical=False, align="center", anchor="mm")
 
 
 # 말풍선 보통 대사는 지금 크기보다 최대 12% 큰 크기를 먼저 해 본다 — 안쪽 영역(여백 포함)에 들어가고 어절 끊김·붙일 짝
@@ -399,9 +397,7 @@ _APART_SHRINK_FLOOR = 0.85
 
 def _fits_plan(job, plan):
     if plan.vertical:
-        width, height = measure_vertical_text(plan.text, plan.font_path, int(plan.font_size), plan.style,
-                                              max_column_height=plan.vertical_column_height,
-                                              max_columns=plan.vertical_columns)
+        width, height = measure_vertical_text(plan.text, plan.font_path, int(plan.font_size), plan.style)
     else:
         width, height = measure_text(plan.text, plan.font_path, int(plan.font_size), plan.style)
     return width <= job.target_width and height <= job.target_height
@@ -485,7 +481,8 @@ def unify_attached_sizes(page_data, jobs, img_size, joined=()):
     """맞닿은 말풍선 무리마다 크기 하나로 — 쪽 보통 대사 크기 쪽으로, 모두 들어가는 가장 큰 크기. 무리(말풍선 번호들)를 돌려준다.
 
     joined(붙은 말풍선 무리들 — joined_bubble_groups) 가운데 하나에 다 드는 무리는 한 말풍선 안의 글 덩어리들이라 줄이는
-    한도가 깊고(_ATTACHED_SHRINK_FLOOR · _SPEECH_SHRINK_FLOOR), 서로 다른 말풍선의 무리는 얕다(_APART_SHRINK_FLOOR)."""
+    한도가 깊고(_ATTACHED_SHRINK_FLOOR · _SPEECH_SHRINK_FLOOR), 서로 다른 말풍선의 무리는 얕다(_APART_SHRINK_FLOOR).
+    폭에 막혀 작아진 글(TextJob.yielded)은 나머지를 맞춘 크기를 따르기만 한다."""
     by_index = {job.index: job for job in jobs}
 
     def linked(i, j):
@@ -507,7 +504,7 @@ def unify_attached_sizes(page_data, jobs, img_size, joined=()):
     if not groups:
         return groups
     usual = [int(job.plan.font_size) for job in jobs
-             if not job.emphasis and not job.plan.vertical
+             if not job.emphasis and not job.plan.vertical and not job.yielded
              and job.element.font_style in ("standard", "semibold", "narration")]
 
     def current_render(job):
@@ -520,7 +517,9 @@ def unify_attached_sizes(page_data, jobs, img_size, joined=()):
         members = [by_index[i] for i in group]
         sizes = [int(job.plan.font_size) for job in members]
         for job, size in zip(members, sizes):
-            job.natural_size = size  # 맞추기 전 크기 — 검수 뒤 다시 맞출 때(match_attached_finals) 줄이는 한도의 기준
+            # 맞추기 전 크기 — 검수 뒤 다시 맞출 때(match_attached_finals) 줄이는 한도의 기준. 폭에 막혀 이미 작아진 글은 세로로
+            # 들어가던 크기로 센다
+            job.natural_size = int(job.upright.plan.font_size) if job.yielded else size
             job.natural_plan = job.plan  # 맞추기 전 계획 — 짝이 세로로 바뀌면 여기서 다시 맞춘다 (regrow_after_upright)
         # 한 붙은 무리(한 말풍선 안의 글 덩어리들)면 크기를 꼭 맞추고, 서로 다른 말풍선이면 덜 줄인다
         together = any(set(group) <= set(found) for found in joined)
@@ -528,6 +527,8 @@ def unify_attached_sizes(page_data, jobs, img_size, joined=()):
                                         else (_APART_SHRINK_FLOOR, _APART_SHRINK_FLOOR))
         for job in members:
             job.shrink_floor = speech_floor  # 검수 뒤 다시 맞출 때(match_attached_finals)도 같은 한도를 쓴다
+        members = [job for job in members if not job.yielded] or members
+        sizes = [int(job.plan.font_size) for job in members]
         low, high = min(sizes), max(sizes)
         if low == high:
             continue
@@ -645,6 +646,26 @@ def regrow_after_upright(jobs, finalized, groups, turned, img_size, report):
             finalized[k] = finalize_job(job, img_size, [r for n, r in enumerate(finalized) if n != k], report)
 
 
+def settle_uprights(jobs, finalized, img_size, report):
+    """한 단 세로로 고른 말풍선 글을 끝내 그려질 크기로 가로 일감(TextJob.across)과 다시 견줘, 가로가 밀리지 않으면 가로로
+    되돌린다. 크기 맞추기와 상한은 방향을 고른 뒤에 와서, 세로까지 옆 글만큼 줄면 글씨를 크게 지키려고 세로로 쓴 까닭이 없어진다.
+    가로도 세로가 맞춰진 크기까지만 쓴다."""
+    for k, job in enumerate(jobs):
+        across, column = job.across, int(finalized[k].plan.font_size)
+        if across is None or across.plan.font_size < least_across(column, job.entry_size):
+            continue
+        tilt_bubble_plans([across])
+        across.plan, across.rendered = _plan_at(across, min(int(across.plan.font_size), column)), None
+        trial = typeset_qa.PageTypesetReport()
+        rendered = finalize_job(across, img_size, finalized[:k] + finalized[k + 1:], trial)
+        row = trial.elements[-1]
+        at = next(i for i, e in enumerate(report.elements) if e.kind == "bubble" and e.index == job.index)
+        now, then = row.final, report.elements[at].final  # 테두리를 넘은 만큼은 loses_to_column이 줄인 크기로 센다
+        if (now.clipped_px + now.collision_px <= then.clipped_px + then.collision_px
+                and not loses_to_column(across, rendered, row, column, img_size)):
+            jobs[k], finalized[k], report.elements[at] = across, rendered, row
+
+
 # 검수가 무리 가운데 하나만 더 줄였으면(테두리·겹침을 고치느라) 나머지도 그 크기로 다시 검수한다 (최대 _MATCH_ROUNDS번)
 _MATCH_ROUNDS = 2
 
@@ -654,7 +675,7 @@ def match_attached_finals(jobs, finalized, groups, img_size, report):
     for group in groups:
         for _ in range(_MATCH_ROUNDS):
             sizes = {i: int(finalized[position[i]].plan.font_size) for i in group}
-            size = min(sizes.values())
+            size = min([size for i, size in sizes.items() if not jobs[position[i]].yielded] or sizes.values())
             changed = False
             for i, current in sizes.items():
                 k = position[i]
@@ -717,13 +738,13 @@ def _same_source_size(a, b):
     return same_size_px(a, b) or same_size_px(a, b, source=lambda e: float(e.judged_size or e.font_size or 0))
 
 
-def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=(), *, page_gray=None, line_flow=None):
+def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=(), *, page_gray=None, line_flow=None, follow=None):
     """같은 칸 말풍선 밖 평문 무리와 한 글씨로 쓴 큰 글씨 무리(lettering — unify_panel_lettering)마다 가장 작은 식자 크기로 —
     ({번호: 크기}, 빈 바탕으로 더 넓혀 키울 글 번호). 평문 무리에서 저만 자리에 막힌 글은 따로 둔다 (_panel_size). 가로 글은
     가로 글끼리, 세로 글은 세로 글끼리. 한 줄에서 갈라 낸 조각은 줄 단위로 정한 크기(line_flow)로 견준다. 세로획까지 보아 굵게 올린
-    글(raise_by_stem)은 올리기 전 글씨체가 평문이면 평문처럼 맞춘다 — 굵기만 바뀌고 나란히 놓인 글의 크기가 벌어지지
+    글(settle_outside_voices)은 올리기 전 글씨체가 평문이면 평문처럼 맞춘다 — 굵기만 바뀌고 나란히 놓인 글의 크기가 벌어지지
     않게. 같은 까닭으로 더 넓혀 키우는 것도 무리가 함께 커질 때만 하고, 맞출 무리가 없는 글은 원문 크기가 같은 글이 한 칸에
-    없을 때만 한다."""
+    없을 때만 한다. follow(page_drawer._column_follow)는 곁의 세로 글을 따라 세로로 쓸 글 — 그릴 때와 같은 방향의 크기로 견준다."""
     texts = page_data.freeform_texts
     # 같은 칸의 글씨와 평문 모두 보조 머리말을 빼고 최소 크기를 정한다.
     def eligible(i):
@@ -747,7 +768,7 @@ def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=(), *, page_
     def planned_look(i, grow=True):
         element, font_path, style = freeform_setup(img_pil, texts[i], dialogue_px)
         plan, geometry = plan_freeform_text(element, [], img_size, font_path, style, page_gray=page_gray, grow=grow,
-                                            **freeform_neighbors(page_data, i))
+                                            follow=(follow or {}).get(i), **freeform_neighbors(page_data, i))
         if plan.vertical and geometry.grown_from:
             return planned_look(i, grow=False)
         return plan, (element, geometry, font_path, style)
@@ -767,10 +788,7 @@ def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=(), *, page_
                 planned[False][i] = line_flow[i][3]
                 continue
             plan, looks[i] = planned_look(i)
-            element, _, font_path, style = looks[i]
-            # 여러 단으로 살릴 긴 세로 캡션은 살린 뒤의 크기로 견준다 — 한 단일 때의 작은 크기에 같은 칸 글이 끌려 내려가지 않게
-            rescued = multi_column_caption(element, plan, font_path, style, dialogue_px)
-            planned[bool(plan.vertical)][i] = int(rescued[1] if rescued is not None else plan.font_size)
+            planned[bool(plan.vertical)][i] = int(plan.font_size)
         for same_direction in planned.values():
             if len(same_direction) < 2:
                 continue
@@ -793,7 +811,8 @@ def apply_dialogue_consistency(jobs: List[TextJob], img_size, report):
     이탈·다른 말풍선 글자와의 겹침 중 하나라도 조정 전보다 늘면 그 제안은 버린다.
     렌더 결과는 job.rendered에 캐시해 검수 단계가 재사용한다.
     """
-    pool = [job for job in jobs if not job.fixed_size]  # 크기를 정한 줄은 맞추지 않는다 (겹침 검사에는 그대로 든다)
+    # 크기를 정한 줄과 폭에 막혀 작아진 글은 맞추지 않는다 (겹침 검사에는 그대로 든다)
+    pool = [job for job in jobs if not job.fixed_size and not job.yielded]
     if len(pool) < page_consistency.MIN_SAMPLES:
         return
     by_index = {job.index: job for job in jobs}  # 빈 말풍선이 걸러져도 원래 말풍선 번호로 보고

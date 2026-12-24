@@ -237,7 +237,8 @@ def source_strip(gray, box, angle):
     return Frame(rect, cols-4, rows-4, angle, tuple(target), (inside, *rect[:2]))
 
 
-_SLAT_ASPECT = 1.5     # 바로 세운 글의 높이가 폭의 이 배 이상일 때만 세로 한 줄로 본다
+_SLAT_ASPECT = 1.5     # 바로 세운 글의 높이가 폭의 이 배 이상이고
+_SLAT_COLUMN = 1.5     # 폭이 글자 크기의 이 배 미만일 때만 세로 한 줄로 본다
 _SLAT_REACH = 0.5      # 글 양옆에서 판의 테두리를 찾는 거리 ÷ 글자 크기
 _SLAT_INSET = 0.15     # 글 상자가 테두리를 품은 만큼 안쪽부터 찾는다 (글 폭에 대한 비율)
 _SLAT_DARK = 110       # 이보다 어두운 곳이 테두리다
@@ -253,7 +254,7 @@ def leaning_slat(gray, box, size, angle):
     w, h, lean = r-x, b-y, math.radians(abs(angle))
     c, s = math.cos(lean), math.sin(lean)
     width, height = (w*c - h*s) / (c*c - s*s), (h*c - w*s) / (c*c - s*s)
-    if width < 1 or height < _SLAT_ASPECT * width:
+    if width < 1 or width >= _SLAT_COLUMN * size or height < _SLAT_ASPECT * width:
         return None
     reach, inset = max(6, round(_SLAT_REACH * size)), round(_SLAT_INSET * width)
     center = (x+r)/2, (y+b)/2

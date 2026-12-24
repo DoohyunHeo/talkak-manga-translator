@@ -380,12 +380,16 @@ _OUTLINE_CLEAN = 0.9
 _RULED_LINE = 0.95
 _RULED_BAND = 4
 _RULED_DARK = 0.5
+# 쪽 끝에 잘린 상자는 잘린 변에 테두리 선이 없다 — 쪽의 끝도 테두리 선으로 보고, 쪽 둘레에 이 폭의 어두운 띠를 두른 그림에서 잰다
+_PAGE_RIM = 12
 
 
 def caption_boxes(gray, bubble_boxes, text_boxes):
     """쪽의 말풍선마다 네모 해설 상자인가 (gray: 원본 흑백 쪽) — [2: 조건을 다 채운 상자(is_caption_box), 1: 이어 붙었거나 테두리가
     조금 거친 상자, 바탕이 희지 않거나 글자로 가득 찬 상자, 0: 아님]. 1은 2가 있는 쪽에서만 찾는다 — 한 쪽의 해설 상자가 서로
     다른 글꼴로 갈리지 않게 맞추는 데 쓴다."""
+    gray = cv2.copyMakeBorder(gray, _PAGE_RIM, _PAGE_RIM, _PAGE_RIM, _PAGE_RIM, cv2.BORDER_CONSTANT, value=0)
+    bubble_boxes, text_boxes = ([[v + _PAGE_RIM for v in box[:4]] for box in boxes] for boxes in (bubble_boxes, text_boxes))
     found = [2 if is_caption_box(gray, box, text) else 0 for box, text in zip(bubble_boxes, text_boxes)]
     if not any(found) or all(found):
         return found

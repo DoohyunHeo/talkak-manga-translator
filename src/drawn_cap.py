@@ -74,8 +74,7 @@ def _shrink(job, rendered, cap, img_size, others, report, preferred=None):
     for size in sizes:
         for plan in _plans(job, size):
             if job.kind == "freeform":
-                plan = job_finalize.place_freeform_variant(
-                    job, plan.text, size, plan.vertical, plan.vertical_column_height, plan.vertical_columns)
+                plan = job_finalize.place_freeform_variant(job, plan.text, size, plan.vertical)
             trial = typeset_qa.PageTypesetReport()
             new = finalize_job(replace(job, plan=plan), img_size, others, trial)
             row = trial.elements[-1]
@@ -154,7 +153,7 @@ def _try_larger(job, finalized, k, gain, img_size, row):
 
 def cap_bubbles(jobs, finalized, groups, img_size, report):
     """말풍선 글을 상한 안으로 줄인다. 같은 크기로 맞춘 무리(groups)는 모두의 판정 크기를 지킬 수 있으면 함께 줄이고,
-    끝에 무리의 크기를 다시 맞춘다."""
+    끝에 무리의 크기를 다시 맞춘 뒤, 그 크기로 방향을 다시 견준다 (settle_uprights)."""
     limits = {j.index: _limit(report.page, j, r) for j, r in zip(jobs, finalized)}
     preferred = {}
     sizes = {j.index: r.plan.font_size for j, r in zip(jobs, finalized)}
@@ -172,6 +171,7 @@ def cap_bubbles(jobs, finalized, groups, img_size, report):
             finalized[k] = _shrink(job, finalized[k], limits[job.index][1], img_size, others, report,
                                    preferred.get(job.index))
     page_sizes.match_attached_finals(jobs, finalized, groups, img_size, report)
+    page_sizes.settle_uprights(jobs, finalized, img_size, report)
     _recover_space(jobs, finalized, groups, sizes, img_size, report)
 
 

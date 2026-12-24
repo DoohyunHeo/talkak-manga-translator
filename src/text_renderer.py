@@ -1000,16 +1000,10 @@ def _vertical_forms(text: str) -> str:
     return _VERTICAL_PERIOD.sub("．", _VERTICAL_COMMA.sub("，", text))
 
 
-def has_corner_marks(text: str) -> bool:
-    """세로로 쓰면 한 칸을 다 쓰지 않는 부호(글자 칸의 오른쪽 위에 놓일 쉼표·마침표, 낫표)가 든 글인지."""
-    short = VERTICAL_CORNER_MARKS | _VERTICAL_OPENERS | _VERTICAL_CLOSERS
-    return any(ch in short for ch in _vertical_forms(text or ""))
-
-
 @contextlib.contextmanager
 def full_cell_marks():
-    """이 안에서 재는 세로 글은 쉼표·마침표·낫표가 글자 한 칸을 다 쓴다. 가로로 쓸지 세로로 쓸지를 고를 때의 잣대다 — 부호 칸을
-    줄여 얻는 크기는 세로를 고를 까닭이 아니다. 그릴 글을 맞출 때는 쓰지 않는다."""
+    """이 안에서 재는 세로 글은 쉼표·마침표·낫표가 글자 한 칸을 다 쓴다. 말풍선 밖 글을 세로로 쓸지 고를 때의 잣대다 — 넘쳐도 되는
+    자리라, 부호 칸을 줄여 얻는 크기로는 세로를 고르지 않는다. 그릴 글을 맞출 때는 쓰지 않는다."""
     token = _FULL_CELL_MARKS.set(True)
     try:
         yield
@@ -1120,144 +1114,29 @@ def _vertical_slot(token, font_path, font_size, style, slots):
     return value
 
 
-def _single_column_measurement(text, font_path, font_size, style, max_column_height, max_columns):
-    # 문단 하나·한 단 상한·탈락할 공백 없음이면, 분할하더라도 맨 끝에서 같은 순서의 단 하나로 합쳐진다.
-    if (_VERTICAL_WORK.get() is None or type(max_columns) is not int or max_columns != 1
-            or type(text) is not str or '\n' in text or type(font_size) is not int
-            or (max_column_height is not None and
-                (type(max_column_height) not in (int, float)
-                 or (type(max_column_height) is float and not math.isfinite(max_column_height))))):
-        return None
+def _layout_vertical_columns(text: str, font_path: str, font_size: int, style: TextStyle):
+    """세로쓰기 단(컬럼) 레이아웃 — (단 목록, 단별 폭, 단별 높이, 단 사이 간격). 각 단은 (토큰, 폭, 높이, 회전 여부)의 목록이다.
+
+    세로 글은 한 단이다. 자리에 안 들어가면 부르는 쪽이 크기를 줄이거나 가로로 쓴다 — 줄바꿈이 든 글(번역 고치기에서
+    나눈 줄)만 그 자리에서 단을 나눠 오른쪽에서 왼쪽으로 놓는다 (renderer가 처리)."""
     paragraphs, slots = _vertical_inputs(text, font_path, font_size, style)
-    tokens = next(iter(paragraphs))
-    if not tokens:
-        return 0.0, 0.0, 0
-    if any(token.isspace() for token in tokens):
-        return None
-    measured = [_vertical_slot(token, font_path, font_size, style, slots) for token in tokens]
-    width = max((w for w, _, _ in measured if w > 0), default=font_size)
-    return sum((width,)) + (font_size * _VERTICAL_COLUMN_GAP_RATIO) * 0, sum(h for _, h, _ in measured), 1
-
-
-def _layout_vertical_columns(
-    text: str,
-    font_path: str,
-    font_size: int,
-    style: TextStyle,
-    max_column_height: Optional[float] = None,
-    max_columns: Optional[int] = None,
-):
-    """세로쓰기 단(컬럼) 레이아웃을 계산합니다.
-
-    - '\n'은 강제 단 나눔 — 단 수 상한(max_columns)보다 많아도 그 수만큼은 단을 나눈다.
-    - max_column_height를 넘으면 새 단으로 넘어간다 (행두 금칙 문자는 이전 단에 붙임).
-    - 단은 오른쪽에서 왼쪽으로 읽는 순서로 배치된다 (renderer가 처리).
-
-    반환값: (단 목록, 단별 폭, 단별 높이, 단 사이 간격).
-        각 단은 (토큰, 폭, 높이, 회전 여부)의 목록이다.
-    """
-    gap = font_size * _VERTICAL_COLUMN_GAP_RATIO
-    columns: List[List[Tuple[str, float, float, bool]]] = []
-    forced = 0  # '\n'으로 나뉜 단 수
-    paragraph_ends: List[int] = []
-
-    paragraphs, slots = _vertical_inputs(text, font_path, font_size, style)
-    for tokens in paragraphs:
-        if not tokens:
-            continue
-        forced += 1
-        current: List[Tuple[str, float, float, bool]] = []
-        current_h = 0.0
-        for token in tokens:
-            w, h, rotate = _vertical_slot(token, font_path, font_size, style, slots)
-            overflows = (
-                max_column_height is not None
-                and current
-                and current_h + h > max_column_height
-            )
-            if overflows and token in LINE_HEAD_FORBIDDEN:
-                # 행두 금칙: 새 단의 머리에 못 오는 문자는 현재 단 끝에 붙인다.
-                overflows = False
-            if overflows and token.isspace():
-                # 단 머리 공백은 의미가 없으므로 단을 넘기면서 버린다.
-                columns.append(current)
-                current, current_h = [], 0.0
-                continue
-            if overflows:
-                columns.append(current)
-                current, current_h = [], 0.0
-            current.append((token, w, h, rotate))
-            current_h += h
-        if current:
-            columns.append(current)
-        paragraph_ends.append(len(columns))
-
-    limit = max(max_columns, forced) if max_columns is not None and max_columns > 0 else None
-    if limit is not None and len(columns) > limit:
-        # 각 문단에 단 하나를 남겨 두고, 초과분은 같은 문단의 마지막 단에만 합친다.
-        merged: List[List[Tuple[str, float, float, bool]]] = []
-        start = 0
-        for index, end in enumerate(paragraph_ends):
-            reserve = forced - index - 1
-            budget = limit - len(merged) - reserve
-            if end - start <= budget:
-                merged.extend(columns[start:end])
-            else:
-                last = start + budget - 1
-                merged.extend(columns[start:last])
-                tail: List[Tuple[str, float, float, bool]] = []
-                for col in columns[last:end]:
-                    tail.extend(col)
-                merged.append(tail)
-            start = end
-        columns = merged
-
-    col_widths = [
-        max((w for _, w, _, _ in col if w > 0), default=font_size)
-        for col in columns
-    ]
+    columns = [[(token, *_vertical_slot(token, font_path, font_size, style, slots)) for token in tokens]
+               for tokens in paragraphs if tokens]
+    col_widths = [max((w for _, w, _, _ in col if w > 0), default=font_size) for col in columns]
     col_heights = [sum(h for _, _, h, _ in col) for col in columns]
-    return columns, col_widths, col_heights, gap
+    return columns, col_widths, col_heights, font_size * _VERTICAL_COLUMN_GAP_RATIO
 
 # 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
 layout_vertical_columns = _layout_vertical_columns
 
 
-def measure_vertical_block(
-    text: str,
-    font_path: str,
-    font_size: int,
-    style: TextStyle = None,
-    max_column_height: Optional[float] = None,
-    max_columns: Optional[int] = None,
-) -> Tuple[float, float, int]:
-    """세로쓰기 블록의 (총너비, 최대단높이, 단 수)를 계산합니다."""
-    if style is None:
-        style = DEFAULT_STYLES["standard"]
-    measured = _single_column_measurement(text, font_path, font_size, style, max_column_height, max_columns)
-    if measured is not None:
-        return measured
+def measure_vertical_text(text: str, font_path: str, font_size: int, style: TextStyle = None) -> Tuple[float, float]:
+    """세로쓰기 블록의 (width, height)를 측정합니다. 쓸 글자가 없으면 (0, 0)."""
     columns, col_widths, col_heights, gap = _layout_vertical_columns(
-        text, font_path, font_size, style, max_column_height, max_columns
-    )
+        text, font_path, font_size, style or DEFAULT_STYLES["standard"])
     if not columns:
-        return 0.0, 0.0, 0
-    total_w = sum(col_widths) + gap * (len(columns) - 1)
-    total_h = max(col_heights)
-    return total_w, total_h, len(columns)
-
-
-def measure_vertical_text(
-    text: str,
-    font_path: str,
-    font_size: int,
-    style: TextStyle = None,
-    max_column_height: Optional[float] = None,
-    max_columns: Optional[int] = None,
-) -> Tuple[float, float]:
-    """세로쓰기 블록의 (width, height)를 측정합니다 (다단 포함)."""
-    w, h, _ = measure_vertical_block(text, font_path, font_size, style, max_column_height, max_columns)
-    return w, h
+        return 0.0, 0.0
+    return sum(col_widths) + gap * (len(columns) - 1), max(col_heights)
 
 
 def compose_vertical_text_layer(
@@ -1267,8 +1146,6 @@ def compose_vertical_text_layer(
     font_path: str,
     font_size: int,
     style: TextStyle = None,
-    max_column_height: Optional[float] = None,
-    max_columns: Optional[int] = None,
     angle: float = 0.0,
 ):
     """세로쓰기 블록 전체를 하나의 투명 레이어로 그린다. 페이지 이미지에는 합성하지 않는다.
@@ -1285,9 +1162,7 @@ def compose_vertical_text_layer(
     if style is None:
         style = DEFAULT_STYLES["standard"]
 
-    columns, col_widths, col_heights, gap = _layout_vertical_columns(
-        text, font_path, font_size, style, max_column_height, max_columns
-    )
+    columns, col_widths, col_heights, gap = _layout_vertical_columns(text, font_path, font_size, style)
     if not columns:
         cx, cy = int(center_x), int(center_y)
         return None, cx, cy, (cx, cy, cx, cy)

@@ -484,7 +484,7 @@ def _fit_piece(ground, gray, page, piece, previous, row, tallest, occupied, forc
         if font != plan.font_path or style.color != plan.style.color:
             return
         geometry = resolve_freeform_geometry(prepared, page_gray=gray, neighbors=occupied)
-        candidate = place_freeform_plan(prepared, geometry, piece.translated_text, size, False, None,
+        candidate = place_freeform_plan(prepared, geometry, piece.translated_text, size, False,
                                         font, style, [], ground.size)
         candidate = follow_rim(candidate, sized)
         pad = math.ceil(candidate.style.stroke_width)

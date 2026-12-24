@@ -24,19 +24,17 @@ from src.reading_order import panel_frame
 from src.text_renderer import page_vertical_work
 from src.data_models import AUTO_WEIGHT, PageData, TextElement
 from src.text_layout import (
-    place_freeform_plan, plan_freeform_text, is_column_box, resolve_freeform_geometry, rewrap_horizontal_at_size,
-    split_column,
+    DIRECTION_MIN_RATIO, place_freeform_plan, plan_freeform_text, is_column_box, resolve_freeform_geometry,
+    rewrap_horizontal_at_size,
 )
-from src.speech_groups import WEIGHT_STYLES, joined_bubble_groups, same_size_source, source_px
+from src.speech_groups import WEIGHT_STYLES, joined_bubble_groups, linked_groups, same_size_source, speech_px
 from src.font_strokes import OWN_WEIGHT_STYLES
 from src.freeform_groups import (
-    freeform_panels, keep_shouts_gothic, raise_by_stem, reclassify_outside_lettering, unify_freeform_faces,
-    unify_freeform_voices, unify_page_captions, unify_panel_lettering,
+    freeform_panels, reclassify_outside_lettering, settle_outside_voices, unify_panel_lettering,
 )
 from src.bubble_jobs import TextJob, rewrap_allowed, page_dialogue_px, plan_speech_bubbles
 from src.freeform_jobs import (
-    follow_rim, freeform_neighbors, freeform_setup, keep_source_rows, mark_rim_carriers, multi_column_caption,
-    settle_bare_rims,
+    follow_rim, freeform_neighbors, freeform_setup, keep_source_rows, mark_rim_carriers, settle_bare_rims,
 )
 from src.drawn_cap import cap_bubbles, cap_freeform
 from src.body_size import calibrated_freeform, match_bodies, restore_small_captions
@@ -47,7 +45,9 @@ from src.freeform_layers import source_layers
 from src.opening_emphasis import emphasize_openings
 from src.speech_lead import place_speech_leads
 from src.stroke_restore import restore_source_strokes
-from src.job_finalize import balance_final_ink, finalize_bubble, finalize_job
+from src.job_finalize import (
+    balance_final_ink, boundary_choices, boundary_reach, boundary_variants, finalize_bubble, finalize_job,
+)
 from src.alpha_contact import dark_background_ink_counts as _dark_background_ink_counts
 from src.glyph_metrics import freeform_body_angle, source_ink_middle
 from src.item_lines import split_item_lines
@@ -63,16 +63,15 @@ from src.page_sizes import (
 # 같은 칸에서 가까이 놓인 세로로 길쭉한 말풍선 밖 글들은 방향을 맞춘다 — 한 문장의 조각이 가로와 세로로 갈리면 다른 글처럼
 # 읽힌다. 따로 계획했을 때 세로로 쓰이는 글이 곁(상자 사이가 큰 쪽 글자 크기의 _COLUMN_NEAR_EM배 안)에 있으면, 세로가 가로
 # 크기의 _COLUMN_NEIGHBOR_RATIO배 이상일 때 따라 세로로 쓴다 (plan_freeform_text의 follow). 그 글과 글씨체·원문 글자 크기까지
-# 같으면(same_size_source — 나란히 선 한 묶음의 단) _COLUMN_SIBLING_RATIO배 이상일 때 따른다
+# 같으면(same_size_source — 나란히 선 한 묶음의 단) DIRECTION_MIN_RATIO배 이상일 때 따른다
 _COLUMN_NEAR_EM = 2.0
-_COLUMN_SIBLING_RATIO = 0.6
 _COLUMN_NEIGHBOR_RATIO = 0.9
 
 # 번역 고치기에서 정한 굵기 → 손글씨·장식 글씨의 획을 굵은 대사 쪽으로 키울 몫
 _WEIGHT_CHOICE_GAIN = {"standard": 0.0, "semibold": 0.5, "shouting": 1.0}
 
 
-def _column_follow(img_pil, page_data, bubble_text_rects, screen_rows, dialogue_px, page_gray, clean_gray):
+def _column_follow(img_pil, page_data, screen_rows, dialogue_px, page_gray):
     """{말풍선 밖 글 번호: 곁의 세로 글을 따라 세로로 쓸 크기 비율}."""
     texts = page_data.freeform_texts
     keys = [i for i, text in enumerate(texts)
@@ -83,31 +82,36 @@ def _column_follow(img_pil, page_data, bubble_text_rects, screen_rows, dialogue_
     shared = [i for i in keys if sum(1 for j in keys if panel[j] == panel[i]) > 1]
     img_size = (img_pil.width, img_pil.height)
 
-    def stands(i):
+    def stands(i, ratio=None):
         element, font_path, style = freeform_setup(img_pil, texts[i], dialogue_px)
-        plan, _ = plan_freeform_text(element, bubble_text_rects, img_size, font_path, style, page_gray=page_gray,
-                                     frame_gray=clean_gray, **freeform_neighbors(page_data, i))
+        plan, _ = plan_freeform_text(element, [], img_size, font_path, style, page_gray=page_gray,
+                                     frame_gray=page_gray, follow=ratio, **freeform_neighbors(page_data, i))
         return plan.vertical
 
     def near(i, j):
         a, b = texts[i].text_box, texts[j].text_box
         gap = max(a[0] - b[2], b[0] - a[2], a[1] - b[3], b[1] - a[3], 0.0)
-        return gap <= _COLUMN_NEAR_EM * max(source_px(texts[i]), source_px(texts[j]))
+        return gap <= _COLUMN_NEAR_EM * max(speech_px(texts[i]), speech_px(texts[j]))
 
-    upright = [i for i in shared if stands(i)]
-    follow = {}
-    for i in shared:
-        mates = [j for j in upright if j != i and panel[j] == panel[i] and near(i, j)]
-        if mates:
-            follow[i] = (_COLUMN_SIBLING_RATIO if any(same_size_source(texts[i], texts[j]) for j in mates)
-                         else _COLUMN_NEIGHBOR_RATIO)
+    upright = {i for i in shared if stands(i)}
+    follow = {i: _COLUMN_NEIGHBOR_RATIO for i in shared
+              if any(j != i and panel[j] == panel[i] and near(i, j) for j in upright)}
+    # 나란히 선 한 묶음의 단은 하나라도 세로면 모두 세로로, 따르지 못하는 단이 있으면 따로 정한다 — 몇 개만 따르면 한 묶음 안에서
+    # 방향이 갈린다
+    for group in linked_groups(shared, lambda i, j: (panel[i] == panel[j] and near(i, j)
+                                                     and same_size_source(texts[i], texts[j]))):
+        if upright & set(group):
+            follow.update(dict.fromkeys(group, DIRECTION_MIN_RATIO))
+        if not all(i in upright or i in follow and stands(i, follow[i]) for i in group):
+            for i in group:
+                follow.pop(i, None)
     return follow
 
 
 def _turn_freeform(element, plan, geometry, font_path, style, occupied, img_size):
     """줄바꿈을 유지하고 회전한 크기로 배치와 겹침을 다시 계산한다."""
     def place(size):
-        return place_freeform_plan(element, geometry, plan.text, size, False, None,
+        return place_freeform_plan(element, geometry, plan.text, size, False,
                                    font_path, style, occupied, img_size)
 
     turned = place(plan.font_size)
@@ -475,7 +479,7 @@ def _bounded_piece_strip_style(page_data, clean_gray, element, style):
 
 def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, finalized, report, clean_gray,
                          screen_sizes=None, screen_rows=(), line_flow=None, row_groups=(), around=(), geometries=None,
-                         grown=()):
+                         grown=(), follow=None):
     """번역된 말풍선 밖 글자를 계획·검수하고 페이지에 합성한다.
 
     겹침 회피 대상에 '이미 그린 프리텍스트'도 누적한다 — 효과음이 군집한
@@ -484,7 +488,7 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
     row_groups(split_staggered_texts)는 한 글에서 나눈 줄들 — 번역 고치기에서 돌리거나 옮긴 글이면 모두 제자리에
     맞춘 뒤 함께 돌리고 옮긴다.
     번역 고치기에서 글자 모양을 정한 글은 around(이웃 글의 렌더 결과)도 비켜 놓는다.
-    grown(panel_freeform_sizes)에 든 글은 빈 바탕으로 더 넓혀 키운다.
+    grown(panel_freeform_sizes)에 든 글은 빈 바탕으로 더 넓혀 키운다. follow(_column_follow)에 든 글은 곁의 세로 글을 따른다.
     그린 글은 finalized(이미 그린 글 목록)에, 검수 결과는 report에 덧붙인다.
     """
     if not any(text.translated_text for text in page_data.freeform_texts):
@@ -496,7 +500,6 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
     # 컷 경계 스캔용 그레이스케일 (가로 확장이 옆 칸/이미지 끝을 넘지 않게)
     page_gray = np.asarray(img_pil.convert("L"))
     dialogue_px = page_dialogue_px(page_data)
-    follow = _column_follow(img_pil, page_data, bubble_text_rects, screen_rows, dialogue_px, page_gray, clean_gray)
     group_of, waiting = {i: group for group in row_groups for i in group[0]}, {}
     for index, element in enumerate(page_data.freeform_texts):
         if not element.translated_text:
@@ -511,7 +514,7 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
             start, width = line_flow[index][:2]
             element = element.copy_with(text_box=[start, element.text_box[1], start + width, element.text_box[3]])
         plan, geometry = plan_freeform_text(element, occupied, img_size, font_path, style, page_gray=page_gray,
-                                            screen_row=index in screen_rows, follow=follow.get(index),
+                                            screen_row=index in screen_rows, follow=(follow or {}).get(index),
                                             frame_gray=clean_gray, source_middle=source_ink_middle(
                                                 page_data.image_rgb, background, element.text_box),
                                             grow=index in grown, **freeform_neighbors(page_data, index))
@@ -519,42 +522,31 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
             geometries[index] = geometry
         plan = follow_rim(plan, element)
         fixed = bool(element.size_choice)
-        rescued = None if fixed else multi_column_caption(element, plan, font_path, style, dialogue_px)
-        if not fixed and plan.vertical:
-            x1, _, x2, _ = element.text_box[:4]
-            split = split_column(element, plan, ((x2 - x1, plan.vertical_column_height or 0),))
-            rescued = split[:3] if split is not None else rescued
-        if rescued is not None:
-            columns, size, text = rescued
-            plan = follow_rim(place_freeform_plan(element, geometry, text, size, True, plan.vertical_column_height,
-                                                   font_path, style, occupied, img_size, columns=columns), element)
-        if fixed:  # 번역 고치기에서 정한 크기 — 가로는 그 크기로 다시 줄바꿈, 세로는 단 모양 그대로 크기만
+        if fixed:  # 번역 고치기에서 정한 크기 — 가로는 그 크기로 다시 줄바꿈, 세로는 크기만
             size = int(element.size_choice)
             if plan.vertical:
-                plan = place_freeform_plan(element, geometry, plan.text, size, True, plan.vertical_column_height,
-                                           font_path, style, occupied, img_size, columns=plan.vertical_columns)
+                plan = place_freeform_plan(element, geometry, plan.text, size, True, font_path, style, occupied, img_size)
             else:
                 wrapped = plan.text if not rewrap_allowed(element) else rewrap_horizontal_at_size(
                     element, geometry.target_width, geometry.target_height, font_path, style, size, in_bubble=False)[0]
-                plan = place_freeform_plan(element, geometry, wrapped, size, False, None, font_path, style,
+                plan = place_freeform_plan(element, geometry, wrapped, size, False, font_path, style,
                                            occupied, img_size)
             plan = follow_rim(plan, element)
         forced = None if fixed else (screen_sizes or {}).get(index)
         if index in (line_flow or {}) and not fixed and not plan.vertical:
             # 한 줄에서 갈라 낸 조각 — 줄 단위로 정한 크기 그대로 한 줄로
-            plan = follow_rim(place_freeform_plan(element, geometry, element.translated_text, forced, False, None,
+            plan = follow_rim(place_freeform_plan(element, geometry, element.translated_text, forced, False,
                                                    font_path, style, occupied, img_size), element)
             plan = settle_piece_height(plan, element)
         if forced is not None and forced < plan.font_size and not plan.vertical:
             # 한 줄이던 글줄은 작아져도 한 줄 그대로 둔다
             wrapped = plan.text if "\n" not in plan.text else rewrap_horizontal_at_size(
                 element, geometry.target_width, geometry.target_height, font_path, style, forced, in_bubble=False)[0]
-            plan = follow_rim(place_freeform_plan(element, geometry, wrapped, forced, False, None, font_path, style,
+            plan = follow_rim(place_freeform_plan(element, geometry, wrapped, forced, False, font_path, style,
                                                    occupied, img_size), element)
         elif forced is not None and forced < plan.font_size:
-            plan = follow_rim(place_freeform_plan(element, geometry, plan.text, forced, True, plan.vertical_column_height,
-                                                   font_path, style, occupied, img_size,
-                                                   columns=plan.vertical_columns), element)
+            plan = follow_rim(place_freeform_plan(element, geometry, plan.text, forced, True,
+                                                   font_path, style, occupied, img_size), element)
         if (not plan.vertical and index not in screen_rows and not element.line_box
                 and element.angle_choice is None and page_data.image_rgb is not None):
             angle = freeform_body_angle(page_data.image_rgb, background, element.text_box, element.angle)
@@ -1244,11 +1236,7 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     for i, text in enumerate(page_data.freeform_texts):
         if i not in screen_rows and text.font_style_reason == "pop_size_reference" and not text.user_edited:
             text.font_style = "pop"
-    keep_shouts_gothic(img_pil, page_data, skip=screen_rows)
-    unify_freeform_voices(img_pil, page_data, skip=screen_rows)
-    raise_by_stem(img_pil, page_data, skip=screen_rows)
-    unify_page_captions(page_data, skip=screen_rows)
-    unify_freeform_faces(img_pil, page_data, skip=screen_rows)
+    settle_outside_voices(img_pil, page_data, skip=screen_rows)
     lettering = unify_panel_lettering(img_pil, page_data)
     page_gray = np.asarray(img_pil.convert("L"))
     mark_source_rims(page_data, page_gray)
@@ -1260,7 +1248,9 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     joined = joined_bubble_groups(page_data.speech_bubbles, page_gray)
     bubble_jobs = plan_speech_bubbles(page_data, page_gray, skip_steps, trace, joined)
     unify_joined_directions(page_data, bubble_jobs, page_gray, joined)
-    grow_dialogue(bubble_jobs, dialogue_px)
+    # 한 단 세로 예비 일감도 함께 키운다 — 검수 뒤 방향을 다시 고를 때 가로와 세로를 끝내 그려질 크기로 견준다
+    spares = [job.upright for job in bubble_jobs if job.upright is not None and not job.plan.vertical]
+    grow_dialogue([*bubble_jobs, *spares], dialogue_px)
     grow_emphasis(bubble_jobs, dialogue_px, skip=screen_bubbles)
     grow_emphasis_at_seams(page_data, page_gray, bubble_jobs, dialogue_px, skip=screen_bubbles)
     apply_dialogue_consistency(bubble_jobs, img_size, report)
@@ -1273,8 +1263,9 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     line_flow = line_piece_flow(img_pil, page_data, {})
     screen_sizes = screen_group_sizes(img_pil, page_data, screen_groups, bubble_jobs, page_gray=page_gray,
                                       line_flow=line_flow)
+    follow = _column_follow(img_pil, page_data, screen_rows, dialogue_px, page_gray)
     panel_sizes, grown = panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering, page_gray=page_gray,
-                                              line_flow=line_flow)
+                                              line_flow=line_flow, follow=follow)
     for index, size in panel_sizes.items():
         screen_sizes[index] = min(size, screen_sizes.get(index, size))
     level_row_sizes(row_groups, line_flow, screen_sizes)
@@ -1305,7 +1296,7 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     framed = _draw_freeform_texts(
         img_pil, inpainted_image, page_data, bubble_text_rects, finalized, report, clean_gray=page_gray,
         screen_sizes=screen_sizes, screen_rows=screen_rows, line_flow=line_flow, row_groups=row_groups, around=around,
-        geometries=geometries, grown=grown,
+        geometries=geometries, grown=grown, follow=follow,
     )
 
     places = [("bubble", job.index) for job in bubble_jobs]
@@ -1378,97 +1369,6 @@ def draw_text_on_image(inpainted_image, page_data: PageData):
     image, _report = render_page_text(inpainted_image, page_data)
     return image
 
-def _boundary_choices(layer, ctx, blocked, edge, reach, limit):
-    """실제 잉크와 거리 지도를 겹쳐 이탈이 적은 가까운 자리부터 확인한다."""
-    import cv2
-
-    if layer.ink_bbox is None:
-        return
-    x, y, r, b = edge
-    l, t, u, v = layer.layer.getchannel("A").getbbox()
-    if u - l > r - x or v - t > b - y:
-        return
-    a = np.asarray(layer.layer.getchannel("A"))[t:v, l:u]
-    occupied = cv2.matchTemplate(blocked, (a > 0).astype(np.uint8), cv2.TM_CCORR)
-    forbidden = np.zeros_like(blocked)
-    if ctx.safe_rect:
-        left, top, right, bottom = ctx.safe_rect
-        forbidden.fill(1)
-        if left < r and top < b and right > x and bottom > y:
-            forbidden[max(0, top-y):bottom-y, max(0, left-x):right-x] = 0
-    if ctx.interior:
-        dist, ox, oy = ctx.interior
-        inside = np.zeros_like(blocked)
-        left, top = max(x, ox), max(y, oy)
-        right, bottom = min(r, ox+dist.shape[1]), min(b, oy+dist.shape[0])
-        if left >= right or top >= bottom:
-            return
-        gap = max(1., ctx.interior_margin_ratio * layer.plan.font_size)
-        inside[top-y:bottom-y, left-x:right-x] = dist[top-oy:bottom-oy, left-ox:right-ox] >= gap
-        forbidden |= 1 - inside
-    core = (a >= typeset_qa.INK_ALPHA_THRESHOLD).astype(np.uint8)
-    costs = np.rint(cv2.matchTemplate(forbidden, core, cv2.TM_CCORR))
-    ys, xs = np.nonzero((occupied < .5) & (costs <= limit))
-    dx, dy = xs + x - l - layer.paste_x, ys + y - t - layer.paste_y
-    travel = dx*dx + dy*dy
-    valid = np.flatnonzero(travel <= reach*reach)
-    order = np.lexsort((travel[valid], costs[ys[valid], xs[valid]]))
-    for i in valid[order[:32]]:
-        yield layer.shifted(dx[i], dy[i])
-
-
-def _boundary_variants(old, element, row, rect):
-    """먼저 옮기고, 이탈이 계속될 때만 작은 폭으로 크기와 행 구성을 조절한다."""
-    import math
-    from src.text_wrapping import count_name_breaks, count_unnatural_breaks
-    from src.text_layout import horizontal_wrap_alternatives
-
-    yield old
-    plan = old.plan
-    if not rect or not row.final.outside_px or old.plan.style.outer_color is not None or not rewrap_allowed(element):
-        return
-    size = plan.font_size
-    floor = max(config.MIN_FONT_SIZE, math.ceil(.65 * (element.judged_size or size)),
-                math.ceil(.8 * size))
-    width, height = rect[2] - rect[0], rect[3] - rect[1]
-    source = element.translated_text or ""
-    for px in range(size, min(floor, size)-1, -1):
-        if px != size and row.final.outside_px < size / 3:
-            break
-        if px != size:
-            row.renders += 1
-            yield typeset_qa.render_plan(replace(plan, font_size=px))
-        if (plan.vertical and plan.vertical_columns == 1 and not plan.angle and plan.text == source
-                and len(source) >= 4 and len(source) % 2 == 0 and all("가" <= ch <= "힣" for ch in source)
-                and len(source) * px >= 1.6 * height and width >= 2.2 * px):
-            # 세로 한 단이 칸 높이를 크게 넘으면 이름과 활용 어미를 보호하며 두 단을 시험한다.
-            mid = len(source) // 2
-            split = source[:mid] + "\n" + source[mid:]
-            if not count_name_breaks(source, split) and not count_unnatural_breaks(source, split):
-                row.renders += 1
-                yield typeset_qa.render_plan(replace(plan, font_size=px, vertical_columns=2,
-                                                      vertical_column_height=mid * px + .5))
-        if row.final.outside_px >= size:
-            # 좁은 칸의 굵은 테두리는 두께를 일부 덜고, 장평은 원래의 오분의 사까지 허용한다.
-            for factor in (1., .9, .8):
-                stroke = plan.style.stroke_width
-                if stroke >= 2:
-                    stroke = max(1.25, min(stroke, .12 * px))
-                style = replace(plan.style, horizontal_scale=plan.style.horizontal_scale * factor,
-                                stroke_width=stroke)
-                if style != plan.style:
-                    row.renders += 1
-                    yield typeset_qa.render_plan(replace(plan, font_size=px, style=style))
-        if plan.vertical or not source or row.final.outside_px < size or "\n" in source:
-            continue
-        for text in horizontal_wrap_alternatives(element, width, height, plan.font_path, plan.style, px,
-                                                 typeset_qa.MAX_SOFT_ALTERNATIVES, in_bubble=row.kind == "bubble"):
-            alt = replace(plan, text=text, font_size=px)
-            if text != plan.text and typeset_qa.is_safe_alternative(plan, alt, source):
-                row.renders += 1
-                yield typeset_qa.render_plan(alt)
-
-
 def _contain_final_layers(ground, image, report, drawn, jobs, geometries, *, ground_gray=None):
     """화면 끝의 옅은 알파까지 살리고 기존 안전 영역과 이웃을 다시 검사한다."""
     import cv2
@@ -1519,7 +1419,7 @@ def _contain_final_layers(ground, image, report, drawn, jobs, geometries, *, gro
                                     interior=job.interior if job else frame.interior if frame else None,
                                     interior_margin_ratio=OUTLINE_MARGIN_RATIO if job else 0., full_ink=True)
         before = _role_dark(old, gray)
-        reach = max(4, round(p.font_size * (.3 if clipped else .65)))
+        reach = max(4, round(p.font_size * .3)) if clipped else boundary_reach(p.font_size)
         pad = reach + p.font_size
         if p.vertical and rect and b-t > 1.6 * (rect[3]-rect[1]):
             reach = max(reach, round((b-t) * .5))
@@ -1531,16 +1431,14 @@ def _contain_final_layers(ground, image, report, drawn, jobs, geometries, *, gro
         blocked = cv2.dilate(blocked, np.ones((3, 3), np.uint8))
         best = None
         limit = 0 if clipped else row.final.outside_px - 1
-        for variant in _boundary_variants(old, e, row, rect):
-            for trial in _boundary_choices(variant, ctx, blocked, edge, reach, limit):
+        for variant in boundary_variants(old, e, row, rect):
+            for trial in boundary_choices(variant, ctx, blocked, edge, reach, limit):
                 if touches(trial, peers) or any(a > b for a, b in zip(_role_dark(trial, gray), before)):
                     continue
                 actual = typeset_qa.evaluate(trial, ctx)
                 final = typeset_qa.evaluate(trial, replace(ctx, full_ink=not job))
                 loss = max(actual.outside_px, final.outside_px)
                 if loss > limit or final.collision_px or final.clipped_px:
-                    continue
-                if variant.plan.vertical_columns != p.vertical_columns and loss > row.final.outside_px * .25:
                     continue
                 if trial.layer is not old.layer and loss > row.final.outside_px * .75:
                     continue

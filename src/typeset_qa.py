@@ -185,7 +185,6 @@ def render_plan(plan: TextRenderPlan, *, include_fit: bool = True) -> RenderedTe
     elif plan.vertical:
         layer, paste_x, paste_y, bbox = compose_vertical_text_layer(
             plan.text, plan.center_x, plan.center_y, plan.font_path, plan.font_size, plan.style,
-            max_column_height=plan.vertical_column_height, max_columns=plan.vertical_columns,
             angle=plan.angle,
         )
     elif plan.angle:
@@ -765,8 +764,7 @@ def repair(
             before, joined = plan.line_join
             alternative = replace(joined, style=plan.style)
             if (replace(plan, line_join=None, style=before.style) == before
-                    and (alternative.text == source_text if alternative.vertical
-                         else is_safe_alternative(plan, alternative, source_text))):
+                    and is_safe_alternative(plan, alternative, source_text)):
                 rendered = render_plan(alternative)
                 renders += 1
                 result = evaluate(rendered, ctx)

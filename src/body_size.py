@@ -193,7 +193,7 @@ def _narrow_rows(source, plan, job, ctx, original, ground, row):
 
     size, judged = plan.font_size, source.judged_size
     if (not judged or not job.entry_size or size * 2 > job.entry_size or size >= judged
-            or job.target_height < 2 * job.target_width or job.wall_pull or plan.align != "center"
+            or job.target_height < 2 * job.target_width or job.displaced or plan.align != "center"
             or source.user_edited or source.look_chosen or source.line_box is not None or source.text_box is None
             or plan.opening or plan.style.item_colors or plan.style.stroke_width or plan.style.slant
             or max(plan.style.color[:3]) >= 128):
@@ -385,7 +385,7 @@ def match_bodies(ground, image, report, drawn, jobs, groups, screen_bubbles, fix
             element = page.speech_bubbles[index].text_element
             ctx = qa.QAContext(image.size, job.safe_rect, interior=job.interior, interior_margin_ratio=OUTLINE_MARGIN_RATIO)
         else:
-            if index in fixed_rows or plan.vertical_columns != 1:
+            if index in fixed_rows:
                 continue
             element = page.freeform_texts[index]
             bound = tuple(map(int, element.text_box[:4])) if plan.vertical else old.ink_bbox

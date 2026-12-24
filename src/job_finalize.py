@@ -25,8 +25,8 @@ from src.text_fitting import (
 )
 from src.typeset_qa import replay_ordered_layers as _replay_ordered_layers
 from src.text_layout import (
-    bubble_vertical_rescue, horizontal_wrap_alternatives, kinder_wrap_alternatives, orphan_free_wrap_alternatives,
-    place_freeform_plan, rewrap_horizontal_at_size, short_word_split,
+    horizontal_wrap_alternatives, kinder_wrap_alternatives, orphan_free_wrap_alternatives,
+    place_freeform_plan, rewrap_horizontal_at_size, ruins_word, stands_upright,
 )
 from src.text_wrapping import (
     attached_seam_offsets, balanced_tail_wraps, count_inside_breaks, count_midword_breaks, pause_offsets,
@@ -139,10 +139,10 @@ def _bubble_soft_variants(job: TextJob):
     return build
 
 
-def _place_freeform_variant(job: TextJob, text, size, vertical, column_height, columns=1):
+def _place_freeform_variant(job: TextJob, text, size, vertical):
     return follow_rim(place_freeform_plan(
-        job.element, job.geometry, text, size, vertical, column_height,
-        job.font_path, job.style, list(job.occupied_rects), job.img_size, columns=columns,
+        job.element, job.geometry, text, size, vertical,
+        job.font_path, job.style, list(job.occupied_rects), job.img_size,
     ), job.element)
 
 # 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
@@ -158,7 +158,7 @@ def _freeform_wrap_variants(job: TextJob):
             plan.font_size, typeset_qa.MAX_WRAP_ALTERNATIVES + 1, in_bubble=False,
         )
         return (
-            _place_freeform_variant(job, text, plan.font_size, False, None)
+            _place_freeform_variant(job, text, plan.font_size, False)
             for text in texts if text != plan.text
         )
     return build
@@ -168,16 +168,15 @@ def _freeform_size_variants(job: TextJob):
     def build(plan):
         for size in _size_steps(plan.font_size, policy_floor_size(job.element.font_size)):
             if plan.vertical:
-                yield _place_freeform_variant(job, plan.text, size, True, plan.vertical_column_height,
-                                              plan.vertical_columns)
+                yield _place_freeform_variant(job, plan.text, size, True)
             elif not rewrap_allowed(job.element):
-                yield _place_freeform_variant(job, plan.text, size, False, None)
+                yield _place_freeform_variant(job, plan.text, size, False)
             else:
                 wrapped, _ = rewrap_horizontal_at_size(
                     job.element, job.geometry.target_width, job.geometry.target_height,
                     job.font_path, job.style, size, in_bubble=False,
                 )
-                yield _place_freeform_variant(job, wrapped, size, False, None)
+                yield _place_freeform_variant(job, wrapped, size, False)
     return build
 
 
@@ -185,7 +184,7 @@ def _freeform_soft_variants(job: TextJob):
     def build(plan):
         if plan.vertical or not rewrap_allowed(job.element):
             return []
-        return (_place_freeform_variant(job, text, size, False, None)
+        return (_place_freeform_variant(job, text, size, False)
                 for text, size in _soft_picks(job, plan, in_bubble=False))
     return build
 
@@ -910,10 +909,24 @@ def balance_final_ink(ground, image, report, drawn, whole_words=None):
     return replayed
 
 
+def _job_context(job: TextJob, plan, img_size, finalized):
+    """일감의 계획을 검수할 조건 — 말풍선 모양 따라 맞춘 글자는 안쪽 흰 모양 검사(테두리에서 글자 크기 OUTLINE_MARGIN_RATIO배)가 여백을
+    맡는다. 사각 영역을 더 좁히면 모양 따라 넓게 쓴 가운데 줄을 다시 막는다. 그 밖의 말풍선은 계획을 맞출 때 쓴 여백만큼 좁혀 본다."""
+    bubble = job.kind == "bubble"
+    shaped = bubble and getattr(job.element, "room", None) is not None
+    return typeset_qa.QAContext(
+        img_size=img_size,
+        safe_rect=(_with_text_margin(job.safe_rect, plan.font_size, job.margin_ratio)
+                   if bubble and not shaped else job.safe_rect),
+        optical_rect=job.target_rect if bubble else None,
+        occupied=tuple(finalized),
+        interior=job.interior,
+        interior_margin_ratio=OUTLINE_MARGIN_RATIO if bubble else 0.0,
+        full_ink=not bubble and job.safe_rect is not None,
+    )
+
+
 def finalize_job(job: TextJob, img_size, finalized, report) -> typeset_qa.RenderedText:
-    # 말풍선 모양 따라 맞춘 글자는 안쪽 흰 모양 검사(테두리에서 글자 크기 OUTLINE_MARGIN_RATIO배)가 여백을 맡는다 — 사각
-    # 영역을 더 좁히면 모양 따라 넓게 쓴 가운데 줄을 다시 막는다. 그 밖의 말풍선은 계획을 맞출 때 쓴 여백만큼 좁혀 본다
-    shaped = job.kind == "bubble" and getattr(job.element, "room", None) is not None
     policy = typeset_qa.ShiftPolicy.for_alignment(job.plan.align)
     if job.kind == "bubble":
         wrap_variants, size_variants, soft_variants = (
@@ -926,18 +939,8 @@ def finalize_job(job: TextJob, img_size, finalized, report) -> typeset_qa.Render
         size_variants, squeeze = (lambda plan: []), None
 
     def mend(plan, rendered=None):
-        ctx = typeset_qa.QAContext(
-            img_size=img_size,
-            safe_rect=(_with_text_margin(job.safe_rect, plan.font_size, job.margin_ratio)
-                       if job.kind == "bubble" and not shaped else job.safe_rect),
-            optical_rect=job.target_rect if job.kind == "bubble" else None,
-            occupied=tuple(finalized),
-            interior=job.interior,
-            interior_margin_ratio=OUTLINE_MARGIN_RATIO if job.kind == "bubble" else 0.0,
-            full_ink=job.kind == "freeform" and job.safe_rect is not None,
-        )
         return typeset_qa.repair(
-            plan, ctx, policy=policy,
+            plan, _job_context(job, plan, img_size, finalized), policy=policy,
             wrap_alternatives=wrap_variants, size_alternatives=size_variants, soft_wrap_alternatives=soft_variants,
             base_rendered=rendered, source_text=job.element.translated_text, squeeze_alternatives=squeeze,
         )
@@ -975,28 +978,135 @@ def finalize_job(job: TextJob, img_size, finalized, report) -> typeset_qa.Render
     return outcome.rendered
 
 
+def boundary_reach(size):
+    """테두리 여백을 넘은 글을 옮겨 볼 거리 (px)."""
+    return max(4, round(.65 * size))
+
+
+def boundary_choices(layer, ctx, blocked, edge, reach, limit):
+    """실제 잉크와 거리 지도를 겹쳐 이탈이 적은 가까운 자리부터 확인한다."""
+    if layer.ink_bbox is None:
+        return
+    x, y, r, b = edge
+    l, t, u, v = layer.layer.getchannel("A").getbbox()
+    if u - l > r - x or v - t > b - y:
+        return
+    a = np.asarray(layer.layer.getchannel("A"))[t:v, l:u]
+    occupied = cv2.matchTemplate(blocked, (a > 0).astype(np.uint8), cv2.TM_CCORR)
+    forbidden = np.zeros_like(blocked)
+    if ctx.safe_rect:
+        left, top, right, bottom = ctx.safe_rect
+        forbidden.fill(1)
+        if left < r and top < b and right > x and bottom > y:
+            forbidden[max(0, top-y):bottom-y, max(0, left-x):right-x] = 0
+    if ctx.interior:
+        dist, ox, oy = ctx.interior
+        inside = np.zeros_like(blocked)
+        left, top = max(x, ox), max(y, oy)
+        right, bottom = min(r, ox+dist.shape[1]), min(b, oy+dist.shape[0])
+        if left >= right or top >= bottom:
+            return
+        gap = max(1., ctx.interior_margin_ratio * layer.plan.font_size)
+        inside[top-y:bottom-y, left-x:right-x] = dist[top-oy:bottom-oy, left-ox:right-ox] >= gap
+        forbidden |= 1 - inside
+    core = (a >= typeset_qa.INK_ALPHA_THRESHOLD).astype(np.uint8)
+    costs = np.rint(cv2.matchTemplate(forbidden, core, cv2.TM_CCORR))
+    ys, xs = np.nonzero((occupied < .5) & (costs <= limit))
+    dx, dy = xs + x - l - layer.paste_x, ys + y - t - layer.paste_y
+    travel = dx*dx + dy*dy
+    valid = np.flatnonzero(travel <= reach*reach)
+    order = np.lexsort((travel[valid], costs[ys[valid], xs[valid]]))
+    for i in valid[order[:32]]:
+        yield layer.shifted(dx[i], dy[i])
+
+
+def boundary_variants(old, element, row, rect):
+    """먼저 옮기고, 이탈이 계속될 때만 작은 폭으로 크기와 행 구성을 조절한다."""
+    yield old
+    plan = old.plan
+    if not rect or not row.final.outside_px or old.plan.style.outer_color is not None or not rewrap_allowed(element):
+        return
+    size = plan.font_size
+    floor = max(config.MIN_FONT_SIZE, math.ceil(.65 * (element.judged_size or size)),
+                math.ceil(.8 * size))
+    width, height = rect[2] - rect[0], rect[3] - rect[1]
+    source = element.translated_text or ""
+    for px in range(size, min(floor, size)-1, -1):
+        if px != size and row.final.outside_px < size / 3:
+            break
+        if px != size:
+            row.renders += 1
+            yield typeset_qa.render_plan(replace(plan, font_size=px))
+        if row.final.outside_px >= size:
+            # 좁은 칸의 굵은 테두리는 두께를 일부 덜고, 장평은 원래의 오분의 사까지 허용한다.
+            for factor in (1., .9, .8):
+                stroke = plan.style.stroke_width
+                if stroke >= 2:
+                    stroke = max(1.25, min(stroke, .12 * px))
+                style = replace(plan.style, horizontal_scale=plan.style.horizontal_scale * factor,
+                                stroke_width=stroke)
+                if style != plan.style:
+                    row.renders += 1
+                    yield typeset_qa.render_plan(replace(plan, font_size=px, style=style))
+        if plan.vertical or not source or row.final.outside_px < size or "\n" in source:
+            continue
+        for text in horizontal_wrap_alternatives(element, width, height, plan.font_path, plan.style, px,
+                                                 typeset_qa.MAX_SOFT_ALTERNATIVES, in_bubble=row.kind == "bubble"):
+            alt = replace(plan, text=text, font_size=px)
+            if text != plan.text and typeset_qa.is_safe_alternative(plan, alt, source):
+                row.renders += 1
+                yield typeset_qa.render_plan(alt)
+
+
+def _contained_size(job: TextJob, rendered, row, img_size):
+    """테두리 여백을 넘은 채 검수를 마친 말풍선 글이 마지막 단계(page_drawer._contain_final_layers)를 거쳐 그려질 크기 — 그 단계와 같은
+    차례로 옮기고 좁히고 줄여 보아 여백 안에 처음 들어가는 것의 크기, 없으면 가장 줄인 크기."""
+    if not row.final.outside_px or rendered.ink_bbox is None:
+        return rendered.plan.font_size
+    ctx = replace(_job_context(job, rendered.plan, img_size, ()), full_ink=True)
+    reach = boundary_reach(rendered.plan.font_size)
+    pad = reach + rendered.plan.font_size
+    left, top, right, bottom = rendered.ink_bbox
+    edge = max(0, left - pad), max(0, top - pad), min(img_size[0], right + pad), min(img_size[1], bottom + pad)
+    if edge[0] >= edge[2] or edge[1] >= edge[3]:
+        return rendered.plan.font_size
+    blocked = np.zeros((edge[3] - edge[1], edge[2] - edge[0]), np.uint8)
+    size = rendered.plan.font_size
+    for variant in boundary_variants(rendered, job.element, row, ctx.safe_rect):
+        size = variant.plan.font_size
+        if next(boundary_choices(variant, ctx, blocked, edge, reach, 0), None) is not None:
+            break
+    return size
+
+
+def loses_to_column(job: TextJob, rendered, row, column, img_size):
+    """검수를 마친 가로 말풍선 글(rendered, 검수 기록 row)이 column 크기의 한 단 세로에 밀리는지 (stands_upright) — 끝내 그려질
+    크기로 견준다. 끊어도 되는 자리에서 나뉜 두 줄은 뒤에서 다시 붙을 수 있어 낱말을 망가뜨린 것으로 치지 않는다."""
+    text = rendered.plan.text
+    ruined = count_midword_breaks(job.element.translated_text or "", text) > 0 and ruins_word(job.element, text)
+    return stands_upright(job.element, text, _contained_size(job, rendered, row, img_size), column, job.entry_size, ruined)
+
+
 def finalize_bubble(job: TextJob, img_size, finalized, report):
     """말풍선 일감을 검수해 (쓴 일감, 그린 글)을 돌려준다.
 
-    가로 계획이 맞출 때는 짧은 말을 한 줄로 두었어도, 검수가 테두리·옆 글을 피하느라 낱말 중간에서 끊어 글자 하나를 떼어 놓을
-    수 있다. 그때는 맞출 때 치른 세로 구제 시험(bubble_vertical_rescue)을 검수를 거친 크기로 다시 치러, 한 단 세로 예비
-    일감이 그 시험을 넘고 검수 결과도 가로보다 나쁘지 않으면 세로로 쓴다. 부호 뒤나 끊어도 되는 자리에서 나뉜 두 줄은
-    낱말 중간 끊김이 아니므로 가로 그대로 둔다."""
+    가로로 고른 글도 검수가 테두리·옆 글을 피하느라 많이 줄이거나 낱말 중간에서 끊을 수 있다. 그래서 맞출 때의 방향
+    고르기(stands_upright)를 끝내 그려질 크기로 다시 해, 한 단 세로 예비 일감이 거기서 이기고 검수 결과도 가로보다 나쁘지
+    않으면 세로로 쓴다."""
     rendered = finalize_job(job, img_size, finalized, report)
     if job.grown_from is not None:
         rendered = _settle_growth(job, rendered, img_size, finalized, report)
     if job.wall_pull is not None:
         rendered = _settle_wall_pull(job, rendered, img_size, finalized, report)
     spare = job.upright
-    across = rendered.plan
-    if (spare is None or across.vertical or short_word_split(job.element, across.text) is None
-            or not count_midword_breaks(job.element.translated_text or "", across.text)
-            or not bubble_vertical_rescue(job.element, across.font_size, spare.choice_size or spare.plan.font_size, True)):
+    if (spare is None or rendered.plan.vertical
+            or not loses_to_column(job, rendered, report.elements[-1], spare.plan.font_size, img_size)):
         return job, rendered
     first = report.elements.pop()
     other = finalize_job(spare, img_size, finalized, report)
     if (report.elements[-1].final.hard <= first.final.hard
-            and bubble_vertical_rescue(job.element, across.font_size, other.plan.font_size, True)):
+            and loses_to_column(job, rendered, first, other.plan.font_size, img_size)):
+        spare.across = job
         return spare, other
     report.elements[-1] = first
     return job, rendered

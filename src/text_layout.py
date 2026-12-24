@@ -1,13 +1,14 @@
 """번역문의 글꼴 스타일·목표 영역·방향·정렬을 정하고 렌더 계획을 만든다.
 
 말풍선과 말풍선 밖 글자의 스타일을 선택하고, 줄바꿈·글자 크기는 text_wrapping과 text_fitting으로 구한다.
-말풍선 방향은 page_drawer가 가로·세로 계획을 bubble_vertical_rescue로 비교해 선택한다.
+가로가 기본이고, 한 단 세로로 쓸지는 말풍선과 말풍선 밖 글 모두 stands_upright 하나로 정한다.
 말풍선 밖 글자도 가로가 기본이며, 세로로 길쭉한 상자의 글만 가로 계획이 안 될 때 한 단 세로로 쓴다. 칸 경계·붙음 방향·겹침을
 반영해 배치한다.
 결과는 렌더러가 사용하는 TextRenderPlan이다.
 """
 import logging
 import math
+import re
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Optional
@@ -31,12 +32,12 @@ from src.text_fitting import (
     select_wrap_for_size,
 )
 from src.fit_boundaries import worsens_breaks
-from src.break_marks import tight_boundaries
 from src.text_renderer import (
     DEFAULT_STYLES, FREEFORM_STYLE, TextStyle, full_cell_marks, measure_text, measure_vertical_text,
 )
 from src.text_wrapping import (
-    TALL_BUBBLE_MIN_CHARS, TALL_BUBBLE_RATIO, count_lone_tail_breaks, count_midword_breaks, count_tail_breaks,
+    TALL_BUBBLE_MIN_CHARS, TALL_BUBBLE_RATIO, count_lone_tail_breaks, count_midword_breaks,
+    count_name_breaks, count_tail_breaks,
     join_predicate_end,
     subject_down_rewraps, count_single_char_lines, is_layout_equivalent, text_density, visible_len, whole_word_rewraps,
     is_stretched_call,
@@ -69,15 +70,14 @@ _SOURCE_MAX_SHARED = 0.05
 # 가로로 맞춰 원래 단 안에서 놓을 자리를 찾고(_settle_block), 그 가로 계획이 안 될 때만 한 단 세로로 쓴다(_upright_column).
 # 여러 줄이 되거나 원래 상자 밖으로 퍼지는 것만으로는 세로로 바꾸지 않는다
 _COLUMN_ASPECT = 1.5
-# 가로로는 안 되는 글 — 낱말 중간에서 _COLUMN_MIN_BREAKS번 이상 끊기거나, 단 안 어디에 놓아도 다른 글·말풍선에 닿거나 쪽
-# 밖으로 나가는 글, 나란히 선 한 묶음의 다른 단이 세로로 쓰이는 글 — 은 세로가 가로 크기의 이 배 이상일 때 세로로 쓴다
-_COLUMN_MIN_BREAKS = 2
-_COLUMN_FAIL_RATIO = 0.6
-# 가로가 세로의 이 배 미만이면 세로로 쓴다 — 칸 벽·옆 글에 막혀 가로로는 글씨가 눈에 띄게 작아지는 자리다
-_COLUMN_SIZE_RATIO = 0.8
-# 짧은 말이 가로로는 한 줄에 안 들어가 갈렸을 때(short_word_split)는 세로가 가로 크기의 이 배 이상이면 세로로 쓴다
-_COLUMN_SHORT_WORD_RATIO = 0.85
-# 가로가 이 줄 수 이상으로 쌓이는데 세로 한 단이 가로 크기 이상으로 들어가면 세로로 쓴다 — 한 줄로 쓰게 만든 긴 띠다
+# 기울여 세운 좁은 판의 글은 가로로 쓰면 판 밖으로 나간다 — 세로가 가로 크기의 이 배 이상이면 세로로 쓴다
+_SLAT_MIN_RATIO = 0.6
+# 높이가 폭의 _STRIP_ASPECT배 이상인 한 단(폭이 글자 크기의 _STRIP_COLUMN_EM배 미만 — 두 단은 글자 둘과 사이 틈이 든다)이 쪽의
+# 옆 끝까지 글자 크기의 _STRIP_EDGE_EM배 안에 놓이면 쪽 끝의 긴 띠다 — 가로로 놓을 자리가 없는 글로 본다
+_STRIP_ASPECT = 5.0
+_STRIP_COLUMN_EM = 2.25
+_STRIP_EDGE_EM = 1.0
+# 가로가 이 줄 수 이상으로 쌓이는데 세로 한 단이 더 크게 들어가면 세로로 쓴다 — 한 줄로 쓰게 만든 긴 띠다
 _COLUMN_STACK_LINES = 5
 # 가로 덩어리와 옆 글 사이에 남길 틈 (글자 크기의 배) — 옆의 말풍선 밖 글도 가로로 퍼질 수 있어 사이 빈틈을 반씩 쓴다
 _BLOCK_GAP_EM = 0.5
@@ -86,10 +86,7 @@ _BESIDE_MIN_SHARE = 0.25
 # 가로 덩어리가 덮는 그림은 덩어리가 원래 상자 밖에서 덮는 곳 가운데, 같은 높이의 상자 안 바탕(글자를 지운 자리)과 밝기가
 # _ART_LUMA_GAP 넘게 다른 화소의 몫으로 잰다 (_art_share). 망점이 뭉개지게 글자 크기의 _ART_BLUR_EM배(_ART_BLUR_MIN_PX 이상)
 # 폭으로 흐린 뒤 재므로, 같은 톤이 옆으로 이어지는 자리는 0에 가깝고 흰 종이 곁의 인물·제목 글자·효과음은 높다. 덮는 곳이
-# 덩어리 넓이의 _ART_MIN_AREA배에 못 미치면 재지 않는다. 그 몫이 _ART_CLEAN을 넘으면 세로가 가로 크기 이상일 때, _ART_HEAVY를
-# 넘으면 세로가 가로 크기의 _COLUMN_ART_RATIO배 이상일 때 세로로 쓴다. 낱말 하나씩 _COLUMN_TOWER_LINES줄 이상으로 높이 쌓인
-# 가로 덩어리가 덮는 곳의 _ART_COVERED 넘게가 그림이면(바깥 여백의 긴 글이 옆 칸의 그림 위로 퍼진 꼴) 세로가 가로 크기의
-# _COLUMN_COVERED_RATIO배 이상일 때 세로로 쓴다 — 그런 덩어리는 가로로 쓴 것이 아니라 낱말을 세로로 늘어놓은 것이다
+# 덩어리 넓이의 _ART_MIN_AREA배에 못 미치면 재지 않는다. 그 몫이 _ART_CLEAN을 넘으면 더 아래에서 그림이 없는 자리를 찾는다
 _ART_LUMA_GAP = 40.0
 
 # 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
@@ -104,11 +101,6 @@ _ART_BLUR_MIN_PX = 2.0
 ART_BLUR_MIN_PX = _ART_BLUR_MIN_PX
 _ART_MIN_AREA = 0.08
 _ART_CLEAN = 0.10
-_ART_HEAVY = 0.25
-_ART_COVERED = 0.5
-_COLUMN_ART_RATIO = 0.75
-_COLUMN_COVERED_RATIO = 0.5
-_COLUMN_TOWER_LINES = 8
 # 가로 덩어리를 단 안에서 내려 보는 간격 (글자 크기의 배, _SLIDE_MIN_STEP_PX 이상). 그림을 피해 내릴 자리는 덩어리 둘레로 글자
 # 크기의 _SLIDE_PAD_EM배까지 그림이 없는 곳만이다 — 인물의 흰 살갗·옷 속은 바탕과 밝기가 같아도 둘레에 선이 있다
 _SLIDE_STEP_EM = 0.25
@@ -129,13 +121,8 @@ class TextRenderPlan:
     angle: float = 0.0
     align: str = "center"
     anchor: str = "mm"
-    vertical: bool = False
-    # 세로쓰기 단 나눔 기준 높이 — 피팅과 렌더링이 같은 값을 써야 배치가 일치한다.
-    # (말풍선 세로쓰기는 한 단 — 여러 단은 말풍선 밖 긴 세로 캡션만 vertical_columns로 쓴다)
-    vertical_column_height: Optional[float] = None
+    vertical: bool = False  # 세로쓰기는 늘 한 단이다 (text_renderer.layout_vertical_columns)
     initial_bbox: Optional[tuple] = None
-    # 세로쓰기 단 수 — 1이 기본(세로는 한 단). 말풍선 밖 긴 세로 캡션을 살릴 때만 원문처럼 여러 단 (page_drawer)
-    vertical_columns: int = 1
     opening: Optional[tuple[int, float]] = None  # 독립 첫 줄의 크기와 본획 폭 하한
     lead_offset: tuple[int, int] = (0, 0)  # 첫 줄의 오른쪽·위 이동; 본문은 고정
     # 크기 통일에는 원래 계획을 쓰고 검수에서만 두 계획을 견준다.
@@ -431,13 +418,13 @@ def orphan_free_wrap_alternatives(element, target_width, target_height, font_pat
 
 
 # 갈린 낱말이나 한 음절로 남은 용언 끝줄을 붙이려고 줄여도 되는 크기의 하한 (지금 크기에 대한 비율)
-_WHOLE_WORD_SHRINK_RATIO = 0.9
+WHOLE_WORD_SHRINK_RATIO = 0.9
 
 
 def kinder_wrap_alternatives(element, target_width, target_height, font_path, style, font_size, current_text, limit,
                              in_bubble=True):
     """읽기 편하게 고친 줄바꿈 대안 (줄바꿈, 크기) — 목표 영역 안에 들어가는 것만, 큰 크기부터. 다른 낱말과 줄을 같이
-    쓰다가 갈린 낱말을 통째로 놓거나 말풍선의 한 음절 용언 끝줄을 붙여 본다(_WHOLE_WORD_SHRINK_RATIO배까지).
+    쓰다가 갈린 낱말을 통째로 놓거나 말풍선의 한 음절 용언 끝줄을 붙여 본다(WHOLE_WORD_SHRINK_RATIO배까지).
     꾸밈절과 갈린 주어를 내리는 배치는 같은 크기에서만 본다."""
     if limit <= 0 or "\n" not in (current_text or ""):
         return []
@@ -457,7 +444,7 @@ def kinder_wrap_alternatives(element, target_width, target_height, font_path, st
     req = _horizontal_fit_request(element, target_width, target_height, font_path, style, in_bubble)
     size = int(font_size)
     out = [(text, size) for text in whole + down if fits_target(req, text, size)]
-    low = max(math.ceil(size * _WHOLE_WORD_SHRINK_RATIO), config.MIN_FONT_SIZE)
+    low = max(math.ceil(size * WHOLE_WORD_SHRINK_RATIO), config.MIN_FONT_SIZE)
     for smaller in range(size - 1, low - 1, -1):
         out += [(text, smaller) for text in whole if fits_target(req, text, smaller)]
     return out[:limit]
@@ -499,28 +486,25 @@ def _single_line_fit(element, target_width, font_path, style, within_box=True):
     return size if size >= max(config.MIN_READABLE_TEXT_SIZE, _CHAT_MIN_SIZE_RATIO * element.font_size) else None
 
 
-# 말풍선은 가로가 기본이며 page_drawer가 가로·한 단 세로의 최종 계획 크기를 비교한다.
-# 가로가 세로의 _BUBBLE_VERTICAL_RESCUE_RATIO배 미만이거나, 가로가 가독성·원문 기준 문턱보다 작고
-# 세로가 _FLOOR_RESCUE_GAIN배 이상 클 때 세로를 선택한다. 세로쓰기 설정이 꺼져 있으면 전환하지 않는다.
-_BUBBLE_VERTICAL_RESCUE_RATIO = 0.6
-_FLOOR_RESCUE_GAIN = 1.1
-_FLOOR_RESCUE_OF_SOURCE = 0.65
-# 짧은 말(문자·숫자 이만큼 이하, 띄어쓰기는 있어도 된다)이 가로로는 그 크기에서 한 줄에 안 들어가 낱말 중간에서 끊겨 한
-# 글자짜리 줄이 생기는 좁은 말풍선은, 세로가 가로 크기의 _SHORT_WORD_RESCUE_RATIO배 이상이면 한 글자씩 세로로 쓴다 — 짧은
-# 이름·외침을 낱말 중간에서 끊지 않게. 띄어쓰기가 아닌 자리에서 줄이 바뀌어 앞줄이나 뒷줄에 글자가 하나만 남은 것도 같은
-# 끊김으로 본다 (붙여 쓴 보조용언·활용 꼬리 앞처럼 긴 말에서는 끊어도 되는 자리여도, 짧은 말에서는 글자 하나가 떨어져 보인다).
-# 긴 말은 가로이고, 한 줄에 들어가는 말이 배치 점수 때문에 나뉜 경우는 강제 끊김으로 보지 않는다.
+# 글은 가로가 기본이다. 한 단 세로는 가로로 쓰느라 글씨가 작아 보일 때만 쓴다 — 가로가 원문 크기와 세로 한 단 크기 가운데 작은
+# 쪽의 _ACROSS_MIN_RATIO배에 못 미치거나, 그 크기까지 줄여도 낱말이 망가지거나(ruins_word), 놓을 자리가 없을 때다. 뒤의 두 경우에도
+# 세로로 쓰느라 글씨가 크게 작아지면 가로로 둔다 — 낱말이 망가질 때는 _RUINED_MIN_RATIO배, 자리가 없을 때는 DIRECTION_MIN_RATIO배
+# 이상이어야 세로로 쓴다. 말풍선 밖 글의 가로는 원래 상자 밖으로 넓혀 크게 맞춘 것이라, 낱말이 망가지면 _DIRECTION_LOW_RATIO배까지
+# 봐준다. 세로가 원문보다 크게 들어간다거나 원문이 세로였다는 것은 까닭이 아니다
+DIRECTION_MIN_RATIO = 0.75
+_ACROSS_MIN_RATIO = 0.82
+_DIRECTION_LOW_RATIO = 0.7
+_RUINED_MIN_RATIO = 0.9
+_RUINED_MIN_BREAKS = 2
+_DRAWN_OUT_CRY = re.compile(r"([가-힣])\1{2,}")
+# 낱말을 온전히 두는 줄바꿈을 찾을 때 크기마다 점수순으로 살필 줄바꿈 수
+_WHOLE_WORD_WRAPS = 8
+# 짧은 말로 보는 문자·숫자 수. 짧은 말은 띄어쓰기가 아닌 자리에서 줄이 바뀌어 앞줄이나 뒷줄에 글자가 하나만 남은 것도 낱말
+# 끊김으로 본다 (긴 말에서는 끊어도 되는 활용 꼬리 앞이어도, 짧은 말에서는 글자 하나가 떨어져 보인다)
 _SHORT_WORD_MAX_LETTERS = 6
-_SHORT_WORD_RESCUE_RATIO = 0.9
 # 글 전체가 이만큼 이하의 한글 낱말 하나면, 글자를 하나만 떼어 놓지 않았어도 낱말 가운데의 줄바꿈을 같은 끊김으로 본다
 # (반으로 갈라 쓰는 네 글자 이름은 빼고)
 _LONE_WORD_MAX_LETTERS = 5
-# 가로가 이름·지명 안에서 줄을 바꾼 말풍선은 한 단 세로가 가로 크기의 이 배 이상이면 세로로 쓴다 — 이름을 끊지 않으려고
-# 글씨를 이만큼까지는 내준다 (더 내주면 곁 말풍선의 크기까지 따라 줄어든다)
-_NAME_RESCUE_RATIO = 0.9
-# 부호로 늘여 끊을 수 없는 짧은 말 하나는 가로가 세로의 이 배 미만이면 세로로 쓴다
-_STRETCHED_RESCUE_RATIO = 0.8
-
 
 def _splits_off_a_letter(word, horizontal_text):
     """두 줄 이상으로 나뉜 낱말에서 문자·숫자가 한 개 이하인 줄이 있는지 검사한다.
@@ -594,27 +578,71 @@ def largest_fitting_size(element, text, target_width, target_height, font_path, 
     return None
 
 
-def bubble_vertical_rescue(element, horizontal_size, vertical_size, short_word_forced=False, name_cut=False):
-    """말풍선 세로 구제 시험 — 두 크기는 가로·세로로 실제로 그릴 최종 크기, element는 키우기 전 원래 요소,
-    short_word_forced는 가로가 짧은 말을 어쩔 수 없이 낱말 중간에서 끊었는지 (short_word_forced_break), name_cut은 가로가
-    이름·지명 안에서 줄을 바꿨는지."""
+def ruins_word(element, horizontal_text):
+    """가로 줄바꿈이 낱말을 망가뜨리는지 — 짧은 말에서 글자 하나가 떨어졌거나, 낱말이 _RUINED_MIN_BREAKS번 이상 갈렸거나,
+    이름·지명 안에서 줄이 바뀌었다. 네 글자를 반으로 가른 두 줄은 이름이어도 망가뜨린 것이 아니다."""
+    source = element.translated_text or ""
+    letters = [sum(map(str.isalnum, line)) for line in (horizontal_text or "").split("\n")]
+    if letters == [2, 2]:
+        return False
+    if count_name_breaks(source, horizontal_text or "") > 0:
+        return True
+    if _DRAWN_OUT_CRY.search(source):
+        # 한 글자를 되풀이해 늘인 비명은 어디서 갈라도 다른 낱말로 읽히지 않는다 — 한 글자짜리 줄로 쌓이지만 않으면 된다
+        return letters.count(1) > 1
+    if count_midword_breaks(source, horizontal_text or "") >= _RUINED_MIN_BREAKS:
+        return True
+    word = short_word_split(element, horizontal_text)
+    return word is not None and _lone_letter_inside_word(word, horizontal_text)
+
+
+def whole_word_fit(element, target_width, target_height, font_path, style, low, high, in_bubble=True):
+    """낱말을 망가뜨리지 않는 줄바꿈으로 목표 영역에 들어가는 가장 큰 가로 (글, 크기) — low 이상 high 이하에서 찾고, 없으면
+    None. 조금 더 줄여(WHOLE_WORD_SHRINK_RATIO배까지) 낱말을 하나도 안 끊을 수 있으면 그쪽을 쓴다."""
+    req = _horizontal_fit_request(element, target_width, target_height, font_path, style, in_bubble)
+    source, best = element.translated_text or "", None
+    for size in range(int(high), max(math.ceil(low), config.MIN_FONT_SIZE) - 1, -1):
+        if best is not None and size < WHOLE_WORD_SHRINK_RATIO * best[1]:
+            break
+        for _, text in rank_wraps_for_size(req, size)[:_WHOLE_WORD_WRAPS]:
+            if not fits_target(req, text, size) or ruins_word(element, text):
+                continue
+            if not count_midword_breaks(source, text):
+                return text, size
+            best = best or (text, size)
+    return best
+
+
+def least_across(column_size, source_size):
+    """이보다 작게 들어가는 가로는 쓰지 않는 크기 — 원문 크기와 세로 한 단 크기 가운데 작은 쪽의 _ACROSS_MIN_RATIO배."""
+    return _ACROSS_MIN_RATIO * min(float(column_size), float(source_size or column_size))
+
+
+def least_whole(across_size, column_size, source_size):
+    """낱말을 망가뜨린 가로 대신 쓸, 낱말을 온전히 둔 가로의 가장 작은 크기 — 그대로 두면 세로가 될 글은 가로로 쓸 수 있는 가장
+    작은 크기(least_across)까지, 가로로 남을 글은 조금만(WHOLE_WORD_SHRINK_RATIO배) 줄인다."""
+    if column_size >= _RUINED_MIN_RATIO * across_size:
+        return least_across(column_size, source_size)
+    return WHOLE_WORD_SHRINK_RATIO * across_size
+
+
+def stands_upright(element, text, across_size, column_size, source_size, ruined=None):
+    """가로(text) 대신 한 단 세로로 쓸지. across_size와 column_size는 가로와 세로로 실제로 그릴 크기, source_size는 식자에 들어온
+    원문 크기, ruined는 그 가로가 낱말을 망가뜨렸는지 (안 주면 ruins_word). 가로가 _COLUMN_STACK_LINES줄 이상으로 쌓이는 글은 세로가
+    더 크면, 부호로 길게 늘여 부른 한 낱말은 가로가 조금(WHOLE_WORD_SHRINK_RATIO배) 넘게 작아지면 세로로 쓴다."""
     if not config.ENABLE_VERTICAL_TEXT:
         return False
-    if short_word_forced and vertical_size >= _SHORT_WORD_RESCUE_RATIO * horizontal_size:
-        return True
-    if name_cut and vertical_size >= _NAME_RESCUE_RATIO * horizontal_size:
-        return True
-    if vertical_size <= horizontal_size:
+    if ruins_word(element, text) if ruined is None else ruined:
+        return column_size >= _RUINED_MIN_RATIO * across_size
+    if column_size <= across_size:
         return False
-    if is_stretched_call(element.translated_text) and horizontal_size < _STRETCHED_RESCUE_RATIO * vertical_size:
-        return True
-    floor = max(config.MIN_READABLE_TEXT_SIZE, _FLOOR_RESCUE_OF_SOURCE * float(element.font_size or 0))
-    return (horizontal_size < _BUBBLE_VERTICAL_RESCUE_RATIO * vertical_size
-            or (horizontal_size < floor and vertical_size >= _FLOOR_RESCUE_GAIN * horizontal_size))
+    return (across_size < least_across(column_size, source_size)
+            or text.count("\n") + 1 >= _COLUMN_STACK_LINES
+            or (is_stretched_call(element.translated_text) and across_size < WHOLE_WORD_SHRINK_RATIO * column_size))
 
 
 def _bubble_vertical_fit(element, target_width, target_height, font_path, style):
-    """한 단 세로 (글, 크기, 단 높이) — 말풍선 목표 영역과 원문 글자 상자 모양 중 크게 들어가는 쪽, 안 들어가면 None."""
+    """한 단 세로 (글, 크기) — 말풍선 목표 영역과 원문 글자 상자 모양 중 크게 들어가는 쪽, 안 들어가면 None."""
     if not (element.translated_text or "").strip():
         return None
     request = replace(_horizontal_fit_request(element, target_width, target_height, font_path, style, True),
@@ -624,7 +652,7 @@ def _bubble_vertical_fit(element, target_width, target_height, font_path, style)
     for width, height in ((target_width, target_height), (x2 - x1, (y2 - y1) * (1 + _VERTICAL_TOLERANCE_RATIO))):
         text, size, fits = find_best_fit_font_vertical(replace(request, target_width=width, target_height=height))
         if fits and (best is None or size > best[1]):
-            best = (text, size, height)
+            best = (text, size)
     return best
 
 
@@ -634,10 +662,10 @@ def _fit_bubble_text(element, target_width, target_height, font_path, style, ver
     if vertical:
         fit = _bubble_vertical_fit(element, target_width, target_height, font_path, style)
         if fit is not None:
-            return fit[0], fit[1], True, fit[2]
+            return *fit, True
     req = _horizontal_fit_request(element, target_width, target_height, font_path, style, True)
     wrapped_text, font_size = find_best_fit_font(req if names is None else replace(req, names=names))
-    return wrapped_text, font_size, False, None
+    return wrapped_text, font_size, False
 
 
 def _fit_across(element, target_width, target_height, font_path, style):
@@ -703,46 +731,11 @@ def horizontal_candidate(element, target_width, target_height, font_path, style)
     return find_best_fit_font(_horizontal_fit_request(element, target_width, target_height, font_path, style))
 
 
-def vertical_candidate(element, target_width, target_height, font_path, style, max_columns=None):
-    """목표 영역 안 세로 (text, size, fits) — 기본은 1단, max_columns를 주면 그 단 수까지 (말밖 긴 세로 캡션)."""
-    req = replace(_horizontal_fit_request(element, target_width, target_height, font_path, style),
-                  target_width=target_width, target_height=target_height, room=None)
-    return find_best_fit_font_vertical(req, max_columns=max_columns)
-
-
-_SPLIT_COLUMN_GAIN = 1.2   # 두 단으로 나눈 세로 글이 한 단보다 이 배 이상 커야 나눈다
-_SPLIT_COLUMN_BOND = 0.35  # 붙여 읽는 세기가 이 이상인 자리는 다른 자리가 없을 때만 나눈다
-
-
-def split_column(element, plan, areas):
-    """(단 수, 크기, 글, 단 높이) — 원문이 두 단 이상이던 자리에서 높이에 걸려 작아진 한 단 세로 글을, 띄어쓴 자리에서 두
-    단으로 나누면 눈에 띄게 커질 때만. 아니면 None. areas는 글이 들어갈 수 있는 (폭, 높이)들."""
-    text = plan.text
-    if (not plan.vertical or plan.vertical_columns != 1 or " " not in text or "  " in text
-            or "\n" in text or "\t" in text or element.keeps_breaks
-            or element.text_box[2] - element.text_box[0] < 2 * float(element.judged_size or element.font_size or 0)):
-        return None
-    tight = tight_boundaries(text)
-    gaps = [(tight.get(len(text[:at].replace(" ", "")), 0), max(at, len(text) - at - 1), at)
-            for at, ch in enumerate(text) if ch == " "]
-    start = min(int(element.font_size or 0), config.MAX_FONT_SIZE)
-    for loose in (True, False):
-        spots = sorted(gap for gap in gaps if (gap[0] < _SPLIT_COLUMN_BOND) == loose)
-        for size in range(start, math.ceil(plan.font_size * _SPLIT_COLUMN_GAIN) - 1, -1):
-            for _, _, at in spots:
-                split = text[:at] + "\n" + text[at + 1:]
-                used = measure_vertical_text(split, plan.font_path, size, plan.style, None, 2)
-                height = max((h for w, h in areas if used[0] <= w and used[1] <= h), default=None)
-                if height is not None:
-                    return 2, size, split, height
-    return None
-
-
 def plan_bubble_text(element, anchor, target_width, target_height, font_path, style, vertical=False, names=None):
     """말풍선 글자를 기준점 anchor (x, y)에 가운데 정렬로 놓은 계획 — 가로와 세로가 같은 기준점을 쓴다 (원문 상자는 한쪽으로
     치우친 일이 많다). vertical이면 한 단 세로로 (안 들어가면 가로) — 말풍선 방향은 page_drawer가 두 계획을 견줘 정한다.
     names는 가로 맞춤이 이름·지명을 다루는 방식 (FitRequest.names)."""
-    wrapped_text, font_size, vertical, column_height = _fit_bubble_text(
+    wrapped_text, font_size, vertical = _fit_bubble_text(
         element, target_width, target_height, font_path, style, vertical, names)
     return TextRenderPlan(
         text=wrapped_text,
@@ -753,7 +746,6 @@ def plan_bubble_text(element, anchor, target_width, target_height, font_path, st
         center_y=anchor[1],
         angle=0,
         vertical=vertical,
-        vertical_column_height=column_height if vertical else None,
     )
 
 
@@ -1085,25 +1077,15 @@ def plan_freeform_text(element, bubble_text_rects, img_size, font_path, style, p
             and element.font_size and element.translated_text and not element.size_choice
             and not element.keeps_breaks and not style.item_colors and not style.hollow_body
             and style.outer_color is None):
-        # 세로 판은 한 단을 우선하고 긴 문장은 가운데 어절 경계에서 두 단으로 나눈다.
+        # 기울여 세운 판은 판 높이에 한 단으로 들어가는 가장 큰 크기로 쓴다.
         text = element.translated_text.strip()
-        choices = [(text, 1)]
-        gaps = [i for i, ch in enumerate(text) if ch.isspace()]
-        if gaps:
-            mid = min(gaps, key=lambda i: abs(2*i - len(text)))
-            choices.append((text[:mid] + "\n" + text[mid+1:], 2))
-        elif len(text) > 1:
-            choices.append((text, 2))
+        ink = style if (element.look or {}).get("outline") else replace(style, stroke_width=0.0)
         minimum = max(config.MIN_FONT_SIZE, math.ceil(0.65 * (element.judged_size or element.font_size)))
         for size in range(int(element.font_size), minimum - 1, -1):
-            for content, columns in choices:
-                ink = style if (element.look or {}).get("outline") else replace(style, stroke_width=0.0)
-                if columns > 1:
-                    ink = replace(ink, horizontal_scale=min(style.horizontal_scale, 0.78))
-                width, height = measure_vertical_text(content, font_path, size, ink, frame.height, columns)
-                if width <= frame.width and height <= frame.height:
-                    return place_freeform_plan(element, geometry, content, size, True, frame.height,
-                                               font_path, ink, bubble_text_rects, img_size, columns=columns), geometry
+            width, height = measure_vertical_text(text, font_path, size, ink)
+            if width <= frame.width and height <= frame.height:
+                return place_freeform_plan(element, geometry, text, size, True, font_path, ink, bubble_text_rects,
+                                           img_size), geometry
     geometry, (wrapped_text, font_size) = _fit_freeform(element, geometry, font_path, style, fit)
     if grow:
         geometry, (wrapped_text, font_size) = _grown_on_plain(
@@ -1111,7 +1093,7 @@ def plan_freeform_text(element, bubble_text_rects, img_size, font_path, style, p
             bubbles, img_size)
 
     def across(geometry, text=element):
-        return place_freeform_plan(text, geometry, wrapped_text, font_size, False, None, font_path, style,
+        return place_freeform_plan(text, geometry, wrapped_text, font_size, False, font_path, style,
                                    bubble_text_rects, img_size)
 
     plan = across(geometry)
@@ -1133,7 +1115,7 @@ def plan_freeform_text(element, bubble_text_rects, img_size, font_path, style, p
     if not is_column_box(element.text_box):
         column = _slat_column(element, geometry, plan, font_path, style, page_gray if frame_gray is None else frame_gray)
         if column is not None:
-            plan = place_freeform_plan(element, geometry, column[0], column[1], True, column[2], font_path, style,
+            plan = place_freeform_plan(element, geometry, column[0], column[1], True, font_path, style,
                                        bubble_text_rects, img_size)
         return plan, geometry
     # 무테로 확인한 글을 넓혀 놓은 자리가 원래 바탕과 다르면 원문 폭 가까이에서 다시 맞춘다.
@@ -1149,18 +1131,29 @@ def plan_freeform_text(element, bubble_text_rects, img_size, font_path, style, p
             geometry = replace(geometry, target_width=width, max_width=None, one_sided=None)
             geometry, (wrapped_text, font_size) = _fit_freeform(element, geometry, font_path, style, fit)
             plan = across(geometry)
+    if ruins_word(element, wrapped_text):
+        # 조금 줄여 낱말을 온전히 둘 수 있으면 그 가로를 쓴다
+        whole = whole_word_fit(element, geometry.target_width, geometry.target_height, font_path, style,
+                               least_across(font_size, element.font_size), font_size,
+                               in_bubble=False)
+        if whole is not None:
+            wrapped_text, font_size = whole
+            plan = across(geometry)
     # 가로로 쓸지 세로로 쓸지와 단 안의 자리는 원문에서 잰 기울기로 정한다 — 번역 고치기에서 정한 각도는 놓을 때만 쓴다
     level, flat = element, plan
     if element.source_angle is not None:
         level = element.copy_with(angle=element.source_angle)
         level.source_angle = None
         flat = across(geometry, level)
-    drop, yield_ratio = _settle_block(level, flat, page_gray, bubble_text_rects, neighbors, bubbles, img_size)
+    # 판에 맞춘 글은 판 안에 놓이므로 자리를 찾지 않는다
+    drop, placed = (0.0, True) if frame else _settle_block(level, flat, page_gray, bubble_text_rects, neighbors,
+                                                           bubbles, img_size)
+    yield_ratio = None if placed and not _edge_strip(element, img_size) else DIRECTION_MIN_RATIO
     if follow is not None:
         yield_ratio = follow if yield_ratio is None else min(yield_ratio, follow)
     column = _upright_column(level, geometry, flat, font_path, style, yield_ratio)
     if column is not None:
-        return place_freeform_plan(element, geometry, column[0], column[1], True, column[2], font_path, style,
+        return place_freeform_plan(element, geometry, column[0], column[1], True, font_path, style,
                                    bubble_text_rects, img_size), geometry
     if drop > 0:
         geometry = replace(geometry, drop=drop)
@@ -1195,7 +1188,7 @@ def _join_freeform_lines(element, plan, geometry, occupied, img_size, page_gray,
             offset += 1
 
     size = int(plan.font_size)
-    low = max(size - 2, math.ceil(size * _WHOLE_WORD_SHRINK_RATIO), policy_floor_size(element.font_size),
+    low = max(size - 2, math.ceil(size * WHOLE_WORD_SHRINK_RATIO), policy_floor_size(element.font_size),
               min(config.MIN_READABLE_TEXT_SIZE, int(element.font_size)))
     limit = geometry.max_width or geometry.target_width
     box = element.text_box
@@ -1220,7 +1213,7 @@ def _join_freeform_lines(element, plan, geometry, occupied, img_size, page_gray,
         width, height = measure_text(text, plan.font_path, px, plan.style)
         if width > limit or height > geometry.target_height:
             continue
-        trial = place_freeform_plan(element, geometry, text, px, False, None, plan.font_path, plan.style,
+        trial = place_freeform_plan(element, geometry, text, px, False, plan.font_path, plan.style,
                                     occupied, img_size)
         rect = trial.initial_bbox
         if trial.anchor == "mm" and trial.angle:
@@ -1243,41 +1236,21 @@ def _join_freeform_lines(element, plan, geometry, occupied, img_size, page_gray,
     if best:
         return replace(plan, line_join=(plan, best[1])), geometry
 
-    return _try_single_column(element, plan, geometry, occupied, img_size, page_gray, neighbors, bubbles)
-
-
-def _try_single_column(element, plan, geometry, occupied, img_size, page_gray, neighbors, bubbles):
-    source, size, box = element.translated_text, plan.font_size, element.text_box
-    # 세로 원문 자리에서 같은 크기의 한 단으로 온전히 읽을 수 있을 때만 세로로 돌린다.
-    if (not config.ENABLE_VERTICAL_TEXT or plan.angle or size < config.MIN_READABLE_TEXT_SIZE
-            or any(c.isalnum() and not "가" <= c <= "힣" for c in source)):
-        return plan, geometry
-    height = box[3] - box[1]
-    width, used = measure_vertical_text(source, plan.font_path, size, plan.style)
-    if used > height or width > min(geometry.target_width, plan.initial_bbox[2] - plan.initial_bbox[0]):
-        return plan, geometry
-    trial = place_freeform_plan(element, geometry, source, size, True, height, plan.font_path, plan.style,
-                                occupied, img_size)
-    left, top, right, bottom = trial.initial_bbox
-    dx = 0
-    if width > box[2] - box[0]:
-        if geometry.attachment == Attachment.RIGHT:
-            dx = plan.initial_bbox[2] - right
-        elif geometry.attachment == Attachment.LEFT:
-            dx = plan.initial_bbox[0] - left
-    rect = left + dx, top, right + dx, bottom
-    allowed = max(_ART_CLEAN, _art_share(page_gray, plan.initial_bbox, box, size))
-    if (_block_clash(box, rect, occupied, neighbors, bubbles, img_size, _CLEAR_MARGIN_PX, size)
-            or _art_share(page_gray, rect, box, size) > allowed):
-        return plan, geometry
-    trial = replace(trial, center_x=(rect[0] + rect[2]) / 2, center_y=(top + bottom) / 2, initial_bbox=rect)
-    return replace(plan, line_join=(plan, trial)), geometry
+    return plan, geometry
 
 
 def is_column_box(box):
     """세로로 길쭉한 상자인가 — 원문이 세로 한 단이던 자리 (_COLUMN_ASPECT)."""
     x1, y1, x2, y2 = box[:4]
     return x2 > x1 and (y2 - y1) >= _COLUMN_ASPECT * (x2 - x1)
+
+
+def _edge_strip(element, img_size):
+    """쪽의 옆 끝에 붙은 길쭉한 한 단 띠인가 (_STRIP_ASPECT) — 가로로 펼치면 쪽 안의 그림 위로 나간다."""
+    x1, y1, x2, y2 = element.text_box[:4]
+    size = float(element.font_size or 0)
+    return (x2 - x1 < _STRIP_COLUMN_EM * size and y2 - y1 >= _STRIP_ASPECT * max(1.0, x2 - x1)
+            and min(x1, img_size[0] - x2) <= _STRIP_EDGE_EM * size)
 
 
 def _beside_column(box, rect, neighbors, gap):
@@ -1360,22 +1333,21 @@ def _art_share(page_gray, rect, box, size):
 
 
 def _settle_block(element, plan, page_gray, occupied, neighbors, bubbles, img_size):
-    """(내릴 폭, 세로에 자리를 내줄 크기 비율) — 세로로 길쭉한 상자에 놓은 가로 계획의 덩어리를 원래 단의 위 끝에서 아래로
-    내릴 폭과, 가로로 놓을 자리가 마땅치 않을 때 세로가 가로 크기의 몇 배 이상이면 세로로 쓸지 (자리가 있으면 None).
+    """(내릴 폭, 가로로 놓을 자리가 있는지) — 세로로 길쭉한 상자에 놓은 가로 계획의 덩어리를 원래 단의 위 끝에서 아래로 내릴 폭.
 
     나란히 선 옆 단 쪽으로 퍼지는 덩어리는 놓을 자리가 없다 (_beside_column). 그 밖에는 위 끝부터 내려가며 다른 글·말풍선에
     닿지 않고 쪽 안에 드는 자리(_block_clash)를 모아, 그 가운데 가장 위 자리에 놓는다. 그 자리가 그림을 덮으면(_art_share가
-    _ART_CLEAN 초과) 더 아래에서 덩어리 둘레까지 그림이 없는 가장 위 자리를 찾아 내리고, 그런 자리가 없으면 덮는 몫에 따라
-    세로에 자리를 내준다. 기울어진 덩어리는 위 끝이 상자 위로 올라가 있어 상자 위 끝에서부터 본다. 상자보다 긴 덩어리는
-    가운데에 놓여 있어 내리지 않는다."""
+    _ART_CLEAN 초과) 더 아래에서 덩어리 둘레까지 그림이 없는 가장 위 자리를 찾아 내린다 — 그런 자리가 없어도 그대로 가로다.
+    기울어진 덩어리는 위 끝이 상자 위로 올라가 있어 상자 위 끝에서부터 본다. 상자보다 긴 덩어리는 가운데에 놓여 있어 내리지
+    않는다."""
     box = tuple(float(v) for v in element.text_box[:4])
     rect = plan.initial_bbox
     if rect is None:
-        return 0.0, None
+        return 0.0, True
     size = float(plan.font_size)
     gap = _BLOCK_GAP_EM * size
     if _beside_column(box, rect, neighbors, gap):
-        return 0.0, _COLUMN_FAIL_RATIO
+        return 0.0, False
     first = max(0.0, box[1] - rect[1])
     last = first + max(0.0, (box[3] - box[1]) - (rect[3] - rect[1]))
     step = max(_SLIDE_MIN_STEP_PX, _SLIDE_STEP_EM * size)
@@ -1391,17 +1363,14 @@ def _settle_block(element, plan, page_gray, occupied, neighbors, bubbles, img_si
 
     free = [drop for drop in drops if not _block_clash(box, at(drop), occupied, neighbors, bubbles, img_size, gap, size)]
     if not free:
-        return 0.0, _COLUMN_FAIL_RATIO
-    share = _art_share(page_gray, at(free[0]), box, size)
-    if share <= _ART_CLEAN:
-        return free[0], None
+        return 0.0, False
+    if _art_share(page_gray, at(free[0]), box, size) <= _ART_CLEAN:
+        return free[0], True
     pad = _SLIDE_PAD_EM * size
     for drop in free[1:]:
         if max(_art_share(page_gray, at(drop), box, size), _art_share(page_gray, at(drop, pad), box, size)) <= _ART_CLEAN:
-            return drop, None
-    if share > _ART_COVERED and plan.text.count("\n") + 1 >= _COLUMN_TOWER_LINES:
-        return free[0], _COLUMN_COVERED_RATIO
-    return free[0], _COLUMN_ART_RATIO if share > _ART_HEAVY else 1.0
+            return drop, True
+    return free[0], True
 
 
 def _slat_column(element, geometry, plan, font_path, style, gray):
@@ -1412,17 +1381,16 @@ def _slat_column(element, geometry, plan, font_path, style, gray):
     slat = leaning_slat(gray, element.text_box, element.font_size, angle)
     if slat is None or measure_text(plan.text, font_path, plan.font_size, style)[0] <= slat[0]:
         return None
-    return _upright_column(element, replace(geometry, column_span=None), plan, font_path, style, _COLUMN_FAIL_RATIO, slat)
+    return _upright_column(element, replace(geometry, column_span=None), plan, font_path, style, _SLAT_MIN_RATIO, slat)
 
 
 def _upright_column(element, geometry, plan, font_path, style, yield_ratio, extent=None):
-    """(세로 글, 크기, 단 높이) — 세로로 길쭉한 상자의 가로 계획 대신 쓸 한 단 세로, 가로 그대로 두면 None.
+    """(세로 글, 크기) — 세로로 길쭉한 상자의 가로 계획 대신 쓸 한 단 세로, 가로 그대로 두면 None.
 
-    세로로 쓰는 때: 가로가 낱말 중간에서 여러 번 끊기거나(_COLUMN_MIN_BREAKS) 짧은 말을 어쩔 수 없이 끊었을 때, 가로가
-    세로보다 눈에 띄게 작을 때(_COLUMN_SIZE_RATIO, 말풍선의 원문 기준 문턱 — bubble_vertical_rescue), 가로가 여러 줄로
-    쌓이는데 세로 한 단이 그 크기로 들어갈 때(_COLUMN_STACK_LINES), 가로로 놓을 자리가 마땅치 않을 때(yield_ratio —
-    _settle_block, 한 묶음의 다른 단이 세로일 때). 세로가 읽을 수 있는 크기로 들어가지 않으면 가로 그대로다. extent는 기운
-    글을 바로 세워 잰 (폭, 높이) — 없으면 글 상자의 폭과 높이."""
+    세로로 쓰는 때: 가로가 안 될 때(stands_upright, 낱말을 망가뜨린 가로는 세로가 _DIRECTION_LOW_RATIO배 이상일 때), 가로로 놓을
+    자리가 없거나 한 묶음의 다른 단이 세로인데 세로가 가로 크기의 yield_ratio배 이상일 때 (_settle_block). 세로가 읽을 수 있는
+    크기로 들어가지 않으면 가로 그대로다.
+    extent는 기운 글을 바로 세워 잰 (폭, 높이) — 없으면 글 상자의 폭과 높이."""
     if not config.ENABLE_VERTICAL_TEXT:
         return None
     x1, y1, x2, y2 = element.text_box[:4]
@@ -1438,17 +1406,13 @@ def _upright_column(element, geometry, plan, font_path, style, yield_ratio, exte
     if not fits or size < config.MIN_READABLE_TEXT_SIZE:
         return None
     flat = plan.font_size
-    word = short_word_split(element, plan.text)
-    if not ((count_midword_breaks(element.translated_text, plan.text) >= _COLUMN_MIN_BREAKS
-             and size >= _COLUMN_FAIL_RATIO * flat)
-            or (word is not None and not fits_target(across, word, flat) and size >= _COLUMN_SHORT_WORD_RATIO * flat)
-            or flat < _COLUMN_SIZE_RATIO * size
-            or bubble_vertical_rescue(element, flat, size)
-            or (plan.text.count("\n") + 1 >= _COLUMN_STACK_LINES and size >= flat)
+    if ruins_word(element, plan.text):
+        yield_ratio = _DIRECTION_LOW_RATIO
+    if not (stands_upright(element, plan.text, flat, size, element.font_size)
             or (yield_ratio is not None and size >= yield_ratio * flat)):
         return None
     text, size, _ = find_best_fit_font_vertical(request)
-    return text, size, column_height
+    return text, size
 
 
 # 넓힐 폭은 원래 폭과 넓혀도 되는 가장 넓은 폭 사이에서 이분 탐색으로 찾되, 범위가 이 픽셀 안으로 좁혀지면 멈춘다
@@ -1591,7 +1555,7 @@ def _grown_on_plain(element, geometry, fitted, font_path, style, page_gray, occu
     box = tuple(float(v) for v in element.text_box[:4])
 
     def placed(room, option, px):
-        plan = place_freeform_plan(element, room, option, px, False, None, font_path, style, occupied, img_size)
+        plan = place_freeform_plan(element, room, option, px, False, font_path, style, occupied, img_size)
         return _block_rect(plan)
 
     start = placed(geometry, text, size)
@@ -1725,8 +1689,7 @@ def _freeform_plan_geometry(element, geometry, text_w, text_h, vertical, attachm
     return initial_bbox, anchor_x, center_y, angle, align, anchor
 
 
-def place_freeform_plan(element, geometry, wrapped_text, font_size, vertical, column_height,
-                        font_path, style, bubble_text_rects, img_size, columns=1):
+def place_freeform_plan(element, geometry, wrapped_text, font_size, vertical, font_path, style, bubble_text_rects, img_size):
     """이미 정해진 줄바꿈/크기/방향으로 프리텍스트 계획을 배치한다.
 
     plan_freeform_text의 배치 단계이자, 식자 검수가 줄바꿈·크기 대안을 같은
@@ -1734,15 +1697,7 @@ def place_freeform_plan(element, geometry, wrapped_text, font_size, vertical, co
     """
     attachment = geometry.attachment
 
-    # 세로 배치는 피팅과 같은 단 높이·단 수로 측정하고, 가로 배치는 가로 측정 함수를 사용한다.
-    if vertical:
-        text_w, text_h = measure_vertical_text(
-            wrapped_text, font_path, font_size, style,
-            max_column_height=column_height,
-            max_columns=columns,
-        )
-    else:
-        text_w, text_h = measure_text(wrapped_text, font_path, font_size, style)
+    text_w, text_h = (measure_vertical_text if vertical else measure_text)(wrapped_text, font_path, font_size, style)
 
     initial_bbox, anchor_x, center_y, angle, align, anchor = _freeform_plan_geometry(
         element, geometry, text_w, text_h, vertical, attachment, font_size, one_line="\n" not in wrapped_text,
@@ -1765,7 +1720,5 @@ def place_freeform_plan(element, geometry, wrapped_text, font_size, vertical, co
         align=align,
         anchor=anchor,
         vertical=vertical,
-        vertical_column_height=column_height,
         initial_bbox=initial_bbox,
-        vertical_columns=columns if vertical else 1,
     )

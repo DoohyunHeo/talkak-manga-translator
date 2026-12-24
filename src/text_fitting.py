@@ -21,7 +21,7 @@ from src.text_renderer import (
     measure_character_body_height_ratio,
     measure_line,
     measure_text,
-    measure_vertical_block,
+    measure_vertical_text,
 )
 from src import phrase_rules
 from src.break_marks import carries_phrases
@@ -857,14 +857,11 @@ def _best_fit_candidate(req: FitRequest) -> Optional[FitCandidate]:
     return best_candidate
 
 
-def find_best_fit_font_vertical(req: FitRequest, max_columns=None):
-    """세로 배치의 (텍스트, 글자 크기, 들어가는지)를 돌려준다.
+def find_best_fit_font_vertical(req: FitRequest):
+    """세로 한 단 배치의 (텍스트, 글자 크기, 들어가는지)를 돌려준다.
 
-    기본은 한 단이며 max_columns를 주면 그 단 수까지 허용한다.
     fits=False는 탐색한 크기 중 목표 영역에 들어가는 배치가 없다는 뜻이다.
     """
-    max_columns = 1 if max_columns is None else max(1, int(max_columns))
-
     max_allowed_size = _get_model_font_upper_bound(req.initial_font_size)
     min_allowed_size = max(
         config.MIN_FONT_SIZE,
@@ -882,27 +879,19 @@ def find_best_fit_font_vertical(req: FitRequest, max_columns=None):
 
     reference_size = max(1, int(round(req.initial_font_size)))
     for current_size in range(vertical_start_size, config.MIN_FONT_SIZE - 1, -1):
-        # 채움·단 수·글자 비율은 감점만 한다. 더 작은 크기는 이 상한을 넘지 못하고 동점도 앞선 크기가 이긴다.
+        # 채움·글자 비율은 감점만 한다. 더 작은 크기는 이 상한을 넘지 못하고 동점도 앞선 크기가 이긴다.
         score = min(current_size, reference_size) * 4.0
         floor_penalty = max(0, min_allowed_size - current_size) * 12.0
         if best_score is not None and score - floor_penalty <= best_score:
             break
-        text_w, text_h, n_columns = measure_vertical_block(
-            req.text, req.font_path, current_size, req.style,
-            max_column_height=req.target_height,
-            max_columns=max_columns,
-        )
-        if n_columns == 0:
-            continue
-        if text_h > req.target_height or text_w > req.target_width:
+        text_w, text_h = measure_vertical_text(req.text, req.font_path, current_size, req.style)
+        if not text_w or text_h > req.target_height or text_w > req.target_width:
             continue
 
         fill_ratio = (text_w * text_h) / max(req.target_width * req.target_height, 1.0)
         if fill_ratio < config.FONT_AREA_FILL_RATIO:
             score -= (config.FONT_AREA_FILL_RATIO - fill_ratio) * 18.0
         score -= floor_penalty
-        # 같은 값이면 단 수가 적은 쪽(읽기 쉬운 쪽)을 선호
-        score -= (n_columns - 1) * 2.0
 
         if req.char_ratio_target is not None:
             score -= _char_ratio_penalty(req, req.text, current_size)

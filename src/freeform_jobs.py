@@ -8,7 +8,7 @@ from src.data_models import AUTO_WEIGHT
 from src.glyph_metrics import slanted_row_count
 from src.text_layout import (
     FREEFORM_MAX_WIDTH_RATIO, place_freeform_plan, reads_across, rewrap_horizontal_at_size,
-    apply_text_look, color_lightness, resolve_freeform_style, vertical_candidate,
+    apply_text_look, color_lightness, resolve_freeform_style,
 )
 from src.text_renderer import measure_text
 from src.fit_boundaries import worsens_breaks
@@ -431,36 +431,7 @@ def _busy_background_rim(img_pil, element, style):
     return replace(style, stroke_width=width, stroke_color=(255, 255, 255))
 
 
-# 말풍선 밖 긴 세로 캡션 — 한 단 세로로 쓰게 된 길쭉한 말밖 상자(세로 ÷ 가로 _CAPTION_MIN_ASPECT 이상)에서 한 단 크기가 쪽
-# 대사의 _CAPTION_RESCUE_RATIO배에 못 미치고 여러 단이 한 단의 _CAPTION_MIN_GAIN배 이상 커질 때만, 원문처럼 오른쪽에서 왼쪽으로
-# 여러 단을 원래 상자 폭 안에 쓴다. 크기는 식자에 들어온 크기(1단계 크기를 원문 글자 폭 기준으로 고친 값)를 넘지 않는다.
-# 말풍선과 가로 글은 바꾸지 않으며, 가장 큰 적격 후보가 최소 크기 이득을 충족할 때만 적용한다.
-_CAPTION_RESCUE_RATIO = 0.6
-_CAPTION_MIN_ASPECT = 4.0
-_CAPTION_MIN_GAIN = 1.2
-_CAPTION_MAX_COLUMNS = 8
-
 _ROW_KEEP_RATIO = 0.65  # 기운 가로 글을 원문 줄 수로 되돌릴 때 원문 크기의 이 배까지만 줄인다
-
-
-def multi_column_caption(element, plan, font_path, style, dialogue_px):
-    """(단 수, 크기, 글) 또는 None — 긴 세로 캡션을 여러 단으로 살릴 때만."""
-    x1, y1, x2, y2 = element.text_box[:4]
-    box_w, box_h = x2 - x1, y2 - y1
-    if (not dialogue_px or not plan.vertical or plan.vertical_columns != 1 or box_w <= 0
-            or box_h < _CAPTION_MIN_ASPECT * box_w or plan.font_size >= _CAPTION_RESCUE_RATIO * dialogue_px):
-        return None
-    column_height = plan.vertical_column_height or box_h
-    limit = int(element.font_size or 0)
-    best = None
-    for columns in range(2, _CAPTION_MAX_COLUMNS + 1):
-        text, size, fits = vertical_candidate(element, box_w, column_height, font_path, style, max_columns=columns)
-        size = min(int(size), limit)
-        if fits and (best is None or size > best[1]):
-            best = (columns, size, text)
-    if best is None or best[1] < _CAPTION_MIN_GAIN * plan.font_size:
-        return None
-    return best
 
 
 def keep_source_rows(element, plan, geometry, font_path, style, occupied, img_size, original, background):
@@ -487,7 +458,7 @@ def keep_source_rows(element, plan, geometry, font_path, style, occupied, img_si
             height = measure_text("\n".join(["가"] * allowed), font_path, size, style)[1]
             text, fits = rewrap_horizontal_at_size(element, width, height + 1, font_path, style, size, in_bubble=False)
             if fits and text.count("\n") < allowed and not worsens_breaks(element.translated_text, plan.text, text):
-                trial = place_freeform_plan(element, geometry, text, size, False, None, font_path, style,
+                trial = place_freeform_plan(element, geometry, text, size, False, font_path, style,
                                             occupied, img_size)
                 # 쪽 끝이나 이웃 글에 밀려 원문 자리에서 벗어나면 더 줄여 본다
                 if math.hypot(trial.center_x - (x1 + x2) / 2, trial.center_y - (y1 + y2) / 2) <= 0.1 * size:

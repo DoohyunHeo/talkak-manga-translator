@@ -160,7 +160,7 @@ def ease_contacts(ground, gray, image, report, drawn, jobs, groups, screens):
         job = by_index[index]
         e = job.element
         if (e.text_box is None or job.interior is None or not old.ink_bbox
-                or job.fixed_size or job.emphasis or job.wall_pull or e.user_edited or e.look_chosen
+                or job.fixed_size or job.emphasis or job.displaced or e.user_edited or e.look_chosen
                 or e.keeps_breaks or e.font_style not in DIALOGUE_STYLES or old.plan.vertical
                 or old.plan.align != "center" or old.plan.anchor != "mm" or old.plan.style.item_colors):
             continue
@@ -339,7 +339,7 @@ def balance_source_center(ground, gray, image, report, drawn, jobs, groups, fixe
         source = page.copied_from.get(id(element))
         if (source is None or source.text_box is None or source.line_box is not None or source.user_edited
                 or e.user_edited or e.look_chosen or e.keeps_breaks or e.font_style not in DIALOGUE_STYLES
-                or job.fixed_size or job.wall_pull or job.emphasis or key is None or counts[key] != 1
+                or job.fixed_size or job.displaced or job.emphasis or key is None or counts[key] != 1
                 or source.translated_text != e.translated_text or old.plan.style.item_colors):
             continue
         safe = job.safe_rect

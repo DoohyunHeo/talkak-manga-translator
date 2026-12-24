@@ -4,8 +4,9 @@
   (_SHAPE_TO_FONT_KEY) — 설정에서 고른 글꼴이 그대로 이어진다.
 - 모델이 굵은 장식 글씨 두 가지(둥근 글씨·붓글씨)도 가르면, 그렇게 확신한 조각은 그 글꼴 칸으로 쓴다
   (_EXTRA_SHAPE_TO_FONT_KEY). 둥근 글씨는 쪽 단위로 정한다 (_round_lines).
-- 가는명조는 확신할 때만(MINCHO_MIN_PROB) 해설 글꼴로, 아니면 보통체. 말풍선 밖 보통체(굵지 않은 평문)도 어두운 바탕의 흰
-  글자가 아니면, 꼬리 없는 네모 해설 상자(bubble_shape.caption_boxes)의 보통체도 해설 글꼴로 쓴다. 명조로 쓴 대사가 있는 쪽의 가는
+- 가는명조는 확신할 때만(MINCHO_MIN_PROB) 해설 글꼴로, 아니면 보통체. 꼬리 없는 네모 해설 상자(bubble_shape.caption_boxes)와
+  말풍선 밖의 보통체(굵지 않은 평문)도 해설 글꼴로 쓴다 — 말풍선 밖 글은 식자가 쪽 안에서 이어 쓴 글끼리 한 번 더 맞춰
+  정한다 (freeform_groups.settle_outside_voices). 명조로 쓴 대사가 있는 쪽의 가는
   보통체는 명조로 쓴 다른 대사로 보고(_join_mincho_mates), 명조 확신이 조금 모자란 글도 같은 쪽의 비슷한 명조 글에 맞춘다
   (_join_near_mincho). 설정 '나레이션체를 평문체로'(NARRATION_AS_STANDARD)를 켜면 모두 보통체로 그린다.
 - 설정에서 따로 글꼴을 쓰지 않기로 한 글씨체 칸(PLAIN_STYLES)은 보통체로 보고 굵기 판정에 맡긴다.
@@ -15,10 +16,9 @@
   점수(_BoldRule.score)와 세로획 배율(_BoldRule.stem_ratio)의 기하 평균으로 세 단을 가른다 — _JOINT_BOLD 이상이면 굵은 대사
   글꼴(shouting), _JOINT_MIDDLE 이상이거나 점수가 _MIDDLE_SCORE를 넘으면 중간 굵기 대사 글꼴(semibold)이다 (글꼴은
   src/font_family.py). 세로획을 쓸 수 없는 짧은 조각·작은 글·말풍선 밖 글은 점수만으로 가른다(_MIDDLE_SCORE ·
-  _BOLD_SCORE). 말풍선 밖 글은 같은 칸에 한 글씨로 쓴 글이 모두 함께 굵어질 수 있을 때만 세로획까지 본 칸(stem_tier)으로
-  올린다 (freeform_groups.raise_by_stem). 크게 쓴 글은 같은
-  배율이어도 더 굵은 글씨로 읽혀 점수를 올리고, 한 글자짜리 조각은 굵기가 높게 재져 점수를 내린다. 3자 이하·흰 바탕이 아닌
-  조각(톤·그림·검은 바탕 위)과 작은 글자(1단계 크기가 기준 가운데 값의 0.7배 미만)는 기준에서만 빼고 판정은 한다. 검은 바탕 흰
+  _BOLD_SCORE). 말풍선 밖 글의 세로획까지 본 칸(stem_tier)은 따로 적어 두고 한 글씨로 쓴 글끼리 굵기를 맞출 때 쓴다
+  (freeform_groups.settle_outside_voices). 크게 쓴 글은 같은 배율이어도 더 굵은 글씨로 읽혀 점수를 올리고, 한 글자짜리
+  조각은 굵기가 높게 재져 점수를 내린다. 3자 이하·흰 바탕이 아닌 조각(톤·그림·검은 바탕 위)과 작은 글자(1단계 크기가 기준 가운데 값의 0.7배 미만)는 기준에서만 빼고 판정은 한다. 검은 바탕 흰
   글자와 점만 있는 조각은 기준에서 빼고 판정도 하지 않는다.
 - 검은·회색 바탕의 흰 글자는 뒤집어서 모델에 넣는다. 그런 조각의 굵기는 크기·굵기 모델이 배운 모양(흰 바탕의 검은 글자)으로
   바꾼 그림에서 다시 재서 판정한다 — 한 색 어두운 바탕의 흰 글자는 뒤집고, 흰 외곽선 두른 검은 글자는 채움만 남긴다
@@ -128,7 +128,7 @@ _NEAR_MINCHO_GLYPH = 1.2
 # 굵거나 꾸민 글씨로 섞이고 말끝에 이 부호가 붙는다
 _CAPTION_VOICE = re.compile(r"[!?！？…]\s*$")
 _CAPTION_SHORT_CHARS = 3   # 해설 상자에 홀로 손글씨로 판정된 글을 다른 상자에 맞출 글자 수 상한
-_CAPTION_RULE = 2          # 네모 상자를 가리는 규칙의 번호 — 규칙을 고치면 올려, 저장해 둔 옛 판정을 다시 재게 한다
+_CAPTION_RULE = 3          # 네모 상자를 가리는 규칙의 번호 — 규칙을 고치면 올려, 저장해 둔 옛 판정을 다시 재게 한다
 _COMMON_BANDWIDTH = 0.04   # 가장 흔한 굵기를 찾을 때 로그 굵기마다 씌우는 가우스 띠 폭
 # 보통 대사의 굵기로 볼 수 있는 범위 — 책마다 가장 흔한 굵기는 0.10~0.15에 모인다. 외침이 대부분인 짧은 화처럼 굵은 글씨
 # 무리가 가장 흔한 책은 가장 흔한 굵기가 위쪽 끝을 넘는다 — 그때는 이 범위 안에서 가장 흔한 굵기를 보통 대사 굵기로 본다
@@ -1532,7 +1532,7 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
                     and _judgeable(r)):
                 stems[key] = _stem_tier(r, bold_rule, _char_count(element), _kanji_share(element))
             if style == "standard" and id(element) in loose and not narration_as_standard and not r.get("inv"):
-                style = "narration"  # 말풍선 밖 평문(해설·속말)은 해설 글꼴로 — 어두운 바탕의 흰 글자(화면·채팅 글자)는 빼고
+                style = "narration"  # 말풍선 밖 평문(해설·속말)은 해설 글꼴로 — 실제 글자색까지 보고 정하는 것은 settle_outside_voices
             choices[key] = (style, reason)
             if element.translation_status == TranslationStatus.TRANSLATED:
                 typeset.add(key)

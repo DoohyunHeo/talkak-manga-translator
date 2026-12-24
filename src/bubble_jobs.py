@@ -1,5 +1,6 @@
 """말풍선 대사의 첫 식자 계획을 고른다. 뒤 검수에서 크기나 방향이 달라질 수 있다."""
 import functools
+import itertools
 import logging
 import math
 import os
@@ -12,19 +13,17 @@ from src import bubble_shape, config, system_fonts, typeset_qa
 from src.fit_boundaries import KEEP_WORDS, PLACING, worsens_breaks
 from src.text_fitting import BubbleRoom, keeps_name_whole
 from src.text_layout import (
-    FreeformGeometry, TextRenderPlan, bubble_vertical_rescue, plan_bubble_text, apply_text_look,
+    FreeformGeometry, TextRenderPlan, plan_bubble_text, apply_text_look,
     resolve_bubble_style, rewrap_horizontal_at_size, largest_fitting_size, short_word_forced_break,
-    short_word_split, split_column,
+    least_across, least_whole, ruins_word, short_word_split, stands_upright, whole_word_fit, WHOLE_WORD_SHRINK_RATIO,
 )
 from src.font_strokes import hollow_font, with_stroke_floor
 from src.text_filters import dialogue_size
-from src.text_renderer import (
-    full_cell_marks, has_corner_marks, measure_text, measure_vertical_text, replace_unsupported_chars,
-)
+from src.text_renderer import measure_text, measure_vertical_text, replace_unsupported_chars
 from src.break_marks import remember_break_marks
 from src.text_wrapping import (
     count_inside_breaks, count_midword_breaks, count_name_breaks, count_name_halvings, has_halvable_names,
-    has_names,
+    has_names, is_stretched_call,
 )
 from src.speech_groups import attached_boxes, bubble_panels, panel_sides, same_size_px, speech_px
 from src.speech_weights import unify_speech_styles
@@ -69,7 +68,6 @@ class TextJob:
     entry_size: float = 0.0  # 식자에 들어온 크기 (키우기 전) — 쪽 안 크기 맞추기·줄이기 하한은 이 값을 본다
     fixed_size: bool = False  # 번역 고치기에서 크기를 정한 줄 — 키우기·쪽 안 크기 맞추기·검수 줄이기에서 뺀다
     margin_ratio: float = 0.0  # 말풍선만: 이 계획을 맞출 때 테두리에서 띄운 여백(글자 크기의 배) — 검수도 같은 여백으로 본다
-    choice_size: float = 0.0  # 말풍선의 세로 계획만: 가로와 견줄 때 쓴 세로 크기 (쉼표·마침표를 한 칸으로 친 크기)
     # 맞닿은 말풍선 크기 맞추기(unify_attached_sizes)가 무리에 든 일감에 적어 두는 값 — 검수 뒤 다시 맞출 때 쓴다
     natural_size: Optional[int] = field(default=None, compare=False)   # 맞추기 전 크기 — 줄이는 한도의 기준 (match_attached_finals)
     natural_plan: Optional[TextRenderPlan] = field(default=None, compare=False)  # 맞추기 전 계획 (regrow_after_upright)
@@ -81,16 +79,32 @@ class TextJob:
     halved_name_plan: Optional[Callable[[], TextRenderPlan]] = field(default=None, compare=False)
     # 말풍선의 가로 계획만: 같은 글을 한 단 세로로 쓴 예비 일감 — 검수가 짧은 말을 끊어 글자 하나를 떼어 놓았을 때만 쓴다
     upright: Optional["TextJob"] = field(default=None, compare=False)
+    # 말풍선의 세로 계획만: 견준 끝에 물러난 가로 일감 — 끝내 그려질 크기로 다시 견줄 때 쓴다 (page_sizes.settle_uprights)
+    across: Optional["TextJob"] = field(default=None, compare=False)
     # 말풍선만: 키우느라 낱말을 형태소 경계에서 가른 계획 — 뒤 단계가 크기를 바꿀 때 줄바꿈을 다른 방식으로 다시 고르지 않는다
     seam_wrapped: bool = False
     # 말풍선만: 글 덩어리를 벽 쪽으로 옮긴 일감의 (옮긴 거리, 옮기기 전 목표 영역) — 옮긴 자리에서 검수가 글을 줄이거나 줄바꿈을
     # 나쁘게 고치면 옮기기 전 자리로 되돌린다 (job_finalize.finalize_bubble)
     wall_pull: Optional[tuple] = field(default=None, compare=False)
+    roomy: bool = False  # 말풍선만: 가로를 온전히 쓰려고 말풍선의 넓은 높이로 옮긴 글 (_move_to_spot)
     # 말풍선만: 말풍선 안쪽 모양으로 키운 글의 키우기 전 크기 — 검수를 거친 결과가 키우기 전 크기로 검수한 결과보다 크지 않거나
     # 줄바꿈이 나빠지면 키우기 전 크기로 되돌린다 (job_finalize.finalize_bubble)
     grown_from: Optional[int] = field(default=None, compare=False)
     # 말풍선만: 키우느라 온전하던 낱말을 가른 글의 키우기 전 (줄바꿈한 글, 크기) — 마지막 손질이 낱말을 다시 붙일 때 쓴다
     whole_words: Optional[Tuple[str, int]] = field(default=None, compare=False)
+
+    @property
+    def displaced(self):
+        """일부러 말풍선 가운데가 아닌 곳에 놓은 글인지 — 자리를 다듬는 뒤 단계가 다시 옮기지 않는다."""
+        return self.wall_pull is not None or self.roomy
+
+    @property
+    def yielded(self):
+        """한 단 세로로 더 크게 들어가는데 가로로 쓰느라 작아진 말풍선 글인지. 이 크기는 좁은 폭에 막힌 것이라 다른 대사의 크기를
+        맞추는 기준으로 쓰지 않는다 — 넉넉한 말풍선의 글까지 끌려 작아진다."""
+        spare = self.upright
+        return (spare is not None and not self.plan.vertical
+                and self.plan.font_size < spare.plan.font_size)
 
 
 _HANGUL = re.compile(r"[\uac00-\ud7a3\u3131-\u318e]")
@@ -204,9 +218,7 @@ def ref_cap(ref_size):
 
 def text_extent(plan):
     if plan.vertical:
-        return measure_vertical_text(plan.text, plan.font_path, int(plan.font_size), plan.style,
-                                     max_column_height=plan.vertical_column_height,
-                                     max_columns=plan.vertical_columns)
+        return measure_vertical_text(plan.text, plan.font_path, int(plan.font_size), plan.style)
     return measure_text(plan.text, plan.font_path, int(plan.font_size), plan.style)
 
 
@@ -294,11 +306,9 @@ def _bubble_target_size(bubble, element, page_gray, *, raw_interior=None, inner_
 
 def _horizontal_bubble_plan(original, anchor, target_width, target_height, font_path, style, dialogue_px, ref_size,
                             interior):
-    """말풍선 가로 계획 (요소, 계획, 키웠는지, 짧은 말을 어쩔 수 없이 끊었는지) — 짧은 말은 그린 말풍선에 한 줄로 들어가면
-    한 줄로 둔다."""
+    """말풍선 가로 계획 (요소, 계획, 키웠는지) — 짧은 말은 그린 말풍선에 한 줄로 들어가면 한 줄로 둔다."""
     element, plan, grown = _final_bubble_plan(original, anchor, target_width, target_height, font_path, style,
                                               dialogue_px, vertical=False, ref_size=ref_size)
-    forced = False
     word = short_word_split(original, plan.text)
     if word is not None:
         # 한 줄이 들어가는지는 그린 말풍선 안쪽 폭으로 본다 — 탐지 상자가 말풍선 일부만 잡아 목표 폭이 좁아도 검수가 안쪽
@@ -307,13 +317,11 @@ def _horizontal_bubble_plan(original, anchor, target_width, target_height, font_
         if probe.room is None and interior is not None:
             probe = original.copy_with(room=BubbleRoom(*interior, cx=anchor[0], cy=anchor[1],
                                                        margin_ratio=OUTLINE_MARGIN_RATIO))
-        forced = short_word_forced_break(probe, plan.text, target_width, target_height, font_path, style,
-                                         plan.font_size)
-        if not forced:
+        if not short_word_forced_break(probe, plan.text, target_width, target_height, font_path, style, plan.font_size):
             # 그린 말풍선에는 한 줄로 들어간다 — 뾰족한 말풍선은 좁은 네모 목표 영역으로 맞추느라 짧은 말도 끊고, 끊긴 배치는
             # 테두리를 넘지 않아 검수도 고치지 않는다
             plan = replace(plan, text=word)
-    return element, plan, grown, forced
+    return element, plan, grown
 
 
 def cuts_name(element, plan):
@@ -554,52 +562,34 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
             # 식자 검수가 지킨다)
             element = element.copy_with(room=BubbleRoom(*interior, cx=anchor[0], cy=anchor[1],
                                                         margin_ratio=OUTLINE_MARGIN_RATIO))
-        # 가로와 한 단 세로를 각각 실제로 그릴 계획(맞춤·키우기까지)으로 만들어 구제 시험으로 고른다 — 가로가 기본
+        # 가로와 한 단 세로를 각각 실제로 그릴 계획(맞춤·키우기까지)으로 만든다 — 가로가 기본이고, 세로는 예비 일감으로 들고 있다가
+        # 가로를 다 맞춘 뒤 견준다 (_choose_directions)
         original = element
-        element, plan, grown, forced = _horizontal_bubble_plan(original, anchor, target_width, target_height,
+        element, plan, grown = _horizontal_bubble_plan(original, anchor, target_width, target_height,
                                                                font_path, across, dialogue_px, ref_size, interior)
-        upright_args = (original, anchor, target_width, target_height, font_path, style, dialogue_px)
-        upright = (_final_bubble_plan(*upright_args, vertical=True, ref_size=ref_size)
+        upright = (_final_bubble_plan(original, anchor, target_width, target_height, font_path, style, dialogue_px,
+                                      vertical=True, ref_size=ref_size)
                    if config.ENABLE_VERTICAL_TEXT else None)
         if upright is not None:
             # 원문 상자가 말풍선보다 길면 세로 단도 그만큼 길어진다 — 기준점에 놓았을 때 쪽 밖으로 나가는 단은 쓰지 않는다
             half = text_extent(upright[1])[1] / 2
             if anchor[1] < half or anchor[1] + half > page_height:
                 upright = None
-        # 세로로 넘길지는 쉼표·마침표를 한 칸으로 친 세로 계획의 크기로 견준다 — 그렇게는 들어가지 않는 세로는 고르지 않는다
-        upright_size = upright[1].font_size if upright is not None else 0
-        if upright is not None and has_corner_marks(original.translated_text):
-            with full_cell_marks():
-                measured = _final_bubble_plan(*upright_args, vertical=True, ref_size=ref_size)
-            upright, upright_size = (upright, measured[1].font_size) if measured is not None else (None, 0)
         first_width, margin_ratio = target_width, _TEXT_MARGIN_RATIO
         if halves_name(original, plan) and original.room is None and wide_width > target_width + 1:
             # 이름을 반으로 가른 가로 — 넓은 줄 폭(_WIDE_RETRY_RATIO의 그 폭)에서는 이름을 통째로 두고도 쓸 만큼 크게
-            # 들어가면 그 계획을 쓴다. 세로 구제보다 먼저 본다 (가르지 않아도 되는 이름 때문에 세로로 넘기지 않게)
+            # 들어가면 그 계획을 쓴다
             wide = _final_bubble_plan(original, anchor, wide_width, target_height, font_path, across, dialogue_px,
                                       vertical=False, ref_size=ref_size)
             if (not cuts_name(original, wide[1]) and not halves_name(original, wide[1])
                     and short_word_split(original, wide[1].text) is None
                     and keeps_name_whole(wide[1].font_size, plan.font_size, entry_size)):
-                (element, plan, grown), forced = wide, False
+                element, plan, grown = wide
                 target_width, margin_ratio = wide_width, OUTLINE_MARGIN_RATIO
-        # 이름을 반으로 가른 가로는 짧은 말을 끊은 가로처럼, 세로가 글씨를 줄이지 않을 때만 세로로 넘긴다
-        if (upright is not None and across is not style and original.slant_choice is None
-                and bubble_vertical_rescue(original, plan.font_size, upright_size,
-                                           forced or halves_name(original, plan), cuts_name(original, plan))):
-            # 기울여 넓어진 가로가 세로에 지면 기울이지 않은 가로로 다시 견준다 — 기울임 때문에 세로로 넘기지 않는다
-            # (번역 고치기에서 기울여 쓰기를 켠 대사는 기울임을 지킨다)
-            flat = _horizontal_bubble_plan(original, anchor, target_width, target_height, font_path, style,
-                                           dialogue_px, ref_size, interior)
-            if not bubble_vertical_rescue(original, flat[1].font_size, upright_size,
-                                          flat[3] or halves_name(original, flat[1]), cuts_name(original, flat[1])):
-                (element, plan, grown, forced), across = flat, style
-        choice_size = 0.0
-        if upright is not None and bubble_vertical_rescue(original, plan.font_size, upright_size,
-                                                          forced or halves_name(original, plan),
-                                                          cuts_name(original, plan)):
+        fixed = bool(original.size_choice)
+        if fixed and upright is not None and stands_upright(original, plan.text, plan.font_size,
+                                                            upright[1].font_size, entry_size):
             element, plan, grown = upright
-            choice_size = float(upright_size)
             target_width, margin_ratio = first_width, _TEXT_MARGIN_RATIO  # 세로 계획은 처음 줄 폭으로 맞춘 것이다
         elif original.room is None and wide_width > target_width + 1 and plan.font_size < _WIDE_RETRY_RATIO * entry_size:
             wide = _final_bubble_plan(original, anchor, wide_width, target_height, font_path, across, dialogue_px,
@@ -609,18 +599,10 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
                 element, plan, grown = wide
                 target_width = wide_width
                 margin_ratio = OUTLINE_MARGIN_RATIO
-        fixed = bool(original.size_choice)
         if fixed:  # 번역 고치기에서 정한 크기 — 키운 사본 대신 고친 그대로, 그 크기로만
             element, grown = original, False
             plan = _fixed_size_plan(original, plan, target_width, target_height, font_path,
                                     style if plan.vertical else across, int(original.size_choice))
-        x1, y1, x2, y2 = original.text_box[:4]
-        split = None if fixed else split_column(original, plan, (
-            (target_width, target_height), (x2 - x1, y2 - y1)))
-        if split is not None:
-            columns, size, text, column_height = split
-            plan = replace(plan, font_size=size, text=text, vertical_columns=columns, vertical_column_height=column_height)
-            choice_size = float(size)
         name_cut_plan = halved_name_plan = None
         if not fixed and not plan.vertical and has_names(original.translated_text) and not cuts_name(original, plan):
             def spare_plan(names, original=original, anchor=anchor, width=target_width, height=target_height,
@@ -639,7 +621,7 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
                 bubble_box=bubble.bubble_box, ref_size=ref_size, entry_size=entry_size,
                 safe_rect=_bubble_safe_rect(bubble.bubble_box, first_width, target_height),
                 target_rect=_bubble_target_rect(bubble.bubble_box, first_width, target_height, center),
-                margin_ratio=_TEXT_MARGIN_RATIO, choice_size=float(upright_size),
+                margin_ratio=_TEXT_MARGIN_RATIO,
             )
         jobs.append(TextJob(
             kind="bubble", index=index, element=element, font_path=font_path, style=style if plan.vertical else across,
@@ -649,13 +631,13 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
             bubble_box=bubble.bubble_box, ref_size=ref_size, entry_size=entry_size,
             safe_rect=_bubble_safe_rect(bubble.bubble_box, target_width, target_height),
             target_rect=_bubble_target_rect(bubble.bubble_box, target_width, target_height, center),
-            fixed_size=fixed, margin_ratio=margin_ratio, choice_size=choice_size if plan.vertical else 0.0,
+            fixed_size=fixed, margin_ratio=margin_ratio,
             name_cut_plan=name_cut_plan, halved_name_plan=halved_name_plan, upright=spare,
             seam_wrapped=_split_at_seams(element, plan),
         ))
     _restore_short_lines(jobs)
     _restore_wrapped_lines(jobs)
-    _stand_single_words(page_data, jobs, page_gray)
+    _choose_directions(jobs)
     _pull_to_walls(page_data, jobs, page_gray)
     return jobs
 
@@ -670,7 +652,7 @@ def _split_at_seams(element, plan):
 
 # 모양 따라 맞추지 않는 말풍선(뾰족한 말풍선 등)은 네모 목표 영역으로 맞춘다 — 짧은 한 줄 글이 그 폭 때문에 식자에 들어온
 # 크기보다 줄었으면, 말풍선 안쪽 흰 모양의 그 높이 폭에 한 줄로 들어가는 가장 큰 크기(들어온 크기까지)로 되돌린다. 방향을
-# 고른 뒤에 한다 — 가로 계획을 먼저 키우면 세로 구제 판단이 달라져 방향이 바뀐다. 테두리에 닿는지는 식자 검수가 본다
+# 고르기 전에 한다 — 세로와 견주는 것은 다 맞춘 가로다. 테두리에 닿는지는 식자 검수가 본다
 _SHORT_LINE_MAX_LETTERS = 6
 
 
@@ -718,98 +700,131 @@ def _restore_wrapped_lines(jobs):
             job.plan, job.rendered, job.grown_from = replace(plan, font_size=size), None, now
 
 
-# 띄어쓰기 없는 한 낱말은 줄을 나눌 수 없어, 좁고 긴 말풍선에서는 가로 크기가 말풍선 폭에 묶인다. 방향과 크기를 다 정한 뒤에도
-# 가로 크기가 한 단 세로 예비 계획 크기의 이 배에 못 미치는 한 낱말은 세로 예비 일감으로 바꾼다 — 세로 구제 시험
-# (bubble_vertical_rescue)의 문턱보다 느슨한 문턱을 한 낱말에만 둔다. 두 크기가 이보다 가까운 글은 가로가 기본이다
-_SINGLE_WORD_UPRIGHT_RATIO = 0.75
+def _shape_probe(job, margin_ratio):
+    """그린 말풍선 안쪽 모양에 맞춰 볼 요소 — 네모 목표 폭은 뾰족한 말풍선에서 좁게 재져, 자리가 있어도 가로가 작게 맞춰진다.
+    테두리와는 글자 크기의 margin_ratio배를 띄운다."""
+    if job.interior is None or getattr(job.element, "room", None) is not None:
+        return job.element
+    anchor = _bubble_anchor(job.bubble_box, job.interior)
+    return job.element.copy_with(room=BubbleRoom(*job.interior, cx=anchor[0], cy=anchor[1], margin_ratio=margin_ratio))
 
 
-def _single_word(text):
-    """띄어쓰기 없는 한 낱말인가 — 부호는 붙어 있어도 되고, 문자는 모두 한글 음절이어야 한다 (로마자·숫자가 든 말은 세로로
-    세우지 않는다)."""
-    word = (text or "").strip()
-    letters = [ch for ch in word if ch.isalnum()]
-    return bool(letters) and not any(ch.isspace() for ch in word) and all("가" <= ch <= "힣" for ch in letters)
+# 가로를 기준점에 놓으면 작아지거나 낱말이 끊기는 말풍선도 원문 글이 있던 높이 어딘가에는 넓은 자리가 있을 수 있다. 낱말 사이에서만
+# 줄을 바꾼 배치를 그 높이 안에서 놓아 본다 — 낱말이 이 수를 넘는 글은 보지 않는다
+_SPOT_MAX_WORDS = 5
+_SPOT_MAX_SHIFT = 0.5     # 글자 크기의 이 배까지만 위아래로 옮긴다 — 더 옮기면 글이 말풍선 가운데를 벗어나 보인다
 
 
-# 원문이 한 단 세로로 크게 쓴 한 낱말은 문턱을 느슨하게 둔다 — 원문 기준 크기가 쪽 대사 크기의 _BIG_WORD_MIN_SIZE배 이상이고
-# 원문 글 상자의 높이가 폭의 _BIG_WORD_MIN_COLUMN배 이상인 글. 길쭉한 말풍선을 채우던 큰 글은 가로가 조금만 작아도 말풍선이
-# 빈다. 손글씨 글꼴로 쓸 글은 빼고, 기울여 쓴 가로는 식자에 들어온 크기를 지킨 것만 넘긴다
-_BIG_WORD_UPRIGHT_RATIO = 0.87
-_BIG_WORD_MIN_SIZE = 1.25
-_BIG_WORD_MIN_COLUMN = 2.0
+def _word_layouts(text):
+    """낱말 사이에서만 줄을 바꾼 배치 전부 (줄이 적은 것부터)."""
+    words = text.split()
+    for cuts in range(len(words)):
+        for at in itertools.combinations(range(1, len(words)), cuts):
+            edges = (0, *at, len(words))
+            yield "\n".join(" ".join(words[a:b]) for a, b in zip(edges, edges[1:]))
 
 
-def _big_column_word(page_data, job, element):
-    """원문이 한 단 세로로 크게 쓴 글인가."""
-    dialogue = float(page_dialogue_px(page_data) or 0)
-    if dialogue <= 0 or element.text_box is None:
-        return False
-    x1, y1, x2, y2 = element.text_box[:4]
-    return job.ref_size >= _BIG_WORD_MIN_SIZE * dialogue and (y2 - y1) >= _BIG_WORD_MIN_COLUMN * max(1.0, x2 - x1)
+def _open_center(clear, width, height, near):
+    """빈 자리(clear)에 width×height 덩어리가 들어가는 가운데 (x, y) — 줄마다 가장 넓은 빈 구간의 가운데에 놓고, 여럿이면
+    near에 가장 가까운 곳. 없으면 None."""
+    if height > clear.shape[0] or width > clear.shape[1]:
+        return None
+    blocked = np.cumsum(np.pad(~clear, ((1, 0), (0, 0))), axis=0)
+    free = blocked[height:] == blocked[:-height]
+    columns = np.arange(1, free.shape[1] + 1)
+    run = columns - np.maximum.accumulate(np.where(free, 0, columns), axis=1)
+    end, longest = run.argmax(axis=1) + 1, run.max(axis=1)
+    rows = np.flatnonzero(longest >= width)
+    if not len(rows):
+        return None
+    xs, ys = end[rows] - longest[rows] / 2.0, rows + height / 2.0
+    best = int(np.argmin(np.hypot(xs - near[0], ys - near[1])))
+    return float(xs[best]), float(ys[best])
 
 
-# 세로로 넘기기 전에 가로 한 줄을 먼저 키워 본다 — 네모 목표 폭은 뾰족한 말풍선에서 좁게 재져, 세로 예비 계획만 키워지고 가로는
-# 자리가 있어도 못 큰다. 말풍선 안쪽 흰 모양의 그 줄 높이 폭에 들어가는 데까지 세로 예비 크기로 키우고, 테두리와는 계획을
-# 맞출 때와 같은 여백(_TEXT_MARGIN_RATIO)을 둔다. 문자가 _SHORT_WORD_MAX_LETTERS자 이하인 낱말은 느슨한 문턱을 쓰지 않는다
-# (짧은 말은 세로로 세우는 것보다 가로 한 줄이 읽기 쉽다). 세로로 긴 네모 글 상자에 원문 한 단이 상자 높이의
-# _TALL_BOX_TEXT_SHARE 넘게 쓰인 글은 상자의 높이를 쓰는 글이라 짧아도 느슨한 문턱을 그대로 쓴다
-_SHORT_WORD_MAX_LETTERS = 2
-_TALL_BOX_RATIO = 1.5
-_TALL_BOX_TEXT_SHARE = 0.5
+def _roomy_line(job, column):
+    """낱말을 끊지 않은 가로를 원문 글이 있던 높이 안의 가까운 넓은 자리로 옮긴 (글, 크기, 가운데 x, 가운데 y, 여백). 테두리와 계획 여백을
+    두고 찾고, 없으면 검수 여백까지 줄여 찾는다. 그래도 세로로 쓸 만큼 작으면(stands_upright) None."""
+    element, plan = job.element, job.plan
+    text = (element.translated_text or "").strip()
+    if (job.interior is None or not 0 < len(text.split()) <= _SPOT_MAX_WORDS or not rewrap_allowed(element)
+            or is_stretched_call(text)):
+        return None
+    dist, x0, y0 = job.interior
+    left, right = max(0, int(job.bubble_box[0] - x0)), max(0, int(job.bubble_box[2] - x0))
+    top, bottom = max(0, int(element.text_box[1] - y0)), max(0, int(element.text_box[3] - y0))
+    near = plan.center_x - x0 - left, plan.center_y - y0 - top
+    area = dist[top:bottom, left:right]
+    for margin in (_TEXT_MARGIN_RATIO, OUTLINE_MARGIN_RATIO):
+        best = None
+        for layout in _word_layouts(text):
+            for size in range(int(min(column, job.entry_size or column)), best[1] if best else config.MIN_FONT_SIZE - 1, -1):
+                if stands_upright(element, layout, size, column, job.entry_size, False):
+                    break
+                width, height = text_extent(replace(plan, text=layout, font_size=size))
+                spot = _open_center(area >= max(1, round(margin * size)), math.ceil(width), math.ceil(height), near)
+                if spot is not None and abs(spot[1] - near[1]) <= _SPOT_MAX_SHIFT * size:
+                    best = layout, size, spot[0] + left + x0, spot[1] + top + y0, margin
+                    break
+        if best is not None:
+            return best
+    return None
 
 
-def _widen_single_line(job, size):
-    """가로 한 줄 계획을 말풍선 안쪽 흰 모양의 그 줄 높이 폭에 들어가는 데까지 size로 키운다 (못 키우면 그대로)."""
-    plan = job.plan
-    text = (plan.text or "").strip()
-    if not text or "\n" in text or float(plan.font_size) >= size:
-        return
-    probe = job.element
-    if getattr(probe, "room", None) is None:
-        if job.interior is None:
-            return
-        anchor = _bubble_anchor(job.bubble_box, job.interior)
-        probe = probe.copy_with(room=BubbleRoom(*job.interior, cx=anchor[0], cy=anchor[1], margin_ratio=_TEXT_MARGIN_RATIO))
-    found = largest_fitting_size(probe, text, job.target_width, job.target_height, job.font_path, job.style,
-                                     int(plan.font_size), int(size))
-    if found:
-        job.plan, job.rendered, job.grown_from = replace(plan, font_size=found), None, job.grown_from or int(plan.font_size)
+def _move_to_spot(job, spot):
+    """일감의 가로 계획을 찾은 자리(_roomy_line)로 옮긴다."""
+    text, size, x, y, margin = spot
+    dx, dy = x - job.plan.center_x, y - job.plan.center_y
+    job.element = job.element.copy_with(room=BubbleRoom(*job.interior, cx=x, cy=y, margin_ratio=margin))
+    job.plan, job.rendered = replace(job.plan, text=text, font_size=size, center_x=x, center_y=y), None
+    job.margin_ratio, job.grown_from, job.roomy = margin, None, True
+    if job.target_rect is not None:
+        x1, y1, x2, y2 = job.target_rect
+        job.target_rect = tuple(int(round(v)) for v in (x1 + dx, y1 + dy, x2 + dx, y2 + dy))
 
 
-def _tall_text_box(job, element, page_gray):
-    """세로로 긴 네모 글 상자(흰 해설 상자·검은 상자)에 원문 한 단이 상자 높이의 _TALL_BOX_TEXT_SHARE 넘게 쓰인 글인가."""
-    x1, y1, x2, y2 = job.bubble_box[:4]
-    if page_gray is None or element.text_box is None or (y2 - y1) < _TALL_BOX_RATIO * (x2 - x1):
-        return False
-    if (element.text_box[3] - element.text_box[1]) < _TALL_BOX_TEXT_SHARE * (y2 - y1):
-        return False
-    return bool(bubble_shape.is_dark_bubble(page_gray, job.bubble_box)
-                or bubble_shape.is_caption_box(page_gray, job.bubble_box, element.text_box, job.interior))
+def _choose_directions(jobs):
+    """가로로 맞춘 말풍선 글을 한 단 세로 예비 일감과 견줘 방향을 정한다 (stands_upright). 크기를 정한 줄은 그대로 둔다.
 
-
-def _stand_single_words(page_data, jobs, page_gray=None):
-    """가로로 정한 한 낱말 대사를 한 단 세로 예비 계획과 견준다. 세로 예비가 더 크면 먼저 가로 한 줄을 말풍선 안쪽 모양에
-    들어가는 데까지 그 크기로 키우고(_widen_single_line), 그래도 가로가 한참 작으면 세로 예비 일감으로 바꾼다. 크기를 정한
-    줄은 그대로 둔다. 기울여 쓴 가로도 그대로 두되 (기울임 때문에 좁아진 가로를 세로로 넘기지 않는다), 원문이 한 단 세로로 크게
-    쓴 글은 느슨한 문턱으로 한 번 더 본다 — 짧은 낱말은 세로로 긴 네모 글 상자에 쓴 것만."""
+    세로로 넘기기 전에 가로를 온전히 쓸 길부터 찾는다 — 작게 맞춰진 한 줄은 말풍선 안쪽 모양에 들어가는 데까지 키우고, 기울여 써서
+    넓어진 글은 기울이지 않고도 맞춰 보고, 낱말을 망가뜨린 줄바꿈은 글씨를 조금 줄여 온전히 놓아 본다. 그래도 세로가 되거나 많이
+    작아질 글은 말풍선의 더 넓은 높이로 옮겨 놓아 본다 (_roomy_line)."""
     for at, job in enumerate(jobs):
         spare = job.upright
         if spare is None or job.plan.vertical or job.fixed_size:
             continue
-        element = page_data.speech_bubbles[job.index].text_element
-        word = (element.translated_text or "").strip()
-        if not _single_word(word):
-            continue
-        upright = float(spare.choice_size or spare.plan.font_size)
-        _widen_single_line(job, upright)
-        across, slanted = float(job.plan.font_size), bool(getattr(job.style, "slant", 0))
-        if not slanted and across < _SINGLE_WORD_UPRIGHT_RATIO * upright:
-            jobs[at] = spare
-        elif (across < _BIG_WORD_UPRIGHT_RATIO * upright and element.font_style != "handwriting"
-              and (sum(1 for ch in word if ch.isalnum()) > _SHORT_WORD_MAX_LETTERS
-                   or _tall_text_box(job, element, page_gray))
-              and (not slanted or across >= job.entry_size) and _big_column_word(page_data, job, element)):
+        element, column = job.element, float(spare.plan.font_size)
+        least = least_across(column, job.entry_size)
+        room = (job.target_width, job.target_height, job.font_path)
+        size, text = int(job.plan.font_size), job.plan.text or ""
+        if size < column and "\n" not in text.strip() and (size < least or len(text.split()) == 1):
+            styles = [job.style]
+            if getattr(job.style, "slant", 0) and element.slant_choice is None:
+                styles.append(replace(job.style, slant=0))
+            for style in styles:
+                wide = largest_fitting_size(_shape_probe(job, _TEXT_MARGIN_RATIO), text, *room, style, size, int(column))
+                if wide and (style is job.style or size < least <= wide):
+                    job.plan, job.rendered = replace(job.plan, font_size=wide, style=style), None
+                    job.style, job.grown_from = style, job.grown_from or size
+                    break
+        ruined = ruins_word(element, job.plan.text)
+        if ruined:
+            low = least_whole(size, column, job.entry_size)
+            # 여백은 되도록 넉넉히 두고, 검수 여백까지 줄여야 더 크게 들어가면 그렇게 놓는다
+            tight = _shape_probe(job, OUTLINE_MARGIN_RATIO)
+            found = [(fit, probe) for probe in (element, _shape_probe(job, _TEXT_MARGIN_RATIO), tight)
+                     if (fit := whole_word_fit(probe, *room, job.style, low, size)) is not None]
+            if found:
+                whole, probe = max(found, key=lambda each: each[0][1])
+                job.plan, job.rendered = replace(job.plan, text=whole[0], font_size=whole[1]), None
+                if probe is tight and tight is not element:
+                    job.element, job.margin_ratio = tight, OUTLINE_MARGIN_RATIO
+        upright = stands_upright(element, job.plan.text, job.plan.font_size, column, job.entry_size)
+        spot = _roomy_line(job, column) if upright or ruined else None
+        if spot is not None and (upright or job.plan.font_size < WHOLE_WORD_SHRINK_RATIO * spot[1]):
+            _move_to_spot(job, spot)
+        elif upright:
+            spare.across = job
             jobs[at] = spare
 
 
@@ -852,7 +867,7 @@ def _pull_to_walls(page_data, jobs, page_gray):
         return
     sides = functools.lru_cache(maxsize=None)(lambda: tuple(panel_sides(page_data, page_gray)))
     for job in jobs:
-        if job.fixed_size:
+        if job.fixed_size or job.roomy:
             continue
         pull = _wall_pull(job, sides, page_gray.shape[1])
         if abs(pull) < max(1.0, _WALL_PULL_MIN * float(job.plan.font_size)):
@@ -888,8 +903,7 @@ def is_emphasis(element, dialogue_px, ref=None):
 _TEXT_MARGIN_RATIO = 0.35
 # 말풍선 모양대로 맞추지 않는(네모 목표 영역) 말풍선의 가로 계획이 원문 크기의 이 배 아래로 들어가면, 안쪽 폭에서 여백을
 # 테두리 검수 여백(OUTLINE_MARGIN_RATIO)만큼만 뺀 줄 폭으로 한 번 더 맞춰 더 크면 그 계획과 줄 폭을 쓴다 — 처음 여백은
-# 글자 크기에 비례해 큰 글자일수록 말풍선을 좁게 보고, 어절을 지키느라 원문보다 한참 작게 넣는다. 세로 구제는 처음 줄 폭의
-# 계획으로 먼저 판단하고, 짧은 말을 끊거나 어절 중간 끊김이 늘어나는 넓은 계획은 쓰지 않는다. 이렇게 맞춘 계획은 검수도
+# 글자 크기에 비례해 큰 글자일수록 말풍선을 좁게 보고, 어절을 지키느라 원문보다 한참 작게 넣는다. 짧은 말을 끊거나 어절 중간 끊김이 늘어나는 넓은 계획은 쓰지 않는다. 이렇게 맞춘 계획은 검수도
 # 그 여백으로 본다
 _WIDE_RETRY_RATIO = 0.9
 DARK_BACKGROUND_LUMA = 100  # 이보다 어두운 픽셀을 먹칠로 본다

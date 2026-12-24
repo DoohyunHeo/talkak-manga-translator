@@ -80,8 +80,7 @@ def _source_wall(gray, job, size):
 
 def _inside_wall(old, source, job, ctx, original, paper, row):
     plan = old.plan
-    if (not job or not row.final.outside_px or not plan.vertical or plan.vertical_columns != 1
-            or row.final.clipped_px or row.final.collision_px):
+    if not job or not row.final.outside_px or not plan.vertical or row.final.clipped_px or row.final.collision_px:
         return None
     wall = _source_wall(original, job, plan.font_size)
     if wall is None or not bubble_shape.is_spiky_shape(wall, original, source.text_box):
@@ -330,7 +329,7 @@ def refine(ground, image, report, drawn, jobs, joined, groups, screens, fixed_ro
     for at, (kind, index, old) in enumerate(drawn):
         job = bubbles[index] if kind == "bubble" else None
         if job:
-            if (index in attached or index in screens or job.wall_pull or job.fixed_size
+            if (index in attached or index in screens or job.displaced or job.fixed_size
                     or job.interior is None or old.plan.anchor != "mm" or old.plan.align != "center"):
                 continue
             element = page.speech_bubbles[index].text_element
@@ -389,7 +388,7 @@ def _shout_layouts(plan, text, width):
     yield plan
     if "\n" in text:
         return
-    across = replace(plan, vertical=False, vertical_column_height=None, vertical_columns=1)
+    across = replace(plan, vertical=False)
     choices = [wrap_text_seams(text, plan.font_path, plan.font_size, plan.style, width)]
     word = text.rstrip("!！?")
     # 끝 두 음절의 중성과 종성이 같고 끝이 늘임 모음인 짧은 말. 한 초성은 21 × 28자다.
@@ -650,7 +649,7 @@ def strengthen_folded(ground, image, report, drawn, jobs, blocked):
         if (source is None or not source.folded_decoration or e.user_edited or source.user_edited
                 or e.font_style != "standard" or e.style_inverted or e.outside_score is not None
                 or counts[page.line_keys.get(id(e))] != 1 or e.translated_text != source.translated_text
-                or job.fixed_size or job.wall_pull
+                or job.fixed_size or job.displaced
                 or row.unresolved or not row.final.ok or row.strategy not in {"none", "placement", "optical"}
                 or old.layer is None or not old.ink_bbox or p.vertical or p.angle or p.opening
                 or any(p.lead_offset) or p.align != "center" or p.anchor != "mm"
@@ -729,9 +728,7 @@ def _tone_topology(a, b):
             and _tone_components_correspond(~np.pad(a, 1), ~np.pad(b, 1), 4, counters=True))
 
 def _tone_vertical_slots(plan):
-    columns, _, _, _ = _layout_vertical_columns(
-        plan.text, plan.font_path, plan.font_size, plan.style,
-        plan.vertical_column_height, plan.vertical_columns)
+    columns, _, _, _ = _layout_vertical_columns(plan.text, plan.font_path, plan.font_size, plan.style)
     return tuple(tuple((token, h, rotation) for token, _, h, rotation in col)
                  for col in columns)
 
@@ -788,7 +785,7 @@ def strengthen_tone_columns(ground, original, image, report, drawn, excluded):
                 or source.look_chosen or el.look_chosen or source.user_edited or el.user_edited
                 or source.line_box is not None or el.line_box is not None
                 or source.translated_text != el.translated_text or el.font_style != "narration"
-                or not p.vertical or p.vertical_columns != 1 or p.angle or p.opening
+                or not p.vertical or p.angle or p.opening
                 or st.embolden or st.slant or not st.stroke_width or st.stroke_color is None or not st.min_stroke_px
                 or not st.stroke_per_em or st.hollow_body or st.outer_color is not None
                 or st.item_colors or len(set(st.color)) != 1 or len(set(st.stroke_color)) != 1
