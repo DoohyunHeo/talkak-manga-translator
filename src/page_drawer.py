@@ -474,7 +474,8 @@ def _bounded_piece_strip_style(page_data, clean_gray, element, style):
 
 
 def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, finalized, report, clean_gray,
-                         screen_sizes=None, screen_rows=(), line_flow=None, row_groups=(), around=(), geometries=None):
+                         screen_sizes=None, screen_rows=(), line_flow=None, row_groups=(), around=(), geometries=None,
+                         grown=()):
     """번역된 말풍선 밖 글자를 계획·검수하고 페이지에 합성한다.
 
     겹침 회피 대상에 '이미 그린 프리텍스트'도 누적한다 — 효과음이 군집한
@@ -483,6 +484,7 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
     row_groups(split_staggered_texts)는 한 글에서 나눈 줄들 — 번역 고치기에서 돌리거나 옮긴 글이면 모두 제자리에
     맞춘 뒤 함께 돌리고 옮긴다.
     번역 고치기에서 글자 모양을 정한 글은 around(이웃 글의 렌더 결과)도 비켜 놓는다.
+    grown(panel_freeform_sizes)에 든 글은 빈 바탕으로 더 넓혀 키운다.
     그린 글은 finalized(이미 그린 글 목록)에, 검수 결과는 report에 덧붙인다.
     """
     if not any(text.translated_text for text in page_data.freeform_texts):
@@ -512,7 +514,7 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
                                             screen_row=index in screen_rows, follow=follow.get(index),
                                             frame_gray=clean_gray, source_middle=source_ink_middle(
                                                 page_data.image_rgb, background, element.text_box),
-                                            **freeform_neighbors(page_data, index))
+                                            grow=index in grown, **freeform_neighbors(page_data, index))
         if geometries is not None:
             geometries[index] = geometry
         plan = follow_rim(plan, element)
@@ -1271,8 +1273,9 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     line_flow = line_piece_flow(img_pil, page_data, {})
     screen_sizes = screen_group_sizes(img_pil, page_data, screen_groups, bubble_jobs, page_gray=page_gray,
                                       line_flow=line_flow)
-    for index, size in panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering, page_gray=page_gray,
-                                            line_flow=line_flow).items():
+    panel_sizes, grown = panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering, page_gray=page_gray,
+                                              line_flow=line_flow)
+    for index, size in panel_sizes.items():
         screen_sizes[index] = min(size, screen_sizes.get(index, size))
     level_row_sizes(row_groups, line_flow, screen_sizes)
     line_flow = line_piece_flow(img_pil, page_data, screen_sizes)
@@ -1302,7 +1305,7 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     framed = _draw_freeform_texts(
         img_pil, inpainted_image, page_data, bubble_text_rects, finalized, report, clean_gray=page_gray,
         screen_sizes=screen_sizes, screen_rows=screen_rows, line_flow=line_flow, row_groups=row_groups, around=around,
-        geometries=geometries,
+        geometries=geometries, grown=grown,
     )
 
     places = [("bubble", job.index) for job in bubble_jobs]

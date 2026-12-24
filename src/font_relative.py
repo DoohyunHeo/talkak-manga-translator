@@ -1835,7 +1835,8 @@ def _outlier_glyph(element, record):
         return None
     glyph = record.get("g") or 0
     raw = record.get("raw_g") or glyph
-    if glyph >= 10 and element.font_size >= 1.5 * glyph:
+    # 가나는 한자보다 잉크가 작아, 한자가 없는 글의 글자 폭은 글씨 크기보다 작게 잰다 — 줄일 근거로 쓰지 않는다
+    if glyph >= 10 and element.font_size >= 1.5 * glyph and _kanji_share(element):
         return glyph
     if raw >= _MIN_GLYPH_PX and raw / 1.75 <= element.font_size <= 0.7 * raw:
         return raw

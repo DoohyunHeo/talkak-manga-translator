@@ -5,8 +5,8 @@ from typing import List
 import numpy as np
 from src import config, page_consistency, typeset_qa
 from src.text_layout import (
-    plan_freeform_text, is_light_text, rewrap_horizontal_at_size, seam_wrap_at_size, short_word_split,
-    horizontal_candidate, piece_line_end, PIECE_GAP_RATIO,
+    plan_freeform_text, is_light_text, reads_no_worse, rewrap_horizontal_at_size, seam_wrap_at_size, short_word_split,
+    horizontal_candidate, piece_line_end, GROW_MIN_GAIN, PIECE_GAP_RATIO,
 )
 from src.text_renderer import compose_text_layer, measure_text, measure_vertical_text
 from src.text_fitting import SEAM_WORD_GAIN, count_determiner_breaks, count_glued_breaks, worsens_phrasing
@@ -706,12 +706,39 @@ def _panel_size(sizes):
     return low if low >= _CRAMPED_RATIO * high else max(low, math.ceil(_APART_SHRINK_FLOOR * high))
 
 
+def _grown_level(planned, looks, pick):
+    """빈 바탕으로 더 넓혀 키운 글(FreeformGeometry.grown_from)이 섞인 가로 글 무리(planned: {번호: 크기})가 함께 커질 수 있는
+    가장 큰 크기 — 넓히지 않은 글도 키우기 전에 맞추던 크기(pick: 크기들 → 맞출 크기)일 때보다 줄바꿈이 나빠지지 않아야 한다.
+    함께 커질 수 없으면 None."""
+    before = {i: looks[i][1].grown_from or size if i in looks else size for i, size in planned.items()}
+    level, first = pick(planned.values()), pick(before.values())
+
+    def wrapped(i, size):
+        element, geometry, font_path, style = looks[i]
+        return rewrap_horizontal_at_size(element, geometry.target_width, geometry.target_height, font_path, style, size,
+                                         in_bubble=False)[0]
+
+    raised = {i: wrapped(i, first) for i, size in planned.items() if i in looks and size == before[i] > first}
+    while level > first and not all(
+            reads_no_worse(looks[i][0].translated_text, text, wrapped(i, min(level, planned[i])))
+            for i, text in raised.items()):
+        level -= 1
+    return level if level >= GROW_MIN_GAIN * first else None
+
+
+def _same_source_size(a, b):
+    """두 글의 원문 글자 크기가 비슷한가 — 글씨체는 보지 않는다. 짧은 글은 좁은 글자·부호 때문에 글자 폭이 작게 재지므로, 글자
+    폭으로 잰 크기와 판정한 크기 가운데 하나라도 비슷하면 그렇다."""
+    return same_size_px(a, b) or same_size_px(a, b, source=lambda e: float(e.judged_size or e.font_size or 0))
+
+
 def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=(), *, page_gray=None, line_flow=None):
     """같은 칸 말풍선 밖 평문 무리와 한 글씨로 쓴 큰 글씨 무리(lettering — unify_panel_lettering)마다 가장 작은 식자 크기로 —
-    {번호: 크기} (평문 무리에서 저만 자리에 막힌 글은 따로 둔다 — _panel_size). 가로 글은 가로 글끼리, 세로 글은
-    세로 글끼리. 한 줄에서 갈라 낸 조각은 줄 단위로 정한 크기(line_flow)로 견준다. 세로획까지 보아 굵게 올린
+    ({번호: 크기}, 빈 바탕으로 더 넓혀 키울 글 번호). 평문 무리에서 저만 자리에 막힌 글은 따로 둔다 (_panel_size). 가로 글은
+    가로 글끼리, 세로 글은 세로 글끼리. 한 줄에서 갈라 낸 조각은 줄 단위로 정한 크기(line_flow)로 견준다. 세로획까지 보아 굵게 올린
     글(raise_by_stem)은 올리기 전 글씨체가 평문이면 평문처럼 맞춘다 — 굵기만 바뀌고 나란히 놓인 글의 크기가 벌어지지
-    않게."""
+    않게. 같은 까닭으로 더 넓혀 키우는 것도 무리가 함께 커질 때만 하고, 맞출 무리가 없는 글은 원문 크기가 같은 글이 한 칸에
+    없을 때만 한다."""
     texts = page_data.freeform_texts
     # 같은 칸의 글씨와 평문 모두 보조 머리말을 빼고 최소 크기를 정한다.
     def eligible(i):
@@ -728,30 +755,50 @@ def panel_freeform_sizes(img_pil, page_data, dialogue_px, lettering=(), *, page_
         groups += size_clusters(
             linked_groups(keys, lambda i, j: panel[i] == panel[j] and same_size_source(texts[i], texts[j])),
             lambda i: source_px(texts[i]))
-    if not groups:
-        return {}
     if page_gray is None:
         page_gray = np.asarray(img_pil.convert("L"))
     img_size = (img_pil.width, img_pil.height)
-    sizes = {}
+
+    def planned_look(i, grow=True):
+        element, font_path, style = freeform_setup(img_pil, texts[i], dialogue_px)
+        plan, geometry = plan_freeform_text(element, [], img_size, font_path, style, page_gray=page_gray, grow=grow,
+                                            **freeform_neighbors(page_data, i))
+        if plan.vertical and geometry.grown_from:
+            return planned_look(i, grow=False)
+        return plan, (element, geometry, font_path, style)
+
+    sizes, grown = {}, set()
+    grouped = {i for group in groups if len(group) > 1 for i in group}
+    others = [i for i, text in enumerate(texts) if text.translated_text and i not in (line_flow or {})]
+    if not grouped.issuperset(others):
+        panel = freeform_panels(img_pil, page_data, others)
+        grown |= {i for i in others if i not in grouped
+                  and not any(j != i and panel[j] == panel[i] and _same_source_size(texts[i], texts[j]) for j in others)
+                  and planned_look(i)[1][1].grown_from}
     for at, group in enumerate(groups):
-        planned = {False: {}, True: {}}
+        planned, looks = {False: {}, True: {}}, {}
         for i in group:
             if i in (line_flow or {}):
                 planned[False][i] = line_flow[i][3]
                 continue
-            element, font_path, style = freeform_setup(img_pil, texts[i], dialogue_px)
-            plan, _ = plan_freeform_text(element, [], img_size, font_path, style, page_gray=page_gray,
-                                         **freeform_neighbors(page_data, i))
+            plan, looks[i] = planned_look(i)
+            element, _, font_path, style = looks[i]
             # 여러 단으로 살릴 긴 세로 캡션은 살린 뒤의 크기로 견준다 — 한 단일 때의 작은 크기에 같은 칸 글이 끌려 내려가지 않게
             rescued = multi_column_caption(element, plan, font_path, style, dialogue_px)
             planned[bool(plan.vertical)][i] = int(rescued[1] if rescued is not None else plan.font_size)
         for same_direction in planned.values():
             if len(same_direction) < 2:
                 continue
-            size = min(same_direction.values()) if at < letterings else _panel_size(same_direction.values())
+            pick = min if at < letterings else _panel_size
+            widened = {i for i in same_direction if i in looks and looks[i][1].grown_from}
+            size = _grown_level(same_direction, looks, pick) if widened else None
+            if size is not None:
+                grown |= widened
+            else:
+                same_direction.update({i: looks[i][1].grown_from for i in widened})
+                size = pick(same_direction.values())
             sizes.update({i: size for i, current in same_direction.items() if current > size})
-    return sizes
+    return sizes, grown
 
 
 def apply_dialogue_consistency(jobs: List[TextJob], img_size, report):

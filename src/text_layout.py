@@ -176,6 +176,7 @@ class FreeformGeometry:
     # 한 줄로 끝나는 글을 위 끝 대신 이 높이에 놓는다
     source_middle: Optional[float] = None
     frame: Optional[Frame] = None
+    grown_from: int = 0  # 빈 바탕으로 더 넓혀 키운 글의 키우기 전 크기 (_grown_on_plain) — 키우지 않았으면 0
 
 
 @dataclass(frozen=True)
@@ -1067,12 +1068,13 @@ def _shared_part(box, others):
 
 def plan_freeform_text(element, bubble_text_rects, img_size, font_path, style, page_gray=None, screen_row=False,
                        fit: Optional[FreeformFit] = None, neighbors=(), bubbles=(), follow: Optional[float] = None,
-                       frame_gray=None, source_middle: Optional[float] = None):
+                       frame_gray=None, source_middle: Optional[float] = None, grow=False):
     """(계획, 목표 영역) — 자리를 넓혔으면 목표 영역 폭은 넓힌 폭이다. screen_row: 화면 글줄 묶음에 든 줄인지
     (FreeformGeometry.screen_row), fit이 없으면 설정값. neighbors는 그 쪽의 다른 말풍선 밖 글 상자, bubbles는 말풍선 상자 —
     자리를 넓힐 때와 세로로 길쭉한 상자의 가로 덩어리를 놓을 때 피한다. follow: 같은 칸의 다른 글이 세로로 쓰일 때, 이 글도
     세로가 가로 크기의 이 배 이상이면 따라 세로로 쓴다. source_middle: 원문 글자의 세로 가운데
-    (FreeformGeometry.source_middle 값)."""
+    (FreeformGeometry.source_middle 값). grow: 빈 바탕으로 더 넓혀 키우는 글인지 (_grown_on_plain —
+    누가 커질지는 panel_freeform_sizes가 고른다)."""
     fit = fit or FreeformFit.from_config()
     geometry = resolve_freeform_geometry(element, page_gray=page_gray, fit=fit, neighbors=(*neighbors, *bubbles),
                                          screen_row=screen_row, frame_gray=frame_gray)
@@ -1104,6 +1106,10 @@ def plan_freeform_text(element, bubble_text_rects, img_size, font_path, style, p
                     return place_freeform_plan(element, geometry, content, size, True, frame.height,
                                                font_path, ink, bubble_text_rects, img_size, columns=columns), geometry
     geometry, (wrapped_text, font_size) = _fit_freeform(element, geometry, font_path, style, fit)
+    if grow:
+        geometry, (wrapped_text, font_size) = _grown_on_plain(
+            element, geometry, (wrapped_text, font_size), font_path, style, page_gray, bubble_text_rects, neighbors,
+            bubbles, img_size)
 
     def across(geometry, text=element):
         return place_freeform_plan(text, geometry, wrapped_text, font_size, False, None, font_path, style,
@@ -1526,6 +1532,90 @@ def _fit_widened(element, geometry, font_path, style, fit: FreeformFit):
     bigger = (other_breaks == breaks and other[1][1] > centred[1][1]
               and other[1][0].count("\n") >= centred[1][0].count("\n"))
     return other if other_breaks < breaks or bigger else centred
+
+
+_GROW_STEP_EM = 0.5  # 빈 바탕으로 더 넓혀 볼 때 폭을 줄여 가는 간격 (원문 글자 크기의 배)
+GROW_MIN_GAIN = 1.05  # 더 넓혀도 글자가 이 배보다 덜 커지면 눈에 띄지 않으므로 자리와 줄바꿈을 바꾸지 않는다
+
+
+def _block_rect(plan):
+    """겹침을 피해 옮긴 자리까지 넣은 가로 글 덩어리의 사각형."""
+    left, top, right, bottom = plan.initial_bbox
+    if plan.anchor != "mm":
+        return left, top, right, bottom
+    dx, dy = plan.center_x - (left + right) / 2, plan.center_y - (top + bottom) / 2
+    return left + dx, top + dy, right + dx, bottom + dy
+
+
+def reads_no_worse(source, before, after):
+    """줄을 다시 나눈 글(after)이 앞의 줄바꿈(before)보다 읽기 나빠지지 않는지 — 줄 수는 그대로이고, 낱말 중간 · 활용 꼬리 ·
+    붙여 읽는 짝의 끊김과 한 글자 줄이 늘지 않아야 한다."""
+    counts = (count_midword_breaks, _tail_splits, count_glued_breaks)
+    return (after.count("\n") == before.count("\n")
+            and all(count(source, after) <= count(source, before) for count in counts)
+            and count_single_char_lines(after) <= count_single_char_lines(before)
+            and not worsens_line_breaks(source, before, after) and not worsens_phrasing(source, before, after))
+
+
+def _grows_on_plain(page_gray, before, after, size):
+    """덩어리를 before에서 after로 키우며 새로 덮는 띠(왼쪽 · 오른쪽 · 위 · 아래)가 저마다 빈 바탕인지 — 띠에서 앞 자리의 바탕과
+    밝기가 다른(_ART_LUMA_GAP) 화소의 몫이 _ART_CLEAN 이하. 망점을 뭉개느라 흐리게 한 폭보다 얇은 띠는 곁의 선이 번진 것과 가를
+    수 없어 재지 않는다."""
+    height, width = page_gray.shape
+    sigma = max(_ART_BLUR_MIN_PX, _ART_BLUR_EM * size)
+    pad = int(3 * sigma)
+    left, top = max(0, int(min(before[0], after[0]))), max(0, int(min(before[1], after[1])))
+    right, bottom = min(width, math.ceil(max(before[2], after[2]))), min(height, math.ceil(max(before[3], after[3])))
+    if left >= right or top >= bottom:
+        return False
+    x0, y0 = max(0, left - pad), max(0, top - pad)
+    patch = page_gray[y0:min(height, bottom + pad), x0:min(width, right + pad)].astype(np.float32)
+    blurred = cv2.GaussianBlur(patch, (0, 0), sigma)[top - y0:bottom - y0, left - x0:right - x0]
+    x1, y1, x2, y2 = (max(0, round(v)) for v in (before[0] - left, before[1] - top, before[2] - left, before[3] - top))
+    ground = blurred[y1:y2, x1:x2]
+    if not ground.size:
+        return False
+    art = np.abs(blurred - float(np.median(ground))) > _ART_LUMA_GAP
+    bands = art[:, :x1], art[:, x2:], art[:y1].T, art[y2:].T
+    return all(band.mean() <= _ART_CLEAN for band in bands if band.size and band.shape[1] > sigma)
+
+
+def _grown_on_plain(element, geometry, fitted, font_path, style, page_gray, occupied, neighbors, bubbles, img_size):
+    """원문보다 작게 들어간 가로 글을 빈 바탕 쪽으로 더 넓혀 원문 크기에 가깝게 키운다 — (목표 영역, (줄바꿈 텍스트, 크기)).
+
+    먼저 줄이고 나서 넓히는 한도(FreeformFit.goal_size)는 넓힌 글이 그림을 덮지 않게 하려는 것이라, 키우며 새로 덮는 자리가 빈
+    바탕이면(_grows_on_plain) 거기서 멈출 까닭이 없다. 넓혀도 되는 폭(max_width) 안에서 다른 글 · 말풍선에 닿지 않는 폭 가운데
+    글자가 가장 커지는, 그 가운데 가장 좁은 폭을 쓴다. 이미 원문 글자만 하게 보이거나(visible_size) 줄바꿈이 나빠지면 쓰지
+    않고, 기운 글은 상자가 글보다 커서 덮는 자리를 잴 수 없어 그대로 둔다."""
+    text, size = fitted
+    if (page_gray is None or size >= int(element.font_size) or size >= (element.visible_size or math.inf)
+            or geometry.frame or geometry.screen_row or geometry.line_piece or element.line_box
+            or element.bounded_piece or element.size_choice or element.look_chosen
+            or abs(element.angle) > config.MIN_ROTATION_ANGLE):
+        return geometry, fitted
+    source = element.translated_text or ""
+    box = tuple(float(v) for v in element.text_box[:4])
+
+    def placed(room, option, px):
+        plan = place_freeform_plan(element, room, option, px, False, None, font_path, style, occupied, img_size)
+        return _block_rect(plan)
+
+    start = placed(geometry, text, size)
+    best = geometry, fitted
+    for room in (geometry, geometry.one_sided):
+        width = (room.max_width or 0.0) if room is not None else 0.0
+        while width > geometry.target_width:
+            option, px = _fit_across(element, width, room.target_height, font_path, style)
+            if px < GROW_MIN_GAIN * size or px < best[1][1]:
+                break
+            wide = replace(room, target_width=width, one_sided=None, grown_from=int(size))
+            if (px > best[1][1] or width < best[0].target_width) and reads_no_worse(source, text, option):
+                rect = placed(wide, option, px)
+                if (not _block_clash(box, rect, occupied, neighbors, bubbles, img_size, _CLEAR_MARGIN_PX, px)
+                        and _grows_on_plain(page_gray, start, rect, px)):
+                    best = wide, (option, px)
+            width -= max(2.0, _GROW_STEP_EM * float(element.font_size))
+    return best
 
 
 def _reads_across(box, angle):
