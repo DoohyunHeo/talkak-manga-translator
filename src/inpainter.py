@@ -837,7 +837,7 @@ def _split_paper(image_rgb, text_box, bubble_box, glyph, font_size):
     """굵은 획으로 갈린 흰 조각을 획째 이은 흰 바탕(_BubblePaper). 닫힌 말풍선으로 이어지지 않으면 None.
 
     글자 상자에서 가장 넓은 흰 조각에, 획을 사이에 두고 떨어진 조각만 잇는다. 두른 선의 굵기만큼만 떨어진 조각은 선 너머의
-    바탕이다. 두른 선과 두껍게 칠한 검은 배경은 메우지 않는다. 상자째 지울 글에만 쓰므로 바탕 안의 먹은 모두 글자로 본다."""
+    바탕이다. 두른 선과 두껍게 칠한 검은 배경은 메우지 않는다. 바탕 안의 먹은 모두 글자로 본다."""
     pad = _PAPER_CROP_PAD
     crop_box = _bubble_crop_box(image_rgb, (min(bubble_box[0], text_box[0]) - pad, min(bubble_box[1], text_box[1]) - pad,
                                             max(bubble_box[2], text_box[2]) + pad, max(bubble_box[3], text_box[3]) + pad))
@@ -902,6 +902,40 @@ def _split_paper(image_rgb, text_box, bubble_box, glyph, font_size):
             or np.count_nonzero(letters & hull) < _SPLIT_MIN_TEXT * np.count_nonzero(letters)):
         return None
     return _BubblePaper(crop_box, own, light, (hull & light).astype(np.uint8), hull, hull & ~light)
+
+
+def _letters_outside(paper, text):
+    """글자 모양(text)의 먹 가운데 흰 바탕의 윤곽 밖에 있는 것(bool). 글자로 잘못 본 테두리는 뺀다."""
+    outside = text & ~paper.light & ~paper.hull
+    misread = _misread_outline(paper._replace(text=text))
+    return outside if misread is None else outside & ~misread
+
+
+def _rejoined_paper(image_rgb, paper, text_box, bubble_box, glyph, font_size):
+    """통째로 칠할 닫힌 바탕을 말풍선 선에 닿은 획이 갈라 그 획이 지워지지 않고 남으면, 조각을 이은 바탕(_split_paper).
+
+    윤곽 밖에 있어도 함께 지우는 글자(_letters_on_outline, _thick_strokes_on_outline)와 바탕에 닿지 않은 글자는 세지 않는다.
+    이어도 글자가 남으면 받은 바탕을 그대로 돌려준다."""
+    if (paper is None or paper.text is None or paper.parted or not _paper_closed(paper.interior) or not _holds_text(paper)
+            or np.count_nonzero(paper.hull & paper.own) < _PAPER_COVERED * np.count_nonzero(paper.hull)):
+        return paper
+    spare = _PAPER_TEXT_OUT * np.count_nonzero(paper.text & ~paper.light)
+    left = _letters_outside(paper, paper.text)
+    if np.count_nonzero(left) <= spare:
+        return paper
+    for erased in (_letters_on_outline(paper, font_size), _thick_strokes_on_outline(paper, font_size)):
+        if erased is not None:
+            left &= ~erased
+    _, pieces = cv2.connectedComponents(left.astype(np.uint8), connectivity=8)
+    touching = np.unique(pieces[left & (cv2.dilate(paper.hull.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)])
+    if np.count_nonzero(np.isin(pieces, touching) & left) <= spare:
+        return paper
+    text_box = _clip_coords_to_image(image_rgb, text_box)
+    whole = _split_paper(image_rgb, text_box, bubble_box, glyph, font_size)
+    if whole is None:
+        return paper
+    text = _glyph_in_crop(image_rgb, text_box, glyph, whole.crop_box, whole.own)
+    return paper if np.count_nonzero(_letters_outside(whole, text)) > spare else whole
 
 
 def _tone_parted(image_rgb, paper):
@@ -1607,7 +1641,7 @@ def _keep_drawings(paper, crop_box, glyph, mask, fill, other_boxes, font_size):
     drawn[np.unique(labels[lost & (letters < _DRAWN_AWAY * font_size)])] = False
     beside = np.unique(labels[lost & (kept <= _DRAWN_BESIDE * font_size)])
     drawn &= np.isin(np.arange(count), beside)
-    line = lost & drawn[labels]
+    line = dark & gone & paper.hull & drawn[labels]  # 글자 상자 밖으로 이어진 부분까지 한 조각을 통째로 남긴다
     if line.any():
         keep |= cv2.dilate(line.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     if keep.any():
@@ -3715,11 +3749,15 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
             elif (not _light_ground(page_data.image_rgb, expanded_box, bubble_box)
                   and not _lined_paper(page_data.image_rgb, expanded_box, bubble_box)):
                 off_paper.add(index)
-    papers = [None if index in rim_fills or index in off_paper
-              else _without_rims(page_data.image_rgb,
-                                 _bubble_paper(page_data.image_rgb, expanded_box, bubble_box, read_of.get(index)),
-                                 _source_size(page_data.speech_bubbles[index].text_element))
-              for index, (expanded_box, bubble_box) in enumerate(bubble_erase_entries)]
+    papers = []
+    for index, (expanded_box, bubble_box) in enumerate(bubble_erase_entries):
+        paper = None
+        if index not in rim_fills and index not in off_paper:
+            glyph, font_size = read_of.get(index), _source_size(page_data.speech_bubbles[index].text_element)
+            paper = _bubble_paper(page_data.image_rgb, expanded_box, bubble_box, glyph)
+            paper = _without_rims(page_data.image_rgb, paper, font_size)
+            paper = _rejoined_paper(page_data.image_rgb, paper, expanded_box, bubble_box, glyph, font_size)
+        papers.append(paper)
     bubble_masks = _off_paper_erase_masks(page_data.image_rgb, bubble_erase_entries, bubble_boxes, bubble_glyphs, papers,
                                           [_dark_letter_size(bubble.text_element) for bubble in page_data.speech_bubbles])
     box_coords = [expanded_box for (expanded_box, _), mask in zip(bubble_erase_entries, bubble_masks) if mask is None]
