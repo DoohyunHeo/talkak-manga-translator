@@ -5,7 +5,8 @@
 때(hiragana_sfx)만 거른다. 거른 글자는 '번역 제외'가 되어 지우지도 식자하지도 않는다.
 
 효과음·의태어는 번역 지침으로도 '번역 불가'가 되므로, 코드로는 확실한 것만 거른다 — 가타카나 효과음은
-글자가 그 쪽 말풍선 대사보다 1.5배 이상 크거나, 그보다 작아도 글자 짜임이 의성어·의태어일 때(sfx_shaped)만.
+글자가 그 쪽 말풍선 대사보다 1.5배 이상 크거나, 그보다 작아도 글자 짜임이 의성어·의태어일 때(sfx_shaped)만. 크더라도
+다른 말풍선 대사의 문장 속에 나온 낱말(spoken_words)이면 이름·용어를 외친 것으로 보고 번역에 넘긴다.
 채팅·화면 글자처럼 대사 크기의 가타카나 낱말은 번역에 넘긴다. 효과음도 번역하는 설정(keep_sfx)이면 효과음은
 거르지 않는다.
 """
@@ -96,12 +97,26 @@ def hiragana_sfx(text: str) -> bool:
     return sfx_shaped(core) and not _HIRAGANA_SPEECH.fullmatch(kana)
 
 
+_KATAKANA_RUN = re.compile(r"[ァ-ヺー]{3,}")
+
+
+def spoken_words(bubbles) -> frozenset:
+    """말풍선(SpeechBubble 목록) 대사의 문장 속에 나온 세 글자 이상의 가타카나 낱말 — 홀로 쓴 글과 되풀이되는 소리(ガンガン)는 뺀다."""
+    words = set()
+    for bubble in bubbles:
+        norm = re.sub(r"\s+", "", unicodedata.normalize("NFKC", bubble.text_element.original_text or ""))
+        letters = "".join(ch for ch in norm if ch.isalnum())
+        words |= {word for word in _KATAKANA_RUN.findall(norm)
+                  if word != letters and word[:len(word) // 2] * 2 != word and not sfx_shaped(word)}
+    return frozenset(words)
+
+
 def exclusion_reason(text: str, in_bubble: bool, size_ratio: Optional[float] = None,
-                     keep_sfx: bool = False) -> Optional[str]:
+                     keep_sfx: bool = False, spoken=frozenset()) -> Optional[str]:
     """번역하지 않을 글자면 그 이유("기호"/"부속물"/"숫자"/"영문"/"효과음"), 아니면 None.
 
     size_ratio = 이 글자 크기 ÷ 쪽 말풍선 대사 크기(dialogue_size). 모르거나 작으면 글자 짜임이 효과음일 때만 효과음으로 본다.
-    keep_sfx면 효과음도 번역하므로 "효과음"은 돌려주지 않는다.
+    keep_sfx면 효과음도 번역하므로 "효과음"은 돌려주지 않는다. spoken(spoken_words)에 든 낱말은 크게 써도 효과음으로 보지 않는다.
     """
     norm = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or ""))
     # 가나·한자·영숫자가 하나도 없는 대사(…, !?, ・・・, ♡)는 번역도 식자도 하지 않고 원본 그대로 둔다
@@ -122,7 +137,7 @@ def exclusion_reason(text: str, in_bubble: bool, size_ratio: Optional[float] = N
         # 문장부호·기호만 빼고 가나·한자·영숫자는 남긴다 — 한자가 섞이면(이름 등) 효과음이 아니다
         core = "".join(ch for ch in norm if _KANA.match(ch) or ch.isalnum())
         if core and all(_KATAKANA.match(ch) for ch in core):
-            if size_ratio is not None and size_ratio >= SFX_MIN_SIZE_RATIO and (
+            if size_ratio is not None and size_ratio >= SFX_MIN_SIZE_RATIO and core not in spoken and (
                     len(core) <= SFX_MAX_CHARS or _REPEATED.search(core)):
                 return "효과음"
             # 느낌표·물음표·따옴표·화살표가 붙은 글은 외침이나 설명일 수 있어 번역에 넘긴다
@@ -188,7 +203,8 @@ def torn_lettering(texts, dialogue_size_px: Optional[float], max_score: float):
 # 도안 로고가 여러 조각으로 잡혀 일부만 번역되면 반쪽만 한국어가 된다. 말풍선 밖의 큰 글자(쪽 말풍선 대사의 2배 이상)
 # 조각 둘이 같은 줄에 붙어 있고 (세로 겹침 60% 이상, 틈이 작은 쪽 높이의 30% 이하, 크기 비 2배 이내) 한쪽이 번역
 # 제외면 무리 전체를 원문으로 둔다. 로마자만이라 원문으로 둔 조각은 그 한쪽으로 치지 않는다 — 제목 글의 로마자 토막
-# 하나 때문에 옆의 일본어 제목까지 원문으로 남는다.
+# 하나 때문에 옆의 일본어 제목까지 원문으로 남는다. 효과음도 치지 않는다 — 큰 외침 옆에 그린 효과음 때문에 외침이 원문으로
+# 남는다. 규칙이 효과음으로 본 두 글자 이상 조각과, 문장부호로 끝나는 외침 옆의 가나뿐인 조각을 효과음으로 본다.
 LOGO_MIN_SIZE_RATIO = 2.0
 _LOGO_MIN_OVERLAP = 0.6
 _LOGO_MAX_GAP = 0.3
@@ -210,6 +226,13 @@ def _same_logo_row(a, b):
 
 
 _LATIN_LOGO = re.compile(r"[A-Z][A-Z0-9 ・.&'!-]{3,}")
+_SPOKEN_END = re.compile(r"[!?。.~〜]$")
+
+
+def _kana_letters(text: str) -> int:
+    """부호를 뺀 글자가 모두 가나인 글의 글자 수 — 아니면 0."""
+    letters = [ch for ch in unicodedata.normalize("NFKC", text or "") if ch.isalnum()]
+    return len(letters) if letters and all(_KANA.match(ch) for ch in letters) else 0
 
 
 def split_logo_parts(page, dialogue_size_px):
@@ -222,8 +245,12 @@ def split_logo_parts(page, dialogue_size_px):
     if not dialogue_size_px:
         return set()
     big = [t for t in page.freeform_texts if t.font_size and t.font_size >= LOGO_MIN_SIZE_RATIO * dialogue_size_px]
-    excluded = [t for t in big if t.translation_status == TranslationStatus.EXCLUDED
-                and exclusion_reason(t.original_text or "", False) not in ("영문", "숫자")]
+    excluded = []
+    for text in big:
+        reason = exclusion_reason(text.original_text or "", False, text.font_size / dialogue_size_px)
+        if text.translation_status == TranslationStatus.EXCLUDED and reason not in ("영문", "숫자") and not (
+                reason == "효과음" and _kana_letters(text.original_text) > 1):
+            excluded.append(text)
     keep = set()
     for text in big:
         if text.translation_status != TranslationStatus.TRANSLATED or text.user_edited:
@@ -231,7 +258,10 @@ def split_logo_parts(page, dialogue_size_px):
         if _LATIN_LOGO.fullmatch(unicodedata.normalize("NFKC", text.original_text or "").strip()):
             keep.add(id(text))
             continue
+        shouted = _SPOKEN_END.search(unicodedata.normalize("NFKC", text.original_text or "").strip())
         for other in excluded:
+            if shouted and _kana_letters(other.original_text):
+                continue
             spread = max(text.font_size, other.font_size) / max(1, min(text.font_size, other.font_size))
             if spread <= _LOGO_MAX_SIZE_SPREAD and _same_logo_row(text.text_box, other.text_box):
                 keep.add(id(text))

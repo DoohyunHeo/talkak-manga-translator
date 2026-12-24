@@ -30,8 +30,8 @@ from src.text_layout import (
 from src.speech_groups import WEIGHT_STYLES, joined_bubble_groups, same_size_source, source_px
 from src.font_strokes import OWN_WEIGHT_STYLES
 from src.freeform_groups import (
-    freeform_panels, raise_by_stem, reclassify_outside_lettering, unify_freeform_faces, unify_freeform_voices,
-    unify_panel_lettering,
+    freeform_panels, keep_shouts_gothic, raise_by_stem, reclassify_outside_lettering, unify_freeform_faces,
+    unify_freeform_voices, unify_page_captions, unify_panel_lettering,
 )
 from src.bubble_jobs import TextJob, rewrap_allowed, page_dialogue_px, plan_speech_bubbles
 from src.freeform_jobs import (
@@ -1242,8 +1242,10 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     for i, text in enumerate(page_data.freeform_texts):
         if i not in screen_rows and text.font_style_reason == "pop_size_reference" and not text.user_edited:
             text.font_style = "pop"
+    keep_shouts_gothic(img_pil, page_data, skip=screen_rows)
     unify_freeform_voices(img_pil, page_data, skip=screen_rows)
     raise_by_stem(img_pil, page_data, skip=screen_rows)
+    unify_page_captions(page_data, skip=screen_rows)
     unify_freeform_faces(img_pil, page_data, skip=screen_rows)
     lettering = unify_panel_lettering(img_pil, page_data)
     page_gray = np.asarray(img_pil.convert("L"))

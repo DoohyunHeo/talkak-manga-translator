@@ -28,6 +28,7 @@ from src.erase_geometry import (
     bubble_crop_box as _from_bubble_crop_box,
     box_overhang as _from_box_overhang,
     expand_box_within as _from_expand_box_within,
+    stray_art,
 )
 
 
@@ -1902,6 +1903,10 @@ def _glyphs_without_art(image_rgb, entries, glyphs, painted=False):
         if art is not None and np.count_nonzero(art[0] & glyph) >= ART_MIN_INK:
             beside = cv2.dilate((art[0] & glyph).astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
             glyph = glyph & (art[1] | ~beside)
+        elif art is None and not painted and (element.look or {}).get("polarity") != "light":
+            stray = stray_art(gray, box, glyph, _source_size(element))
+            if stray is not None:
+                glyph = glyph & ~stray
         kept.append(glyph)
         arts.append(art)
     return kept, arts

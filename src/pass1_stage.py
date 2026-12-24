@@ -78,6 +78,7 @@ class Pass1Stage:
         self._manual_name_evidence = {}
         manual_evidence = {}
         self._sent = translator.KeyedItems()  # 이번 실행에서 번역을 보낸 대사 — 다 받은 뒤 의심 대사를 다시 묻는다
+        self._spoken = set()  # 이번 실행에서 읽은 말풍선 대사 속 가타카나 낱말 — 크게 외친 같은 낱말을 효과음으로 거르지 않게
         self._stats = Counter()
         self._page_numbers = {os.path.basename(path): number for number, path in enumerate(image_paths, start=1)}
         try:
@@ -216,7 +217,7 @@ class Pass1Stage:
         numbers = [self._page_numbers.get(page.source_page, index) for index, page in enumerate(pages, start=1)]
         # prepare_items가 요청 없이 제외로 바꾸는 항목도 있다. 기존 완료분은 저장 대상에서 뺀다.
         retry_targets = () if new else tuple(e for page in pages for e in page.text_elements() if e.needs_translation)
-        keyed_items = translator.prepare_items(pages, numbers)
+        keyed_items = translator.prepare_items(pages, numbers, self._spoken)
         for page in pages:
             page.image_rgb = None  # 읽는 순서를 정했으니 그림은 더 쓰지 않는다
         if not keyed_items:

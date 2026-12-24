@@ -64,6 +64,13 @@ _CELL_MAX_CUT = 0.2     # 칸 경계에 걸린 먹이 평균 먹의 이 비율�
 _ROW_SIDE, _ROW_END = 0.12, 0.2  # 글줄 옆과 끝에 두는 여유(글자 크기의 배)
 _RUBY_WIDTH = 0.6       # 한자 곁 덧말 자리의 폭(글자 크기의 배)
 _CELL_MIN_FILL = 0.35   # 한자가 든 칸은 먹이 칸 길이의 이만큼은 걸쳐야 한다
+# 칸을 세지 못하는 글(손글씨·기울인 글·짧은 글)은 글자 모양 가운데 나머지 글자와 뚝 떨어진 작은 조각만 본다. 그 밑의 먹이 거의
+# 상자 밖에 있는 긴 그림이면 그림의 끝자락이 글자로 읽힌 것이다. 어두운 그림 위에 테두리를 두르고 쓴 점·줄표는 테두리 안에 제
+# 먹이 따로 있으므로 조각의 먹이 거의 모두 그림에 속할 때만 본다
+_STRAY_GAP = 0.2         # 나머지 글자 모양까지의 거리(글자 크기의 배)
+_STRAY_MAX_SHARE = 0.2   # 글자 모양 전체에서 조각의 몫
+_STRAY_MIN_OUTSIDE = 0.6 # 조각 밑 먹 덩어리의 넓이 가운데 글자 상자 밖에 있는 몫
+_STRAY_MIN_DRAWN = 0.9   # 조각의 먹 가운데 그런 그림에 속한 몫
 _KANJI = re.compile("[\u3005\u3400-\u4dbf\u4e00-\u9fff]")
 
 
@@ -202,6 +209,38 @@ def _joined_to_edge(art):
     for contour in cv2.findContours(joined.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]:
         cv2.fillConvexPoly(reach, cv2.convexHull(contour), 1)
     return joined | art & (reach > 0)
+
+
+def stray_art(gray, box, glyph, font_size):
+    """글자 모양에서 나머지 글자와 떨어진 채 상자 밖의 그림으로 이어지는 조각 → 상자 크기 bool. 없으면 None."""
+    if glyph is None or not font_size:
+        return None
+    count, pieces, piece_stats, _ = cv2.connectedComponentsWithStats(glyph.astype(np.uint8), connectivity=8)
+    small = [piece for piece in range(1, count)
+             if ART_MIN_INK <= piece_stats[piece, 4] <= _STRAY_MAX_SHARE * np.count_nonzero(glyph)]
+    if not small:
+        return None
+    x1, y1, x2, y2 = box
+    reach = max(x2 - x1, y2 - y1) // 2
+    left, top = max(0, x1 - reach), max(0, y1 - reach)
+    dark = gray[top:y2 + reach, left:x2 + reach] < 128
+    own = np.s_[y1 - top:y2 - top, x1 - left:x2 - left]
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(dark.astype(np.uint8), connectivity=8)
+    inner, area = labels[own], stats[:, 4]
+    inside = np.bincount(inner.ravel(), minlength=len(stats))
+    drawn = ((area - inside >= _STRAY_MIN_OUTSIDE * area) & (np.maximum(stats[:, 2], stats[:, 3]) >= _ART_MIN_LENGTH * font_size)
+             & (inside <= _ART_MAX_COVER * glyph.size))
+    drawn[0] = False
+    stray = np.zeros(glyph.shape, bool)
+    for piece in small:
+        part = pieces == piece
+        ink = np.bincount(inner[part], minlength=len(stats))
+        ink[0] = 0
+        if ink.sum() < ART_MIN_INK or ink[drawn].sum() < _STRAY_MIN_DRAWN * ink.sum():
+            continue
+        if cv2.distanceTransform((part | ~glyph).astype(np.uint8), cv2.DIST_L2, 5)[part].min() >= _STRAY_GAP * font_size:
+            stray |= part
+    return stray if stray.any() else None
 
 
 def art_beside_text(gray, box, glyph, font_size, text, painted=False):

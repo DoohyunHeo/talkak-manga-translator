@@ -147,6 +147,9 @@ _STEM_ZOOM = 3             # 세로획을 잴 때 조각을 키우는 배율
 _STEM_MIN_PX = 50          # 키운 조각에서 세로획·가로획 화소가 각각 이보다 적으면 재지 않는다
 _STEM_REGULAR_SCORES = (0.85, 1.15)
 _STEM_MIN_CHARS = 3
+# 두 글자 줄은 획이 적어 굵기 점수가 흔들린다 — 세로획으로 굵게 올리지는 않되, 굵기 점수로 굵게 본 줄은 세로획까지 본 굵기가 드는
+# 칸까지 내린다
+_STEM_PAIR_CHARS = 2
 # 한자가 많은 글은 세로획이 가늘게 재진다(획이 빽빽해 한 획이 가늘다) — 같은 말풍선의 조각끼리 견주면 세로획 배율의 로그가
 # 한자 비율에 이 기울기로 내려간다. 세로획 배율에 exp(_STEM_KANJI_SLOPE × (한자 비율 − _STEM_KANJI_SHARE))를 곱해
 # 한자 비율이 _STEM_KANJI_SHARE(보통 대사의 흔한 값)인 글의 값으로 맞춘다
@@ -1053,11 +1056,12 @@ class _BoldRule(NamedTuple):
             if joint >= _JOINT_MIDDLE or score > _MIDDLE_SCORE:
                 return "semibold", "medium_weight"
             return None
-        if score > _BOLD_SCORE:
+        tier = score_tier(score)
+        if tier and ratio is not None and chars == _STEM_PAIR_CHARS and self.stem_usable(size, _STEM_MIN_CHARS):
+            tier = min(tier, weight_tier(math.sqrt(score * ratio)), key=("standard", "semibold", "shouting").index)
+        if tier == "shouting":
             return "shouting", "bold_weight"
-        if score > _MIDDLE_SCORE:
-            return "semibold", "medium_weight"
-        return None
+        return ("semibold", "medium_weight") if tier == "semibold" else None
 
 
 def _char_count(element):
@@ -1314,8 +1318,12 @@ def _choose(r, names, bold_rule, narration_as_standard, chars=0, in_bubble=False
     if _SHAPE_TO_FONT_KEY.get(shape) in config.PLAIN_STYLES:
         shape, reason = "standard", "style_off"  # 쓰지 않기로 한 글씨체 — 평범한 대사처럼 굵기 판정에 맡긴다
     if shape in SHAPE_MIN_PROB and probs[names.index(shape)] < SHAPE_MIN_PROB[shape]:
-        # 장식 글씨로 볼 만큼 확신하진 않아도 굵은 제목·외침 글씨인 것은 맞다 — 가는 보통체로 떨어지지 않게 굵은 보통체로
-        return "shouting", "shape_threshold_bold"
+        # 장식 글씨로 볼 만큼 확신하진 않아도 굵은 제목·외침 글씨인 것은 맞다 — 가는 보통체로 떨어지지 않게 굵은 보통체로.
+        # 떨리는 호러 글씨는 굵지 않게도 쓴다 — 말풍선 대사의 재진 굵기가 보통이면 보통체로 두고 굵기 판정에 맡긴다
+        if not (shape == "horror" and in_bubble and bold_rule is not None and _judgeable(r) and _JOINT_MIDDLE > bold_rule.boldness(
+                _speech_weight(r), r.get("size"), chars, r.get("v"), kanji)):
+            return "shouting", "shape_threshold_bold"
+        shape, reason = "standard", "shape_threshold"
     if shape == "mincho":
         if narration_as_standard:
             shape, reason = "standard", "mincho_setting"

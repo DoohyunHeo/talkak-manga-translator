@@ -39,7 +39,9 @@ from src.kana_hangul import KANA
 from src.phrase_rules import attach_auxiliaries
 from src.progress import EventLevel, PipelinePhase, ProgressEvent
 from src.reading_order import reading_order
-from src.text_filters import dialogue_size, exclusion_reason, numeric_label, split_sfx_parts, torn_lettering
+from src.text_filters import (
+    dialogue_size, exclusion_reason, numeric_label, spoken_words, split_sfx_parts, torn_lettering,
+)
 from src.translation_cli import TranslationSession, TranslationTimeout, TranslationUnavailable
 from src.utils import nfkc_without_whitespace as _nfkc_without_whitespace
 from src.word_readings import is_own_reading, loose_sound
@@ -703,11 +705,13 @@ def pages_label(page_numbers: Sequence[int]) -> str:
     return span if len(numbers) == last - first + 1 else f"{span} 중 {len(numbers)}쪽"
 
 
-def prepare_items(pages: List[PageData], page_numbers: Optional[Sequence[int]] = None) -> Dict[str, TextElement]:
+def prepare_items(pages: List[PageData], page_numbers: Optional[Sequence[int]] = None,
+                  spoken: Optional[set] = None) -> Dict[str, TextElement]:
     """번역할 대사(대기·실패)를 읽는 순서대로 '쪽.번호'로 모은다. 효과음·부속물·로마자만인 글·빈 판독은 여기서 번역 제외로 둔다.
 
     읽는 순서는 컷을 나눠 정하므로 쪽 그림(image_rgb)이 있을 때 부른다 (그림이 없으면 줄 순서). 대사마다 그림
-    단서(look_cues)도 함께 모은다.
+    단서(look_cues)도 함께 모은다. spoken은 앞 묶음의 말풍선 대사에 나온 가타카나 낱말(text_filters.spoken_words) — 이 묶음의
+    낱말을 더해 두고, 크게 쓴 같은 낱말을 효과음으로 거르지 않는다.
     """
     numbers = page_numbers or range(1, len(pages) + 1)
     keyed_items = KeyedItems()
@@ -715,6 +719,8 @@ def prepare_items(pages: List[PageData], page_numbers: Optional[Sequence[int]] =
     # 말풍선이 적은 쪽은 이번 묶음 전체의 말풍선 대사 크기로 효과음 크기를 잰다
     fallback_size = dialogue_size([b for page in pages for b in page.speech_bubbles])
     common = look_cues.common_stroke(pages)
+    spoken = set() if spoken is None else spoken
+    spoken |= spoken_words(b for page in pages for b in page.speech_bubbles)
     for page_number, page_data in zip(numbers, pages):
         reference = dialogue_size(page_data.speech_bubbles, fallback_size)
         freeform = {id(element) for element in page_data.freeform_texts}
@@ -732,7 +738,8 @@ def prepare_items(pages: List[PageData], page_numbers: Optional[Sequence[int]] =
                 continue
             ratio = element.font_size / reference if reference and element.font_size else None
             reason = exclusion_reason(element.original_text, in_bubble=id(element) not in freeform, size_ratio=ratio,
-                                      keep_sfx=config.TRANSLATE_SFX) or ("효과음" if id(element) in scattered else None)
+                                      keep_sfx=config.TRANSLATE_SFX, spoken=spoken)
+            reason = reason or ("효과음" if id(element) in scattered else None)
             if reason:
                 element.translation_status = TranslationStatus.EXCLUDED  # 효과음·부속물은 원본 그대로 둔다
                 skipped[reason] += 1
@@ -876,20 +883,30 @@ def _one_kana_off(a: str, b: str) -> bool:
 
 
 # 말풍선 안의 긴 글인데 번역 모델이 '번역 불가'로 돌려준 줄은 한 번 더 묻는다 — 한자가 든 긴 글은 효과음이나 그림 조각보다
-# 인물의 말일 때가 많다(같은 말을 여러 번 되풀이한 대사를 깨진 판독으로 보고 건너뛴다). 짧은 글(옷·모자·간판의 한자)과
-# 탐지 점수가 낮은 글(그림을 말풍선으로 잡은 것)은 묻지 않는다
+# 인물의 말일 때가 많다(같은 말을 여러 번 되풀이한 대사를 깨진 판독으로 보고 건너뛴다). 짧은 글(옷·모자·간판의 한자)은
+# 책의 다른 말풍선에서 옮긴 말일 때만 묻고, 탐지 점수가 낮은 글(그림을 말풍선으로 잡은 것)은 묻지 않는다
 _SKIPPED_SPEECH_MIN_LETTERS = 8
 _SKIPPED_SPEECH_MIN_SCORE = 0.7
+_SKIPPED_REPEAT_NOTE = "책의 다른 말풍선에서는 옮긴 말인데 번역하지 않음 — 인물이 하는 말이면 옮기기"
 _SKIPPED_SPEECH_NOTE = "말풍선 안의 긴 글인데 번역하지 않음 — 인물이 하는 말이면 옮기기(같은 말을 되풀이한 대사는 되풀이를 살려서)"
 
 
-def _skipped_speech(key: str, element: TextElement, keyed_items: KeyedItems) -> bool:
-    """번역 모델이 건너뛴 말풍선 안의 긴 글인가 (다시 물을 것)."""
+def _spoken_text(element: TextElement) -> str:
+    """같은 말인지 견줄 때 쓰는, 부호를 뺀 원문."""
+    return "".join(ch for ch in request_text(element.original_text) if ch.isalnum())
+
+
+def _skipped_speech(key: str, element: TextElement, keyed_items: KeyedItems, answered=frozenset()) -> Optional[str]:
+    """번역 모델이 건너뛴 말풍선 안의 글 가운데 다시 물을 것의 까닭 — 긴 글이거나 책의 다른 말풍선에서 옮긴 같은 말(answered)일
+    때만, 아니면 None."""
     if element.translation_status != TranslationStatus.EXCLUDED or key in keyed_items.free:
-        return False
+        return None
     text = request_text(element.original_text)
-    return (_letters(text) >= _SKIPPED_SPEECH_MIN_LETTERS and bool(_HANJA.search(text))
-            and (element.detection_score or 0.0) >= _SKIPPED_SPEECH_MIN_SCORE)
+    if not _HANJA.search(text) or (element.detection_score or 0.0) < _SKIPPED_SPEECH_MIN_SCORE:
+        return None
+    if _letters(text) >= _SKIPPED_SPEECH_MIN_LETTERS:
+        return _SKIPPED_SPEECH_NOTE
+    return _SKIPPED_REPEAT_NOTE if _spoken_text(element) in answered else None
 
 
 def _book_readings(keyed_items: KeyedItems) -> Dict[str, str]:
@@ -930,7 +947,7 @@ def check_notes(keyed_items: KeyedItems, dictionary=None) -> Dict[str, List[str]
     칸에 잘린 말의 첫 글자(ご·あり·すみ), 대명사 오독(フシ), 원문은 느낌표뿐인데 되묻는 말이 된 번역, 번역문에 남은
     일본 글자·한자, 원문에 사전 원문이 나오는데 사전 표기를 쓰지 않은 번역, 책의 다른 대사에서 후리가나로 읽혀 그 소리대로
     옮긴 이름(_book_readings)이 후리가나 없이 나왔는데 그 소리로 옮기지 않은 번역. 번역한 대사와, 번역 모델이 건너뛴
-    말풍선 안의 긴 글(_skipped_speech)을 본다.
+    말풍선 안의 긴 글과 다른 말풍선에서 옮긴 같은 말(_skipped_speech)을 본다.
     """
     notes: Dict[str, List[str]] = {}
     own_readings = _book_readings(keyed_items)
@@ -983,9 +1000,11 @@ def check_notes(keyed_items: KeyedItems, dictionary=None) -> Dict[str, List[str]
                     f"'{base}'는 이 책의 다른 대사에서 후리가나 '{reading}'로 읽혀 그 소리대로 옮긴 이름 — 여기서 다른 소리로 "
                     "옮겼으면 그 읽기대로")
     flagged ={key: reasons for key, reasons in notes.items() if key in done}
+    answered = {_spoken_text(element) for key, element in done.items() if key not in keyed_items.free}
     for key, element in keyed_items.items():
-        if _skipped_speech(key, element, keyed_items):
-            flagged[key] = [_SKIPPED_SPEECH_NOTE]
+        note = _skipped_speech(key, element, keyed_items, answered)
+        if note:
+            flagged[key] = [note]
     return flagged
 
 

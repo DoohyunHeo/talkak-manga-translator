@@ -39,6 +39,9 @@ ASIDE_MIN_CHARS = 3
 BLOWUP_BOX_RATIO = 1.25
 # 말풍선 안·밖 두 분류로 같은 글자를 잡았다고 볼 겹침 (교집합 ÷ 작은 쪽 넓이)
 DUPLICATE_OVERLAP = 0.6
+# 두 상자가 이만큼(교집합 ÷ 합집합) 겹치면 판독이 달라도 같은 글자를 두 번 잡은 것으로 본다 — 한 자리에 두 글이 있을 수 없다.
+# 흘려 쓴 외침은 탁점·작은 글자가 읽을 때마다 달라져 판독만으로는 같은 글인지 가릴 수 없다
+SAME_BOX_OVERLAP = 0.75
 # 같은 자리를 두 번 읽은 판독이 이만큼 닮으면 같은 글로 본다 — 긴 글은 부호 하나쯤 다르게 읽힌다
 SAME_READING_RATIO = 0.9
 # 긴 글의 한 토막을 따로 다시 읽은 조각은 글자의 이 비율까지 달리 읽혀도 그 글의 일부로 본다 — 탁점·닮은 글자
@@ -299,19 +302,26 @@ def _misreads_again(free, text):
             and _overlap_of_smaller(free.text_box, text.text_box) >= DUPLICATE_OVERLAP and _misread_part(short, long))
 
 
+def _same_box(text, other):
+    """두 글의 상자가 거의 같은 자리인가 — 교집합 ÷ 합집합이 SAME_BOX_OVERLAP 이상."""
+    a, b = text.text_box, other.text_box
+    shared = max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    return shared > 0 and shared >= SAME_BOX_OVERLAP * (_area(a) + _area(b) - shared)
+
+
 def drop_duplicate_free_texts(page_texts, free_texts):
     """말풍선 안 글자, 또는 앞서 남긴 말풍선 밖 글자와 같은 자리·같은 판독의 말풍선 밖 글자를 버린다 (먼저 것을 남긴다).
 
     탐지기가 한 글자 덩어리를 두 분류로 다 잡으면 같은 대사를 두 번 식자한다. 분류가 달라
-    박스 병합에서 합쳐지지 않으므로, 같은 자리를 다시 읽은 글(_reads_again)일 때만 중복으로 본다 —
-    겹쳐도 다른 글자면 둘 다 살린다. 번역된 글은 짝이 번역되지
+    박스 병합에서 합쳐지지 않으므로, 같은 자리를 다시 읽은 글(_reads_again)이거나 상자가 거의 같은 글(_same_box)일 때만
+    중복으로 본다 — 겹쳐도 다른 글자면 둘 다 살린다. 번역된 글은 짝이 번역되지
     않았으면 버리지 않는다 — 짝의 번역을 사용자가 비운 것이면 그 자리는 원문을 그대로 둘 자리라 버린다. 사용자가 손댄 글은
     버리지 않는다 (대사집을 읽을 때도 이 규칙으로 대사집의 중복을 뺀다 — serialization).
     """
     kept = []
     for free in free_texts:
         if not free.user_edited and any(
-                (_reads_again(free, other) or (i < len(page_texts) and _misreads_again(free, other)))
+                (_reads_again(free, other) or _same_box(free, other) or (i < len(page_texts) and _misreads_again(free, other)))
                 and (free.translation_status != TranslationStatus.TRANSLATED
                      or other.translation_status == TranslationStatus.TRANSLATED or other.user_emptied)
                 for i, other in enumerate(list(page_texts) + kept)):

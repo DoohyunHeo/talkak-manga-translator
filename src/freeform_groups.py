@@ -1,4 +1,7 @@
-"""말풍선 밖 글을 같은 칸에서 한 글씨로 쓴 무리끼리 맞춘다 — 굵기 칸, 해설 글씨체, 큰 글씨의 글씨체·테두리, 말풍선 대사로 잡힌 조각의 재분류."""
+"""말풍선 밖 글을 한 글씨로 쓴 무리끼리 맞춘다 — 외침의 글씨체, 굵기 칸, 해설 글씨체, 큰 글씨의 글씨체·테두리, 말풍선 대사로 잡힌 조각의 재분류."""
+import re
+import unicodedata
+
 import numpy as np
 
 from src import bubble_shape
@@ -67,6 +70,46 @@ def _voice_tier(texts, group):
     return max((texts[i].font_style for i in seeds), key=WEIGHT_STYLES.index), same
 
 
+# 말풍선 밖 평문은 해설체로 쓰지만 (font_relative.apply_book_styles), 고딕으로 쓴 외침은 해설이 아니라 인물의 목소리다 — 가는
+# 해설체로 그리면 힘이 빠지고 그림 선에 묻힌다. 부호를 뺀 글자가 _SHOUT_MAX_CHARS 이하이고, 느낌표나 겹친 물음표로 끝나거나 한
+# 모음을 세 번 넘게 늘인 글을 외침으로 본다. 모양 모델이 명조를 1위로 본 글은 해설체 그대로 둔다
+_SHOUT_MAX_CHARS = 20
+_SHOUT_END = re.compile(r"(?:!\?*|\?!|\?{2,})[」』)]*$")
+_SHOUT_VOWEL = re.compile(r"([あいうえおアイウエオー〜~])\1{2,}")
+_LARGE_KANA = str.maketrans("ぁぃぅぇぉァィゥェォ", "あいうえおアイウエオ")
+
+
+def _shouted(text):
+    """원문이 외침인가."""
+    source = "".join(unicodedata.normalize("NFKC", text.original_text or "").split())
+    return 0 < text_letters(text)[0] <= _SHOUT_MAX_CHARS and bool(
+        _SHOUT_END.search(source) or _SHOUT_VOWEL.search(source.translate(_LARGE_KANA)))
+
+
+def _page_voice(texts, i, j):
+    """한 쪽에서 글자색이 같고 크기가 비슷해 한 글씨로 이어 쓴 글로 볼 수 있는가."""
+    a, b = ((texts[k].look or {}).get("polarity") for k in (i, j))
+    return (a == b or None in (a, b)) and _similar_size(texts[i], texts[j])
+
+
+def keep_shouts_gothic(img_pil, page_data, skip=()):
+    """해설체로 정한 말풍선 밖 글 가운데 고딕으로 쓴 외침을 보통체로 되돌린다 — 같은 칸의 고딕 평문과 그 쪽에 한 글씨로 이어 쓴
+    고딕 평문도 함께.
+
+    번역 고치기에서 글씨체를 정한 글과 skip(화면 글줄로 묶인 글 번호)은 건드리지 않는다."""
+    texts = page_data.freeform_texts
+    keys = [i for i, text in enumerate(texts)
+            if text.translated_text and text.font_size and not text.style_choice and i not in skip
+            and text.font_style == "narration" and text.font_style_raw != "mincho"]
+    shouts = {i for i in keys if _shouted(texts[i])}
+    if not shouts:
+        return
+    same_place = _same_place(img_pil, page_data, keys)
+    groups = linked_groups(keys, lambda i, j: same_place(i, j) or _page_voice(texts, i, j))
+    for i in shouts.union(*(group for group in groups if shouts.intersection(group))):
+        texts[i].font_style = "standard"
+
+
 def unify_freeform_voices(img_pil, page_data, skip=()):
     """같은 칸에서 한 글씨로 쓴 말풍선 밖 글 무리마다 덜 굵은 글을 그 무리의 가장 굵은 칸으로 올린다.
 
@@ -83,6 +126,12 @@ def unify_freeform_voices(img_pil, page_data, skip=()):
                 texts[i].font_style, texts[i].font_style_reason = tier, CHAIN_REASONS[tier]
 
 
+def _similar_size(a, b):
+    """보이는 크기와 1단계 크기 가운데 하나라도 비슷한가."""
+    return (same_size_px(a, b, source=plain_source_px)
+            or same_size_px(a, b, source=lambda text: text.judged_size or 0))
+
+
 def raise_by_stem(img_pil, page_data, skip=()):
     """세로획까지 보아 더 굵은 말풍선 밖 글(stem_tier)을 그 굵기 칸으로 올린다 — 같은 칸에서 한 글씨로 쓴 무리가 모두 함께 올라갈
     수 있을 때만. 획 굵기를 믿을 만한데 굵지 않은 글이나 굵기를 맞추지 않는 글(skip)이 무리에 남으면 한 글씨가 둘로 갈리므로 그
@@ -97,9 +146,7 @@ def raise_by_stem(img_pil, page_data, skip=()):
     same_place = _same_place(img_pil, page_data, keys)
 
     def linked(i, j):
-        a, b = texts[i], texts[j]
-        return same_place(i, j) and (same_size_px(a, b, source=plain_source_px)
-                                     or same_size_px(a, b, source=lambda text: text.judged_size or 0))
+        return same_place(i, j) and _similar_size(texts[i], texts[j])
 
     groups = linked_groups(keys, linked)
     alone = set(keys).difference(*groups)
@@ -118,6 +165,33 @@ def raise_by_stem(img_pil, page_data, skip=()):
                     texts[i].stroke_gain = gain
                     continue
             texts[i].font_style, texts[i].font_style_reason = style, CHAIN_REASONS[style]
+
+
+# 한 쪽에 같은 글자색·비슷한 크기의 고딕으로 쓴 말풍선 밖 글이 _PAGE_VOICE_MIN 이상이면 한 사람의 이어진 해설로 본다. 굵기 점수가
+# 조각마다 흔들려 칸마다 따로 맞추면 (unify_freeform_voices · raise_by_stem) 어느 칸은 중간 굵기 고딕, 어느 칸은 가는 해설체로
+# 갈리므로, 중간 굵기로 정한 글이 있으면 무리 전체를 그 칸으로 올린다. 굵은 쪽의 점수가 나머지의 _PAGE_VOICE_SPREAD배를 넘으면
+# 따로 강조해 쓴 글이라 그대로 둔다
+_PAGE_VOICE_MIN = 4
+_PAGE_VOICE_SPREAD = 1.25
+
+
+def unify_page_captions(page_data, skip=()):
+    """쪽 전체에 걸쳐 한 글씨로 이어 쓴 말풍선 밖 글 가운데 중간 굵기로 정한 글이 있으면 나머지 평문도 중간 굵기로 올린다.
+
+    번역 고치기에서 글씨체를 정한 글과 skip(화면 글줄로 묶인 글 번호)은 건드리지 않는다."""
+    texts = page_data.freeform_texts
+    keys = [i for i in _voice_keys(texts, skip)
+            if texts[i].font_style != "shouting" and texts[i].font_style_raw == "standard" and _trusted_score(texts[i]) is not None]
+    for group in linked_groups(keys, lambda i, j: _page_voice(texts, i, j)):
+        heavy = [i for i in group if texts[i].font_style == "semibold"]
+        light = [i for i in group if i not in heavy]
+        if len(group) < _PAGE_VOICE_MIN or not heavy or not light:
+            continue
+        middle = [np.median([_trusted_score(texts[i]) for i in part]) for part in (heavy, light)]
+        if middle[0] <= _PAGE_VOICE_SPREAD * middle[1]:
+            for i in light:
+                texts[i].plain_style = texts[i].plain_style or texts[i].font_style
+                texts[i].font_style, texts[i].font_style_reason = "semibold", CHAIN_REASONS["semibold"]
 
 
 # 탐지기가 말풍선 밖 글자로 본 말풍선 대사(outside_score — 닫힌 흰 자리에 놓여 말풍선 대사로 남긴 글) 가운데, 같은 칸에 한
@@ -172,7 +246,7 @@ def reclassify_outside_lettering(img_pil, page_data):
 # 말풍선 밖 평문은 밝은 바탕이면 해설체로, 어두운 바탕의 흰 글자면 보통체(고딕)로 쓴다 (font_relative.apply_book_styles) —
 # 한 독백이 칸 안에서 밝은 자리와 어두운 자리에 걸치면 조각마다 글씨체가 갈린다. 같은 칸에 원문 글자 크기가 _SAME_SIZE_RATIO배
 # 안인 해설체 평문이 있으면 어두운 바탕의 보통체 평문도 해설체로 쓴다. 가타카나가 _FACE_MAX_KATAKANA 이상인 글(고딕으로 따로
-# 구별해 쓴 목소리·외침)과 _FACE_MIN_CHARS자에 못 미치는 글은 그대로 둔다
+# 구별해 쓴 목소리·외침)과 _FACE_MIN_CHARS자에 못 미치는 글은 그대로 둔다 — 모양 모델이 명조를 1위로 본 글은 한 글자여도 맞춘다
 _FACE_MAX_KATAKANA = 0.5
 _FACE_MIN_CHARS = 2
 
@@ -190,7 +264,7 @@ def unify_freeform_faces(img_pil, page_data, skip=()):
     for i in keys:
         if texts[i].font_style == "standard" and getattr(texts[i], "style_inverted", False):
             chars, katakana = text_letters(texts[i])
-            if chars >= _FACE_MIN_CHARS and katakana < _FACE_MAX_KATAKANA:
+            if (chars >= _FACE_MIN_CHARS or texts[i].font_style_raw == "mincho") and katakana < _FACE_MAX_KATAKANA:
                 gothic.append(i)
     if not gothic or not serif:
         return
