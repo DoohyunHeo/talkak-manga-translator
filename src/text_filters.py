@@ -18,6 +18,7 @@ _KANA = re.compile(r"[぀-ゟ゠-ヿー]")
 _KATAKANA = re.compile(r"[゠-ヿー]")
 _REPEATED = re.compile(r"(.{1,2})\1{2,}")
 _PLAIN_KANA = re.compile(r"[゠-ヿ.,、。~〜―—-]+")
+_EXCLAIMED = re.compile(r"[!?]")
 _URL = re.compile(r"scan|https?:|www\.|\.com|\.org|\.net")
 _SNS_ONLY = re.compile(r"[@#][A-Za-z0-9_.]+")
 _MAGAZINE_TITLES = {
@@ -137,8 +138,9 @@ def exclusion_reason(text: str, in_bubble: bool, size_ratio: Optional[float] = N
         # 문장부호·기호만 빼고 가나·한자·영숫자는 남긴다 — 한자가 섞이면(이름 등) 효과음이 아니다
         core = "".join(ch for ch in norm if _KANA.match(ch) or ch.isalnum())
         if core and all(_KATAKANA.match(ch) for ch in core):
+            # 크게 쓴 글도 느낌표·물음표가 붙었으면 외침일 수 있어 번역에 넘긴다
             if size_ratio is not None and size_ratio >= SFX_MIN_SIZE_RATIO and core not in spoken and (
-                    len(core) <= SFX_MAX_CHARS or _REPEATED.search(core)):
+                    len(core) <= SFX_MAX_CHARS or _REPEATED.search(core)) and not _EXCLAIMED.search(norm):
                 return "효과음"
             # 느낌표·물음표·따옴표·화살표가 붙은 글은 외침이나 설명일 수 있어 번역에 넘긴다
             if _PLAIN_KANA.fullmatch(norm) and sfx_shaped(core.replace("・", "")):
