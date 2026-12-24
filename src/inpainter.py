@@ -2897,6 +2897,145 @@ def _art_lines(image_rgb, mask, fills, entries):
     return lines_to_check
 
 
+_CUT_LOOK_PX = 9       # 선이 이어지는 방향은 닿은 자리에서 이 거리 안의 먹으로 잰다
+_CUT_MIN_ANGLE = 150   # 지울 조각과 남는 선이 이 각도 이상으로 펴져 있으면 이어지는 한 선이다
+_CUT_MAX_HALF = 5      # 선의 반 굵기 상한 — 더 굵으면 선이 아니다
+_CUT_MIN_SPAN = 8      # 이보다 짧은 조각은 방향을 잴 수 없다
+_CUT_WHITE = 230       # 이만큼 밝은 화소가 글 둘레의 반을 넘으면 흰 종이에 쓴 글이다
+_CUT_MIN_SHARE = .85   # 조각에서 선이 이 몫보다 적으면 선에 글자가 붙은 것이다
+_CUT_MAX_WIDER = 2     # 조각이 남는 선보다 이 배 넘게 굵으면 그 선에 닿은 다른 획이다
+_CUT_BESIDE_PX = 6     # 이 거리 안에 나란한 선은 한 묶음이다(두 줄 테두리·줄무늬)
+
+
+def _steps_inside(part, start):
+    """조각(part) 안을 따라 start에서 각 화소까지의 걸음 수. 닿지 않는 곳은 -1."""
+    shapes = [cv2.getStructuringElement(shape, (3, 3)) for shape in (cv2.MORPH_CROSS, cv2.MORPH_RECT)]
+    inside = part.astype(np.uint8)
+    seen = np.zeros_like(inside)
+    seen[start] = 1
+    steps = np.where(seen > 0, 0, -1)
+    still = count = 0
+    while still < 2:
+        count += 1
+        grown = cv2.dilate(seen, shapes[count % 2]) & inside
+        fresh = grown > seen
+        steps[fresh] = count
+        still = 0 if fresh.any() else still + 1
+        seen = grown
+    return steps
+
+
+def _line_ends(part, rest):
+    """먹 조각(part)이 지우지 않는 먹(rest)과 맞닿은 자리마다 (조각 화소, 두 선이 펴진 각도). 가는 선의 끝에 닿은 것이 아니면 0도.
+
+    지울 곳의 경계에서 잘린 선은 화소가 바로 맞닿아 있다. 선 옆에 놓인 글자는 한 화소라도 떨어져 있다."""
+    kernel = np.ones((3, 3), np.uint8)
+    touching = (cv2.dilate(part.astype(np.uint8), kernel) > 0) & rest
+    count, spots = cv2.connectedComponents(cv2.dilate(touching.astype(np.uint8), kernel), connectivity=8)
+    if count < 2:
+        return []
+    depths = [cv2.distanceTransform(ink.astype(np.uint8), cv2.DIST_L2, 5) for ink in (part, rest)]
+    rows, columns = np.nonzero(part)
+    look = _CUT_LOOK_PX
+    ends = []
+    for spot in range(1, count):
+        ys, xs = np.nonzero((spots == spot) & touching)
+        y, x = ys.mean(), xs.mean()
+        top, left = max(0, int(y) - look - 1), max(0, int(x) - look - 1)
+        around = np.s_[top:int(y) + look + 2, left:int(x) + look + 2]
+        yy, xx = np.indices(part[around].shape)
+        away = np.hypot(yy + top - y, xx + left - x)
+        ways = []
+        for ink in (part[around], rest[around]):
+            near = ink & (away <= look)
+            _, pieces = cv2.connectedComponents(near.astype(np.uint8), connectivity=8)
+            ways.append(near & (pieces == pieces[np.unravel_index(np.argmin(np.where(near, away, np.inf)), near.shape)]))
+        # 남는 먹은 닿은 자리에서 한쪽으로만 뻗는 가는 선이어야 한다. 닿은 자리를 지나가면 조각은 그 선에 옆에서 닿은 다른 획이다
+        sides, _ = cv2.connectedComponents((ways[1] & (away > look - 2)).astype(np.uint8), connectivity=8)
+        own, other = (depth[around][way].max(initial=0) for depth, way in zip(depths, ways))
+        angle = 0
+        if sides == 2 and own and other <= _CUT_MAX_HALF and own <= _CUT_MAX_WIDER * other:
+            (up, side), (down, across) = (np.argwhere(way).mean(axis=0) + (top - y, left - x) for way in ways)
+            angle = np.degrees(np.arctan2(abs(up * across - side * down), up * down + side * across))
+        nearest = np.argmin(np.hypot(rows - y, columns - x))
+        ends.append(((rows[nearest], columns[nearest]), angle))
+    return ends
+
+
+def _cut_line(part, rest):
+    """먹 조각(part)이 지우지 않는 선(rest)과 곧게 이어지는, 갈라지지 않은 가는 선이면 그 선(bool). 아니면 None.
+
+    선은 곧게 이어지는 자리에서 맞닿은 다른 자리까지, 맞닿은 자리가 하나뿐이면 가장 먼 끝까지 가는 길 가운데 가장 긴 하나다."""
+    ends = _line_ends(part, rest)
+    longest, walk, goal = 0, None, None
+    for end, angle in ends:
+        if angle < _CUT_MIN_ANGLE:
+            continue
+        steps = _steps_inside(part, end)
+        others = [other for other, _ in ends if other != end] or [np.unravel_index(np.argmax(steps), part.shape)]
+        far = max(others, key=lambda other: steps[other])
+        if steps[far] > longest:
+            longest, walk, goal = steps[far], steps, far
+    if longest < _CUT_MIN_SPAN / 2:
+        return None
+    back = _steps_inside(part, goal)
+    core = (walk >= 0) & (walk + back <= longest + 1)
+    depth = cv2.distanceTransform(part.astype(np.uint8), cv2.DIST_L2, 5)
+    half = int(np.ceil(np.median(depth[core])))
+    line = (cv2.dilate(core.astype(np.uint8), np.ones((2 * half + 1,) * 2, np.uint8)) > 0) & part
+    if depth[line].max() > _CUT_MAX_HALF or line.sum() < _CUT_MIN_SHARE * part.sum():
+        return None
+    return line
+
+
+def _spare_cut_lines(image_rgb, mask, fills, entries):
+    """흰 종이에 쓴 글(entries)의 상자에서 지우면 끊기는 가는 선과 그 가장자리를 지울 곳(mask)과 칠할 곳(fills)에서 뺀다.
+
+    말풍선 테두리는 글자 모양 모델이 글자로 보기도 하고, 상자째 칠할 때 함께 덮이기도 한다. 그런 선은 지우지 않는 선과 곧게
+    이어진다. 지운 뒤에 되살리면 지우기 모델이 옆에 새로 그린 선과 겹치므로 처음부터 지우지 않는다. 나란한 선이 함께 지워지는
+    자리는 그대로 지운다. 한 줄만 남기면 지우기 모델이 나머지 줄을 잇지 못한다."""
+    active = mask > 0
+    for fill, _ in fills:
+        active |= fill
+    gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
+    boxes = []
+    for (_, (x, y, r, b)), glyph in entries:
+        paper = gray[y:b, x:r]
+        if glyph is not None:
+            paper = paper[cv2.dilate(glyph.astype(np.uint8), np.ones((3, 3), np.uint8)) == 0]
+        if paper.size and (paper >= _CUT_WHITE).mean() >= .5:
+            boxes.append((x, y, r, b))
+    if not boxes:
+        return
+    dark = gray < _PAPER_LIGHT
+    rest = dark & ~active
+    _, labels, stats, _ = cv2.connectedComponentsWithStats((dark & active).astype(np.uint8), connectivity=8)
+    height, width = gray.shape
+    pad = 2 * _CUT_LOOK_PX
+    lines = {}
+    for label in range(1, len(stats)):
+        x, y, w, h, area = map(int, stats[label])
+        if (area < _PAPER_DOT_AREA or max(w, h) < _CUT_MIN_SPAN
+                or not any(x < r and l < x + w and y < b and t < y + h for l, t, r, b in boxes)):
+            continue
+        window = np.s_[max(0, y - pad):min(height, y + h + pad), max(0, x - pad):min(width, x + w + pad)]
+        line = _cut_line(labels[window] == label, rest[window])
+        if line is not None:
+            lines[label] = window, line
+    if not lines:
+        return
+    joined = np.unique(labels[cv2.dilate(rest.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0])
+    others = np.isin(labels, np.setdiff1d(joined, [0, *lines]))
+    beside = cv2.distanceTransform((~others).astype(np.uint8), cv2.DIST_L2, 5) <= _CUT_BESIDE_PX
+    for window, line in lines.values():
+        if beside[window][line].mean() > .5:
+            continue
+        keep = (cv2.dilate(line.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & (line | ~dark[window])
+        mask[window][keep] = 0
+        for fill, _ in fills:
+            fill[window][keep] = False
+
+
 def _restore_art_lines(original, erased, lines):
     """그림 선의 대부분이 지워진 곳만 원고 색으로 되살린다."""
     for line, edge in lines:
@@ -2983,6 +3122,7 @@ def inpaint_pages_in_batch(models, all_page_data: List[PageData], *, on_ready=No
             gray_pages.add(page_idx)
             entries = list(zip(freeform_entries, freeform_glyphs)) + list(zip(*bubble_job))
             art_lines[page_idx] = _art_lines(page_data.image_rgb, full_page_mask, fills, entries)
+            _spare_cut_lines(page_data.image_rgb, full_page_mask, fills, list(zip(*bubble_job)))
         rim_jobs.append((page_idx, freeform_entries, freeform_glyphs))
         bubble_rim_jobs.append((page_idx, *bubble_job))
         # 말풍선 흰 바탕은 먼저 칠한다 — 지우기 모델은 칠한 그림을 보고 남은 곳만 지운다
