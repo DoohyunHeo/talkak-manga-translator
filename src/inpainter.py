@@ -586,6 +586,8 @@ _OUTLINE_MAX_PX = 8           # 선의 굵기로 볼 폭의 상한
 _OUTLINE_MIN_INK = 0.7        # 글자로 본 조각의 먹 가운데 선 굵기 안에 든 비율이 이 이상이면 선
 _OUTLINE_STUB_SHARE = 0.3     # 윤곽 밖에 남은 글자 토막에서 선의 굵기 너머에 있는 먹의 비율 하한
 _OUTLINE_MAX_TURN = 1.8       # 조각이 윤곽에 닿은 길이가 조각 대각선의 이 배를 넘으면 감긴 획 (반원을 이은 테두리가 1.6)
+_OUTLINE_ONE_SIDE = 0.6       # 그래도 먹 둘레 가운데 윤곽 안쪽의 비율이 이 이하이면 한쪽만 흰 바탕에 닿은 선 — 톱니처럼 꺾인 테두리
+_OUTLINE_CLEAN_SHARE = 0.4    # 꺾인 테두리는 윤곽의 이 비율 이상이 글자 모양에 섞이지 않은 선일 때만 가린다
 _PAPER_LINE_PX = 5            # 글자 상자 안에 이 폭의 네모가 다 어두운 곳이 있는 먹 덩어리는 선이 아니라 굵은 먹
 _PAPER_TONE_GAP = 25          # 종이색과 이만큼 넘게 다른 밝은 화소 = 종이가 아닌 밝은 바탕(옅은 톤·회색 글씨·말풍선 밖 바탕)
 _PAPER_DOT_AREA = 12          # 글자 곁이 아닌 먹 덩어리 가운데 이보다 작은 것 = 톤의 점
@@ -1343,7 +1345,7 @@ def _misread_outline(paper):
     """흰 바탕을 두른 선 가운데 글자로 잘못 본 조각과 그 둘레(bool). 없으면 None.
 
     선의 굵기를 글자 모양이 닿지 않은 곳에서 재고, 윤곽 밖 글자 모양의 먹이 거의 다 그 굵기 안에 한 줄로 놓였으면 선으로 본다.
-    속이 뚫렸거나 구불구불 감긴 조각은 선에 닿은 글자라 뺀다."""
+    속이 뚫렸거나, 구불구불 감겨 양쪽이 흰 바탕에 닿은 조각은 선에 닿은 글자라 뺀다."""
     beyond = paper.text & ~paper.hull
     dark = ~paper.light
     if not (beyond & dark).any():
@@ -1373,7 +1375,13 @@ def _misread_outline(paper):
         if np.count_nonzero(ink & line[roi]) < _OUTLINE_MIN_INK * np.count_nonzero(ink):
             continue
         if np.count_nonzero(ink & ring[roi]) > _OUTLINE_MAX_TURN * np.hypot(w, h):
-            continue
+            if edge < _OUTLINE_CLEAN_SHARE * np.count_nonzero(ring):
+                continue
+            grown = np.s_[max(0, y - 1):y + h + 1, max(0, x - 1):x + w + 1]
+            rim = (cv2.dilate(((pieces[grown] == label) & dark[grown]).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+            rim &= ~dark[grown]
+            if np.count_nonzero(rim & (away[grown] == 0)) > _OUTLINE_ONE_SIDE * np.count_nonzero(rim):
+                continue
         _, tree = cv2.findContours(ink.astype(np.uint8), cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
         if np.count_nonzero(tree[0, :, 3] >= 0) > 1:
             continue
@@ -1383,6 +1391,27 @@ def _misread_outline(paper):
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))  # 윤곽 밖 글자를 지울 때 넓히는 폭과 같다
     letters = cv2.dilate((beyond & ~misread).astype(np.uint8), kernel) > 0
     return (cv2.dilate(misread.astype(np.uint8), kernel) > 0) & ~paper.hull & ~letters
+
+
+def _keep_spilled_outline(paper, mask, fill, other_boxes):
+    """말풍선 상자보다 넓게 찾은 흰 바탕(paper)을 두른 선 가운데 글자로 잘못 본 조각을 지울 곳에서 뺀다."""
+    if paper is None or paper.text is None or not _holds_text(paper):
+        return
+    keep = _misread_outline(paper)
+    if keep is not None:
+        _spare(keep, paper.crop_box, mask, fill, other_boxes)
+
+
+def _spare(keep, crop_box, mask, fill, other_boxes):
+    """크롭 안의 자리 keep을 지울 곳과 칠할 곳에서 뺀다 — 다른 글 상자는 그대로 둔다."""
+    x, y, right, bottom = crop_box
+    for box in other_boxes:
+        if box is not None:
+            x1, y1, x2, y2 = box
+            keep[max(0, y1 - y):max(0, y2 - y + 1), max(0, x1 - x):max(0, x2 - x + 1)] = False
+    mask[y:bottom, x:right][keep] = 0
+    if fill is not None:
+        fill[0][y:bottom, x:right][keep] = False
 
 
 def _keep_crossing_ink(image_rgb, paper, crop_box, glyph, mask, fill, other_boxes, absorbed):
@@ -1432,15 +1461,8 @@ def _keep_crossing_ink(image_rgb, paper, crop_box, glyph, mask, fill, other_boxe
     misread = _misread_outline(paper)
     if misread is not None:
         keep = misread if keep is None else keep | misread
-    if keep is None:
-        return
-    for box in other_boxes:
-        if box is not None:
-            x1, y1, x2, y2 = box
-            keep[max(0, y1 - y):max(0, y2 - y + 1), max(0, x1 - x):max(0, x2 - x + 1)] = False
-    region[keep] = 0
-    if fill is not None:
-        fill[0][y:bottom, x:right][keep] = False
+    if keep is not None:
+        _spare(keep, paper.crop_box, mask, fill, other_boxes)
 
 
 def _dense_dots(shape, stats, centroids):
@@ -3343,7 +3365,7 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
     boxed = []  # 칠하지도 글자 모양으로 줄이지도 못해 상자째 지울 글
     unpainted = {index: box for index, box in enumerate(bubble_boxes + freeform_boxes) if box is not None}
     for index, (paper, bubble_mask, absorbed) in enumerate(zip(papers, bubble_masks, absorbed_pieces)):
-        fill = None
+        fill = wide_paper = None
         expanded_box, bubble_box = bubble_erase_entries[index]
         font_size = _source_size(page_data.speech_bubbles[index].text_element)
         if bubble_mask is None and index not in rim_fills and _box_overhang(expanded_box, bubble_box) >= _PAPER_WIDE_MIN:
@@ -3354,6 +3376,7 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
             fill = _bubble_paper_fill(page_data.image_rgb, full_page_mask, wide_paper, spill=True, absorbed=absorbed,
                                       keep_text_outside=True, text_boxes=erase_text_boxes, font_size=font_size)
         if fill is None:
+            wide_paper = None
             fill = _bubble_paper_fill(page_data.image_rgb, full_page_mask, paper, spill=bubble_mask is None, absorbed=absorbed,
                                       text_boxes=erase_text_boxes, font_size=font_size)
         if fill is None and paper is not None and not _paper_closed(paper.interior):
@@ -3378,6 +3401,7 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
                     boxed.append(index)
             _keep_crossing_ink(page_data.image_rgb, paper, bubble_crops[index], crop_masks[index],
                                full_page_mask, fill, others, absorbed)
+            _keep_spilled_outline(wide_paper, full_page_mask, fill, others)
         if index not in rim_fills:
             _add_mark_strokes(page_data.image_rgb, full_page_mask, page_data.speech_bubbles[index].text_element,
                               bubble_boxes[index], glyph_of.get(index), fill)

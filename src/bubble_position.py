@@ -378,6 +378,99 @@ def balance_source_center(ground, gray, image, report, drawn, jobs, groups, fixe
     return (_replay(ground, layers), layers) if changed else (image, drawn)
 
 
+_ASIDE_INSIDE = 0.9    # 글 상자가 말풍선 상자에 이 비율 이상 들어 있으면 말풍선 속에 덧붙인 말로 본다
+_ASIDE_GAP = 0.15      # 덧붙인 말과 대사 사이에 둘 틈 ÷ 덧붙인 말의 글자 크기
+_ASIDE_REACH = 0.8     # 자리를 내주려고 대사를 옮기는 한도 ÷ 대사의 글자 크기
+
+
+def _on_lines(layer, gray, dx=0, dy=0):
+    """글을 (dx, dy)만큼 옮겼을 때 지운 그림의 진한 선에 겹치는 화소 수. 쪽 밖으로 나가면 모두 겹친 것으로 센다."""
+    y, x = np.nonzero(alpha_mask(layer))
+    x, y = x + layer.paste_x + dx, y + layer.paste_y + dy
+    if not len(x) or min(x.min(), y.min()) < 0 or x.max() >= gray.shape[1] or y.max() >= gray.shape[0]:
+        return max(1, len(x))
+    return int(np.count_nonzero(gray[y, x] < _DARK_LINE))
+
+
+def _aside_host(box, jobs):
+    """글 상자가 들어 있는 말풍선 — 둘 이상이면 가장 작은 것, 없으면 None."""
+    x, y, r, b = box[:4]
+    held = []
+    for job in jobs:
+        u, v, s, t = job.bubble_box[:4]
+        inside = max(0, min(r, s) - max(x, u)) * max(0, min(b, t) - max(y, v))
+        if job.interior is not None and inside >= _ASIDE_INSIDE * max(1, (r - x) * (b - y)):
+            held.append(((s - u) * (t - v), job.index, job))
+    return min(held, key=lambda z: z[:2])[2] if held else None
+
+
+def _give_way(aside, host, home, ctx, gray):
+    """덧붙인 말을 원고 자리 home 쪽으로 옮기고 대사를 반대쪽으로 비킨 (덧붙인 말, 대사) — 자리가 없으면 None."""
+    x, y, r, b = aside.ink_bbox
+    dx, dy = home[0] - (x + r) / 2, home[1] - (y + b) / 2
+    gap = max(2, round(_ASIDE_GAP * aside.plan.font_size))
+    reach = round(_ASIDE_REACH * host.plan.font_size)
+    across = abs(dx) >= abs(dy)
+    sign = 1 if (dx if across else dy) >= 0 else -1
+    lines = cv2.erode(gray, np.ones((3, 3), np.uint8))
+    for i, j in _offsets(dx, dy, aside.ink_bbox):
+        if _on_lines(aside, lines, i, j):
+            continue
+        moved = aside.shifted(i, j)
+        if touches(moved, ctx.occupied):
+            continue
+        a, h = moved.ink_bbox, host.ink_bbox
+        near, far = ((a[2], h[0]) if sign > 0 else (h[2], a[0])) if across else ((a[3], h[1]) if sign > 0 else (h[3], a[1]))
+        # 흰 테두리까지 떨어지도록 조금씩 더 비켜 본다.
+        for step in range(max(0, near + gap - far), reach + 1):
+            away = host.shifted(sign * step if across else 0, 0 if across else sign * step)
+            if not qa.evaluate(away, ctx).ok:
+                break
+            if not touches(away, (*ctx.occupied, moved)):
+                return moved, away
+    return None
+
+
+def settle_asides(ground, gray, image, report, drawn, jobs, fixed, fixed_free):
+    """말풍선 속에 덧붙인 말이 대사에 밀려 테두리에 걸렸으면 원고 자리 쪽으로 되돌리고, 대사를 그만큼 반대쪽으로 비킨다.
+    글씨 모양·크기·줄바꿈은 그대로 두고, 둘 다 선과 다른 글에 닿지 않을 때만 옮긴다."""
+    texts = report.page.freeform_texts
+    rows = {(row.kind, row.index): row for row in report.elements}
+    at_bubble = {i: at for at, (kind, i, _) in enumerate(drawn) if kind == "bubble"}
+    layers, changed = drawn.copy(), False
+    for at, (kind, index, old) in enumerate(drawn):
+        if kind != "freeform" or index in fixed_free or not old.ink_bbox or (kind, index) not in rows:
+            continue
+        element = texts[index]
+        if element.user_edited or element.look_chosen or element.line_box or not _on_lines(old, gray):
+            continue
+        job = _aside_host(element.text_box, jobs)
+        if job is None or job.index in fixed or job.fixed_size or job.element.look_chosen or job.element.user_edited:
+            continue
+        spot, row = at_bubble.get(job.index), rows.get(("bubble", job.index))
+        if spot is None or row is None or not row.final.ok or not layers[spot][2].ink_bbox:
+            continue
+        host = layers[spot][2]
+        safe = job.safe_rect
+        if job.element.room is None:
+            safe = job_finalize.with_text_margin(safe, host.plan.font_size, job.margin_ratio)
+        others = tuple(layer for n, (_, _, layer) in enumerate(layers) if n not in (at, spot))
+        ctx = qa.QAContext(image.size, safe, occupied=others, interior=job.interior,
+                           interior_margin_ratio=OUTLINE_MARGIN_RATIO)
+        x, y, r, b = element.text_box[:4]
+        found = _give_way(old, host, ((x + r) / 2, (y + b) / 2), ctx, gray)
+        if found is None:
+            continue
+        if not changed and not np.array_equal(np.asarray(_replay(ground, drawn)), np.asarray(image)):
+            return image, drawn
+        for n, layer in zip((at, spot), found):
+            layers[n] = (*layers[n][:2], layer)
+            rows[layers[n][:2]].plan_after = layer.plan
+        rows[kind, index].strategy = "aside_home"
+        changed = True
+    return (_replay(ground, layers), layers) if changed else (image, drawn)
+
+
 def _clear_position(layer, gray, ctx, center, reach):
     # 실제 알파와 진한 선 사이에 빈틈이 남는 모든 정수 이동을 한꺼번에 찾는다.
     left, top, right, bottom = ctx.safe_rect

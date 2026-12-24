@@ -40,9 +40,9 @@ from src.freeform_jobs import (
 )
 from src.drawn_cap import cap_bubbles, cap_freeform
 from src.body_size import calibrated_freeform, match_bodies, restore_small_captions
-from src.outside_pop import settle_outside_pop
+from src.outside_pop import pull_in_spilled, settle_outside_pop
 from src.bubble_rows import place_bubble_rows
-from src.bubble_position import avoid_ink, balance_source_center, ease_contacts
+from src.bubble_position import avoid_ink, balance_source_center, ease_contacts, settle_asides
 from src.freeform_layers import source_layers
 from src.opening_emphasis import emphasize_openings
 from src.speech_lead import place_speech_leads
@@ -1360,6 +1360,10 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
         img_pil = _recover_roles(inpainted_image, img_pil, report, drawn, ground_gray=ground_gray)
         img_pil = _resolve_contacts(inpainted_image, img_pil, report, drawn, bubble_jobs, framed | screen_rows,
                                     ground_gray=ground_gray)
+        img_pil, drawn = settle_asides(inpainted_image, page_gray, img_pil, report, drawn, bubble_jobs,
+                                       shaped | locked_b, screen_rows | framed | locked_f)
+        img_pil, drawn = pull_in_spilled(inpainted_image, page_gray, img_pil, report, drawn,
+                                         screen_rows | framed | locked_f)
         img_pil = _contain_final_layers(inpainted_image, img_pil, report, drawn, bubble_jobs, geometries,
                                         ground_gray=ground_gray)
     return img_pil, report, drawn

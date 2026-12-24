@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 
 from src import config
-from src.freeform_frame import Frame, find_frame, source_strip
+from src.freeform_frame import Frame, find_frame, leaning_slat, source_strip
 from src.text_fitting import (
     FitRequest,
     count_attached_breaks,
@@ -37,9 +37,10 @@ from src.text_renderer import (
     DEFAULT_STYLES, FREEFORM_STYLE, TextStyle, full_cell_marks, measure_text, measure_vertical_text,
 )
 from src.text_wrapping import (
-    TALL_BUBBLE_MIN_CHARS, TALL_BUBBLE_RATIO, count_midword_breaks, count_tail_breaks, join_predicate_end,
+    TALL_BUBBLE_MIN_CHARS, TALL_BUBBLE_RATIO, count_lone_tail_breaks, count_midword_breaks, count_tail_breaks,
+    join_predicate_end,
     subject_down_rewraps, count_single_char_lines, is_layout_equivalent, text_density, visible_len, whole_word_rewraps,
-    worsens_line_breaks,
+    is_stretched_call, worsens_line_breaks,
 )
 from src.utils import rects_intersect
 from src.font_strokes import full_embolden_amount, with_font_stroke_floor, synthetic_bold_amount
@@ -441,9 +442,12 @@ def kinder_wrap_alternatives(element, target_width, target_height, font_path, st
     if limit <= 0 or "\n" not in (current_text or ""):
         return []
     source = element.translated_text or ""
-    broken = count_midword_breaks(source, current_text)
-    whole = [text for text in whole_word_rewraps(source, current_text)
-             if count_midword_breaks(source, text) < broken] if broken else []
+
+    def cuts(text):
+        return count_midword_breaks(source, text) + count_lone_tail_breaks(source, text)
+
+    broken = cuts(current_text)
+    whole = [text for text in whole_word_rewraps(source, current_text) if cuts(text) < broken] if broken else []
     ending = join_predicate_end(source, current_text) if in_bubble else None
     if ending:
         whole.append(ending)
@@ -514,6 +518,8 @@ _LONE_WORD_MAX_LETTERS = 5
 # 가로가 이름·지명 안에서 줄을 바꾼 말풍선은 한 단 세로가 가로 크기의 이 배 이상이면 세로로 쓴다 — 이름을 끊지 않으려고
 # 글씨를 이만큼까지는 내준다 (더 내주면 곁 말풍선의 크기까지 따라 줄어든다)
 _NAME_RESCUE_RATIO = 0.9
+# 부호로 늘여 끊을 수 없는 짧은 말 하나는 가로가 세로의 이 배 미만이면 세로로 쓴다
+_STRETCHED_RESCUE_RATIO = 0.8
 
 
 def _splits_off_a_letter(word, horizontal_text):
@@ -599,6 +605,8 @@ def bubble_vertical_rescue(element, horizontal_size, vertical_size, short_word_f
         return True
     if vertical_size <= horizontal_size:
         return False
+    if is_stretched_call(element.translated_text) and horizontal_size < _STRETCHED_RESCUE_RATIO * vertical_size:
+        return True
     floor = max(config.MIN_READABLE_TEXT_SIZE, _FLOOR_RESCUE_OF_SOURCE * float(element.font_size or 0))
     return (horizontal_size < _BUBBLE_VERTICAL_RESCUE_RATIO * vertical_size
             or (horizontal_size < floor and vertical_size >= _FLOOR_RESCUE_GAIN * horizontal_size))
@@ -1114,7 +1122,13 @@ def plan_freeform_text(element, bubble_text_rects, img_size, font_path, style, p
                 right = min(right, bx)
         if (left, right) != (x, r) and right - left >= measure_text(wrapped_text, font_path, font_size, style)[0]:
             plan = across(geometry, element.copy_with(text_box=[left, y, right, b]))
-    if screen_row or not is_column_box(element.text_box) or not (element.translated_text or "").strip():
+    if screen_row or not (element.translated_text or "").strip():
+        return plan, geometry
+    if not is_column_box(element.text_box):
+        column = _slat_column(element, geometry, plan, font_path, style, page_gray if frame_gray is None else frame_gray)
+        if column is not None:
+            plan = place_freeform_plan(element, geometry, column[0], column[1], True, column[2], font_path, style,
+                                       bubble_text_rects, img_size)
         return plan, geometry
     # 무테로 확인한 글을 넓혀 놓은 자리가 원래 바탕과 다르면 원문 폭 가까이에서 다시 맞춘다.
     if (not style.stroke_width and (element.look or {}).get("white_band") is False
@@ -1384,21 +1398,34 @@ def _settle_block(element, plan, page_gray, occupied, neighbors, bubbles, img_si
     return free[0], _COLUMN_ART_RATIO if share > _ART_HEAVY else 1.0
 
 
-def _upright_column(element, geometry, plan, font_path, style, yield_ratio):
+def _slat_column(element, geometry, plan, font_path, style, gray):
+    """기울여 세운 좁은 판의 세로 한 줄을 가로로 놓아 판 밖으로 나갈 때 쓸 한 단 세로 (_upright_column 값) — 아니면 None."""
+    if gray is None or geometry.frame or element.line_box or element.look_chosen or element.keeps_breaks:
+        return None
+    angle = element.angle if element.source_angle is None else element.source_angle
+    slat = leaning_slat(gray, element.text_box, element.font_size, angle)
+    if slat is None or measure_text(plan.text, font_path, plan.font_size, style)[0] <= slat[0]:
+        return None
+    return _upright_column(element, replace(geometry, column_span=None), plan, font_path, style, _COLUMN_FAIL_RATIO, slat)
+
+
+def _upright_column(element, geometry, plan, font_path, style, yield_ratio, extent=None):
     """(세로 글, 크기, 단 높이) — 세로로 길쭉한 상자의 가로 계획 대신 쓸 한 단 세로, 가로 그대로 두면 None.
 
     세로로 쓰는 때: 가로가 낱말 중간에서 여러 번 끊기거나(_COLUMN_MIN_BREAKS) 짧은 말을 어쩔 수 없이 끊었을 때, 가로가
     세로보다 눈에 띄게 작을 때(_COLUMN_SIZE_RATIO, 말풍선의 원문 기준 문턱 — bubble_vertical_rescue), 가로가 여러 줄로
     쌓이는데 세로 한 단이 그 크기로 들어갈 때(_COLUMN_STACK_LINES), 가로로 놓을 자리가 마땅치 않을 때(yield_ratio —
-    _settle_block, 한 묶음의 다른 단이 세로일 때). 세로가 읽을 수 있는 크기로 들어가지 않으면 가로 그대로다."""
+    _settle_block, 한 묶음의 다른 단이 세로일 때). 세로가 읽을 수 있는 크기로 들어가지 않으면 가로 그대로다. extent는 기운
+    글을 바로 세워 잰 (폭, 높이) — 없으면 글 상자의 폭과 높이."""
     if not config.ENABLE_VERTICAL_TEXT:
         return None
     x1, y1, x2, y2 = element.text_box[:4]
+    width, height = extent or (x2 - x1, y2 - y1)
     span = geometry.column_span
-    column_height = span[1] - span[0] if span is not None else (y2 - y1) * (1 + _VERTICAL_TOLERANCE_RATIO)
+    column_height = span[1] - span[0] if span is not None else height * (1 + _VERTICAL_TOLERANCE_RATIO)
     across = _horizontal_fit_request(element, geometry.target_width, geometry.target_height, font_path, style,
                                      in_bubble=False)
-    request = replace(across, target_width=x2 - x1, target_height=column_height)
+    request = replace(across, target_width=width, target_height=column_height)
     # 세로로 쓸지는 쉼표·마침표를 한 칸으로 친 세로 크기로 견주고, 쓰기로 하면 제 칸으로 다시 맞춘다
     with full_cell_marks():
         _, size, fits = find_best_fit_font_vertical(request)

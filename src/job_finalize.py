@@ -447,6 +447,11 @@ def _seam_cuts(source):
                    and count_inside_breaks(source, text) and count_midword_breaks(source, text, True)}
 
 
+def _lone_rows(text):
+    """둘째 줄부터 한 글자만 남은 줄의 수."""
+    return sum(len(re.findall(r"[가-힣]", row)) == 1 for row in text.splitlines()[1:])
+
+
 def _whole_words(plan, source, across, floor):
     """줄 사이에서 갈린 낱말을 한 줄에 붙인 배치를 나은 것부터 낸다. across는 말풍선에서 가장 넓은 곳의 폭.
 
@@ -462,13 +467,12 @@ def _whole_words(plan, source, across, floor):
         cuts = sorted(whole | now | seams)
     before, deep = (count_midword_breaks(source, plan.text), len(now - whole)), len(now & torn)
     aids = attached_seam_offsets(source)
-    lone = lambda text: sum(len(re.findall(r"[가-힣]", row)) == 1 for row in text.splitlines()[1:])
     options, joined = [], []
     for count in range(max(0, len(now) - 1), len(now) + 2):
         for chosen in map(set, combinations(cuts, count)):
             text = "".join(("\n" if i in chosen else " " if i in spaces else "") + char for i, char in enumerate(compact))
             broken = count_midword_breaks(source, text), len(chosen - whole)
-            if (broken <= before and broken[1] <= before[1] and lone(text) <= lone(plan.text)
+            if (broken <= before and broken[1] <= before[1] and _lone_rows(text) <= _lone_rows(plan.text)
                     and (broken < before or len(chosen & torn) < deep)
                     and _keeps_front(source, plan.text, text)
                     and typeset_qa.is_safe_alternative(plan, replace(plan, text=text, line_join=None), source)
@@ -647,7 +651,9 @@ def _dark_counts(layer, gray):
     return _dark_background_ink_counts(layer, gray)
 
 
-def _fit_even_rows(old, plan, ctx, protected, gray):
+def _fit_even_rows(old, plan, ctx, protected, gray, lift=False):
+    """plan을 조금씩 옮겨 가며 검수와 선을 모두 통과하는 가장 가까운 자리에 놓는다. 없으면 None. lift=True면 줄 수가 줄어
+    낮아진 만큼, 첫 줄이나 끝줄이 제자리에 남는 데까지 위아래로 더 옮겨 본다."""
     trial = typeset_qa.render_plan(plan)
     if trial.ink_bbox is None:
         return
@@ -655,8 +661,10 @@ def _fit_even_rows(old, plan, ctx, protected, gray):
     mask = alpha > 0
     full = replace(trial, ink_mask=mask, ink_offset=(0, 0), fit_mask=None)
     before = _dark_counts(old, gray)
-    reach = round(plan.font_size * .32)
-    shifts = sorted(((x, y) for x in range(-reach, reach+1) for y in range(-reach, reach+1)),
+    reach = tall = round(plan.font_size * .32)
+    if lift and old.ink_bbox:
+        tall += max(0, (old.ink_bbox[3] - old.ink_bbox[1]) - (trial.ink_bbox[3] - trial.ink_bbox[1])) // 2
+    shifts = sorted(((x, y) for x in range(-reach, reach+1) for y in range(-tall, tall+1)),
                     key=lambda p: p[0]**2 + p[1]**2)
     dark_ink = None
     for shift in shifts:
@@ -824,7 +832,9 @@ def balance_final_ink(ground, image, report, drawn):
             across = np.ptp(np.flatnonzero(room[0].max(axis=0) > 0)) if room is not None else 0
             inside = replace(ctx, interior=_room_in_page(room, image.size)) if across else ctx
             for option in _whole_words(plan, source, across, policy_floor_size(element.font_size or plan.font_size)):
-                trial = _fit_even_rows(current, option, inside, protected, gray)
+                lift = (_lone_rows(option.text) < _lone_rows(plan.text) and option.text.count("\n") < plan.text.count("\n")
+                        and option.font_size >= round(plan.font_size * _WHOLE_WORDS_MIN_SCALE))
+                trial = _fit_even_rows(current, option, inside, protected, gray, lift)
                 renders += 1
                 if trial is not None:
                     ctx, current, final = inside, trial, typeset_qa.evaluate(trial, inside)

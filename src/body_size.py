@@ -159,6 +159,11 @@ def _fit(source, plan, job, ctx, original, ground, row):
             wanted += 1
     sizes = range(wanted, limit + 1) if shrink else range(wanted, size, -1)
     reach = size // 3 if shrink and not job else 0
+    floor = round(judged)
+    if shrink and wanted < floor:
+        # 원고에서 잰 크기까지만 줄인다. 지금 글이 어두운 선에 닿아 있을 때만 그 아래를 큰 크기부터 본다.
+        touching = _clear_place(qa.render_plan(plan), ctx, ground, 0) is None
+        sizes = [*range(floor, limit + 1), *(range(min(floor - 1, limit), wanted - 1, -1) if touching else ())]
     for px in sizes:
         for candidate in _plans(job, plan, px, shrink):
             if row is not None:

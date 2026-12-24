@@ -237,6 +237,36 @@ def source_strip(gray, box, angle):
     return Frame(rect, cols-4, rows-4, angle, tuple(target), (inside, *rect[:2]))
 
 
+_SLAT_ASPECT = 1.5     # 바로 세운 글의 높이가 폭의 이 배 이상일 때만 세로 한 줄로 본다
+_SLAT_REACH = 0.5      # 글 양옆에서 판의 테두리를 찾는 거리 ÷ 글자 크기
+_SLAT_INSET = 0.15     # 글 상자가 테두리를 품은 만큼 안쪽부터 찾는다 (글 폭에 대한 비율)
+_SLAT_DARK = 110       # 이보다 어두운 곳이 테두리다
+_SLAT_SHARE = 0.8      # 테두리가 글 높이의 이 비율 이상 이어져야 한다
+
+
+def leaning_slat(gray, box, size, angle):
+    """기울여 세운 좁은 판에 세로 한 줄로 적은 글의 (폭, 높이) — 바로 세워 잰다. 양옆 가까이에 글과 나란한 테두리가 둘 다
+    없으면 None. 판 바탕의 무늬는 가리지 않는다."""
+    x, y, r, b = map(float, box[:4])
+    if not 2 < abs(angle) <= 40 or not size:
+        return None
+    w, h, lean = r-x, b-y, math.radians(abs(angle))
+    c, s = math.cos(lean), math.sin(lean)
+    width, height = (w*c - h*s) / (c*c - s*s), (h*c - w*s) / (c*c - s*s)
+    if width < 1 or height < _SLAT_ASPECT * width:
+        return None
+    reach, inset = max(6, round(_SLAT_REACH * size)), round(_SLAT_INSET * width)
+    center = (x+r)/2, (y+b)/2
+    cols, rows = round(width) + 2*reach, round(height)
+    turn = cv2.getRotationMatrix2D(center, -angle, 1)
+    turn[:, 2] += np.array([cols, rows])/2 - center
+    dark = (cv2.warpAffine(gray, turn, (cols, rows), borderValue=255) < _SLAT_DARK).astype(np.uint8)
+    lines = cv2.dilate(dark, np.ones((1, 5), np.uint8)).mean(axis=0) >= _SLAT_SHARE
+    if not lines[:reach+inset].any() or not lines[cols-reach-inset:].any():
+        return None
+    return width, height
+
+
 def find_frame(gray, box, size, expected=None):
     x, y, right, bottom = map(int, box[:4])
     w, h = right-x, bottom-y

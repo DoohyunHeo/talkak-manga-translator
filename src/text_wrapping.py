@@ -5,7 +5,7 @@ build_wrap_candidates는 텍스트의 길이·문장 부호와 말풍선 종횡�
 """
 import re
 from functools import lru_cache
-from itertools import chain
+from itertools import accumulate, chain
 
 from src import phrase_rules
 from src.break_marks import carries_phrases, tight_boundaries
@@ -187,13 +187,13 @@ def pause_rewraps(source, wrapped_text):
 
 def whole_word_rewraps(source_text, wrapped_text):
     """낱말 가운데에서 바뀐 줄마다, 갈린 낱말을 통째로 한 줄에 둔 배치들 — 그 낱말이 앞줄이나 뒷줄을 다른 낱말과 같이 쓸
-    때만이다. 앞 토막을 다음 줄로 내린 배치를 먼저, 뒤 토막을 앞줄로 올린 배치를 그다음에 낸다. 두 줄 넘게 걸친 낱말과
-    줄바꿈을 정해 둔 글은 건드리지 않는다."""
+    때만이다. 앞 토막을 다음 줄로 내린 배치를 먼저, 뒤 토막을 앞줄로 올린 배치를 그다음에 낸다. 뒷말을 꾸미는 한 글자
+    꼬리 앞에서 바뀐 줄도 갈린 낱말로 본다. 두 줄 넘게 걸친 낱말과 줄바꿈을 정해 둔 글은 건드리지 않는다."""
     source = source_text or ""
     if "\n" in source.strip():
         return []
     rows = _line_tokens(wrapped_text)
-    natural = _natural_break_offsets(source)
+    natural = _natural_break_offsets(source) - _lone_tail_starts(source)
     out, at = [], 0
     for i in range(len(rows) - 1):
         at += sum(len(token) for token in rows[i])
@@ -313,6 +313,21 @@ def _tail_start_offsets(source_text):
 def _cached_tail_starts(source_text):
     """활용 꼬리가 시작하는 자리들 — 어절 경계로 다루는 붙여 쓴 보조용언 앞은 뺀다."""
     return frozenset(begin for begin, _ in _tail_regions(source_text)) - attached_seam_offsets(source_text)
+
+
+@lru_cache(maxsize=4096)
+def _lone_tail_starts(source_text):
+    """활용 꼬리가 한 글자뿐이고 띄어 쓴 말이 뒤따르는 자리들 ('느긋|한 하루')."""
+    letters = "".join(source_text.split())
+    words = {visible_len(source_text[:at]) for at, ch in enumerate(source_text) if ch == " "}
+    return frozenset(at for at in _cached_tail_starts(source_text) if at + 1 in words and at + 1 < len(letters))
+
+
+def count_lone_tail_breaks(source_text, wrapped_text):
+    """뒷말을 꾸미는 한 글자 꼬리를 앞말에서 떼어 뒷말 앞에 붙인 줄 경계의 수."""
+    tails = _lone_tail_starts(source_text or "")
+    rows = [visible_len(line) for line in (wrapped_text or "").split("\n") if line.strip()]
+    return sum(at in tails for at in accumulate(rows[:-1])) if tails else 0
 
 
 @lru_cache(maxsize=4096)
@@ -1247,6 +1262,15 @@ def _stretched_word(text, match, following):
         return True
     before = re.search(r"[가-힣]+$", text[:match.start()])
     return bool(before) and phrase_rules.spans_one_morph(before.group() + following, len(before.group()))
+
+
+# 늘여 부른 한 낱말의 끝 글자 — 부호 뒤에 한 글자만 있고 띄어쓰기가 없는 글
+_STRETCHED_CALL = re.compile(r"[^\w\s]*[가-힣]+[—~〜]+[가-힣][^\w\s]*")
+
+
+def is_stretched_call(text):
+    """글 전체가 부호로 늘여 마지막 한 글자를 떼어 적은 낱말 하나인지('야—호!') — 그 부호 뒤에서는 줄을 바꾸지 않는다."""
+    return bool(_STRETCHED_CALL.fullmatch((text or "").strip()))
 
 
 def _mark_break_ends(text):
