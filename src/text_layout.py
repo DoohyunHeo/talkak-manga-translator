@@ -486,11 +486,12 @@ def _single_line_fit(element, target_width, font_path, style, within_box=True):
     return size if size >= max(config.MIN_READABLE_TEXT_SIZE, _CHAT_MIN_SIZE_RATIO * element.font_size) else None
 
 
-# 글은 가로가 기본이다. 한 단 세로는 가로로 쓰느라 글씨가 작아 보일 때만 쓴다 — 가로가 원문 크기와 세로 한 단 크기 가운데 작은
-# 쪽의 _ACROSS_MIN_RATIO배에 못 미치거나, 그 크기까지 줄여도 낱말이 망가지거나(ruins_word), 놓을 자리가 없을 때다. 뒤의 두 경우에도
-# 세로로 쓰느라 글씨가 크게 작아지면 가로로 둔다 — 낱말이 망가질 때는 _RUINED_MIN_RATIO배, 자리가 없을 때는 DIRECTION_MIN_RATIO배
-# 이상이어야 세로로 쓴다. 말풍선 밖 글의 가로는 원래 상자 밖으로 넓혀 크게 맞춘 것이라, 낱말이 망가지면 _DIRECTION_LOW_RATIO배까지
-# 봐준다. 세로가 원문보다 크게 들어간다거나 원문이 세로였다는 것은 까닭이 아니다
+# 글은 가로가 기본이다. 한 단 세로는 가로로 쓰느라 글씨가 작아 보이거나 놓을 자리가 마땅치 않을 때만 쓴다 — 가로가 원문 크기와 세로
+# 한 단 크기 가운데 작은 쪽의 _ACROSS_MIN_RATIO배에 못 미치거나, 그 크기까지 줄여도 낱말이 망가지거나(ruins_word), 놓을 자리가 없거나,
+# 그림을 덮는데 비킬 자리가 없을 때다. 뒤의 세 경우에도 세로로 쓰느라 글씨가 크게 작아지면 가로로 둔다 — 낱말이 망가지거나 그림을
+# 덮을 때는 _RUINED_MIN_RATIO배, 자리가 없을 때는 DIRECTION_MIN_RATIO배 이상이어야 세로로 쓴다. 말풍선 밖 글의 가로는 원래 상자
+# 밖으로 넓혀 크게 맞춘 것이라, 낱말이 망가지면 _DIRECTION_LOW_RATIO배까지 봐준다. 세로가 원문보다 크게 들어간다거나 원문이
+# 세로였다는 것은 까닭이 아니다
 DIRECTION_MIN_RATIO = 0.75
 _ACROSS_MIN_RATIO = 0.82
 _DIRECTION_LOW_RATIO = 0.7
@@ -1146,9 +1147,10 @@ def plan_freeform_text(element, bubble_text_rects, img_size, font_path, style, p
         level.source_angle = None
         flat = across(geometry, level)
     # 판에 맞춘 글은 판 안에 놓이므로 자리를 찾지 않는다
-    drop, placed = (0.0, True) if frame else _settle_block(level, flat, page_gray, bubble_text_rects, neighbors,
-                                                           bubbles, img_size)
-    yield_ratio = None if placed and not _edge_strip(element, img_size) else DIRECTION_MIN_RATIO
+    drop, yield_ratio = (0.0, None) if frame else _settle_block(level, flat, page_gray, bubble_text_rects, neighbors,
+                                                                bubbles, img_size)
+    if _edge_strip(element, img_size):
+        yield_ratio = DIRECTION_MIN_RATIO
     if follow is not None:
         yield_ratio = follow if yield_ratio is None else min(yield_ratio, follow)
     column = _upright_column(level, geometry, flat, font_path, style, yield_ratio)
@@ -1333,21 +1335,22 @@ def _art_share(page_gray, rect, box, size):
 
 
 def _settle_block(element, plan, page_gray, occupied, neighbors, bubbles, img_size):
-    """(내릴 폭, 가로로 놓을 자리가 있는지) — 세로로 길쭉한 상자에 놓은 가로 계획의 덩어리를 원래 단의 위 끝에서 아래로 내릴 폭.
+    """(내릴 폭, 세로가 가로 크기의 몇 배 이상이면 세로로 쓸지) — 세로로 길쭉한 상자에 놓은 가로 계획의 덩어리를 원래 단의 위
+    끝에서 아래로 내릴 폭. 가로로 놓기에 좋은 자리가 있으면 세로와 견주지 않는다(None).
 
     나란히 선 옆 단 쪽으로 퍼지는 덩어리는 놓을 자리가 없다 (_beside_column). 그 밖에는 위 끝부터 내려가며 다른 글·말풍선에
     닿지 않고 쪽 안에 드는 자리(_block_clash)를 모아, 그 가운데 가장 위 자리에 놓는다. 그 자리가 그림을 덮으면(_art_share가
-    _ART_CLEAN 초과) 더 아래에서 덩어리 둘레까지 그림이 없는 가장 위 자리를 찾아 내린다 — 그런 자리가 없어도 그대로 가로다.
+    _ART_CLEAN 초과) 더 아래에서 덩어리 둘레까지 그림이 없는 가장 위 자리를 찾아 내린다 — 그런 자리가 없으면 세로와 견준다.
     기울어진 덩어리는 위 끝이 상자 위로 올라가 있어 상자 위 끝에서부터 본다. 상자보다 긴 덩어리는 가운데에 놓여 있어 내리지
     않는다."""
     box = tuple(float(v) for v in element.text_box[:4])
     rect = plan.initial_bbox
     if rect is None:
-        return 0.0, True
+        return 0.0, None
     size = float(plan.font_size)
     gap = _BLOCK_GAP_EM * size
     if _beside_column(box, rect, neighbors, gap):
-        return 0.0, False
+        return 0.0, DIRECTION_MIN_RATIO
     first = max(0.0, box[1] - rect[1])
     last = first + max(0.0, (box[3] - box[1]) - (rect[3] - rect[1]))
     step = max(_SLIDE_MIN_STEP_PX, _SLIDE_STEP_EM * size)
@@ -1363,14 +1366,14 @@ def _settle_block(element, plan, page_gray, occupied, neighbors, bubbles, img_si
 
     free = [drop for drop in drops if not _block_clash(box, at(drop), occupied, neighbors, bubbles, img_size, gap, size)]
     if not free:
-        return 0.0, False
+        return 0.0, DIRECTION_MIN_RATIO
     if _art_share(page_gray, at(free[0]), box, size) <= _ART_CLEAN:
-        return free[0], True
+        return free[0], None
     pad = _SLIDE_PAD_EM * size
     for drop in free[1:]:
         if max(_art_share(page_gray, at(drop), box, size), _art_share(page_gray, at(drop, pad), box, size)) <= _ART_CLEAN:
-            return drop, True
-    return free[0], True
+            return drop, None
+    return free[0], _RUINED_MIN_RATIO
 
 
 def _slat_column(element, geometry, plan, font_path, style, gray):
@@ -1388,8 +1391,8 @@ def _upright_column(element, geometry, plan, font_path, style, yield_ratio, exte
     """(세로 글, 크기) — 세로로 길쭉한 상자의 가로 계획 대신 쓸 한 단 세로, 가로 그대로 두면 None.
 
     세로로 쓰는 때: 가로가 안 될 때(stands_upright, 낱말을 망가뜨린 가로는 세로가 _DIRECTION_LOW_RATIO배 이상일 때), 가로로 놓을
-    자리가 없거나 한 묶음의 다른 단이 세로인데 세로가 가로 크기의 yield_ratio배 이상일 때 (_settle_block). 세로가 읽을 수 있는
-    크기로 들어가지 않으면 가로 그대로다.
+    자리가 없거나 그림을 덮거나 한 묶음의 다른 단이 세로인데 세로가 가로 크기의 yield_ratio배 이상일 때 (_settle_block). 세로가
+    읽을 수 있는 크기로 들어가지 않으면 가로 그대로다.
     extent는 기운 글을 바로 세워 잰 (폭, 높이) — 없으면 글 상자의 폭과 높이."""
     if not config.ENABLE_VERTICAL_TEXT:
         return None
