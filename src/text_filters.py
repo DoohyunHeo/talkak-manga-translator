@@ -208,6 +208,20 @@ def faint_mark(element, size_ratio: Optional[float]) -> bool:
     return element.faint_kana and size_ratio is not None and size_ratio < 1.0
 
 
+_DASH_ONLY = re.compile(r"[ー.・⋯!?]*ー[ー.・⋯!?]*")
+_DASH_MIN_STRETCH = 2.2   # 줄표만 쓴 글의 상자는 높이가 너비의 이 배 이상이다
+
+
+def lone_dash(element) -> bool:
+    """세로 줄표와 부호만 쓴 대사인가 — 말줄임표만 쓴 대사처럼 원본 그대로 둔다.
+
+    판독은 세로 줄표를 장음(ー)으로 적으므로 글자가 있는 대사처럼 보인다. 한자 숫자 一도 장음으로 읽히지만, 가로로 그은 글자라
+    상자가 줄표처럼 길쭉하지 않다."""
+    norm = re.sub(r"\s+", "", unicodedata.normalize("NFKC", element.original_text or ""))
+    x1, y1, x2, y2 = element.text_box[:4]
+    return _DASH_ONLY.fullmatch(norm) is not None and y2 - y1 >= _DASH_MIN_STRETCH * (x2 - x1)
+
+
 # 도안 로고가 여러 조각으로 잡혀 일부만 번역되면 반쪽만 한국어가 된다. 말풍선 밖의 큰 글자(쪽 말풍선 대사의 2배 이상)
 # 조각 둘이 같은 줄에 붙어 있고 (세로 겹침 60% 이상, 틈이 작은 쪽 높이의 30% 이하, 크기 비 2배 이내) 한쪽이 번역
 # 제외면 무리 전체를 원문으로 둔다. 로마자만이라 원문으로 둔 조각은 그 한쪽으로 치지 않는다 — 제목 글의 로마자 토막

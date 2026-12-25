@@ -40,7 +40,8 @@ from src.phrase_rules import attach_auxiliaries
 from src.progress import EventLevel, PipelinePhase, ProgressEvent
 from src.reading_order import reading_order
 from src.text_filters import (
-    dialogue_size, exclusion_reason, faint_mark, numeric_label, spoken_words, split_sfx_parts, torn_lettering,
+    dialogue_size, exclusion_reason, faint_mark, lone_dash, numeric_label, spoken_words, split_sfx_parts,
+    torn_lettering,
 )
 from src.translation_cli import TranslationSession, TranslationTimeout, TranslationUnavailable
 from src.utils import nfkc_without_whitespace as _nfkc_without_whitespace
@@ -741,7 +742,8 @@ def prepare_items(pages: List[PageData], page_numbers: Optional[Sequence[int]] =
             ratio = element.font_size / reference if reference and element.font_size else None
             reason = exclusion_reason(element.original_text, in_bubble=id(element) not in freeform, size_ratio=ratio,
                                       keep_sfx=config.TRANSLATE_SFX, spoken=spoken)
-            reason = reason or ("효과음" if id(element) in scattered else "그림" if faint_mark(element, ratio) else None)
+            reason = reason or ("효과음" if id(element) in scattered else "그림" if faint_mark(element, ratio)
+                                else "기호" if lone_dash(element) else None)
             if reason:
                 element.translation_status = TranslationStatus.EXCLUDED  # 효과음·부속물은 원본 그대로 둔다
                 skipped[reason] += 1
