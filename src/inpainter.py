@@ -1731,6 +1731,69 @@ def _keep_drawings(paper, crop_box, glyph, mask, fill, other_boxes, font_size):
         _spare(keep, paper.crop_box, mask, fill, other_boxes)
 
 
+# 짧은 선을 방사형으로 둘러 테두리를 대신한 말풍선 — 선은 저마다 떨어진 조각이라 글자 상자 귀퉁이에 걸리면 글자 부스러기처럼 지워진다
+_SPOKE_MIN = 24           # 테두리로 보는 짧은 선의 최소 개수
+_SPOKE_SECTORS = 12       # 말풍선 둘레를 이만큼 나누어
+_SPOKE_MIN_SECTORS = 9    # 짧은 선이 든 쪽이 이만큼은 되어야 둘러싼 것이다
+_SPOKE_SLIM = 4.0         # 길이 쪽 분산이 폭 쪽 분산의 이 배 이상이어야 선이다
+_SPOKE_LEAN = 0.8         # 선의 방향과 타원 테두리에 수직인 방향 사이 코사인이 이 이상
+_SPOKE_LONG = 0.5         # 선 하나의 길이는 말풍선 반지름의 이 배 이하
+_SPOKE_SHARE = 0.5        # 글자로 보지 않은 작은 조각 가운데 선이 이만큼은 되어야 한다 — 톤의 점은 방향이 제각각이다
+_SPOKE_INNER = 10         # 둘레 띠의 안쪽 끝 = 선들이 시작하는 반지름의 이 백분위
+
+
+def _keep_spokes(paper, bubble_box, crop_box, glyph, mask, fill, other_boxes):
+    """짧은 선을 방사형으로 두른 말풍선(효과선 테두리)에서 그 선들을 지울 곳과 칠할 곳에서 뺀다.
+
+    말풍선 상자에 꼭 맞는 타원을 놓고, 그 타원에 수직으로 선 가늘고 짧은 먹 조각이 둘레를 거의 다 돌아가며 있으면 테두리로 본다.
+    선들이 시작하는 반지름 밖에 통째로 든 조각 가운데 글자로 보지 않은 것을 남긴다."""
+    if paper is None or paper.text is None or glyph is None or crop_box is None:
+        return
+    x, y, right, bottom = paper.crop_box
+    roi = np.s_[y:bottom, x:right]
+    dark = ~paper.light
+    gone = mask[roi] > 0
+    if fill is not None:
+        gone = gone | fill[0][roi]
+    if not (dark & gone).any():
+        return
+    wide = np.zeros(dark.shape, bool)
+    wide[crop_box[1] - y:crop_box[3] - y, crop_box[0] - x:crop_box[2] - x] = glyph
+    count, labels = cv2.connectedComponents(dark.astype(np.uint8), connectivity=8)
+    rows, cols = np.nonzero(dark)
+    ids = labels[rows, cols]
+    tally = lambda weights=None: np.bincount(ids, weights, minlength=count)
+    total = np.maximum(tally(), 1)
+    half_w, half_h = max(1.0, (bubble_box[2] - bubble_box[0]) / 2), max(1.0, (bubble_box[3] - bubble_box[1]) / 2)
+    across, down = cols + x - (bubble_box[0] + bubble_box[2]) / 2, rows + y - (bubble_box[1] + bubble_box[3]) / 2
+    mid_x, mid_y = tally(across) / total, tally(down) / total
+    var_x = tally(across ** 2) / total - mid_x ** 2 + 1 / 12
+    var_y = tally(down ** 2) / total - mid_y ** 2 + 1 / 12
+    cov = tally(across * down) / total - mid_x * mid_y
+    spread = np.sqrt((var_x - var_y) ** 2 / 4 + cov ** 2)
+    major, minor = (var_x + var_y) / 2 + spread, np.maximum((var_x + var_y) / 2 - spread, 1e-6)
+    turn = np.arctan2(2 * cov, var_x - var_y) / 2
+    out_x, out_y = mid_x / half_w ** 2, mid_y / half_h ** 2
+    lean = np.abs(np.cos(turn) * out_x + np.sin(turn) * out_y) / np.maximum(np.hypot(out_x, out_y), 1e-9)
+    start = np.full(count, np.inf)
+    np.minimum.at(start, ids, np.hypot(across / half_w, down / half_h))
+    near, far = (np.bincount(labels[dark & area], minlength=count) / total for area in (paper.text, wide))
+    small = (total >= 4) & (np.sqrt(12 * major) <= _SPOKE_LONG * min(half_w, half_h))
+    unread = (near < _DRAWN_MAX_SEEN) & (far < _DRAWN_MAX_SEEN)
+    spoke = (small & (major >= _SPOKE_SLIM * minor) & (lean >= _SPOKE_LEAN)
+             & ((far < _DRAWN_MAX_SEEN) | (far < 0.5) & (near < 0.5)))
+    spoke[0] = False
+    sectors = np.floor((np.arctan2(mid_y / half_h, mid_x / half_w) / (2 * np.pi) + 0.5) * _SPOKE_SECTORS)
+    if (spoke.sum() < _SPOKE_MIN or len(np.unique(sectors[spoke])) < _SPOKE_MIN_SECTORS
+            or spoke.sum() < _SPOKE_SHARE * (spoke | small & unread).sum()):
+        return
+    ring = (start >= np.percentile(start[spoke], _SPOKE_INNER)) & (spoke | unread)
+    ring[0] = False
+    line = dark & gone & ring[labels]
+    if line.any():
+        _spare(cv2.dilate(line.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0, paper.crop_box, mask, fill, other_boxes)
+
+
 def _dense_dots(shape, stats, centroids):
     """13×13 안에 작은 먹 점이 모인 자리. 점이 모자라면 None."""
     dots = np.flatnonzero(stats[1:, cv2.CC_STAT_AREA] < _PAPER_DOT_AREA) + 1
@@ -4122,6 +4185,7 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
             _keep_spilled_outline(wide_paper, full_page_mask, fill, others)
             _keep_drawings(wide_paper or paper, bubble_crops[index], crop_masks[index], full_page_mask, fill, others,
                            font_size)
+            _keep_spokes(paper, bubble_box, bubble_crops[index], crop_masks[index], full_page_mask, fill, others)
         if index not in rim_fills:
             _add_mark_strokes(page_data.image_rgb, full_page_mask, page_data.speech_bubbles[index].text_element,
                               bubble_boxes[index], read_of.get(index), fill)

@@ -120,6 +120,9 @@ _THIN_LONG_CHARS = 8
 _THIN_MIN_GAP = 0.1
 # 명조로 확신한 대사가 없는 쪽은 앞뒤 쪽 대사가 모두 명조일 때만(글자 수로 이 비율 이상) 그 굵기에 견준다
 _THIN_PAGE_SHARE = 0.75
+# 가는 명조를 모양 모델이 손글씨로 보면 명조 확률이 조금 남고(손으로 쓴 글씨에는 거의 남지 않는다) 획도 곁의 명조 대사만큼 가늘다 —
+# 같은 쪽에 확실한 명조 대사가 있고 명조 확률이 이 값 이상이면 손글씨 판정도 같은 굵기 기준으로 맞춘다 (_join_mincho_mates)
+_THIN_HAND_MINCHO = 0.05
 # 모델이 명조를 1위로 보았지만 MINCHO_MIN_PROB에 못 미친 보통체 글은, 확률이 _MATE_MIN_PROB 이상이고 같은 쪽에 글자색이 같고 글자
 # 폭이 _NEAR_MINCHO_GLYPH배 안인 확실한 명조 글이 있으면 같은 글씨로 본다 (_join_near_mincho). 가는 고딕도 이만한 명조 확률이
 # 나올 때가 있지만, 그런 글은 곁의 명조 글과 크기가 다르다
@@ -380,7 +383,7 @@ def _usable_measurement(r, classes):
     if abs(sum(scores) - 1.) > (len(scores) + len(extra)) * .0001:
         return False
     return all(r.get(k) is None or (finite(r[k]) and r[k] > 0)
-               for k in ("w", "g", "raw_g", "size", "v", "wg", "ws"))
+               for k in ("w", "g", "raw_g", "size", "v", "wg", "ws", "cell"))
 
 
 
@@ -624,6 +627,45 @@ def _view_glyph(view, font_size):
     return measure_glyph(view, None, font_size / _SIZE_PER_GLYPH if font_size else None)[1]
 
 
+# 짧은 말풍선 대사의 글자 칸 하한(measure_cell)에서, 가장 큰 잉크 덩어리의 이 배보다 작은 덩어리는 티로 보고 뺀다
+_CELL_MIN_PIECE = 0.15
+_CELL_PAD_PX = 2   # 글 상자를 이만큼만 넓혀 본다 — 더 넓히면 작은 말풍선의 테두리가 통째로 들어와 글자로 잡힌다
+_CELL_LONG = re.compile("[ー―—–~〜～‐-]")   # 한 칸보다 길게 늘여 그리는 부호 — 있으면 칸 수로 나눌 수 없다
+_CELL_DOTS = re.compile("[.．・･]{2,3}")       # 한 칸에 찍는 점 두세 개
+
+
+def measure_cell(image, box, text):
+    """한 줄로 쓴 짧은 글의 원문 크기 하한(1단계 글자 크기 눈금) — 잉크 폭과 '잉크 길이 ÷ 칸 수' 가운데 큰 값. 못 재면 None.
+
+    글자의 잉크는 제 칸을 넘지 않으므로 글자 칸은 이 값보다 작을 수 없다. 크기 모델은 획이 성긴 가나 한두 자나 홀로 선 한자를
+    실제보다 작게 재는 일이 있어, 그런 글의 크기를 받쳐 주는 데 쓴다. 상자 가장자리에 닿는 잉크(말풍선 테두리)는 빼고, 두 줄로 쓴 것으로 보이면
+    재지 않는다."""
+    from src.font_analysis import strip_furigana_column
+    from src.size_model import EM_PER_FONT_SIZE
+    text = _CELL_DOTS.sub("…", re.sub(r"\s", "", text or ""))
+    if not text or _CELL_LONG.search(text):
+        return None
+    x1, y1, x2, y2 = (int(v) for v in box[:4])
+    pad = _CELL_PAD_PX
+    crop = Image.fromarray(image[max(0, y1 - pad):y2 + pad, max(0, x1 - pad):x2 + pad])
+    ink, _ = _ink(_darkness_gray(strip_furigana_column(crop)))
+    count, _, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    h, w = ink.shape
+    pieces = [s[:4] for s in stats[1:count] if s[0] > 0 and s[1] > 0 and s[0] + s[2] < w and s[1] + s[3] < h]
+    if not pieces:
+        return None
+    largest = max(max(p[2], p[3]) for p in pieces)
+    pieces = [p for p in pieces if max(p[2], p[3]) >= _CELL_MIN_PIECE * largest]
+    across = max(p[0] + p[2] for p in pieces) - min(p[0] for p in pieces)
+    along = max(p[1] + p[3] for p in pieces) - min(p[1] for p in pieces)
+    if along < across:
+        across, along = along, across
+    along /= len(text)
+    if len(text) > 1 and across > 2 * along:
+        return None
+    return round(float(max(across, along)) / EM_PER_FONT_SIZE, 2)
+
+
 def _use_model_strokes(records, strokes, unmeasured, views, glyph_views, size_model=None):
     """조각 굵기(w)에 크기·굵기 모델 값(획 두께 ÷ 글자 칸)을 넣는다 — 대사집에 값이 없는 조각(unmeasured)은 여기서 잰다.
 
@@ -817,6 +859,8 @@ def _measure_book(book_pages, input_dir, size_model=None, *, only=None, captions
                         "tilt": tilt}
         if element.freeform_raw_size is not None:
             records[key]["raw_g"] = glyph  # 번역이 끝나고 실제 식자 크기에 맞춰 제한할 수 있게 원폭도 보존
+        elif records[key]["short"]:
+            records[key]["cell"] = measure_cell(image, element.text_box, element.original_text)
         keys.append(key)
         strokes[key] = element.stroke_per_em
         if element.stroke_per_em is None:
@@ -1298,8 +1342,8 @@ def _plain_lone_letters(page, choices, elements, bold_rule, typeset):
 
 
 def _thin_speech(page, elements, names, bold_rule):
-    """쪽의 말풍선 대사마다 {열쇠: (보통 대사에 견준 굵기, 글자 수, 모델이 1위로 본 분류, 그 확률)} — 굵기를 잴 수 없는 글과 어두운
-    바탕의 흰 글자는 뺀다."""
+    """쪽의 말풍선 대사마다 {열쇠: (보통 대사에 견준 굵기, 글자 수, 모델이 1위로 본 분류, 그 확률, 명조 확률)} — 굵기를 잴 수 없는
+    글과 어두운 바탕의 흰 글자는 뺀다."""
     speech = {}
     for bubble in page.speech_bubbles:
         element = bubble.text_element
@@ -1310,20 +1354,22 @@ def _thin_speech(page, elements, names, bold_rule):
         chars = _char_count(element)
         weight = bold_rule.boldness(_speech_weight(r), r.get("size"), chars, r.get("v"), _kanji_share(element))
         top = int(np.argmax(r["p"]))
-        speech[key] = (weight, chars, names[top], r["p"][top])
+        speech[key] = (weight, chars, names[top], r["p"][top], r["p"][names.index("mincho")] if "mincho" in names else 0.0)
     return speech
 
 
 def _join_mincho_mates(choices, speech, around):
     """명조로 확신한 대사가 있는 쪽에서, 획이 그 대사만큼 가는 보통체 대사를 해설 글꼴로 맞춘다 — 한 쪽의 명조 대사 가운데 짧은 글만
-    고딕으로 갈리지 않게 (이유 mincho_mate, 기준은 _THIN_REACH의 설명). choices: {열쇠: (글꼴 설정 키, 이유)}는 그 자리에서 고친다.
+    고딕으로 갈리지 않게 (이유 mincho_mate, 기준은 _THIN_REACH의 설명). 명조일 수도 있다고 본 손글씨 대사도 맞춘다 (기준은
+    _THIN_HAND_MINCHO의 설명). choices: {열쇠: (글꼴 설정 키, 이유)}는 그 자리에서 고친다.
     speech: 그 쪽의 _thin_speech, around: 앞뒤 쪽의 _thin_speech를 주는 함수."""
     def sure(items):
         return [item for item in items.values() if item[2] == "mincho" and item[3] >= MINCHO_MIN_PROB]
 
-    if not any(choices.get(key, ("",))[0] == "standard" for key in speech):
-        return
     voices = sure(speech)
+    hands = {key for key, item in speech.items() if voices and item[2] == "handwriting" and item[4] >= _THIN_HAND_MINCHO}
+    if not any(choices.get(key, ("",))[0] == "standard" or key in hands for key in speech):
+        return
     if not voices:
         if min((item[0] for item in speech.values()), default=1.0) > 1.0 - _THIN_MIN_GAP:
             return
@@ -1334,13 +1380,14 @@ def _join_mincho_mates(choices, speech, around):
                 return
             voices += found
     voice = float(np.median([item[0] for item in voices]))
-    plain = min([1.0] + [weight for weight, chars, shape, prob in speech.values()
+    plain = min([1.0] + [weight for weight, chars, shape, prob, _ in speech.values()
                          if shape == "standard" and prob >= _THIN_SURE_PROB and chars >= _THIN_LONG_CHARS])
     if plain - voice < _THIN_MIN_GAP:
         return
-    for key, (weight, chars, shape, _) in speech.items():
+    for key, (weight, chars, shape, *_) in speech.items():
         reach = _THIN_SHORT_REACH if chars <= _THIN_SHORT_CHARS else _THIN_REACH
-        if (choices.get(key, ("",))[0] == "standard" and shape in ("standard", "mincho")
+        style = choices.get(key, ("",))[0]
+        if ((style == "standard" and shape in ("standard", "mincho") or key in hands and style in ("standard", "handwriting"))
                 and weight <= voice + reach * (plain - voice)):
             choices[key] = ("narration", "mincho_mate")
 
@@ -1608,6 +1655,7 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
                 else f"가장 흔한 굵기 {bold_rule.common:.4f}, 기준 글자 크기 {bold_rule.size:.0f}")
     if not narration_as_standard:
         _caption_boxes_in_narration(target_pages, input_dir, captions, _book_has_captions(book_pages, captions))
+    _raise_short_sizes(target_pages, elements)
     judged = [(element, _exact(element.font_size)) for page in target_pages for element in page.text_elements()]
     _match_visible_size(target_pages, elements)
     matched = [_exact(element.font_size) for element, _ in judged]
@@ -1864,6 +1912,38 @@ def _outlier_glyph(element, record):
     if raw >= _MIN_GLYPH_PX and raw / 1.75 <= element.font_size <= 0.7 * raw:
         return raw
     return None
+
+
+# 짧은 대사의 판정 크기를 글자 칸 하한까지 올렸을 때 이 배보다 적게 커지면 그대로 둔다 — 눈에 띄지 않는 차이다
+_SHORT_RAISE_MIN = 1.1
+
+
+def _raise_short_sizes(target_pages, elements):
+    """말풍선 안 짧은 대사가 원문 글자 칸의 하한(cell)보다 작게 재졌으면 그 하한까지 올린다. 바꾼 수를 돌려준다.
+
+    잉크에 그림이 섞였을 수 있어 쪽의 보통 대사 크기를 넘기지는 않는다. 번역 고치기에서 크기를 정한 글은 그대로 둔다."""
+    from src.text_filters import dialogue_size
+    changed = 0
+    for page in target_pages:
+        dialogue = dialogue_size(page.speech_bubbles, page.book_dialogue_px)
+        if not dialogue:
+            continue
+        for bubble in page.speech_bubbles:
+            element = bubble.text_element
+            cell = (elements.get(_key(page.source_page, element)) or {}).get("cell")
+            if (not cell or not element.font_size or element.size_choice is not None
+                    or element.outside_score is not None):
+                continue
+            size = int(round(min(cell, dialogue)))
+            if size < _SHORT_RAISE_MIN * element.font_size:
+                continue
+            if element.font_char_ratio:
+                element.font_char_ratio *= size / element.font_size
+            element.font_size = size
+            changed += 1
+    if changed:
+        logger.info("작게 재진 짧은 대사 %d곳의 크기를 원문 글자 칸에 맞춰 올림", changed)
+    return changed
 
 
 def _match_visible_size(target_pages, elements):
