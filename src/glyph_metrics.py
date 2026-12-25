@@ -9,6 +9,7 @@
 """
 import itertools
 import math
+import re
 
 import cv2
 import numpy as np
@@ -439,17 +440,38 @@ def source_ink_middle(original, background, box):
     return y1 + (int(top) + int(bottom) + 1) / 2
 
 
-def freeform_body_angle(original, background, box, current):
-    """원고에서 지워진 글자 몸통으로 가로 식자의 회전각을 보완한다."""
+_KANJI_PAIR = re.compile("[\u3400-\u4dbf\u4e00-\u9fff]{2}")
+_PAIR_CHANGE = 64       # 원고와 지운 그림의 밝기 차이가 이보다 크면 지워진 글자
+_PAIR_MIN_GAIN = 1.25   # 반듯한 두 글자는 어느 쪽으로 돌려도 이만큼 선명해지지 않는다
+
+
+def _kanji_pair_angle(gray, clean):
+    """한자 두 글자의 줄이 가장 선명해지는 각도. 뚜렷하게 기울지 않았으면 None."""
+    letters = (cv2.absdiff(gray, clean) > _PAIR_CHANGE).astype(np.uint8) * 255
+    if np.count_nonzero(letters) < _ERASED_MIN_PX:
+        return None
+    tilt, gain = _projection_tilt(letters, _STEEP_SEARCH_LIMIT)
+    if gain < _PAIR_MIN_GAIN or abs(tilt) < _BODY_MIN_TILT:
+        return None
+    return round(max(-_STEEP_MAX, min(_STEEP_MAX, tilt)))
+
+
+def freeform_body_angle(original, background, box, current, text=""):
+    """원고에서 지워진 글자 몸통으로 가로 식자의 회전각을 보완한다. text는 원문."""
     if abs(current) >= _BODY_MIN_TILT or original.shape != background.shape:
         return current
     x1, y1, x2, y2 = (max(0, round(v)) for v in box[:4])
     crop = original[y1:y2, x1:x2]
     h, w = crop.shape[:2]
-    if min(h, w) < 16 or (w > h and (w < 1.2 * h or current)):
+    if min(h, w) < 16:
         return current
     gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
     clean = cv2.cvtColor(background[y1:y2, x1:x2], cv2.COLOR_RGB2GRAY)
+    pair = _kanji_pair_angle(gray, clean) if _KANJI_PAIR.fullmatch(re.sub(r"\W", "", text)) else None
+    if pair is not None:
+        return pair
+    if w > h and (w < 1.2 * h or current):
+        return current
     ink = ink_mask(gray)
     _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
     # 그대로 남은 배경선, 상자에 잘린 획, 가느다란 직선을 뺀다.
@@ -471,6 +493,10 @@ def freeform_body_angle(original, background, box, current):
     elif len(ids) >= 6:
         angle = _column_body_angle(cx, cy, area, np.median(np.maximum(a, b)))
         if angle and current * angle > 0:
+            return current
+        # 단마다 길이나 시작 높이가 다르면 반듯한 글도 옆 단의 글자끼리 비스듬히 줄을 선다 — 돌리지 않은 몸통의 줄이 가장
+        # 선명하면 기운 글이 아니다.
+        if angle and not _projection_tilt(np.isin(labels, ids).astype(np.uint8) * 255)[0]:
             return current
     else:
         return current

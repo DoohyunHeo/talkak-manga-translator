@@ -550,7 +550,8 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
                                                    font_path, style, occupied, img_size), element)
         if (not plan.vertical and index not in screen_rows and not element.line_box
                 and element.angle_choice is None and page_data.image_rgb is not None):
-            angle = freeform_body_angle(page_data.image_rgb, background, element.text_box, element.angle)
+            angle = freeform_body_angle(page_data.image_rgb, background, element.text_box, element.angle,
+                                        element.original_text or "")
             if angle == element.angle and not (fixed or forced or geometry.frame or around or index in group_of):
                 source = page_data.copied_from.get(id(page_data.freeform_texts[index]))
                 if source and source.translated_text == element.translated_text:

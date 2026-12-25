@@ -233,7 +233,7 @@ def _dark_letter_size(element):
     return None if (element.look or {}).get("polarity") == "light" else _source_size(element)
 
 
-def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=None, font_size=None):
+def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=None, font_size=None, drawn=None):
     """말풍선 안에서 탐지 박스 곁에 붙은 미탐지 글자 조각을 마스크로 흡수합니다.
 
     후리가나 줄, 첨자, 박스를 살짝 벗어난 글자 끝처럼 탐지 박스 밖에 남은
@@ -244,6 +244,8 @@ def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=
       font_size가 오면 길게 뻗은 성분 가운데 글자로 본 픽셀이 적거나 끊긴 말풍선 선인 것과
       글자 한 자보다 크면서 글 상자 밖에 있는 것(글 곁의 얼굴이나 작은 그림), 그 그림 안에 든 조각
     흡수한 조각이 있으면 (말풍선 크롭의 왼쪽 x, 위 y, 크롭 크기 bool)을 돌려준다.
+    drawn 목록을 주면 흡수한 조각 가운데 그림으로 보이는 것이 새로 넓힌 자리를 같은 꼴로 담는다 — 점선·효과선으로 두른
+    말풍선이나 그림 위의 글에서, 글 상자 밖에 있고 글자로 본 픽셀이 하나도 없는 조각이다.
     """
     img_h, img_w = image_rgb.shape[:2]
     bx1 = max(0, int(bubble_box[0]))
@@ -315,6 +317,7 @@ def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=
             if label and in_box[labels == label].mean() < _ABSORB_APART:
                 drawings.append((x[label], y[label], x[label] + w[label], y[label] + h[label]))
     absorbed = np.zeros_like(ink)
+    drawing = np.zeros_like(ink)
     absorbed_any = False
     border = None
     outline = None
@@ -338,12 +341,14 @@ def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=
             ring_white = ring_white[ring_white > 0]
             if ring_white.size and (ring_white == interior).mean() < _ABSORB_MIN_INTERIOR_RATIO:
                 continue  # 말풍선 속 흰 바탕에 떠 있지 않은 덩어리 — 테두리 밖 톤·그림
-        if glyph is not None and not glyph[roi][component].any() and (
-                x + w <= tx1 or y + h <= ty1 or x >= tx2 or y >= ty2):
+        unread = glyph is not None and not glyph[roi][component].any() and (
+            x + w <= tx1 or y + h <= ty1 or x >= tx2 or y >= ty2)
+        if unread:
             if border is None:
                 border = np.zeros_like(ink, dtype=bool)
                 paper = _bubble_paper(image_rgb, text_box, bubble_box)
-                if paper is not None and _paper_closed(paper.interior):
+                closed = paper is not None and _paper_closed(paper.interior)
+                if closed:
                     px, py = paper.crop_box[:2]
                     edge = cv2.dilate(paper.interior, np.ones((3, 3), np.uint8)) > 0
                     outside = edge & ~paper.hull & ~paper.light
@@ -356,7 +361,7 @@ def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=
                                           (bx1, by1, bx2, by2))
             if outline[roi][component].any():
                 continue
-        absorbed[roi][component] = 255
+        (drawing if unread and not closed else absorbed)[roi][component] = 255
         absorbed_any = True
 
     if not absorbed_any:
@@ -364,7 +369,11 @@ def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=
 
     # 흡수된 조각 주변 약간의 여유 (안티앨리어싱 가장자리) — 단, 흡수분만 팽창시키고
     # 말풍선 테두리 보호 링(바깥 2px)은 건드리지 않는다.
-    absorbed = cv2.dilate(absorbed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    letters = cv2.dilate(absorbed, kernel)
+    absorbed = np.maximum(letters, cv2.dilate(drawing, kernel))
+    if drawn is not None and drawing.any():
+        drawn.append((bx1, by1, (absorbed > 0) & (letters == 0) & (mask_crop == 0)))
     absorbed[:2, :] = 0
     absorbed[-2:, :] = 0
     absorbed[:, :2] = 0
@@ -4058,11 +4067,12 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
     crop_glyphs = iter(crop_glyphs)
     crop_masks = []
     absorbed_pieces = []
+    drawn_pieces = []
     for bubble, (expanded_box, bubble_box), crop_box in zip(page_data.speech_bubbles, bubble_erase_entries, bubble_crops):
         glyph = next(crop_glyphs) if crop_box is not None else None
         crop_masks.append(glyph)
         absorbed_pieces.append(_absorb_residual_ink(page_data.image_rgb, full_page_mask, expanded_box, bubble_box, glyph,
-                                                    _source_size(bubble.text_element)))
+                                                    _source_size(bubble.text_element), drawn_pieces))
     # 흰 바탕 말풍선은 지울 곳을 흰 바탕 안으로 줄인다 — 글자 모양으로 지우는 말풍선은 삐져나온 곳을 따로 다루지 않는다
     erase_text_boxes = ([b.text_element.text_box for b in page_data.speech_bubbles]
                         + [t.text_box for t in page_data.freeform_texts])
@@ -4159,6 +4169,10 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
         fills.append(rim_fill)
     _spare_art(full_page_mask, fills, freeform_entries + bubble_entries, list(freeform_glyphs) + list(bubble_glyphs),
                freeform_arts + bubble_arts, all_text_boxes)
+    # 글자 곁에서 주운 그림 조각은 지우는 방식을 정하는 데만 쓰고 지우지 않는다
+    for x, y, piece in drawn_pieces:
+        for area in (full_page_mask, *(fill for fill, _ in fills)):
+            area[y:y + piece.shape[0], x:x + piece.shape[1]][piece] = 0
     return all_coords_to_erase, own_regions, full_page_mask, fills, freeform_entries, freeform_glyphs, (bubble_entries, bubble_glyphs), grayscale
 
 
