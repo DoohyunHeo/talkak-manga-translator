@@ -1,6 +1,6 @@
 # 딸깍 (TALKAK)
 
-![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4) ![License GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue)
+![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4) ![License GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue) ![Built with DINOv3](https://img.shields.io/badge/Built%20with-DINOv3-555555)
 
 일본 만화 폴더를 넣고 **딸깍** 한 번만 누르면 바로 읽을 만한 수준의 한국어 번역본을 만들어 주는 Windows용 만화 번역기입니다.
 
@@ -95,10 +95,11 @@ python -m venv .venv
 
 ## 라이선스 · 학습 자료 · 기반 기술
 
-- **코드 라이선스**: [GPL-3.0](LICENSE)
+- **코드 라이선스**: [GPL-3.0](LICENSE). 이 저장소의 코드에 적용되며, 모델 파일은 코드와 별개로 아래 조건을 따릅니다.
 - **직접 학습 모델 (비영리 전용)**: 글자 탐지 및 크기·굵기 모델 학습에 학술용 데이터셋 [Manga109](http://www.manga109.org/)를 사용했습니다. 모델 파일은 상업적으로 사용할 수 없습니다.
   - Y. Matsui et al., *"Sketch-based Manga Retrieval using Manga109 Dataset"*, Multimedia Tools and Applications, 2017.
   - K. Aizawa et al., *"Building a Manga Dataset 'Manga109' with Annotations for Multimedia Applications"*, IEEE MultiMedia, 2020.
+- **Built with DINOv3**: 글씨 모양, 글자 크기·굵기, 대사 굵기 모델은 Meta의 [DINOv3](https://github.com/facebookresearch/dinov3)를 바탕으로 학습했으며 [DINOv3 License](https://ai.meta.com/resources/models-and-libraries/dinov3-license)를 따릅니다. 이 모델 파일을 다시 배포할 때도 같은 조건이 적용됩니다. 해당 파일과 조건은 [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES/NOTICE.txt)에 정리했습니다.
 - **외부 모델 및 라이브러리**:
   - 주 판독: [Hayai OCR 2.7 Supernova](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova/tree/90fc61482c33858ee9ea227cd797f6fdff33345c) (Apache-2.0, [SigLIP2 설정](https://huggingface.co/google/siglip2-base-patch16-naflex/tree/b53b807d3a2d5e2b3911292f2d69e5341cdc064c) 참조)
   - 확인 판독: [Manga OCR Base CPT v2](https://huggingface.co/muscgab/manga-ocr-base-CPT/tree/783a691a35530dd6d09ca6331b5d58ba9e17bc39) (**CC BY-NC-SA 4.0 · 비영리**)

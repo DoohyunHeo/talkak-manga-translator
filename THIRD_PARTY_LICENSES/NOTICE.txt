@@ -1,0 +1,43 @@
+딸깍(TALKAK)과 함께 배포하는 모델 파일과 글꼴의 라이선스
+Licenses of the model files and the typeface distributed with TALKAK
+
+
+Built with DINOv3
+
+저장소의 코드는 GPL-3.0(LICENSE)입니다. 아래 모델 파일은 코드와 별개이며, Meta의 DINOv3를 이 프로그램에 맞게
+다시 학습한 것이라 DINOv3 License를 따릅니다. 이 파일을 다시 배포할 때도 같은 조건이 적용됩니다. 계약서 사본을
+함께 주고 "Built with DINOv3"를 표시해야 하며, 군사·무기 등 계약서가 금지한 용도로는 쓸 수 없습니다.
+
+The source code is licensed under GPL-3.0 (LICENSE). The model files below are separate from the code. They are
+fine-tuned from Meta's DINOv3 and are provided under the DINOv3 License. If you redistribute them, include a copy of
+that agreement and display "Built with DINOv3". Uses prohibited by the agreement are not allowed.
+
+  font_style8_analyzer.pth    글씨 모양 모델 (lettering style)
+  font_size_weight.pth        글자 크기·굵기 모델 (letter size and weight)
+  font_weight.pth             대사 굵기 모델 (dialogue weight)
+
+  바탕 모델 (base model)      convnext_tiny.dinov3_lvd1689m
+                              https://huggingface.co/timm/convnext_tiny.dinov3_lvd1689m
+  원본 (original)             https://github.com/facebookresearch/dinov3
+  계약서 (agreement)          DINOv3-LICENSE.txt
+                              https://ai.meta.com/resources/models-and-libraries/dinov3-license
+
+
+RF-DETR (Apache-2.0)
+
+아래 모델 파일은 Roboflow의 RF-DETR을 만화 글자 찾기에 맞게 다시 학습하고 파일 형식을 바꾼 것입니다.
+The model file below is a modified version of Roboflow's RF-DETR, fine-tuned for finding text in manga and converted.
+
+  MangaTextDetector-RFDETR.pt  글자 찾기 모델 (text detector)
+
+  원본 (original)              https://github.com/roboflow/rf-detr
+  라이선스 (license)           RF-DETR-LICENSE.txt
+
+
+Pretendard (SIL Open Font License 1.1)
+
+웹 화면에 쓰는 글꼴로 web/dist/assets 폴더에 들어 있습니다.
+The typeface of the web screen, included in web/dist/assets.
+
+  원본 (original)              https://github.com/orioncactus/pretendard
+  라이선스 (license)           Pretendard-LICENSE.txt

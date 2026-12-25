@@ -32,6 +32,7 @@ translation_data.json
 
 # Web screen sources build into web/dist (committed); the toolchain stays local
 web/frontend/node_modules/
+web/frontend/*.tsbuildinfo
 
 # OS
 .DS_Store

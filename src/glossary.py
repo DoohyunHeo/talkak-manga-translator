@@ -7,7 +7,7 @@
 - 번역문 속 이름은 낱말로 쓰인 자리만 바꾸고 바로 뒤 조사를 새 표기의 받침에 맞춘다 (replace_rendering)
 - 같은 인물의 ちゃん 호칭 꼴(이름만 / 이름 짱)은 책에서 더 많이 쓴 꼴로 맞춘다 (unify_honorifics)
 - 번역문이 가나 읽기를 소리대로 적었는지 본다 (sounds_like) — 후리가나로 읽힌 이름을 다른 대사가 따랐는지 볼 때 쓴다
-- 소리대로 옮긴 이름이 한 책에서 두 표기로 갈린 대사를 찾는다 (split_spellings) — 번역 묶음마다 새 대화라 갈릴 수 있다
+- 소리대로 옮긴 이름이나 외래어가 한 책에서 두 표기로 갈린 대사를 찾는다 (split_spellings) — 번역 묶음마다 새 대화라 갈릴 수 있다
 """
 import difflib
 import json
@@ -15,6 +15,7 @@ import logging
 import re
 import unicodedata
 from collections import Counter
+from os.path import commonprefix
 from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 from src.data_models import LOOK_CHOICES, TranslationStatus
@@ -378,6 +379,14 @@ def rename(pages, source: str, old: str, new: str) -> list:
 _SOUND_WORD = re.compile(f"(?:[ァ-ヺー]{{3,}}(?![ァ-ヺー])|[{_KANJI}]{{2,}}(?![{_KANJI}]))(?!っち)")
 _KANJI_HONORIFICS = tuple(h for h in _JP_HONORIFICS if _KANJI_CHAR.match(h))
 _SPLIT_MIN_SHARE = 0.6  # 소리로 옮기지 않은 대사들이 이 비율 이상 같은 딴 말을 쓰면 그 말로 갈린 것으로 본다
+# 굳은 외래어는 원문 소리와 꽤 다르게 적는다(인터넷·슬로). 원문 소리는 이만큼만 닮으면 되는 대신, 번역된 표기끼리 이만큼 닮고
+# 저마다 이 번 이상 나와야 갈린 것으로 본다
+_LOOSE_SOUND = 0.6
+_LIKE_SPELLING = 0.8
+_LIKE_MIN_COUNT = 2
+_SPELLING_SPAN = re.compile("[가-힣0-9]+(?: [가-힣0-9]+)*")
+_SPELLING_MAX_WORDS = 3  # 띄어 쓴 표기(슬로 모션)로 이어 볼 어절 수
+_DIGIT_READINGS = str.maketrans("0123456789", "영일이삼사오육칠팔구")
 
 
 class SplitSpelling(NamedTuple):
@@ -435,6 +444,79 @@ def _stretched(a: str, b: str) -> bool:
     return long.startswith(short) and all((ord(ch) - 0xAC00) // 588 == 11 for ch in long[len(short):])
 
 
+def _read_aloud(form: str) -> str:
+    """표기를 소리로 견줄 꼴 — 띄어쓰기를 없애고 숫자는 한글로 읽는다 (제1 / 제일)."""
+    return form.replace(" ", "").translate(_DIGIT_READINGS)
+
+
+def _likeness(a: str, b: str) -> float:
+    return difflib.SequenceMatcher(None, _sound(a), _sound(b)).ratio()
+
+
+def _nearest_sound(form: str, targets: Sequence[str]) -> float:
+    return max((_likeness(form, target) for target in targets), default=0.0)
+
+
+def _same_but_ending(a: str, b: str, targets: Sequence[str]) -> bool:
+    """같은 표기에 앞뒤 말만 다르게 붙은 꼴인지 — 한쪽이 다른 쪽을 그대로 품거나(로봇 / 로봇팔), 함께 쓴 앞부분이 이미
+    원문 소리(targets)에 더 가깝다(안심해 / 안심한, 테니스부 / 테니스장)."""
+    if a in b or b in a:
+        return True
+    shared = commonprefix([a, b])
+    return len(shared) > 0 and _nearest_sound(shared, targets) >= min(_nearest_sound(a, targets), _nearest_sound(b, targets))
+
+
+def _nearest_spelling(translation: str, targets: Sequence[str], minimum: float) -> Optional[str]:
+    """번역문에서 targets와 가장 닮은 표기 — 띄어 쓴 어절도 이어 보고, 조사·호칭·어미는 뗀다. minimum보다 멀면 None."""
+    best = (0.0, 0, None)
+    for span in _SPELLING_SPAN.findall(_hangul_comparison(translation)):
+        words = span.split(" ")
+        for start in range(len(words)):
+            for stop in range(start + 1, min(len(words), start + _SPELLING_MAX_WORDS) + 1):
+                word = words[stop - 1]
+                for size in range(1, len(word) + 1):
+                    if size < len(word) and not _NAME_TAIL.fullmatch(word[size:]):
+                        continue
+                    form = " ".join(words[start:stop - 1] + [word[:size]])
+                    sound = _read_aloud(form)
+                    if len(sound) < 2:
+                        continue
+                    ratio = _nearest_sound(sound, [target for target in targets if abs(len(sound) - len(target)) <= 2])
+                    if ratio >= minimum:  # 짧은 것부터 보므로 처음 닮은 것이 조사를 뗀 꼴이다
+                        best = max(best, (ratio, -len(sound), form), key=lambda item: item[:2])
+                        break
+    return best[2]
+
+
+def _split_by_likeness(source: str, lines: Sequence[Tuple[str, str, str]], targets: Sequence[str]) -> Optional[SplitSpelling]:
+    """번역된 표기끼리 견줘 갈린 것을 찾는다 (슬로 모션 / 슬로우 모션, 인터넷 / 인터네트).
+
+    원문 소리와 느슨하게 닮은 표기 가운데 가장 많은 것을 잡고, 같은 말이 든 다른 대사에서 그 표기와 닮은 것을 모은다.
+    앞뒤에 붙은 말만 다른 것은 뺀다 (_same_but_ending). 한자 말은 뜻으로 옮긴 말의 활용이 섞이므로 읽는 소리가 같은 표기만
+    본다 (제1 / 제일).
+    """
+    known = Counter(form for form in (_nearest_spelling(text, targets, _LOOSE_SOUND) for _, _, text in lines) if form)
+    if not known:
+        return None
+    seed = _read_aloud(known.most_common(1)[0][0])
+    minimum = _LIKE_SPELLING if _KATAKANA_CHAR.match(source[0]) else 1.0
+    spelled = {key: _nearest_spelling(text, [seed], minimum) for key, _, text in lines}
+    counts = Counter(form for form in spelled.values() if form)
+    if not counts:
+        return None
+    spelling, count = counts.most_common(1)[0]
+    sound = _read_aloud(spelling)
+
+    def differs(form):
+        other = _read_aloud(form)
+        if counts[form] < _LIKE_MIN_COUNT or form.replace(" ", "") == spelling.replace(" ", ""):
+            return False
+        return other == sound or not _same_but_ending(other, sound, targets)
+
+    others = {key: form for key, form in spelled.items() if form and differs(form)}
+    return SplitSpelling(source, spelling, count, others) if others and count >= _LIKE_MIN_COUNT else None
+
+
 def split_spellings(lines: Sequence[Tuple[str, str, str]], readings: Dict[str, str], trusted: Dict[str, str],
                     reading_of) -> List[SplitSpelling]:
     """소리대로 옮긴 이름이 한 책에서 두 표기로 갈린 것 (요시다 / 요시타, 소리 / 한자음).
@@ -442,12 +524,17 @@ def split_spellings(lines: Sequence[Tuple[str, str, str]], readings: Dict[str, s
     lines는 (대사 열쇠, 원문, 번역문)을 읽는 순서로. 읽기는 가타카나면 그대로, 한자면 책의 후리가나(readings)와
     사전(reading_of)에서 얻는다. 책의 표기는 많이 쓴 것(같으면 먼저 쓴 것)이되, 책의 읽기가 확실한 말(trusted)은 그 소리와
     가장 닮은 것이고, 두 번 이상 나와야 한다. 소리로 옮기지 않은 대사는 둘 이상이 같은 딴 말을 쓸 때만 넣는다 — 이름을 뺀
-    번역은 흠이 아니고, 딴 말이 더 많으면 뜻으로 옮기는 말이다.
+    번역은 흠이 아니고, 딴 말이 더 많으면 뜻으로 옮기는 말이다. 여기서 못 찾은 말은 번역된 표기끼리 견준다(_split_by_likeness).
     """
     where: Dict[str, List[int]] = {}
     for at, (_, original, _) in enumerate(lines):
         for word in sound_words(original):
             where.setdefault(word, []).append(at)
+
+    def targets_of(source):
+        katakana = bool(_KATAKANA_CHAR.match(source[0]))
+        return _hangul_targets([source] if katakana else [r for r in (readings.get(source), reading_of(source)) if r])
+
     found = []
     stems = [{word[:size] for word in _HANGUL_WORD.findall(text) for size in range(2, len(word) + 1)}
              for _, _, text in lines]
@@ -455,8 +542,7 @@ def split_spellings(lines: Sequence[Tuple[str, str, str]], readings: Dict[str, s
     for source, places in where.items():
         if len(places) < 2:
             continue
-        katakana = bool(_KATAKANA_CHAR.match(source[0]))
-        targets = _hangul_targets([source] if katakana else [r for r in (readings.get(source), reading_of(source)) if r])
+        targets = targets_of(source)
         spelled = {at: _spelled_as(lines[at][2], targets) for at in places} if targets else {}
         forms = {form for form in spelled.values() if form}
         for at, form in spelled.items():  # 조사까지 표기로 뽑힌 것은 책에 있는 짧은 표기로
@@ -485,6 +571,12 @@ def split_spellings(lines: Sequence[Tuple[str, str, str]], readings: Dict[str, s
             others.update({lines[at][0]: stem for at in plain if stem in stems[at]})
         if others:
             found.append(SplitSpelling(source, spelling, counts[spelling], others))
+    known = {split.source for split in found}
+    for source, places in where.items():
+        if source not in known and len(places) >= _LIKE_MIN_COUNT * 2:
+            split = _split_by_likeness(source, [lines[at] for at in places], targets_of(source))
+            if split:
+                found.append(split)
     return found
 
 
