@@ -33,7 +33,7 @@ LAYERS = [
     ("검수", ["typeset_qa", "page_consistency"]),
     ("모델", ["text_mask", "size_model", "font_model", "font_analysis", "lama_ffc", "detection", "batch_manga_ocr",
         "ocr_ensemble"]),
-    ("대사집·실행 상태 저장", ["serialization", "checkpoint"]),
+    ("대사집·실행 상태 저장", ["serialization", "edited_pages", "checkpoint"]),
     ("책 단위 글씨체 판정", ["font_relative"]),
     ("쪽 단위 식자 규칙", ["speech_weights", "freeform_groups"]),
     ("쪽 식자 일감", ["bubble_geometry", "bubble_jobs", "freeform_jobs", "job_finalize",

@@ -19,7 +19,7 @@ from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 from src.data_models import LOOK_CHOICES, TranslationStatus
 from src.kana_hangul import hangul_for_kana, is_hangul_syllable
-from src.utils import read_json_to_rewrite, replace_file
+from src.utils import read_json_patiently, replace_file, set_aside_broken
 
 logger = logging.getLogger(__name__)
 
@@ -170,21 +170,26 @@ def clean_entry(source, target) -> Optional[Tuple[str, str]]:
     return source, target
 
 
-def load_dictionary(path: str) -> Dict[str, str]:
-    """사전 (원문 → 표기). 없거나 깨졌으면 빈 dict."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-        return {str(source): str(target) for source, target in (data.get("terms") or {}).items()}
-    except (OSError, ValueError, AttributeError, TypeError):
+def read_dictionary(path: str) -> Dict[str, str]:
+    """사전 (원문 → 표기). 없으면 빈 dict, 파일이 있는데 읽지 못하면 OSError, 내용이 깨졌으면 ValueError — 등록한
+    항목이 없는 것처럼 보이지 않게."""
+    data = read_json_patiently(path)
+    if not data and (data is None or isinstance(data, dict)):
         return {}
+    terms = data.get("terms") if isinstance(data, dict) else None
+    if not isinstance(terms, dict):
+        raise ValueError("사전 파일의 모양이 다릅니다")
+    return {str(source): str(target) for source, target in terms.items()}
 
 
 def dictionary_to_edit(path: str) -> Dict[str, str]:
-    """고쳐서 다시 저장할 사전. 파일이 있는데 읽지 못하면 OSError — 빈 사전으로 여기고 덮어쓰지 않게."""
-    data = read_json_to_rewrite(path)
-    terms = data.get("terms") if isinstance(data, dict) else None
-    return {str(source): str(target) for source, target in terms.items()} if isinstance(terms, dict) else {}
+    """고쳐서 다시 저장할 사전. 파일이 있는데 읽지 못하면 OSError — 빈 사전으로 여기고 덮어쓰지 않게. 깨진 파일은 옆에
+    옮겨 두고 빈 사전."""
+    try:
+        return read_dictionary(path)
+    except ValueError:
+        set_aside_broken(path)
+        return {}
 
 
 def save_dictionary(path: str, terms: Dict[str, str]):

@@ -14,7 +14,7 @@ import cv2
 
 from src import apart_texts, config, detection, extractor, list_rows, page_structure, model_loader, translator
 from src.data_models import PageData, TranslationStatus
-from src.glossary import load_dictionary, unify_honorifics
+from src.glossary import read_dictionary, unify_honorifics
 from src.kana_hangul import hangul_for_kana
 from src.progress import EventLevel, PipelinePhase, ProgressCallback, ProgressEvent, StageClock, noop_callback
 from src.utils import read_image_bgr
@@ -63,6 +63,7 @@ class Pass1Stage:
         self._check = None  # 뒤에서 도는 의심 대사 확인 (start_check가 돌려준 것) — finish_check가 채운다
         self._check_started = 0.0
         self._manual_name_evidence = {}
+        self.dictionary_unread = False  # 이번 실행에서 사전을 읽지 못했다고 알렸는지 — 파이프라인이 실행마다 되돌린다
         self.clock = StageClock()  # 파이프라인이 실행마다 바꿔 끼운다
         # 번역 답만 남았을 때 그동안 할 식자 준비 (파이프라인이 넣는다) — 책의 쪽 목록을 받는다
         self.while_translating: Optional[Callable[[List[PageData]], None]] = None
@@ -136,12 +137,28 @@ class Pass1Stage:
         self._translation_pool()
         self.callback(ProgressEvent(PipelinePhase.LOADING_MODELS, 1, 1, "Pass 1 모델 로딩 완료"))
 
+    def dictionary(self):
+        """번역에 붙일 사전. 파일이 있는데 읽지 못하면 사전 없이 번역한다고 한 실행에 한 번 알리고 빈 사전을 돌려준다."""
+        try:
+            return read_dictionary(config.DICTIONARY_PATH)
+        except (OSError, ValueError) as exc:
+            name = os.path.basename(config.DICTIONARY_PATH)
+            logger.warning("사전 파일(%s)을 읽지 못해 사전 없이 번역합니다: %s", name, type(exc).__name__)
+            if not self.dictionary_unread:
+                self.dictionary_unread = True
+                self.callback(ProgressEvent(
+                    PipelinePhase.TRANSLATION, 0, 0,
+                    f"사전 파일({name})을 읽지 못해 이번 번역에는 사전을 쓰지 않습니다. 설정의 ‘사전’에서 이유를 확인하세요.",
+                    level=EventLevel.WARNING, extras={"settings": "dictionary"},
+                ))
+            return {}
+
     def _translation_pool(self):
         """이번 실행의 번역 창구 (처음 필요할 때 연다). CLI를 못 찾으면 여기서 알린다."""
         if self._pool is None:
             pool = translator.TranslationPool(
                 model_loader.load_translator_session, config.AGY_SESSIONS,
-                dictionary=load_dictionary(config.DICTIONARY_PATH),
+                dictionary=self.dictionary(),
                 callback=self.callback, should_stop=self.should_stop,
             )
             try:

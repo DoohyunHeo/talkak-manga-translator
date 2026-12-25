@@ -1,14 +1,15 @@
 import { useState } from 'react'
 import type { Job } from './api'
 import { useApp } from './App'
-import { AlertIcon, CheckIcon, CloseIcon, Lettering, PlusIcon } from './icons'
+import { AlertIcon, CheckIcon, CloseIcon, Lettering, PauseIcon, PlusIcon } from './icons'
 import { jobLine, jobShort, typesetPercent } from './jobText'
 
 /** 왼쪽 먹 기둥 — 세로 제호, 책장·설정, 지금 작업, 새 책. 좁은 창에서는 위쪽 한 줄로 눕는다.
     job은 보여 줄 작업(그 책 화면이거나 닫은 알림이면 null). */
 export function Rail(props: { route: string[]; job: Job | null; onDismiss: () => void; guided?: boolean }) {
   const { route, job, onDismiss, guided } = props
-  const { system, pickAndOpen } = useApp()
+  const { system, work, pickAndOpen } = useApp()
+  const waiting = work.queue.length
   const [picking, setPicking] = useState(false)
   const onShelf = !route[0] || route[0] === 'new'
 
@@ -37,13 +38,19 @@ export function Rail(props: { route: string[]; job: Job | null; onDismiss: () =>
         </a>
       </nav>
       <span className="spacer" />
-      {system && !system.translation_found && (
-        <a className="rail-warn" href="#/settings">
+      {system && !guided && (!system.translation_found || system.translation_login === false) && (
+        <a className="rail-warn" href="#/settings/translate">
           <AlertIcon size={16} />
-          <span>번역 연결 필요</span>
+          <span>번역 AI 연결 필요</span>
         </a>
       )}
-      {job && <RailJob job={job} onDismiss={onDismiss} />}
+      {work.paused && !guided && (
+        <a className="rail-warn" href="#/" title={work.paused}>
+          <PauseIcon size={16} />
+          <span className="num">대기열 멈춤 {waiting}권</span>
+        </a>
+      )}
+      {job && <RailJob job={job} waiting={work.paused ? 0 : waiting} onDismiss={onDismiss} />}
       {!onShelf && !guided && (
         <button className="rail-new" onClick={newBook} aria-disabled={picking} aria-label="새 책 추가">
           {picking ? <span className="spinner" aria-hidden="true" /> : <PlusIcon size={22} />}
@@ -55,7 +62,7 @@ export function Rail(props: { route: string[]; job: Job | null; onDismiss: () =>
 }
 
 /** 지금 작업 — 누르면 그 책으로. 끝난 작업은 닫을 수 있다. */
-function RailJob({ job, onDismiss }: { job: Job; onDismiss: () => void }) {
+function RailJob({ job, waiting, onDismiss }: { job: Job; waiting: number; onDismiss: () => void }) {
   const running = job.status === 'running'
   const percent = typesetPercent(job)
   const tone = running ? 'running' : job.status === 'done' ? 'done' : job.status === 'error' ? 'error' : 'warning'
@@ -66,7 +73,7 @@ function RailJob({ job, onDismiss }: { job: Job; onDismiss: () => void }) {
       <span className="sr-only" role="status">
         {running ? '' : `‘${job.title}’ ${jobLine(job)}`}
       </span>
-      <a className="rail-job-link" href={`#/book/${job.book_id}`} title={`‘${job.title}’ ${jobLine(job)}`}>
+      <a className="rail-job-link" href={`#/book/${job.book_id}`} title={`‘${job.title}’ ${jobLine(job, waiting)}`}>
         <span className="rail-job-mark" aria-hidden="true">
           {running ? (
             percent !== null ? (

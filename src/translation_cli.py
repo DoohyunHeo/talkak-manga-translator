@@ -93,13 +93,13 @@ _CONFIRM_SCHEMA = {
 _AUTH_HINTS = ("authentication required", "sign in", "log in", "login")
 _MODEL_LEVEL_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$", re.I)
 
-# 번역 CLI 이름 (로그·안내 문구)과 로그인 안내 — 다시 시도해도 소용없어 실행을 멈추고 알린다
+# 번역 CLI 이름 (로그·안내 문구)과 그 CLI로 쓰는 AI 서비스 이름
 BACKEND_LABELS = {"antigravity": "Antigravity CLI", "claude": "Claude Code", "codex": "Codex CLI"}
-_LOGIN_HELP = {
-    "antigravity": "Antigravity CLI 로그인이 필요합니다. 터미널에서 agy를 한 번 실행해 로그인하세요.",
-    "claude": "Claude Code 로그인이 필요합니다. 터미널에서 claude를 한 번 실행해 로그인하세요.",
-    "codex": "Codex CLI 로그인이 필요합니다. 터미널에서 codex login을 한 번 실행해 로그인하세요.",
-}
+BACKEND_SERVICES = {"claude": "Claude", "codex": "ChatGPT", "antigravity": "Gemini"}
+# 로그인 안내 — 다시 시도해도 소용없어 실행을 멈추고 알린다
+_LOGIN_HELP = {backend: f"{service} 로그인이 필요합니다. 설정의 ‘번역’에서 로그인하세요."
+               for backend, service in BACKEND_SERVICES.items()}
+_UNCHECKED = "로그인 상태를 확인하지 못했습니다. 인터넷 연결을 확인하고 다시 시도하세요."
 
 
 class TranslationUnavailable(RuntimeError):
@@ -111,35 +111,15 @@ class TranslationTimeout(RuntimeError):
 
 
 def find_agy_executable() -> Optional[str]:
-    """설정의 경로, PATH, 기본 설치 위치 순으로 agy 실행 파일을 찾는다."""
+    """설정의 경로(그 자리에 파일이 있을 때), PATH, 기본 설치 위치 순으로 agy 실행 파일을 찾는다."""
     configured = str(config.AGY_PATH or "").strip()
-    if configured:
-        return configured if os.path.isfile(configured) else None
+    if configured and os.path.isfile(configured):
+        return configured
     found = shutil.which("agy")
     if found:
         return found
     default = os.path.join(os.environ.get("LOCALAPPDATA", ""), "agy", "bin", "agy.exe")
     return default if os.path.isfile(default) else None
-
-
-def check_agy_login(executable: Optional[str] = None, timeout_sec: int = 60):
-    """(로그인 여부, 안내 문구). 모델 목록 조회로 확인한다 — 번역 요청은 보내지 않는다."""
-    executable = executable or find_agy_executable()
-    if not executable:
-        return False, "Antigravity CLI(agy)를 찾지 못했습니다."
-    try:
-        proc = subprocess.run(
-            [executable, "models"], capture_output=True, timeout=timeout_sec,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return False, f"확인 실패: {e}"
-    out = proc.stdout.decode("utf-8", errors="replace").strip()
-    err = proc.stderr.decode("utf-8", errors="replace").strip()
-    if proc.returncode == 0:
-        return True, out or "로그인되어 있습니다."
-    lines = [line for line in err.splitlines() if line.strip() and "logging before google.Init" not in line]
-    return False, _agy_error(err) or (lines[-1] if lines else f"exit {proc.returncode}")
 
 
 def _find_cli(name: str, defaults: Sequence[str]) -> Optional[str]:
@@ -185,7 +165,7 @@ def _launch_prefix(executable: str, backend: str) -> List[str]:
 _CLAUDE_PARENT_ENV = ("CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT")
 
 
-def _child_env(backend: str) -> Optional[dict]:
+def child_env(backend: str) -> Optional[dict]:
     if backend != "claude":
         return None  # 그대로 물려준다
     return {name: value for name, value in os.environ.items() if name not in _CLAUDE_PARENT_ENV}
@@ -221,24 +201,48 @@ def _run_quick(cmd: List[str], timeout_sec: int, env: Optional[dict] = None) -> 
     return proc.returncode, out.decode("utf-8", errors="replace"), err.decode("utf-8", errors="replace")
 
 
-def check_login(backend: str, executable: Optional[str] = None, timeout_sec: int = 60) -> Tuple[bool, str]:
-    """(로그인 여부, 안내 문구) — 번역 요청은 보내지 않는다 (agy는 모델 목록, Claude Code·Codex는 로그인 상태 명령)."""
-    if backend == "antigravity":
-        ok, message = check_agy_login(executable, timeout_sec)
-        return (True, "로그인되어 있습니다.") if ok else (False, message)
+_LOGIN_CHECKS = {"antigravity": ["models"], "claude": ["auth", "status", "--json"], "codex": ["login", "status"]}
+_login_states: Dict[Tuple[str, str], Optional[bool]] = {}  # (이름, 실행 파일) → 마지막으로 확인한 로그인 여부
+
+
+def login_state(backend: str, executable: str) -> Optional[bool]:
+    """마지막으로 확인한 로그인 여부 — 아직 확인하지 않았거나 확인하지 못했으면 None."""
+    return _login_states.get((backend, executable))
+
+
+def check_login(backend: str, executable: Optional[str] = None, timeout_sec: int = 60) -> Tuple[Optional[bool], str]:
+    """(로그인 여부, 안내 문구) — 확인하지 못하면 None. 번역 요청은 보내지 않는다 (agy는 모델 목록, Claude Code·Codex는
+    로그인 상태 명령)."""
     executable = executable or find_executable(backend)
     if not executable:
         return False, f"{BACKEND_LABELS[backend]}를 찾지 못했습니다."
-    args = ["auth", "status", "--json"] if backend == "claude" else ["login", "status"]
+    ok, message = _check_login(backend, executable, timeout_sec)
+    key = (backend, executable)
+    if ok and _login_states.get(key) is False:
+        with _options_lock:
+            _options_cache.pop(key, None)  # 로그인하기 전에 읽지 못한 모델 목록을 다시 읽게 한다
+    _login_states[key] = ok
+    return ok, message
+
+
+def _check_login(backend: str, executable: str, timeout_sec: int) -> Tuple[Optional[bool], str]:
+    command = _launch_prefix(executable, backend) + _LOGIN_CHECKS[backend]
     try:
-        code, out, _ = _run_quick(_launch_prefix(executable, backend) + args, timeout_sec, env=_child_env(backend))
+        code, out, err = _run_quick(command, timeout_sec, env=child_env(backend))
     except (OSError, subprocess.TimeoutExpired) as e:
-        return False, f"확인 실패: {e}"
+        logger.warning("%s 로그인 확인 실패: %s", BACKEND_LABELS[backend], type(e).__name__)
+        return None, _UNCHECKED
     ok = code == 0
     if ok and backend == "claude":
         # 상태 JSON에는 계정 정보가 들어 있어 로그인 여부만 본다
         ok = bool((_parse_json_text(out.strip()) or {}).get("loggedIn"))
-    return (True, "로그인되어 있습니다.") if ok else (False, _LOGIN_HELP[backend])
+    if ok:
+        return True, "로그인되어 있습니다."
+    if backend == "antigravity" and not any(hint in err.lower() for hint in _AUTH_HINTS):
+        # 모델 목록은 로그인 말고 인터넷 연결 때문에도 실패한다
+        logger.warning("%s 로그인 확인 실패: %s", BACKEND_LABELS[backend], _agy_error(err) or f"exit {code}")
+        return None, _UNCHECKED
+    return False, _LOGIN_HELP[backend]
 
 
 def _agy_error(stderr_text: str) -> str:
@@ -492,7 +496,7 @@ class _SingleShotSession:
 
     def _run(self, cmd: List[str], prompt: str, limit: int) -> Tuple[int, str, str]:
         proc = subprocess.Popen(cmd, cwd=self._workdir, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, env=_child_env(self.backend),
+                                stderr=subprocess.PIPE, env=child_env(self.backend),
                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         try:
             out, err = proc.communicate(input=prompt.encode("utf-8"), timeout=limit)
@@ -682,25 +686,22 @@ def detect_backends() -> Dict[str, Optional[str]]:
 
 
 def resolve_backend(choice: Optional[str] = None) -> Optional[Tuple[str, str]]:
-    """설정에서 고른 번역 CLI의 (이름, 실행 파일). auto면 설치된 것 중 agy → Claude Code → Codex 순. 못 찾으면 None."""
+    """설정에서 고른 번역 CLI의 (이름, 실행 파일). auto면 설치된 것 중 agy → Claude Code → Codex 순으로 고르되, 로그인되지
+    않은 것으로 확인된 CLI는 뒤로 미룬다. 못 찾으면 None."""
     choice = choice or config.TRANSLATION_BACKEND
-    for backend in (config.TRANSLATION_BACKENDS if choice == "auto" else (choice,)):
-        executable = find_executable(backend) if backend in _FINDERS else None
-        if executable:
-            return backend, executable
-    return None
+    names = config.TRANSLATION_BACKENDS if choice == "auto" else (choice,)
+    installed = [(name, find_executable(name)) for name in names if name in _FINDERS]
+    installed = [found for found in installed if found[1]]
+    return next((found for found in installed if login_state(*found) is not False), installed[0] if installed else None)
 
 
 def missing_backend_message(choice: Optional[str] = None) -> str:
+    """번역 CLI가 없을 때의 안내 — 설치와 로그인은 설정의 ‘번역’에서 한다."""
     choice = choice or config.TRANSLATION_BACKEND
-    if choice == "antigravity":
-        return ("Antigravity CLI(agy)를 찾지 못했습니다. 설치한 뒤 터미널에서 agy를 한 번 실행해 로그인하세요. "
-                "다른 곳에 설치했다면 설정의 'Antigravity CLI 위치'에 경로를 입력하세요.")
     if choice in BACKEND_LABELS:
-        return (f"설정에서 고른 {BACKEND_LABELS[choice]}를 찾지 못했습니다. 설치한 뒤 터미널에서 한 번 실행해 "
-                "로그인하거나, 설정에서 다른 번역 AI를 고르세요.")
-    return ("번역에 쓸 AI(Antigravity CLI·Claude Code·Codex CLI)를 찾지 못했습니다. 하나를 설치한 뒤 "
-            "터미널에서 한 번 실행해 로그인하세요.")
+        return (f"설정에서 고른 {BACKEND_LABELS[choice]}가 이 컴퓨터에 없습니다. 설정의 ‘번역’에서 설치하거나 다른 AI를 "
+                "고르세요.")
+    return f"번역에 쓸 AI가 없습니다. 설정의 ‘번역’에서 {' · '.join(BACKEND_SERVICES.values())} 가운데 하나를 연결하세요."
 
 
 def create_session(backend: str, executable: str, system_prompt: str, model: str = "", effort: str = "",
@@ -714,6 +715,7 @@ _CLAUDE_MODEL_ALIASES = (("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonne
 _OPTIONS_TTL_SEC = 1800
 _options_cache: Dict[Tuple[str, str], Tuple[float, dict]] = {}
 _options_lock = threading.Lock()
+_listing = {backend: threading.Lock() for backend in config.TRANSLATION_BACKENDS}  # 같은 목록 명령을 겹쳐 실행하지 않게
 
 
 def _agy_models(executable: str) -> List[dict]:
@@ -747,20 +749,35 @@ def _codex_models(executable: str) -> List[dict]:
     return models
 
 
-def backend_options(backend: str, executable: Optional[str] = None) -> dict:
+def _cached_options(key: Tuple[str, str]) -> Optional[dict]:
+    with _options_lock:
+        hit = _options_cache.get(key)
+        return hit[1] if hit and time.time() < hit[0] else None
+
+
+def backend_options(backend: str, executable: Optional[str] = None, wait: bool = True) -> Optional[dict]:
     """고를 수 있는 모델과 생각 깊이 — {"models": [{"id", "label"[, "efforts"]}], "efforts": [...]}.
 
     models의 첫 항목(id "")은 CLI 기본 모델이다. 모델 목록은 CLI가 알려 주는 것(agy models, codex debug models)이고,
     목록 명령이 없는 Claude Code는 도움말에 적힌 별칭만 둔다. 모델에 efforts가 있으면 그 모델은 그 값만 받는다
     (빈 목록 = 이름에 수준이 붙어 생각 깊이를 따로 주지 않는 모델). efforts는 기본 모델이 받는 값 — Codex는 목록의
-    모든 모델이 받는 값이다. 목록은 잠시 기억해 둔다 (명령마다 몇 초 걸린다).
+    모든 모델이 받는 값이다. 목록은 잠시 기억해 둔다 (명령마다 몇 초 걸린다). wait가 False면 명령을 실행해야 하는
+    목록은 기다리지 않고 None.
     """
     executable = executable or find_executable(backend)
     key = (backend, executable or "")
-    with _options_lock:
-        hit = _options_cache.get(key)
-        if hit and time.time() < hit[0]:
-            return hit[1]
+    options = _cached_options(key)
+    if options is not None:
+        return options
+    if not wait and executable and backend != "claude":
+        return None
+    with _listing[backend]:
+        return _cached_options(key) or _read_options(key)
+
+
+def _read_options(key: Tuple[str, str]) -> dict:
+    """CLI에 모델 목록을 물어 기억해 둔다."""
+    backend, executable = key
     options = {"models": [{"id": "", "label": "기본"}], "efforts": list(config.TRANSLATION_EFFORT_LEVELS[backend])}
     keep = _OPTIONS_TTL_SEC
     try:

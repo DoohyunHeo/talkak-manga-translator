@@ -15,6 +15,8 @@ import threading
 import time
 from typing import Dict, List, Optional
 
+from src import edited_pages
+from src.checkpoint import META_FILENAME
 from src.data_models import TranslationStatus
 from src.serialization import load_page_data_json
 from src.utils import list_page_images, natural_key, read_json_to_rewrite, replace_file
@@ -25,7 +27,9 @@ FOLDER_NAME_MAX = 60
 # 폴더를 건너 옮기는 동안 받는 쪽에 잠깐 두는 이름의 꼬리
 MOVING_SUFFIX = ".옮기는중"
 _FORBIDDEN_NAME_CHARS = '<>:"/\\|?*'
+READING_FILENAME = "reading.json"  # 결과 폴더에 두는 읽기 기록 — {"page": 마지막으로 읽던 쪽}
 _lock = threading.Lock()
+_reading_lock = threading.Lock()
 _moving = set()  # 폴더를 옮기는 중인 책 번호 — 옮기는 동안에는 번역하거나 고치지 않는다
 
 
@@ -63,11 +67,17 @@ def _has_pages(folder: str) -> bool:
         return False
 
 
+def is_result_dir(folder: str) -> bool:
+    """번역 결과가 든 폴더인지 — 진행 기록이 있으면 원고로 받지 않는다."""
+    return os.path.isfile(os.path.join(folder, META_FILENAME))
+
+
 def child_book_dirs(parent_dir: str) -> List[str]:
-    """상위 폴더 바로 아래에서 만화 그림이 든 폴더 (이름의 숫자 순). 결과 폴더('<이름>_번역')는 뺀다."""
+    """상위 폴더 바로 아래에서 만화 그림이 든 폴더 (이름의 숫자 순). 결과 폴더('<이름>_번역'이나 진행 기록이 있는 폴더)는 뺀다."""
     parent = _normalize(parent_dir)
     found = [entry.path for entry in os.scandir(parent)
-             if entry.is_dir() and not entry.name.endswith(OUTPUT_SUFFIX) and _has_pages(entry.path)]
+             if entry.is_dir() and not entry.name.endswith(OUTPUT_SUFFIX) and not is_result_dir(entry.path)
+             and _has_pages(entry.path)]
     return sorted(found, key=lambda path: natural_key(os.path.basename(path)))
 
 
@@ -150,6 +160,12 @@ def books_by_id() -> Dict[str, dict]:
 
 def get_book(book_id: str) -> Optional[dict]:
     return next((b for b in list_books() if b["id"] == book_id), None)
+
+
+def check_readable():
+    """책장 기록을 읽을 수 있는지 본다 — 못 읽으면 LibraryError. 읽지 못한 책장을 빈 책장으로 여기지 않게."""
+    with _lock:
+        _load_to_edit()
 
 
 def _put(books: List[dict], input_dir: str, was: Optional[dict] = None) -> dict:
@@ -362,38 +378,79 @@ def bring_books(folder_id: str, sources: List[str]) -> Optional[dict]:
 
 def _meta(output_dir: str) -> dict:
     try:
-        with open(os.path.join(output_dir, "checkpoint_meta.json"), encoding="utf-8") as f:
+        with open(os.path.join(output_dir, META_FILENAME), encoding="utf-8") as f:
             return json.load(f)
     except (OSError, ValueError):
         return {}
 
 
+def last_read(output_dir: str) -> Optional[str]:
+    """마지막으로 읽던 쪽 이름 — 읽은 적이 없거나 기록을 읽지 못하면 None."""
+    try:
+        with open(os.path.join(output_dir, READING_FILENAME), encoding="utf-8") as f:
+            return str(json.load(f)["page"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def remember_reading(book: dict, name: str):
+    """읽던 쪽을 결과 폴더에 적는다 — 책을 옮겨도 따라간다. 아직 번역하지 않아 결과 폴더가 없으면 적지 않는다."""
+    if not os.path.isdir(book["output_dir"]) or is_moving(book["id"]):
+        return
+    path = os.path.join(book["output_dir"], READING_FILENAME)
+    with _reading_lock:
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump({"page": name}, f, ensure_ascii=False)
+        replace_file(path + ".tmp", path)
+
+
+def page_names(book: dict, typeset=None) -> List[str]:
+    """책의 쪽 이름 — 원고 폴더의 그림. 원고 폴더를 찾지 못하면 결과 폴더에 완성해 둔 쪽 — 원고가 없어도 읽을 수 있게.
+    typeset은 완성한 쪽의 이름을 이미 알 때 준다."""
+    if os.path.isdir(book["input_dir"]):
+        return [os.path.basename(path) for path in list_page_images(book["input_dir"])]
+    if typeset is None:
+        typeset = _meta(book["output_dir"]).get("pass2_completed_pages") or []
+    return sorted((name for name in set(typeset) if os.path.isfile(os.path.join(book["output_dir"], name))), key=natural_key)
+
+
+def pages_to_redraw(book: dict) -> List[str]:
+    """대사를 고쳤지만 아직 그림에 들어가지 않은 쪽 (원고 폴더에 있는 쪽만, 쪽 순서대로)."""
+    edited = edited_pages.read(book["output_dir"])
+    return [name for name in map(os.path.basename, list_page_images(book["input_dir"])) if name in edited] if edited else []
+
+
 def book_state(book: dict) -> dict:
-    """책의 지금 상태 — 쪽 목록과 번역·식자 진행, 번역 못 한 대사 수."""
+    """책의 지금 상태 — 쪽 목록과 번역·식자 진행, 고친 대사가 아직 그림에 들어가지 않은 쪽. failed_lines는 요청했지만
+    번역을 받지 못한 대사 수다 — 멈춰서 아직 요청하지 않은 대사는 세지 않는다."""
     input_dir, output_dir = book["input_dir"], book["output_dir"]
-    page_paths = list_page_images(input_dir)
-    names = [os.path.basename(p) for p in page_paths]
     meta = _meta(output_dir)
     typeset = set(meta.get("pass2_completed_pages") or [])
+    names = page_names(book, typeset)
     json_path = os.path.join(output_dir, "translation_data.json")
-    translated_pages, failed_lines, pending_lines, lines = set(), 0, 0, 0
+    translated_pages, failed, lines = set(), {}, 0
     if os.path.exists(json_path):
         try:
+            present = set(names)
             for page in load_page_data_json(json_path):
+                if page.source_page not in present:  # 원고 폴더에서 빠진 쪽의 번역도 대사집에는 남아 있다
+                    continue
                 elements = page.text_elements()
                 lines += len(elements)
-                failed_lines += sum(e.translation_status == TranslationStatus.FAILED for e in elements)
-                pending_lines += sum(e.translation_status == TranslationStatus.PENDING for e in elements)
+                failed[page.source_page] = sum(e.translation_status == TranslationStatus.FAILED for e in elements)
                 if page.is_translated:
                     translated_pages.add(page.source_page)
         except (OSError, ValueError, KeyError, TypeError):
             pass
-    pages = []
+    pages, edited = [], edited_pages.read(output_dir)
     for name in names:
         done = name in typeset and os.path.exists(os.path.join(output_dir, name))
         # 쪽 그림 버전은 수정 시각(1/1000초) — 같은 초에 다시 써도 주소가 바뀌어 화면이 옛 그림을 붙들지 않는다
         pages.append({"name": name, "typeset": done, "translated": name in translated_pages,
-                      "version": os.stat(os.path.join(output_dir, name)).st_mtime_ns // 1_000_000 if done else 0})
+                      "failed_lines": failed.get(name, 0),
+                      "version": os.stat(os.path.join(output_dir, name)).st_mtime_ns // 1_000_000 if done else 0,
+                      # 이 그림에 아직 들어가지 않은 고침을 저장한 시각 (초, 없으면 0)
+                      "edited_at": edited.get(name, 0) / 1e9 if done else 0})
     typeset_count = sum(p["typeset"] for p in pages)
     if not os.path.isdir(input_dir):
         status = "missing"
@@ -401,7 +458,7 @@ def book_state(book: dict) -> dict:
         status = "new"
     elif names and typeset_count == len(names):
         status = "done"
-    elif failed_lines or pending_lines:
+    elif any(failed.values()):
         status = "needs_retry"
     else:
         status = "partial"
@@ -416,8 +473,10 @@ def book_state(book: dict) -> dict:
         "typeset_count": typeset_count,
         "translated_count": len(translated_pages),
         "line_count": lines,
-        "failed_lines": failed_lines + pending_lines,
+        "failed_lines": sum(failed.values()),
+        "edited_count": sum(p["edited_at"] > 0 for p in pages),
         "pages": pages,
+        "last_read": last_read(output_dir),
         "cover": next((p["name"] for p in pages if p["typeset"]), names[0] if names else None),
         # 표지로 쓰는 쪽의 그림 버전 — 그 쪽을 다시 쓰면 책장의 표지도 새 그림으로 바뀐다 (아직 쓴 쪽이 없으면 0)
         "cover_version": next((p["version"] for p in pages if p["typeset"]), 0),

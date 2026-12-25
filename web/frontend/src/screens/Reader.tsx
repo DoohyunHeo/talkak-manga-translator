@@ -6,21 +6,26 @@ import {
   type Book,
   type DictionaryAdd,
   type DictionaryGuess,
-  type Job,
   type Line,
   type LineEdit,
+  type PageInfo,
   type PageLines,
 } from '../api'
 import { useApp } from '../App'
+import { awaitsRedraw, unfinishedReason } from '../bookStatus'
 import { ConfirmDialog } from '../ConfirmDialog'
 import { useDocumentTitle, useFocusTrap, useNavigationGuard } from '../hooks'
-import { ChevronLeft, ChevronRight, CloseIcon, EditIcon, FilmIcon } from '../icons'
+import { ChevronDown, ChevronLeft, ChevronRight, CloseIcon, EditIcon, FilmIcon, MinusIcon, PlusIcon } from '../icons'
+import { MoreMenu } from '../MoreMenu'
+import { useZoom, type Zoom } from '../zoom'
 
 type Props = {
   book: Book
   index: number
   fresh: Map<string, number>
+  next: { title: string; readable: boolean; open: () => void } | null // 같은 폴더의 다음 권 — readable은 완성한 쪽이 있는지
   onIndex: (index: number) => void
+  onRefresh: () => Promise<void> // 책 상태를 다시 받는다
   onClose: () => void
 }
 
@@ -30,6 +35,13 @@ const MODES: { id: Mode; label: string }[] = [
   { id: 'translated', label: '번역' },
   { id: 'original', label: '원본' },
   { id: 'both', label: '나란히' },
+]
+/** 쪽 크기 — 0 키는 쪽 전체 보기. */
+const FITS: { id: Zoom; label: string; short: string }[] = [
+  { id: 'page', label: '쪽 전체 보기', short: '전체' },
+  { id: 'width', label: '폭에 맞춤', short: '폭' },
+  { id: 'height', label: '높이에 맞춤', short: '높이' },
+  { id: 1, label: '원래 크기 (100%)', short: '100%' },
 ]
 const MODE_KEY = 'reader.mode'
 const STRIP_KEY = 'reader.strip'
@@ -143,130 +155,74 @@ function editOf(line: Line, draft: Draft, page: PageLines): LineEdit | string {
   return edit
 }
 
-type RetypesetTicket = { bookId: string; startedAt: number; pages: string[] }
-type RetypesetOutcome = { kind: 'written'; at: number } | { kind: 'failed'; message: string } | { kind: 'unconfirmed' }
+/** 저장 요청 하나 — 응답이 올 때까지 다른 쪽으로 넘기거나 또 저장하지 않는다. */
+type SaveRequest = { name: string; index: number; controller: AbortController; timer: number }
 
-function samePages(pages: string[], expected: string[]) {
-  return pages.length === expected.length && new Set(pages).size === pages.length && new Set(expected).size === expected.length &&
-    expected.every((name) => pages.includes(name))
-}
-
-function retypesetTicket(job: Job | null | undefined, bookId: string, name: string, previous: Job | null, expected: string[]): RetypesetTicket | null {
-  if (!job || job.book_id !== bookId || job.mode !== 'retypeset' || !Number.isFinite(job.started_at) ||
-      job.started_at <= 0 || !Array.isArray(job.pages) || !job.pages.includes(name) || !samePages(job.pages, expected) ||
-      (previous && job.started_at <= previous.started_at)) return null
-  return { bookId, startedAt: job.started_at, pages: [...job.pages] }
-}
-
-function matchesRetypeset(ticket: RetypesetTicket, job: Job | null | undefined): job is Job {
-  return !!job && job.book_id === ticket.bookId && job.mode === 'retypeset' && job.started_at === ticket.startedAt &&
-    Array.isArray(job.pages) && samePages(job.pages, ticket.pages)
-}
-
-function retypesetOutcome(ticket: RetypesetTicket, job: Job | null | undefined, name: string): RetypesetOutcome | null {
-  if (!matchesRetypeset(ticket, job) || !ticket.pages.includes(name)) return null
-  // 작업이 끝났다는 것만으로는 모자란다 — 옛 그림이 남아 있을 뿐일 수 있어 이 쪽을 쓴 시각을 본다
-  let writtenAt = 0
-  for (const receipt of Array.isArray(job.done_pages) ? job.done_pages : []) {
-    if (receipt?.name === name && Number.isFinite(receipt.at) && receipt.at >= ticket.startedAt) {
-      writtenAt = Math.max(writtenAt, receipt.at)
-    }
-  }
-  if (writtenAt) return { kind: 'written', at: writtenAt }
-  if (job.status === 'done') return { kind: 'unconfirmed' }
-  if (job.status === 'stopped' || job.status === 'error' || job.status === 'incomplete') {
-    return { kind: 'failed', message: job.message }
-  }
-  return null
-}
-
-type ReaderVisit = { key: string }
-type ReaderRequest = {
-  visit: ReaderVisit
-  name: string
-  index: number
-  bookId: string
-  fileVersion: number
-  phase: 'saving' | 'rendering'
-  ticket: RetypesetTicket | null
-  controller: AbortController
-  timer: number
-}
-
-const START_TIMEOUT = 30_000
-const RENDER_TIMEOUT = 90_000
-const REFRESH_TIMEOUT = 4_000
+const SAVE_TIMEOUT = 30_000
+const NO_PAGES: PageInfo[] = []
 
 /** 읽기 — 어두운 바탕에 쪽(또는 원본과 나란히), 아래 쪽 띠, 오른쪽 대사 목록에서 번역을 고친다. */
-export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
-  const { job, toast } = useApp()
-  const pages = book.pages ?? []
+export function Reader({ book, index, fresh, next, onIndex, onRefresh, onClose }: Props) {
+  const { work, job, catchUp, toast } = useApp()
+  const pages = book.pages ?? NO_PAGES
   const page = pages[index]
   const [mode, setMode] = useState<Mode>(loadMode)
   const [strip, setStrip] = useState(loadStrip)
   const [panel, setPanel] = useState(false)
   const [ratio, setRatio] = useState(0.707)
+  const [natural, setNatural] = useState(0) // 쪽 그림의 원래 폭 (px, 아직 모르면 0)
   const [lineState, setLines] = useState<{ bookId: string; data: PageLines } | null>(null)
   const lines = lineState?.bookId === book.id ? lineState.data : null
   const [edits, setEdits] = useState<Record<string, LineEdit>>({})
-  // 저장해 이 쪽을 다시 쓰는 동안의 고침 — 새 그림이 올 때까지 미리 보기를 그대로 둔다
-  const [applying, setApplying] = useState<Record<string, LineEdit>>({})
+  // 저장했지만 아직 그림에 들어가지 않은 고침 {쪽: 고침} — 새 그림이 올 때까지 쪽 위에 미리 보인다
+  const [saved, setSaved] = useState<Record<string, Record<string, LineEdit>>>({})
   const [openId, setOpenId] = useState<string | null>(null)
   const [draft, setDraft] = useState<Draft | null>(null)
   const [draftError, setDraftError] = useState('')
-  const request = useRef<ReaderRequest | null>(null)
-  const [activity, setActivity] = useState<{ key: string; phase: ReaderRequest['phase'] } | null>(null)
-  const [renderNeeded, setRenderNeeded] = useState<Set<string>>(() => new Set())
-  const [receiptVersions, setReceiptVersions] = useState<Map<string, number>>(() => new Map())
-  const [fileVersions, setFileVersions] = useState<Map<string, number>>(() => new Map())
-  const [expiredSnapshot, setExpiredSnapshot] = useState<{ ticket: RetypesetTicket; version: number } | null>(null)
-  const visit = useRef<ReaderVisit | null>(null)
-  const probe = useRef<AbortController | null>(null)
+  const request = useRef<SaveRequest | null>(null)
+  const [saving, setSaving] = useState(false)
+  // 다시 쓰기를 기다리는 쪽 — 이 화면에서 저장한 것만. 새 그림이 오거나 실패하면 알리고 뺀다
+  const [awaited, setAwaited] = useState<Map<string, number>>(() => new Map())
+  const visit = useRef<object | null>(null)
   const loadSequence = useRef(0)
   const lineLoadAbort = useRef<AbortController | null>(null)
-  const latestJob = useRef(job)
   const [leave, setLeave] = useState<null | (() => void)>(null)
-  const closeRef = useRef<HTMLButtonElement>(null)
+  const [endedAt, setEndedAt] = useState<string | null>(null) // 마지막 쪽에서 더 넘기려 해 다음 권을 안내하는 중 (그 쪽 이름)
+  const stageRef = useRef<HTMLDivElement>(null)
   const rootRef = useRef<HTMLDivElement>(null)
   const stripRef = useRef<HTMLElement>(null)
   const listRef = useRef<HTMLOListElement>(null)
   useFocusTrap(rootRef, !leave) // 확인 창이 떠 있는 동안은 그 창이 초점을 맡는다
   useDocumentTitle(page ? `${index + 1}쪽 — ${book.title}` : book.title)
   const name = page?.name ?? ''
-  const pageKey = JSON.stringify([book.id, name])
-  const busy = activity?.key === pageKey ? activity.phase : ''
-  const needsRender = renderNeeded.has(pageKey)
-  const receiptVersion = receiptVersions.get(pageKey)
-  const fileVersion = Math.max(page?.version ?? 0, fileVersions.get(pageKey) ?? 0)
-  const eventVersion = Math.max(fresh.get(name) ?? 0, receiptVersion ?? 0)
-  const typeset = !!page && (page.typeset || fileVersion > 0 || eventVersion > 0)
-  // 파일 버전은 1/1000초, 작업이 알리는 쪽 시각은 초
-  const version = receiptVersion !== undefined || fileVersions.has(pageKey)
-    ? (eventVersion * 1000 > fileVersion ? eventVersion : fileVersion)
-    : fresh.get(name) ?? fileVersion
+  const zoom = useZoom(stageRef, name, natural, ratio)
+  const typeset = !!page && (page.typeset || fresh.has(name))
+  const noSource = book.status === 'missing' // 원고 폴더를 찾지 못해 번역본만 있다 — 다시 쓸 수 없으므로 고치지도 않는다
+  const version = fresh.get(name) ?? page?.version ?? 0
   const pending = Object.keys(edits).length
-  const bookBusy = job?.status === 'running' && job.book_id === book.id &&
-    !(expiredSnapshot && matchesRetypeset(expiredSnapshot.ticket, job) && expiredSnapshot.version === job.version)
+  const mine = job?.book_id === book.id ? job : null
+  const running = mine?.status === 'running'
+  // 번역하는 동안에는 번역이 새로 쓰이므로 고칠 수 없다. 글자만 다시 쓰는 동안에는 번역이 그대로라 고칠 수 있다
+  const locked = running && mine.mode !== 'retypeset'
+  const waiting = work.queue.some((item) => item.book_id === book.id && (item.mode === 'edited' || !work.paused))
+  const queued = job?.status === 'running' && waiting // 지금 작업이 끝나면 고친 쪽을 다시 쓴다
+  const edited = !!page && awaitsRedraw(page, mine)
+  const redrawing = running && mine.pages.includes(name) && !fresh.has(name)
   // 받아 둔 대사는 지금 쪽의 것일 때만 쓴다 — 쪽을 넘긴 직후에는 앞 쪽의 대사가 남아 있다
   const pageLines = lines && lines.page === name ? lines : null
   // 고치기 단추와 칸은 새 쪽의 대사를 받는 동안에도 앞 쪽 것으로 짐작해 그대로 둔다 — 넘길 때마다 닫혔다 열리지 않게
-  const canEdit = typeset && !!lines?.has_page && !bookBusy
-  const view: Mode = typeset ? mode : 'original'
-  useLayoutEffect(() => { latestJob.current = job }, [job])
+  const canEdit = typeset && !!lines?.has_page && !locked && !noSource
+  const view: Mode = noSource ? 'translated' : typeset ? mode : 'original'
 
   useLayoutEffect(() => {
-    const entered = { key: pageKey }
+    const entered = {}
     visit.current = entered
     return () => {
-      if (visit.current === entered) {
-        visit.current = null
-        const previous = lineLoadAbort.current
-        lineLoadAbort.current = null
-        previous?.abort()
-      }
-      probe.current?.abort()
+      if (visit.current === entered) visit.current = null
+      lineLoadAbort.current?.abort()
+      lineLoadAbort.current = null
     }
-  }, [pageKey])
+  }, [book.id, name])
 
   useLayoutEffect(() => () => {
     const active = request.current
@@ -277,14 +233,14 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
     }
   }, [])
 
-  // 쪽 틀의 가로세로 비 — 대사집의 그림 크기나 받은 그림에서. 거의 같으면 그대로 두어 틀이 떨리지 않게 한다
+  // 쪽 틀의 가로세로 비 — 서버가 준 그림 크기나 받은 그림에서. 거의 같으면 그대로 두어 틀이 떨리지 않게 한다
   const fitRatio = useCallback((width: number, height: number) => {
     if (width > 0 && height > 0) setRatio((current) => (Math.abs(current - width / height) < 0.005 ? current : width / height))
   }, [])
 
   const loadLines = useCallback(async () => {
     const entered = visit.current
-    if (!name || entered?.key !== pageKey) return
+    if (!name || !entered || noSource) return
     const sequence = ++loadSequence.current
     const controller = new AbortController()
     const previous = lineLoadAbort.current
@@ -296,6 +252,7 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
       if (!current() || data.page !== name) return
       setLines({ bookId: book.id, data })
       fitRatio(data.size[0], data.size[1])
+      setNatural(data.size[0])
     } catch (error) {
       if (current() && (error as Error | null)?.name !== 'AbortError') {
         setLines((before) => (before?.bookId === book.id && before.data.page === name ? before : null))
@@ -303,104 +260,55 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
     } finally {
       if (lineLoadAbort.current === controller) lineLoadAbort.current = null
     }
-  }, [book.id, name, pageKey, fitRatio])
+  }, [book.id, name, noSource, fitRatio])
 
   useEffect(() => {
     setEdits({})
-    setApplying({})
     setOpenId(null)
+    setEndedAt(null)
     loadLines()
   }, [loadLines])
 
-  const markRenderNeeded = useCallback((key: string, needed: boolean) => {
-    setRenderNeeded((before) => {
-      if (before.has(key) === needed) return before
-      const after = new Set(before)
-      if (needed) after.add(key)
-      else after.delete(key)
-      return after
-    })
-  }, [])
-
-  const endRequest = useCallback((target: ReaderRequest) => {
+  const endRequest = useCallback((target: SaveRequest) => {
     if (request.current !== target) return false
     request.current = null
     window.clearTimeout(target.timer)
-    setActivity(null)
-    if (visit.current?.key === target.visit.key) setApplying({})
+    setSaving(false)
     return true
   }, [])
 
-  const refreshUnconfirmed = useCallback(async (target: ReaderRequest) => {
-    if (visit.current !== target.visit) return
-    const controller = new AbortController()
-    probe.current?.abort()
-    probe.current = controller
-    const timer = window.setTimeout(() => controller.abort(), REFRESH_TIMEOUT)
-    try {
-      const state = await api<Book>(`/api/books/${target.bookId}`, { signal: controller.signal, cache: 'no-store' })
-      if (controller.signal.aborted || visit.current !== target.visit || state.id !== target.bookId) return
-      const result = state.pages?.find((p) => p.name === target.name)
-      if (result?.typeset && Number.isFinite(result.version) && result.version > target.fileVersion) {
-        // 더 새 그림이면 보여 주되, 다른 작업이 쓴 것일 수 있어 다시 쓰기가 끝난 것으로 보지는 않는다
-        setFileVersions((before) =>
-          new Map(before).set(target.visit.key, Math.max(before.get(target.visit.key) ?? 0, result.version)))
-      }
-    } catch {
-      // 대체 조회에 실패했다면 작업 완료로 보지 않고 화면을 그대로 둔다.
-    } finally {
-      window.clearTimeout(timer)
-      if (probe.current === controller) probe.current = null
-    }
-  }, [])
-
-  const settleRender = useCallback((target: ReaderRequest, outcome: RetypesetOutcome) => {
-    if (!endRequest(target)) return
-    const current = latestJob.current
-    if (outcome.kind === 'unconfirmed' && target.ticket && matchesRetypeset(target.ticket, current) && current.status === 'running') {
-      // 화면의 기다림만 끝낸다 — 서버 작업은 그대로이고, 새 진행이 오면 다시 보인다
-      setExpiredSnapshot({ ticket: target.ticket, version: current.version })
-    }
-    if (outcome.kind === 'written') {
-      markRenderNeeded(target.visit.key, false)
-      setReceiptVersions((before) =>
-        new Map(before).set(target.visit.key, Math.max(before.get(target.visit.key) ?? 0, outcome.at)))
-    }
-    if (visit.current?.key === target.visit.key) loadLines()
-    if (visit.current !== target.visit) return
-    if (outcome.kind === 'written') {
-      toast(`${target.index + 1}쪽을 다시 썼습니다.`)
-    } else if (outcome.kind === 'failed') {
-      toast(outcome.message || `${target.index + 1}쪽을 다시 쓰지 못했습니다.`, 'error')
-    } else {
-      toast(`${target.index + 1}쪽의 새 그림이 저장됐는지 확인하지 못했습니다.`, 'error')
-      void refreshUnconfirmed(target)
-    }
-  }, [endRequest, loadLines, markRenderNeeded, refreshUnconfirmed, toast])
-
-  // 여러 쪽을 다시 쓰면 이 쪽 차례가 늦게 올 수 있다 — 진행이 오는 동안은 계속 기다리고, 소식이 끊긴 뒤부터 시간을 잰다
-  const waitForRender = useCallback((target: ReaderRequest) => {
-    window.clearTimeout(target.timer)
-    target.timer = window.setTimeout(() => settleRender(target, { kind: 'unconfirmed' }), RENDER_TIMEOUT)
-  }, [settleRender])
-
+  // 다시 쓰기를 기다리던 쪽이 새로 그려졌는지, 쓰지 못하고 끝났는지 — 다른 쪽을 보고 있어도 알린다
   useEffect(() => {
-    const target = request.current
-    if (target?.phase !== 'rendering' || !target.ticket) return
-    const outcome = retypesetOutcome(target.ticket, job, target.name)
-    if (outcome) settleRender(target, outcome)
-    else if (matchesRetypeset(target.ticket, job)) waitForRender(target)
-  }, [job, settleRender, waitForRender])
+    const settled: string[] = []
+    for (const [key, at] of awaited) {
+      const target = pages.find((p) => p.name === key)
+      if (!target || !awaitsRedraw(target, mine)) {
+        settled.push(key)
+        if (target) toast(`${at + 1}쪽을 다시 썼습니다.`)
+      } else if (mine && !running && !waiting && mine.pages.includes(key)) {
+        settled.push(key)
+        toast(`${at + 1}쪽을 다시 쓰지 못했습니다.${mine.message ? ` ${mine.message}` : ''}`, 'error')
+      }
+    }
+    if (settled.length) setAwaited((before) => new Map([...before].filter(([key]) => !settled.includes(key))))
+  }, [awaited, pages, mine, running, waiting, toast])
 
-  // 이 책의 작업이 끝났거나 이 쪽이 막 쓰였으면 대사를 다시 받는다 — 번역하는 동안 연 쪽도 끝나면 고칠 수 있게.
-  // 쪽을 넘겼을 때는 위에서 받고, 다시 쓰던 쪽은 끝났을 때 받는다
-  const settled = useRef({ name, bookBusy, typeset })
+  // 새 그림에 들어간 고침은 미리 보기에서 뺀다
+  useEffect(() => {
+    setSaved((before) => {
+      const kept = Object.entries(before).filter(([key]) => pages.some((p) => p.name === key && awaitsRedraw(p, mine)))
+      return kept.length === Object.keys(before).length ? before : Object.fromEntries(kept)
+    })
+  }, [pages, mine])
+
+  // 이 책의 번역이 끝났거나 이 쪽이 막 쓰였으면 대사를 다시 받는다 — 번역하는 동안 연 쪽도 끝나면 고칠 수 있게, 다시 쓴
+  // 쪽은 그린 크기를 새로 받게. 쪽을 넘겼을 때는 위에서 받는다
+  const settled = useRef({ name, locked, version })
   useEffect(() => {
     const before = settled.current
-    settled.current = { name, bookBusy, typeset }
-    if (before.name !== name || busy === 'rendering') return
-    if ((before.bookBusy && !bookBusy) || (!before.typeset && typeset)) loadLines()
-  }, [name, bookBusy, typeset]) // eslint-disable-line react-hooks/exhaustive-deps
+    settled.current = { name, locked, version }
+    if (before.name === name && ((before.locked && !locked) || before.version !== version)) loadLines()
+  }, [name, locked, version, loadLines])
 
   // 저장하지 않은 고침 전부 — 확인한 고침에, 열어 둔 대사에 적은 것을 얹는다. 적은 값이 올바르지 않으면 오류 글
   const openLine = pageLines?.lines.find((line) => line.id === openId) ?? null
@@ -433,6 +341,11 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
     if (openId) listRef.current?.querySelector(`[data-item="${openId}"]`)?.scrollIntoView({ block: 'nearest' })
   }, [openId])
 
+  // 목록에서 고른 대사가 확대한 쪽에서도 보이게
+  useEffect(() => {
+    if (openId) stageRef.current?.querySelector('.spot.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }, [openId])
+
   // 쪽 띠에서 지금 쪽이 가운데 오게
   useEffect(() => {
     stripRef.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: 'nearest', inline: 'center' })
@@ -440,15 +353,24 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
 
   // 쪽을 넘기거나 닫기 전에 — 저장하지 않은 고침이 있으면 먼저 묻고, 저장 요청이 오가는 잠깐은 넘기지 않는다
   const guard = useCallback((action: () => void) => {
-    if (request.current?.phase === 'saving' && request.current.visit === visit.current) return
+    if (request.current) return
     if (unsavedRef.current) setLeave(() => action)
     else action()
   }, [])
 
+  // 한 쪽 앞으로 — 마지막 쪽에서는 다음 권을 먼저 알리고, 한 번 더 넘기면 다음 권을 연다
+  const atEnd = index >= pages.length - 1
+  const ended = atEnd && endedAt === name
+  const forward = () => {
+    if (!atEnd) guard(() => onIndex(index + 1))
+    else if (ended && next?.readable) guard(next.open)
+    else setEndedAt(name)
+  }
+
   // 뒤로 가기처럼 이 화면 밖에서 주소가 바뀔 때도 똑같이 묻는다 — 버리기로 하면 가려던 주소로 간다
   useNavigationGuard(
     useCallback((target: string) => {
-      if (request.current?.phase === 'saving' && request.current.visit === visit.current) return false
+      if (request.current) return false
       if (!unsavedRef.current) return true
       setLeave(() => () => window.location.replace(target))
       return false
@@ -468,7 +390,7 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
   }, [dirty])
 
   useEffect(() => {
-    closeRef.current?.focus()
+    stageRef.current?.focus() // 화살표 키로 확대한 쪽을 바로 움직일 수 있게
     document.body.style.overflow = 'hidden'
     return () => {
       document.body.style.overflow = ''
@@ -476,24 +398,67 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
   }, [])
 
   useEffect(() => {
+    // 초점을 Tab으로 옮겨 다니는 중인지 적어 둔다 — 그때만 쪽 자리에 초점 테두리를 보이고, Space가 단추를 누른다
+    const root = rootRef.current
     const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Tab') root?.setAttribute('data-tabbed', '')
       if (e.defaultPrevented || isComposing(e) || isTyping(e.target) || leave) return
       if (e.key === 'Escape') {
         if (openId) setOpenId(null)
         else if (panel) setPanel(false)
+        else if (ended) setEndedAt(null)
         else guard(onClose)
-      } else if (!e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
-        if (e.key === 'ArrowRight' && index < pages.length - 1) guard(() => onIndex(index + 1))
-        else if (e.key === 'ArrowLeft' && index > 0) guard(() => onIndex(index - 1))
+        return
       }
+      if (e.altKey || e.ctrlKey || e.metaKey || (e.shiftKey && e.key !== '+' && e.key !== ' ')) return
+      if ([' ', 'PageDown', 'PageUp', 'Home', 'End'].includes(e.key) && e.target instanceof Element) {
+        // 고치기 칸은 그 칸을 내리고, 알림의 단추는 그대로 눌리고, Tab으로 옮겨 간 단추에서 Space는 그 단추를 누른다. 마우스로 누른 단추에 초점이 남아
+        // 있을 때는 읽기를 이어 간다
+        if (e.target.closest('.reader-panel, .menu, .toasts')) return
+        if (e.key === ' ' && e.target.closest('[data-tabbed] button')) return
+      }
+      const goForward = () => !(atEnd && e.repeat) && forward() // 누르고 있다가 다음 권까지 넘어가지 않게
+      const read = (direction: 1 | -1) => {
+        if (zoom.scrollPage(direction)) return
+        if (direction > 0) goForward()
+        else if (index > 0) {
+          guard(() => {
+            zoom.landAtEnd()
+            onIndex(index - 1)
+          })
+        }
+      }
+      const action = {
+        ArrowRight: goForward,
+        ArrowLeft: () => index > 0 && guard(() => onIndex(index - 1)),
+        ' ': () => read(e.shiftKey ? -1 : 1),
+        PageDown: () => read(1),
+        PageUp: () => read(-1),
+        Home: () => index > 0 && guard(() => onIndex(0)),
+        End: () => !atEnd && guard(() => onIndex(pages.length - 1)),
+        '+': zoom.zoomIn,
+        '=': zoom.zoomIn, // 자판에서 + 자리의 글쇠
+        '-': zoom.zoomOut,
+        '0': () => zoom.choose('page'),
+      }[e.key]
+      if (!action) return
+      e.preventDefault()
+      action()
     }
+    const onPointer = () => root?.removeAttribute('data-tabbed')
     window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [index, pages.length, onClose, onIndex, openId, panel, guard, leave])
+    window.addEventListener('pointerdown', onPointer, true)
+    return () => {
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('pointerdown', onPointer, true)
+    }
+  }) // 늘 지금 화면의 값으로 움직이게 그릴 때마다 새로 건다
 
   if (!page) return null
-  const original = pageUrl(book.id, page.name, 'original', 1600)
-  const translated = pageUrl(book.id, page.name, 'translated', 1600, version)
+  // 크게 볼 때와 원고가 없을 때는 줄이지 않은 그림을 받는다 — 브라우저가 못 여는 TIFF는 늘 줄인 그림(JPG)으로
+  const fileWidth = (zoom.sharp > 1600 || noSource) && !/\.tiff?$/i.test(name) ? 0 : 1600
+  const original = pageUrl(book.id, page.name, 'original', fileWidth)
+  const translated = pageUrl(book.id, page.name, 'translated', fileWidth, version)
   const skipped = pageLines?.lines.filter((line) => line.status !== 'translated').length ?? 0
 
   const badgeOf = (line: Line) =>
@@ -569,62 +534,47 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
     setDraftError('')
   }
 
-  const beginRequest = (): ReaderRequest | null => {
-    const entered = visit.current
-    if (entered?.key !== pageKey || request.current || bookBusy) return null
-    probe.current?.abort()
-    const target: ReaderRequest = {
-      visit: entered, bookId: book.id, name, index, fileVersion, phase: 'saving', ticket: null,
-      controller: new AbortController(), timer: 0,
-    }
-    request.current = target
-    setActivity({ key: pageKey, phase: 'saving' })
+  const beginRequest = (): SaveRequest | null => {
+    if (request.current || locked) return null
+    const target: SaveRequest = { name, index, controller: new AbortController(), timer: 0 }
     target.timer = window.setTimeout(() => {
       // 응답을 그만 기다려도 서버가 이미 저장한 것은 남는다
       target.controller.abort()
-      if (!endRequest(target) || visit.current !== entered) return
+      if (!endRequest(target)) return
       toast('요청을 확인하는 데 시간이 오래 걸립니다. 저장 상태를 확인한 뒤 다시 시도하세요.', 'error')
       loadLines()
-    }, START_TIMEOUT)
+      onRefresh()
+    }, SAVE_TIMEOUT)
+    request.current = target
+    setSaving(true)
     return target
   }
 
-  const watchRender = (target: ReaderRequest, accepted: Job | null | undefined, ticket: RetypesetTicket | null) => {
-    if (request.current !== target) return
-    if (!ticket) {
-      settleRender(target, { kind: 'unconfirmed' })
-      return
-    }
-    window.clearTimeout(target.timer)
-    target.ticket = ticket
-    target.phase = 'rendering'
-    setActivity({ key: target.visit.key, phase: 'rendering' })
-    const initial = retypesetOutcome(ticket, accepted, target.name)
-    const latest = retypesetOutcome(ticket, latestJob.current, target.name)
-    const outcome = latest?.kind === 'written' ? latest : initial?.kind === 'written' ? initial : latest ?? initial
-    if (outcome) {
-      settleRender(target, outcome)
-    } else {
-      waitForRender(target)
-    }
-  }
-
-  const send = <T,>(target: ReaderRequest, path: string, method: 'POST' | 'PUT', body: unknown = {}) =>
+  const send = <T,>(target: SaveRequest, path: string, method: 'POST' | 'PUT', body: unknown = {}) =>
     api<T>(path, { method, body: JSON.stringify(body), signal: target.controller.signal })
 
-  // 저장하고 이 쪽 다시 쓰기 — 열어 둔 대사에 적던 것도 함께 저장한다
-  const saveLines = async (target: ReaderRequest, edits: Record<string, LineEdit>, version: string) => {
-    const saved = await send<Pick<PageLines, 'version'> | null>(
-      target, `/api/books/${target.bookId}/lines/${encodeURIComponent(target.name)}`,
-      'PUT', { edits, version, compact: true })
-    if (!saved?.version) throw new Error('저장됐는지 확인하지 못했습니다. 고친 내용은 그대로 있으니 다시 저장하세요.')
-    if (request.current === target) {
-      markRenderNeeded(target.visit.key, true)
-      if (visit.current === target.visit) setEdits({})
-    }
-    return saved.version
+  // 고친 대사를 저장한다 — 저장하면 서버가 이 쪽을 '다시 그려야 하는 쪽'으로 적어 두므로, 뒤이은 요청이 실패해도 남는다
+  const saveLines = async (target: SaveRequest, changes: Record<string, LineEdit>, version: string) => {
+    const result = await send<Pick<PageLines, 'version'> | null>(
+      target, `/api/books/${book.id}/lines/${encodeURIComponent(target.name)}`,
+      'PUT', { edits: changes, version, compact: true })
+    if (!result?.version) throw new Error('저장됐는지 확인하지 못했습니다. 고친 내용은 그대로 있으니 다시 저장하세요.')
+    setSaved((before) => {
+      const merged = { ...before[target.name] }
+      for (const [id, edit] of Object.entries(changes)) merged[id] = { ...merged[id], ...edit }
+      return { ...before, [target.name]: merged }
+    })
+    setEdits({})
+    return result.version
   }
 
+  // 다시 쓰기 요청까지 받아들여진 뒤 — 책과 작업 상태를 새로 받아 화면을 맞춘 다음 저장 중 표시를 거둔다
+  const finishRequest = async (target: SaveRequest, revision: number, redraws: boolean) => {
+    await Promise.all([onRefresh(), catchUp(revision), loadLines()])
+    if (endRequest(target) && redraws) setAwaited((before) => new Map(before).set(target.name, target.index))
+  }
+
+  // 저장하고 이 쪽 다시 쓰기 — 열어 둔 대사에 적던 것도 함께 저장한다
   const saveAndRender = async () => {
     if (!pageLines) return
     if (typeof all === 'string') {
@@ -635,21 +585,16 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
     if (!target) return
     setOpenId(null)
     setEdits(all)
-    setApplying(all)
     try {
       if (Object.keys(all).length) await saveLines(target, all, pageLines.version)
-      if (request.current !== target) return
-      if (visit.current !== target.visit) {
-        endRequest(target)
-        return
-      }
-      const previous = latestJob.current
-      const accepted = await send<Job | null>(target, `/api/books/${target.bookId}/retypeset/${encodeURIComponent(target.name)}`, 'POST')
-      watchRender(target, accepted, retypesetTicket(accepted, target.bookId, target.name, previous, [target.name]))
+      const accepted = await send<{ revision: number }>(
+        target, `/api/books/${book.id}/retypeset/${encodeURIComponent(target.name)}`, 'POST')
+      await finishRequest(target, accepted.revision, true)
     } catch (e) {
-      if (!endRequest(target) || visit.current !== target.visit) return
+      if (!endRequest(target)) return
       toast((e as Error).message, 'error')
       loadLines()
+      onRefresh()
     }
   }
 
@@ -659,81 +604,70 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
     if (!pageLines || !openLine || !draft) return null
     if (typeof all === 'string') return all
     const target = beginRequest()
-    if (!target) return '다른 작업이 끝난 뒤 다시 시도하세요.'
-    const next = all
-    const saving = Object.keys(next).length > 0
-    setApplying(next)
+    if (!target) return '저장이 끝난 뒤 다시 시도하세요.'
+    const saving = Object.keys(all).length > 0
     try {
-      const current = saving ? await saveLines(target, next, pageLines.version) : pageLines.version
-      if (request.current !== target) return '저장됐는지 확인하지 못했습니다. 다시 열어 확인하세요.'
-      if (visit.current !== target.visit) {
-        endRequest(target)
-        return null
-      }
-      const extra = saving || needsRender ? [target.name] : []
-      const previous = latestJob.current
+      const current = saving ? await saveLines(target, all, pageLines.version) : pageLines.version
       const result = await send<DictionaryAdd>(target, '/api/dictionary', 'POST', {
-        ...entry, book_id: target.bookId, version: current, pages: extra,
+        ...entry, book_id: book.id, version: current, pages: saving || edited ? [target.name] : [],
       })
-      if (request.current !== target) return '사전에 저장됐는지 확인하지 못했습니다. 다시 열어 확인하세요.'
-      const expected = [...new Set([...result.pages, ...extra])]
-      const here = visit.current === target.visit
-      if (here) close()
-      const head = `사전에 추가했습니다 (${result.source} → ${result.target}).`
-      const changed = result.lines ? `이 책 대사 ${result.lines}곳을 바꿨습니다. ` : ''
-      const affectsHere = expected.includes(target.name)
-      const ticket = expected.length && !result.retypeset_error
-        ? retypesetTicket(result.job, target.bookId, affectsHere ? target.name : expected[0], previous, expected)
-        : null
-      if (affectsHere) markRenderNeeded(target.visit.key, true)
-      if (result.retypeset_error) {
-        if (here) toast(`${head} ${changed}다른 작업이 끝난 뒤 책 화면의 ‘글자만 다시 쓰기’를 누르면 그림에도 반영됩니다.`)
-      } else if (here) {
-        if (ticket && result.job?.status === 'running') {
-          toast(`${head} ${changed}${ticket.pages.length}쪽을 다시 쓰는 중입니다.`)
-        } else {
-          toast(expected.length ? `${head} ${changed}`.trim() : `${head} 다음 번역부터 적용됩니다.`)
-        }
-      }
-      if (affectsHere && !result.retypeset_error) {
-        watchRender(target, result.job, ticket)
-      } else if (endRequest(target) && visit.current?.key === target.visit.key) {
-        loadLines()
-      }
+      close()
+      const count = result.pages.length
+      toast(
+        `사전에 추가했습니다 (${result.source} → ${result.target}). ` +
+          (result.lines ? `이 책 대사 ${result.lines}곳을 바꿨습니다. ` : '') +
+          (!count ? '다음 번역부터 적용됩니다.' : job?.status === 'running' ? `지금 작업이 끝나면 ${count}쪽을 다시 씁니다.` : `${count}쪽을 다시 씁니다.`),
+      )
+      await finishRequest(target, result.revision, result.pages.includes(target.name))
       return null
     } catch (e) {
       if (!endRequest(target)) return '요청 결과를 확인하지 못했습니다. 다시 열어 확인하세요.'
-      if (visit.current === target.visit) loadLines()
+      loadLines()
+      onRefresh()
       return (e as Error).message
     }
   }
 
-  const editBar = !busy && (unsaved > 0 || needsRender) && (
+  // 다른 작업이 돌고 있으면 다시 쓰기는 그 작업 다음 차례다
+  const turn = running && mine.mode === 'retypeset' ? '지금 다시 쓰는 쪽들이 끝나면' : `‘${job?.title}’ 작업이 끝나면`
+  const busyNow = job?.status === 'running'
+  const editBar = !saving && (unsaved > 0 || (edited && !locked && !redrawing)) && (
     <div className="editbar" role="status">
       <span className="num">
         {unsaved
-          ? typing
-            ? `고친 대사 ${unsaved}개(입력 중인 대사 포함)를 저장하면 이 쪽만 다시 씁니다. 보통 몇 초 걸립니다.`
-            : `고친 대사 ${unsaved}개를 쪽 위에 미리 보여 주고 있습니다. 저장하면 이 쪽만 다시 씁니다. 보통 몇 초 걸립니다.`
-          : '번역은 저장했습니다. 이 쪽을 다시 써야 그림에 반영됩니다.'}
+          ? (typing
+              ? `고친 대사 ${unsaved}개(입력 중인 대사 포함)를 저장하면 `
+              : `고친 대사 ${unsaved}개를 쪽 위에 미리 보여 주고 있습니다. 저장하면 `) +
+            (busyNow ? `${turn} 이 쪽을 다시 씁니다.` : '이 쪽만 다시 씁니다. 보통 몇 초 걸립니다.')
+          : queued
+            ? `번역은 저장했습니다. ${turn} 이 쪽을 다시 씁니다.`
+            : '번역은 저장했습니다. 이 쪽을 다시 써야 그림에 반영됩니다.'}
       </span>
-      <div className="editbar-actions">
-        {unsaved > 0 && (
-          <button className="btn small" onClick={revert}>
-            고친 내용 버리기
+      {(unsaved > 0 || !queued) && (
+        <div className="editbar-actions">
+          {unsaved > 0 && (
+            <button className="btn small" onClick={revert}>
+              고친 내용 버리기
+            </button>
+          )}
+          <button className="btn small primary" onClick={saveAndRender}>
+            {unsaved ? '저장하고 이 쪽 다시 쓰기' : '이 쪽 다시 쓰기'}
           </button>
-        )}
-        <button className="btn small primary" onClick={saveAndRender} aria-disabled={bookBusy || activity !== null}>
-          {unsaved ? '저장하고 이 쪽 다시 쓰기' : '이 쪽 다시 쓰기'}
-        </button>
-      </div>
+        </div>
+      )}
     </div>
   )
+  // 저장했지만 아직 그림에 들어가지 않은 고침 위에 새 고침을 얹은 미리 보기
+  const savedHere = saved[name] ?? {}
+  const previewOf = (line: Line): LineEdit | null => {
+    const edit = line.id in savedHere || line.id in edits ? { ...savedHere[line.id], ...edits[line.id] } : null
+    return line.id === openId && draft && dragged ? { ...edit, translation: draft.translation, offset: draft.offset } : edit
+  }
 
   return (
     <div ref={rootRef} className="reader" role="dialog" aria-modal="true" aria-label={`${index + 1}쪽 읽기`}>
       <header className="reader-top">
-        <button className="btn ghost back" ref={closeRef} onClick={() => guard(onClose)} aria-label={`책 화면으로 — ${book.title}`}>
+        <button className="btn ghost back" onClick={() => guard(onClose)} aria-label={`책 화면으로 — ${book.title}`}>
           <ChevronLeft />
           <span className="label">{book.title}</span>
         </button>
@@ -741,7 +675,9 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
           {index + 1} / {pages.length}쪽
         </span>
         <span className="spacer" />
-        {typeset ? (
+        {noSource ? (
+          <span className="note">원고 폴더를 찾지 못해 번역본만 보입니다</span>
+        ) : typeset ? (
           <div className="seg" role="radiogroup" aria-label="보기">
             {MODES.map((m) => (
               <button key={m.id} type="button" role="radio" aria-checked={mode === m.id} onClick={() => chooseMode(m.id)}>
@@ -750,8 +686,40 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
             ))}
           </div>
         ) : (
-          <span className="note">번역본이 아직 없어 원본만 보입니다</span>
+          <span className="note">
+            번역본이 아직 없어 원본만 보입니다{!running && page && book.status !== 'new' && ` (${unfinishedReason(page)})`}
+          </span>
         )}
+        <div className="zoom" role="group" aria-label="쪽 크기">
+          <button className="btn icon" aria-label="축소" title="축소 (−)" onClick={zoom.zoomOut}>
+            <MinusIcon size={16} />
+          </button>
+          <MoreMenu
+            className="btn"
+            label={`쪽 크기 — ${FITS.find((fit) => fit.id === zoom.zoom)?.label ?? `${zoom.percent}%`}`}
+            face={
+              <>
+                <span className="num">{FITS.find((fit) => fit.id === zoom.zoom)?.short ?? `${zoom.percent}%`}</span>
+                <ChevronDown size={14} />
+              </>
+            }
+          >
+            {FITS.map((fit) => (
+              <button key={fit.id} role="menuitemradio" aria-checked={zoom.zoom === fit.id} onClick={() => zoom.choose(fit.id)}>
+                {fit.label}
+              </button>
+            ))}
+            <button className="narrow" role="menuitem" onClick={zoom.zoomIn}>
+              확대
+            </button>
+            <button className="narrow" role="menuitem" onClick={zoom.zoomOut}>
+              축소
+            </button>
+          </MoreMenu>
+          <button className="btn icon" aria-label="확대" title="확대 (+)" onClick={zoom.zoomIn}>
+            <PlusIcon size={16} />
+          </button>
+        </div>
         {canEdit && (
           <button className="btn" aria-pressed={panel} aria-label="고치기" onClick={() => (panel ? closePanel() : setPanel(true))}>
             <EditIcon />
@@ -765,11 +733,19 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
 
       <div className="reader-body">
         <div className="reader-stage">
-          <button className="turn prev" aria-label="이전 쪽" onClick={() => guard(() => onIndex(index - 1))} disabled={index === 0}>
+          <button className="turn prev" aria-label="이전 쪽" title="이전 쪽 (←)" onClick={() => guard(() => onIndex(index - 1))} disabled={index === 0}>
             <ChevronLeft size={28} />
           </button>
-          <div className="stage-view">
-            <div className={`pages ${view}`} style={{ ['--ratio' as string]: String(ratio) }}>
+          <div
+            className={`stage-view${zoom.movable ? ' pannable' : ''}`}
+            ref={stageRef}
+            tabIndex={0}
+            role="group"
+            aria-label="쪽 그림"
+            data-zoom={zoom.frame ? 'scale' : zoom.zoom}
+            {...zoom.handlers}
+          >
+            <div className={`pages ${view}`} style={{ ['--ratio' as string]: String(ratio), ['--frame' as string]: zoom.frame }}>
               {view === 'both' && (
                 <div className="frame">
                   <img src={original} alt={`${index + 1}쪽 원본`} draggable={false} />
@@ -780,29 +756,22 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
               )}
               <div className="frame">
                 <img
-                  src={original}
+                  src={noSource ? translated : original}
                   alt={view === 'translated' || view === 'both' ? '' : `${index + 1}쪽 원본`}
                   draggable={false}
-                  onLoad={(e) => fitRatio(e.currentTarget.naturalWidth, e.currentTarget.naturalHeight)}
+                  onLoad={(e) => {
+                    const { naturalWidth, naturalHeight } = e.currentTarget
+                    fitRatio(naturalWidth, naturalHeight)
+                    if (noSource || !natural) setNatural(naturalWidth) // 서버가 크기를 알려 주지 못했을 때만 — 줄인 그림일 수 있다
+                  }}
                 />
                 {view !== 'original' && <img src={translated} alt={`${index + 1}쪽 번역본`} draggable={false} />}
                 {view !== 'original' && pageLines && (
                   <div className="previews" aria-hidden="true">
-                    {pageLines.lines
-                      .filter((line) => line.id in edits || line.id in applying || (line.id === openId && dragged))
-                      .map((line) => (
-                        <Preview
-                          key={line.id}
-                          line={line}
-                          edit={
-                            line.id === openId && draft && dragged
-                              ? { ...edits[line.id], translation: draft.translation, offset: draft.offset }
-                              : (edits[line.id] ?? applying[line.id])
-                          }
-                          size={pageLines.size}
-                          original={original}
-                        />
-                      ))}
+                    {pageLines.lines.map((line) => {
+                      const edit = previewOf(line)
+                      return edit && <Preview key={line.id} line={line} edit={edit} size={pageLines.size} original={original} />
+                    })}
                   </div>
                 )}
                 {view === 'both' && (
@@ -843,9 +812,9 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
                     ))}
                   </div>
                 )}
-                {(busy || (bookBusy && job?.mode === 'retypeset' && job.pages.includes(name))) && (
+                {(saving || redrawing) && (
                   <div className="rendering" role="status">
-                    {busy === 'saving' ? '저장하는 중…' : '이 쪽을 다시 쓰는 중…'}
+                    {saving ? '저장하는 중…' : '이 쪽을 다시 쓰는 중…'}
                   </div>
                 )}
               </div>
@@ -853,16 +822,43 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
           </div>
           <button
             className="turn next"
-            aria-label="다음 쪽"
-            onClick={() => guard(() => onIndex(index + 1))}
-            disabled={index >= pages.length - 1}
+            aria-label={atEnd ? '다음 권' : '다음 쪽'}
+            title={atEnd ? undefined : '다음 쪽 (→ 또는 Space)'}
+            onClick={() => (atEnd && next?.readable ? guard(next.open) : forward())}
+            disabled={atEnd && !next}
           >
             <ChevronRight size={28} />
+            {atEnd && next && <span>다음 권</span>}
           </button>
-          {!panel && editBar && <div className="stage-foot">{editBar}</div>}
-          {bookBusy && typeset && !busy && (
-            <p className="stage-foot note">이 책을 작업하는 동안에는 고칠 수 없습니다. 끝난 뒤에 고치세요.</p>
-          )}
+          <div className="stage-foot">
+            {ended && (
+              <div className="endbar" role="status">
+                <span>
+                  <b>마지막 쪽입니다</b>
+                  {!next
+                    ? '이 폴더에는 다음 권이 없습니다.'
+                    : next.readable
+                      ? `다음 권: ${next.title}`
+                      : `다음 권: ${next.title} (아직 번역하지 않음)`}
+                </span>
+                <div className="editbar-actions">
+                  {next ? (
+                    <button className="btn small primary" onClick={() => guard(next.open)}>
+                      {next.readable ? '다음 권 읽기' : '다음 권 보기'}
+                    </button>
+                  ) : (
+                    <button className="btn small" onClick={() => guard(onClose)}>
+                      책 화면으로
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+            {!panel && editBar}
+            {locked && typeset && !saving && (
+              <p className="note">이 책을 번역하는 동안에는 고칠 수 없습니다. 끝난 뒤에 고치세요.</p>
+            )}
+          </div>
         </div>
 
         {panel && canEdit && (
@@ -907,7 +903,7 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
                         number={i + 1}
                         edit={edits[line.id]}
                         badge={badgeOf(line)}
-                        disabled={!!busy}
+                        disabled={saving}
                         onOpen={() => open(line)}
                       />
                     )}
@@ -926,12 +922,13 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
         <nav className="filmstrip" aria-label="쪽" ref={stripRef}>
           {pages.map((p, i) => {
             const done = p.typeset || fresh.has(p.name)
+            const waits = awaitsRedraw(p, mine)
             return (
               <button
                 key={p.name}
                 className={`film${done ? '' : ' pending'}`}
                 aria-current={i === index ? 'page' : undefined}
-                aria-label={`${i + 1}쪽${done ? '' : ' (번역본 없음)'}`}
+                aria-label={`${i + 1}쪽${!done ? ' (번역본 없음)' : waits ? ' (고친 대사 반영 전)' : ''}`}
                 onClick={() => i !== index && guard(() => onIndex(i))}
               >
                 <img
@@ -941,7 +938,7 @@ export function Reader({ book, index, fresh, onIndex, onClose }: Props) {
                   decoding="async"
                   draggable={false}
                 />
-                <span className="num">{i + 1}</span>
+                <span className="num">{waits ? `${i + 1} 고침` : i + 1}</span>
               </button>
             )
           })}

@@ -1,5 +1,5 @@
-import { useEffect, useState, type RefObject } from 'react'
-import type { Job } from './api'
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
+import type { Work } from './api'
 
 // 창 제목 = [작업 진행] + 지금 화면 + 이름 — 다른 창을 보고 있어도 탭·작업 표시줄에서 진행이 보이게
 let titleBase = ''
@@ -29,7 +29,11 @@ export function setTitleProgress(prefix: string) {
 
 const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
-/** 창(대화 상자)이 열려 있는 동안 Tab 초점을 그 안에 가두고, 닫히면 연 자리로 돌려놓는다. */
+const focusable = (root: ParentNode, selector = FOCUSABLE) =>
+  Array.from(root.querySelectorAll<HTMLElement>(selector)).filter((el) => el.offsetParent !== null)
+
+/** 창(대화 상자)이 열려 있는 동안 Tab 초점을 그 안에 가두고, 닫히면 연 자리로 돌려놓는다. 창 위에 뜬 알림의 단추는
+ *  창의 마지막 단추 다음에 이어 간다. */
 export function useFocusTrap(ref: RefObject<HTMLElement | null>, active = true) {
   // 닫힐 때만 연 자리로 돌려놓는다 (안에서 확인 창이 잠시 초점을 가져가도 그대로)
   useEffect(() => {
@@ -42,20 +46,21 @@ export function useFocusTrap(ref: RefObject<HTMLElement | null>, active = true) 
     if (!active) return
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Tab' || !ref.current) return
-      const items = Array.from(ref.current.querySelectorAll<HTMLElement>(FOCUSABLE)).filter((el) => el.offsetParent !== null)
+      const inside = focusable(ref.current)
+      const items = [...inside, ...focusable(document, '.toasts button')]
       if (!items.length) return
-      const first = items[0]
-      const last = items[items.length - 1]
-      if (e.shiftKey && document.activeElement === first) {
+      const at = items.indexOf(document.activeElement as HTMLElement)
+      if (at < 0) {
+        if (ref.current.contains(document.activeElement)) return
         e.preventDefault()
-        last.focus()
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault()
-        first.focus()
-      } else if (!ref.current.contains(document.activeElement)) {
-        e.preventDefault()
-        first.focus()
+        items[0].focus()
+        return
       }
+      const next = (at + (e.shiftKey ? -1 : 1) + items.length) % items.length
+      const wrapped = Math.abs(next - at) !== 1
+      if (!wrapped && at < inside.length === next < inside.length) return // 창 안에서는 브라우저가 옮긴다
+      e.preventDefault()
+      items[next].focus()
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
@@ -113,22 +118,46 @@ export const replaceRoute = (path: string) => {
   window.location.replace(`#/${path}`)
 }
 
-/** 서버가 흘려보내는 작업 상태 (SSE)와 연결 여부. 끊기면 브라우저가 알아서 다시 잇는다. */
-export function useJob(): [Job | null, boolean] {
-  const [job, setJob] = useState<Job | null>(null)
+const CATCH_UP_TIMEOUT = 3000
+const NO_WORK: Work = { job: null, queue: [], paused: '', skipped: [], revision: 0 }
+
+/** 서버가 흘려보내는 작업과 대기열 상태 (SSE). 끊기면 브라우저가 알아서 다시 잇는다.
+ * receive는 다른 요청의 답으로 받은 상태를 바로 보이고, catchUp은 서버가 알려 준 번호(revision)까지 상태를 받을 때까지 기다린다. */
+export function useWork() {
+  const [work, setWork] = useState(NO_WORK)
   const [connected, setConnected] = useState(true)
+  const received = useRef(0)
+  const waiting = useRef(new Set<{ revision: number; resolve: () => void }>())
+  const show = useCallback((state: Work) => {
+    received.current = state.revision
+    setWork({ ...state, job: state.job && { ...state.job, received_at: Date.now() } })
+    for (const entry of [...waiting.current]) {
+      if (entry.revision <= state.revision && waiting.current.delete(entry)) entry.resolve()
+    }
+  }, [])
+  const receive = useCallback((state: Work) => {
+    if (state.revision >= received.current) show(state) // 그사이 더 새 상태가 왔으면 그대로 둔다
+  }, [show])
+  const catchUp = useCallback((revision: number) => {
+    if (received.current >= revision) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      const entry = { revision, resolve }
+      waiting.current.add(entry)
+      // 연결이 끊겨 상태가 오지 않아도 화면을 붙잡아 두지 않는다
+      window.setTimeout(() => waiting.current.delete(entry) && resolve(), CATCH_UP_TIMEOUT)
+    })
+  }, [])
   useEffect(() => {
     const source = new EventSource('/api/job/events')
     source.onopen = () => setConnected(true)
     source.onerror = () => setConnected(false)
     source.onmessage = (event) => {
       setConnected(true)
-      const data = JSON.parse(event.data)
-      setJob(data && data.book_id ? ({ ...data, received_at: Date.now() } as Job) : null)
+      show(JSON.parse(event.data))
     }
     return () => source.close()
-  }, [])
-  return [job, connected]
+  }, [show])
+  return { work, connected, receive, catchUp }
 }
 
 /** 1초마다 바뀌는 지금 시각 — 새 알림 사이에도 걸린 시간을 올리려고. */

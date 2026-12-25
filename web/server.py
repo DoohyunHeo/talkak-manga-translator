@@ -4,7 +4,6 @@
 그림은 책장에 등록된 책의 원고·결과 폴더 안 쪽 그림만 내준다.
 """
 import asyncio
-import copy
 import hashlib
 import json
 import os
@@ -24,12 +23,13 @@ from fastapi.staticfiles import StaticFiles
 from src import config, translation_cli
 from src.font_family import MIDDLE_SHARE
 from src.utils import list_page_images, read_image_bgr, write_image_bgr
-from web import editor, library
-from web.jobs import jobs
+from web import ai_connect, editor, folder_dialog, library
+from web.jobs import EDITED, RUN_MODES, jobs
 from web.state import app_state
 
 DIST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
 THUMB_DIR = os.path.join(tempfile.gettempdir(), "talkak_thumbs")
+THUMB_LIMIT = 200 * 1024 * 1024  # THUMB_DIR에 남겨 둘 크기의 상한(바이트)
 # 처음 실행 때 설정 영역을 끝까지 훑어봤다는 표시 — 설정이 아니라 기록이라 config.json 밖의 빈 파일로 둔다
 REVIEWED_PATH = os.path.join(os.path.dirname(config.CONFIG_PATH), "settings_reviewed")
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -75,7 +75,9 @@ FONT_STYLES = [(style, editor.STYLE_LABELS[style], sample) for style, sample in 
 )]
 
 # 번역에 쓸 AI(번역 CLI)와 생각 깊이의 화면 이름
-TRANSLATION_CHOICE_LABELS = {"auto": "자동 (설치된 것 중에서)", **translation_cli.BACKEND_LABELS}
+TRANSLATION_CHOICE_LABELS = {"auto": "자동 (연결된 것 중에서)",
+                             **{backend: f"{service} ({translation_cli.BACKEND_LABELS[backend]})"
+                                for backend, service in translation_cli.BACKEND_SERVICES.items()}}
 EFFORT_LABELS = {"low": "빠르게", "medium": "보통", "high": "꼼꼼하게", "xhigh": "더 꼼꼼하게",
                  "max": "아주 꼼꼼하게", "ultra": "가장 꼼꼼하게"}
 # 그림을 글자로 잡은 상자 거르기 세기의 화면 이름 (config.ARTWORK_FILTER_LEVELS의 키)
@@ -85,7 +87,24 @@ BATCH_SCALE_LABELS = {100: "기본", 75: "기본의 3/4", 50: "기본의 절반"
 # 말풍선 밖 글이 자리보다 길 때 먼저 할 일의 화면 이름 (config.FREEFORM_FIT_MODES)
 FREEFORM_FIT_LABELS = {"shrink": "글자 줄이기", "widen": "자리 넓히기"}
 
+def _trim_thumbnails():
+    """화면용으로 줄여 둔 그림이 THUMB_LIMIT를 넘으면 먼저 만든 것부터 지운다 — 지운 그림은 그 쪽을 다시 볼 때 새로 만들어진다."""
+    try:
+        files = [(entry.stat(), entry.path) for entry in os.scandir(THUMB_DIR) if entry.is_file(follow_symlinks=False)]
+    except OSError:  # 아직 만든 그림이 없다
+        return
+    total = 0
+    for stat, path in sorted(files, key=lambda item: item[0].st_mtime, reverse=True):
+        total += stat.st_size
+        if total > THUMB_LIMIT:
+            try:
+                os.remove(path)
+            except OSError:  # 다른 프로그램이 열어 둔 그림은 다음에 켤 때 지운다
+                pass
+
+
 def _warm_translation_options():
+    ai_connect.check_logins()
     for backend, path in translation_cli.detect_backends().items():
         if path:
             translation_cli.backend_options(backend, path)
@@ -93,8 +112,10 @@ def _warm_translation_options():
 
 @asynccontextmanager
 async def _lifespan(_app):
+    _trim_thumbnails()  # 화면이 그림을 부르기 전에 — 내주려던 그림을 지우지 않게
     app_state.initialize_pipeline()  # 모델은 번역할 책을 넣거나 열 때 뒤에서, 늦어도 번역을 시작할 때 읽는다
-    # 설정 화면이 바로 뜨도록 번역 CLI마다 고를 수 있는 모델 목록을 뒤에서 미리 읽어 둔다 (CLI마다 몇 초)
+    jobs.restore()
+    # 로그인된 번역 CLI를 쓰고 설정에서 모델을 바로 고를 수 있게, 로그인 상태와 모델 목록을 뒤에서 미리 읽어 둔다 (몇 초)
     threading.Thread(target=_warm_translation_options, daemon=True).start()
     yield
 
@@ -108,7 +129,8 @@ async def only_this_computer(request: Request, call_next):
     origin = request.headers.get("origin")
     if host not in _LOCAL_HOSTS or (origin and urlparse(origin).hostname not in _LOCAL_HOSTS):
         return PlainTextResponse("딸깍을 실행한 컴퓨터에서만 열 수 있습니다.", status_code=403)
-    return await call_next(request)
+    with config.for_screen():
+        return await call_next(request)
 
 
 def _error(status: int, message: str):
@@ -139,8 +161,7 @@ def system():
             # 설정에서 고른(자동이면 설치된 것 중 고른) 번역 CLI — 번역 연결 여부는 이것으로 본다
             "translation_found": active is not None,
             "translation_backend": active[0] if active else None,
-            "translation_label": translation_cli.BACKEND_LABELS[active[0]] if active else None,
-            "translation_path": active[1] if active else None,
+            "translation_login": translation_cli.login_state(*active) if active else None,  # 아직 모르면 None
             "settings_reviewed": os.path.exists(REVIEWED_PATH),
             "gpu": gpu, "busy": jobs.is_running()}
 
@@ -153,49 +174,49 @@ def settings_reviewed():
     return {"settings_reviewed": True}
 
 
-def _missing_backend_message() -> str:
-    choice = config._config.TRANSLATION_BACKEND
-    if choice in translation_cli.BACKEND_LABELS:
-        return f"설정에서 고른 {translation_cli.BACKEND_LABELS[choice]}를 찾지 못했습니다. 설정에서 연결을 확인하세요."
-    return "번역에 쓸 AI(Antigravity CLI·Claude Code·Codex CLI)를 찾지 못했습니다. 설정에서 연결을 확인하세요."
+@app.get("/api/ai")
+def ai_status():
+    """번역 AI마다의 연결 상태 (web/ai_connect.status)."""
+    return ai_connect.status()
 
 
-@app.post("/api/system/login-check")
-def login_check(body: dict = Body(default={})):
-    """번역 CLI 로그인 확인 — backend를 주면 그 CLI, 없으면 지금 쓰는 CLI (번역 요청은 보내지 않는다)."""
-    backend = (body or {}).get("backend")
-    if backend is not None and backend not in config.TRANSLATION_BACKENDS:
-        _error(400, "번역에 쓸 AI 값이 올바르지 않습니다.")
-    if backend is None:
-        active = translation_cli.resolve_backend()
-        if not active:
-            return {"ok": False, "message": _missing_backend_message(), "backend": None}
-        backend = active[0]
-    ok, message = translation_cli.check_login(backend)
-    return {"ok": ok, "message": message if not ok else "로그인되어 있습니다.", "backend": backend}
+@app.post("/api/ai/check")
+def check_ai():
+    """설치된 번역 AI의 로그인 상태를 다시 확인한다 — 번역 요청은 보내지 않는다."""
+    ai_connect.check_logins()
+    return ai_connect.status()
+
+
+@app.post("/api/ai/{backend}/connect")
+def connect_ai(backend: str):
+    """번역 AI를 설치하고(없을 때) 로그인 창을 연다. 끝났는지는 /api/ai로 본다."""
+    if backend not in config.TRANSLATION_BACKENDS:
+        _error(404, "연결할 수 없는 AI입니다.")
+    try:
+        ai_connect.start(backend)
+    except ai_connect.ConnectError as e:
+        _error(409, str(e))
+    return ai_connect.status()
+
+
+@app.delete("/api/ai/connect")
+def cancel_ai():
+    ai_connect.cancel()
+    return ai_connect.status()
 
 
 @app.post("/api/dialog/folder")
 def pick_folder(body: dict = Body(default={})):
-    """이 컴퓨터의 폴더 고르기 창 — 고른 경로(취소하면 null). title은 창 제목, preload를 끄면 읽기 모델을 미리 읽지 않는다."""
+    """이 컴퓨터의 폴더 고르기 창 — 고른 경로 path(취소하면 null)와 고른 경로 모두 paths. title은 창 제목, several을 켜면
+    여러 폴더를 한 번에 고를 수 있고, preload를 끄면 읽기 모델을 미리 읽지 않는다."""
     if body.get("preload", True):
         app_state.preload_models()  # 새 책을 고르는 동안 읽기 모델을 미리 읽어 둔다
-    initial = str(body.get("initial") or "")
-    title = str(body.get("title") or "원고 폴더 고르기")[:60]
     try:
-        import tkinter as tk
-        from tkinter import filedialog
-        root = tk.Tk()
-    except Exception:  # noqa: BLE001 — 화면이 없는 환경
+        paths = folder_dialog.pick(str(body.get("title") or "원고 폴더 고르기")[:60], str(body.get("initial") or ""),
+                                   several=body.get("several") is True)
+    except folder_dialog.DialogUnavailable:
         _error(501, "폴더 고르기 창을 열 수 없습니다. 경로를 직접 입력하세요.")
-    try:
-        root.withdraw()
-        root.attributes("-topmost", True)
-        folder = filedialog.askdirectory(title=title,
-                                         initialdir=initial if os.path.isdir(initial) else os.path.expanduser("~"))
-    finally:
-        root.destroy()
-    return {"path": os.path.normpath(folder) if folder else None}
+    return {"path": paths[0] if paths else None, "paths": paths}
 
 
 # ── 설정 ──
@@ -227,12 +248,6 @@ def _horizontal_scale(style):
         return 1.0
 
 
-def _active_backend(found: dict) -> "str | None":
-    """지금 쓰는 번역 CLI — 고른 CLI, 자동이면 설치된 것 중 첫째 (못 찾으면 None)."""
-    choice = config._config.TRANSLATION_BACKEND
-    return next((b for b in (config.TRANSLATION_BACKENDS if choice == "auto" else (choice,)) if found.get(b)), None)
-
-
 def _allowed_efforts(backend: str, model: str) -> list:
     """그 모델에서 고를 수 있는 생각 깊이 (이름에 수준이 붙은 모델은 CLI 전체 값 — 저장만 하고 쓰지 않는다)."""
     options = translation_cli.backend_options(backend)
@@ -240,13 +255,15 @@ def _allowed_efforts(backend: str, model: str) -> list:
     return (entry or {}).get("efforts") or options["efforts"]
 
 
-def _translation_backends(found: dict) -> list:
-    """번역 CLI마다 설치 여부·위치와 고를 수 있는 모델·생각 깊이 (읽기 전용, 자동이 고르는 순서)."""
+def _translation_backends(found: dict, wait: bool) -> list:
+    """번역 CLI마다 설치 여부·위치와 고를 수 있는 모델·생각 깊이 (읽기 전용, 자동이 고르는 순서). wait가 False면 모델
+    목록을 아직 읽지 못한 CLI는 빈 목록에 ready를 False로 준다."""
     with ThreadPoolExecutor(max_workers=len(found)) as pool:  # 모델 목록 명령이 CLI마다 몇 초씩 걸린다
-        options = dict(zip(found, pool.map(lambda b: translation_cli.backend_options(b, found[b]), found)))
+        options = dict(zip(found, pool.map(lambda b: translation_cli.backend_options(b, found[b], wait), found)))
     return [{"id": backend, "label": translation_cli.BACKEND_LABELS[backend], "found": path is not None, "path": path,
-             "models": options[backend]["models"],
-             "efforts": [{"id": e, "label": EFFORT_LABELS.get(e, e)} for e in options[backend]["efforts"]]}
+             "ready": options[backend] is not None,
+             "models": (options[backend] or {}).get("models", []),
+             "efforts": [{"id": e, "label": EFFORT_LABELS.get(e, e)} for e in (options[backend] or {}).get("efforts", [])]}
             for backend, path in found.items()]
 
 
@@ -257,18 +274,19 @@ def _per_backend(value, what: str):
 
 
 def _settings():
-    c = config._config
+    c = config.current()
     found = translation_cli.detect_backends()
-    active = _active_backend(found)
+    active = translation_cli.resolve_backend()
     return {
         # 번역에 쓸 AI: 고른 값(auto·antigravity·claude·codex), 지금 쓰는 CLI, CLI마다 고른 모델·생각 깊이
         "translation_backend": c.TRANSLATION_BACKEND,
         "translation_choices": [{"id": k, "label": v} for k, v in TRANSLATION_CHOICE_LABELS.items()],
-        "translation_active": active,
+        "translation_active": active[0] if active else None,
         "translation_models": dict(c.TRANSLATION_MODELS),
         "translation_efforts": dict(c.TRANSLATION_EFFORTS),
         "translation_effort_default": config.DEFAULT_TRANSLATION_EFFORT,  # 읽기 전용 — 화면의 권장 표시가 따른다
-        "translation_backends": _translation_backends(found),
+        # 모델 목록은 기다리지 않는다 — 아직 못 읽은 것은 화면이 /api/settings/translation-backends로 따로 받는다
+        "translation_backends": _translation_backends(found, wait=False),
         "sessions": int(c.AGY_SESSIONS),
         "sessions_range": list(config.AGY_SESSIONS_RANGE),
         "sessions_default": config.PipelineConfig.AGY_SESSIONS,
@@ -342,13 +360,18 @@ def _settings():
         # 고를 수 있는 글꼴 파일 이름(글꼴 폴더 + Windows에 설치된 한글 글꼴)과, 설치된 글꼴의 화면 이름
         "font_files": editor.font_files(),
         "font_labels": editor.font_labels(),
-        "locked": jobs.is_running(),
     }
 
 
 @app.get("/api/settings")
 def get_settings():
     return _settings()
+
+
+@app.get("/api/settings/translation-backends")
+def get_translation_backends():
+    """번역 CLI마다 고를 수 있는 모델·생각 깊이 — 목록을 다 읽을 때까지 기다린다 (몇 초)."""
+    return {"translation_backends": _translation_backends(translation_cli.detect_backends(), wait=True)}
 
 
 _SWITCHES = {  # 화면의 켜고 끄는 설정 → config 필드
@@ -359,20 +382,18 @@ _SWITCHES = {  # 화면의 켜고 끄는 설정 → config 필드
 }
 
 
+_settings_lock = threading.Lock()  # 겹쳐 온 저장이 서로의 고침을 지우지 않게
+
+
 @app.put("/api/settings")
 def put_settings(body: dict = Body(...)):
-    if jobs.is_running():
-        _error(409, "번역하는 동안에는 설정을 바꿀 수 없습니다. 끝나거나 멈춘 뒤에 바꾸세요.")
-    c = config._config
-    before = copy.deepcopy(c.to_dict())  # 하나라도 틀리면 전부 되돌린다 — 일부만 바뀐 채 거절되지 않게
-    try:
-        _apply_settings(c, body)
-    except Exception:
-        c.update_from_dict(before)
-        c.normalize_settings()
-        raise
-    c.normalize_settings()
-    config.save()
+    """설정을 바꿔 저장한다. 작업하는 동안 바꾼 설정은 그 작업에는 쓰지 않고 다음 작업부터 쓴다."""
+    with _settings_lock:
+        chosen = config.draft()  # 사본을 고친다 — 하나라도 틀리면 아무것도 바뀌지 않는다
+        _apply_settings(chosen, body)
+        chosen.normalize_settings()
+        config.choose(chosen)
+        jobs.settings_chosen()
     return _settings()
 
 
@@ -404,7 +425,10 @@ def _apply_settings(c, body: dict):
             _error(400, f"번역 동시 진행은 {low}~{high}묶음 가운데서 고르세요.")
         c.AGY_SESSIONS = value
     if "agy_path" in body:
-        c.AGY_PATH = str(body["agy_path"] or "").strip().strip('"')
+        path = str(body["agy_path"] or "").strip().strip('"')
+        if path and path != c.AGY_PATH and not os.path.isfile(path):
+            _error(400, "그 위치에 파일이 없습니다. agy.exe까지 모두 적었는지 확인하세요.")
+        c.AGY_PATH = path
     for key, field_name in _SWITCHES.items():
         if key in body:
             if not isinstance(body[key], bool):
@@ -482,7 +506,7 @@ def _apply_settings(c, body: dict):
 def _freeform_fit(mode=None, shrink_min=None, widen_max=None):
     """말풍선 밖 글 맞춤 설정 (text_layout.FreeformFit) — 빠진 값은 지금 설정, 고를 수 없는 값이면 400."""
     from src.text_layout import FreeformFit
-    c = config._config
+    c = config.current()
     mode = c.FREEFORM_FIT_MODE if mode is None else mode
     shrink_min = c.FREEFORM_SHRINK_MIN if shrink_min is None else shrink_min
     widen_max = c.FREEFORM_WIDEN_MAX if widen_max is None else widen_max
@@ -505,7 +529,7 @@ _PREVIEW_PX = (8, 96)
 @app.post("/api/fonts/open")
 def open_font_folder():
     """글꼴 폴더를 탐색기로 연다 (없으면 만든다) — 글꼴 파일을 넣고 돌아오면 화면이 목록을 다시 읽는다."""
-    folder = os.path.abspath(config._config.FONT_DIR)
+    folder = os.path.abspath(config.current().FONT_DIR)
     os.makedirs(folder, exist_ok=True)
     _open_in_file_manager(folder)
     return {"ok": True}
@@ -573,13 +597,35 @@ def books():
             "running_book": running, "queued_books": queued}
 
 
+_ARCHIVES = (".zip", ".cbz", ".rar", ".cbr", ".7z", ".cb7")
+
+
+def _picked_folder(value) -> str:
+    """원고로 넣으려고 고른 폴더 — 폴더가 아니거나(압축 파일이면 풀라고 알린다) 번역 결과 폴더면 오류로 답한다."""
+    folder = str(value or "").strip().strip('"')
+    if not os.path.isdir(folder):
+        if folder.lower().endswith(_ARCHIVES):
+            _error(400, "압축 파일은 바로 열 수 없습니다. 압축을 푼 폴더를 넣어 주세요.")
+        if os.path.isfile(folder):
+            _error(400, "파일이 아니라 만화 그림이 든 폴더를 넣어 주세요.")
+        _error(400, "폴더를 찾지 못했습니다. 경로를 다시 확인하세요.")
+    if library.is_result_dir(folder):
+        _error(400, "번역 결과가 저장된 폴더입니다. 원고 그림이 든 폴더를 고르세요.")
+    return folder
+
+
+def _no_pages(folder: str, message: str):
+    """고른 폴더에서 만화 그림을 찾지 못했다고 답한다 — 압축 파일이 들어 있으면 풀라고 알린다."""
+    if any(name.lower().endswith(_ARCHIVES) for name in os.listdir(folder)):
+        message = "이 폴더에는 만화 그림이 없고 압축 파일이 있습니다. 압축을 푼 폴더를 넣어 주세요."
+    _error(400, message)
+
+
 @app.post("/api/books")
 def add_book(body: dict = Body(...)):
-    folder = str(body.get("input_dir") or "").strip().strip('"')
-    if not folder or not os.path.isdir(folder):
-        _error(400, "폴더를 찾지 못했습니다. 경로를 다시 확인하세요.")
+    folder = _picked_folder(body.get("input_dir"))
     if not list_page_images(folder):
-        _error(400, "이 폴더에는 만화 그림 파일(jpg, png, webp 등)이 없습니다.")
+        _no_pages(folder, "이 폴더에는 만화 그림 파일(jpg, png, webp 등)이 없습니다.")
     app_state.preload_models()
     return library.book_state(library.add_book(folder))
 
@@ -588,13 +634,11 @@ def add_book(body: dict = Body(...)):
 def add_books(body: dict = Body(...)):
     """상위 폴더 하나로 책 여러 권 — 그림이 든 하위 폴더마다 한 권 (결과는 하위 폴더마다 옆의 '_번역' 폴더).
     하위 폴더에 그림이 없고 고른 폴더에 바로 그림이 있으면 그 폴더 한 권. 파일은 제자리에 둔다."""
-    folder = str(body.get("parent_dir") or "").strip().strip('"')
-    if not folder or not os.path.isdir(folder):
-        _error(400, "폴더를 찾지 못했습니다. 경로를 다시 확인하세요.")
+    folder = _picked_folder(body.get("parent_dir"))
     folders = library.child_book_dirs(folder)
     if not folders:
         if not list_page_images(folder):
-            _error(400, "이 폴더 안에는 만화 그림이 든 폴더가 없습니다.")
+            _no_pages(folder, "이 폴더 안에는 만화 그림이 든 폴더가 없습니다.")
         folders = [folder]
     app_state.preload_models()
     return {"books": [library.book_state(library.add_book(path)) for path in folders]}
@@ -614,6 +658,7 @@ def remove_book(book_id: str):
     if _busy_with(book_id):
         _error(409, "번역 중이거나 옮기는 중인 책은 책장에서 뺄 수 없습니다.")
     library.remove_book(book_id)
+    jobs.dequeue({book_id})
     return {"ok": True}
 
 
@@ -637,7 +682,7 @@ def _bring(folder_id: str, sources: list, ids: set) -> dict:
     """원고 폴더들을 책장 폴더 안으로 옮겨 넣은 결과 — 넣은 책들의 상태와 못 넣은 책들. ids는 그 책들의 번호."""
     with library.moving(ids):  # 먼저 적어 두고 번역 중인지 본다 — 그사이 시작한 번역도 걸리게
         if _busy_book_ids() & ids:
-            _error(409, "번역 중이거나 대기 중인 책은 옮길 수 없습니다. 끝난 뒤에 옮기세요.")
+            _error(409, "번역 중이거나 대기열에 있는 책은 옮길 수 없습니다. 끝난 뒤나 대기열에서 뺀 뒤에 옮기세요.")
         try:
             result = library.bring_books(folder_id, sources)
         except library.LibraryError as error:
@@ -662,12 +707,10 @@ def import_books(folder_id: str, body: dict = Body(...)):
     """고른 폴더의 책을 이 책장 폴더 안으로 옮겨 넣는다 — 고른 폴더에 그림이 바로 있으면 그 한 권,
     책 폴더가 여러 개 든 폴더면 그 안의 책 모두. 번역 결과 폴더가 있으면 함께 옮긴다."""
     _folder_or_404(folder_id)
-    picked = str(body.get("path") or "").strip().strip('"')
-    if not picked or not os.path.isdir(picked):
-        _error(400, "폴더를 찾지 못했습니다. 경로를 다시 확인하세요.")
-    sources = library.book_dirs_in(picked)
+    folder = _picked_folder(body.get("path"))
+    sources = library.book_dirs_in(folder)
     if not sources:
-        _error(400, "이 폴더에는 만화 그림 파일도, 만화 그림이 든 폴더도 없습니다.")
+        _no_pages(folder, "이 폴더에는 만화 그림 파일도, 만화 그림이 든 폴더도 없습니다.")
     app_state.preload_models()
     return _bring(folder_id, sources, {library.book_id_for(library.output_dir_for(path)) for path in sources})
 
@@ -692,6 +735,7 @@ def remove_folder(folder_id: str):
     if running in ids:
         _error(409, "번역 중인 책이 있는 폴더는 책장에서 뺄 수 없습니다.")
     library.remove_folder(folder_id)
+    jobs.dequeue(ids)
     return {"ok": True}
 
 
@@ -728,7 +772,7 @@ def page_image(request: Request, book_id: str, name: str, kind: str, w: int = 0,
     book = _book_or_404(book_id)
     if kind not in ("original", "translated"):
         _error(404, "그림을 찾을 수 없습니다.")
-    if name not in {os.path.basename(p) for p in list_page_images(book["input_dir"])}:
+    if name not in library.page_names(book):
         _error(404, "쪽을 찾을 수 없습니다.")
     path = os.path.join(book["input_dir"] if kind == "original" else book["output_dir"], name)
     if not os.path.exists(path):
@@ -762,6 +806,19 @@ def _thumbnail(path: str, width: int) -> str:
     return target
 
 
+@app.put("/api/books/{book_id}/reading")
+def remember_reading(book_id: str, body: dict = Body(...)):
+    """읽던 쪽(page)을 적어 둔다 — 다음에 이어 읽게."""
+    book = _book_or_404(book_id)
+    if body.get("page") not in library.page_names(book):
+        _error(404, "쪽을 찾을 수 없습니다.")
+    try:
+        library.remember_reading(book, body["page"])
+    except OSError:
+        _error(500, "읽던 쪽을 적어 두지 못했습니다.")
+    return {"ok": True}
+
+
 # ── 번역 고치기 ──
 
 def _page_or_404(book: dict, name: str):
@@ -775,22 +832,26 @@ def _busy_with(book_id: str) -> bool:
     return running == book_id or library.is_moving(book_id)
 
 
+def _need_editable(book_id: str):
+    """대사를 고칠 수 없는 때면 오류로 답한다 — 다른 책을 작업하는 동안과, 이 책의 글자만 다시 쓰는 동안에는 고칠 수 있다."""
+    if library.is_moving(book_id):
+        _error(409, "책을 다른 폴더로 옮기는 중입니다. 끝난 뒤에 고치세요.")
+    if jobs.translating(book_id):
+        _error(409, "이 책을 번역하는 동안에는 고칠 수 없습니다. 끝난 뒤에 고치세요.")
+
+
 @app.get("/api/books/{book_id}/lines/{name}")
 def page_lines(book_id: str, name: str):
     book = _book_or_404(book_id)
     _page_or_404(book, name)
-    data = editor.page_lines(book, name)
-    if data is None:
-        _error(404, "이 책은 아직 번역하지 않았습니다.")
-    return data
+    return editor.page_lines(book, name)
 
 
 @app.put("/api/books/{book_id}/lines/{name}")
 def save_page_lines(book_id: str, name: str, body: dict = Body(...)):
     book = _book_or_404(book_id)
     _page_or_404(book, name)
-    if _busy_with(book_id):
-        _error(409, "이 책을 번역하거나 다시 쓰거나 옮기는 동안에는 고칠 수 없습니다. 끝난 뒤에 고치세요.")
+    _need_editable(book_id)
     edits = body.get("edits") or {}
     if not isinstance(edits, dict):
         _error(400, "수정 내용의 형식이 올바르지 않습니다.")
@@ -808,24 +869,39 @@ def save_page_lines(book_id: str, name: str, body: dict = Body(...)):
     return {"changed": changed, **editor.page_lines(book, name)}
 
 
+def _request_redraw(book: dict, name: str):
+    try:
+        editor.request_redraw(book, name)
+    except KeyError as e:
+        _error(404, e.args[0])
+
+
 @app.post("/api/books/{book_id}/retypeset/{name}")
 def retypeset_page(book_id: str, name: str):
-    """이 쪽만 저장된 번역으로 다시 쓴다 (번역 요청 없음)."""
+    """이 쪽을 저장된 번역으로 다시 쓴다 (번역 요청 없음). 다른 작업이 돌고 있으면 그 작업이 끝난 뒤에 쓴다. 화면이 이 요청
+    뒤의 작업 상태를 받았는지 알 수 있게 그때의 판 번호(revision)를 돌려준다."""
     book = _book_or_404(book_id)
     _page_or_404(book, name)
-    try:
-        jobs.start(book, "retypeset", pages=[name])
-    except RuntimeError as e:
-        _error(409, str(e))
-    return jobs.snapshot()
+    if library.is_moving(book_id):
+        _error(409, "책을 다른 폴더로 옮기는 중입니다. 끝난 뒤에 다시 시도하세요.")
+    _request_redraw(book, name)
+    jobs.enqueue([book], EDITED)
+    return {"revision": jobs.revision()}
 
 
 # ── 사전 ──
 
+def _dictionary_terms() -> list:
+    try:
+        return editor.dictionary_entries()
+    except editor.DictionaryUnreadable as e:
+        _error(500, str(e))
+
+
 @app.get("/api/dictionary")
 def dictionary():
     """사람이 넣은 사전 — 번역 요청의 원문에 나오는 항목이 그 요청에 붙는다 (모든 책)."""
-    return {"terms": editor.dictionary_entries()}
+    return {"terms": _dictionary_terms()}
 
 
 @app.post("/api/books/{book_id}/dictionary/guess")
@@ -842,7 +918,7 @@ def guess_dictionary_rendering(book_id: str, body: dict = Body(...)):
 def add_dictionary_entry(body: dict = Body(...)):
     """사전에 '원문 → 표기'를 넣는다. book_id와 old(그 책에서 쓴 표기)를 주면 그 책 대사의 old를 새 표기로 바꾸고
     대사가 바뀐 쪽과 pages(함께 다시 쓸 쪽 — 번역 고치기에서 막 저장한 쪽)를 다시 쓴다 (번역 요청 없음).
-    다른 작업이 돌고 있어 다시 쓰지 못했으면 retypeset_error에 까닭을 싣는다."""
+    다른 작업이 돌고 있으면 그 작업이 끝난 뒤에 쓴다."""
     source, target, old = body.get("source"), body.get("target"), body.get("old") or ""
     extra = body.get("pages") or []
     if (not isinstance(source, str) or not isinstance(target, str) or not isinstance(old, str)
@@ -850,25 +926,21 @@ def add_dictionary_entry(body: dict = Body(...)):
         _error(400, "원문과 표기를 입력하세요.")
     book = _book_or_404(str(body["book_id"])) if body.get("book_id") else None
     if book is not None:
+        if old or extra:
+            _need_editable(book["id"])
         for name in extra:
             _page_or_404(book, name)
-        if (old or extra) and _busy_with(book["id"]):
-            _error(409, "이 책을 번역하거나 다시 쓰거나 옮기는 동안에는 대사를 바꿀 수 없습니다. 끝난 뒤에 추가하세요.")
+            _request_redraw(book, name)
     try:
         result = editor.add_dictionary_entry(source, target, book, old, body.get("version"))
     except editor.Conflict:
         _error(409, "그사이 번역 내용이 바뀌었습니다. 쪽을 다시 열어 주세요.")
     except ValueError as e:
         _error(400, str(e))
-    job = None
-    pages = sorted(set(result["pages"]) | set(extra)) if book is not None else []
-    if pages:
-        try:
-            jobs.start(book, "retypeset", pages=pages)
-            job = jobs.snapshot()
-        except RuntimeError as e:
-            result["retypeset_error"] = str(e)
-    return {**result, "terms": editor.dictionary_entries(), "job": job}
+    if result["pages"] or extra:
+        result["pages"] = sorted({*result["pages"], *extra})
+        jobs.enqueue([book], EDITED)
+    return {**result, "terms": _dictionary_terms(), "revision": jobs.revision()}
 
 
 @app.delete("/api/dictionary")
@@ -881,24 +953,51 @@ def remove_dictionary_entry(body: dict = Body(...)):
         _error(400, str(e))
     if not removed:
         _error(404, "사전에 없는 원문입니다.")
-    return {"terms": editor.dictionary_entries()}
+    return {"terms": _dictionary_terms()}
 
 
 # ── 번역 작업 ──
 
-# 실행 방식 — 이어서 번역, 처음부터 다시 번역, 글자만 다시 쓰기, 줄바꿈 다듬기 (pipeline.RunMode)
-_RUN_MODES = ("resume", "fresh", "retypeset", "rebreak")
+_AI_NEEDED = 428  # 번역 AI를 연결해야 할 수 있는 일 — 화면이 이 번호를 보고 연결하러 가는 길을 붙인다
+
+
+def _require_ai(work: list):
+    """(책, 작업 방식)들이 번역 AI를 쓰면 연결돼 있는지 먼저 본다 — 쪽을 읽은 뒤에야 로그인 때문에 멈추지 않게."""
+    work = [(book, mode) for book, mode in work if mode not in ("retypeset", EDITED)]
+    if not work:
+        return
+    if not translation_cli.resolve_backend():
+        _error(_AI_NEEDED, translation_cli.missing_backend_message())
+    if not any(_asks_ai(book, mode) for book, mode in work):
+        return
+    # 로그인된 것으로 확인한 적이 없으면 지금 확인한다. 자동이면 로그인되지 않은 것이 뒤로 밀려 다음 AI가 나온다
+    checked = {}
+    while (active := translation_cli.resolve_backend()) not in checked:
+        if translation_cli.login_state(*active):
+            return
+        ok, checked[active] = translation_cli.check_login(*active, timeout_sec=20)
+        if ok is not False:
+            return
+    _error(_AI_NEEDED, checked[active])
+
+
+def _asks_ai(book: dict, mode: str) -> bool:
+    """이 작업이 번역 AI에 요청할 것이 있는지 — 이어서 하는 책은 번역을 이미 다 받았을 수 있다."""
+    if mode != "resume":
+        return True
+    state = library.book_state(book)
+    return state["translated_count"] < state["page_count"] or state["failed_lines"] > 0
+
 
 @app.post("/api/books/{book_id}/run")
 def run_book(book_id: str, body: dict = Body(default={})):
     book = _book_or_404(book_id)
     mode = body.get("mode") or "resume"
-    if mode not in _RUN_MODES:
+    if mode not in RUN_MODES:
         _error(400, "실행 방식이 올바르지 않습니다.")
     if not os.path.isdir(book["input_dir"]):
         _error(400, "원고 폴더를 찾지 못했습니다. 폴더를 옮기거나 지웠는지 확인하세요.")
-    if mode != "retypeset" and not translation_cli.resolve_backend():
-        _error(400, _missing_backend_message())
+    _require_ai([(book, mode)])
     try:
         jobs.start(book, mode)
     except RuntimeError as e:
@@ -907,48 +1006,70 @@ def run_book(book_id: str, body: dict = Body(default={})):
     return jobs.snapshot()
 
 
-@app.get("/api/queue")
-def queue():
-    return {"queue": jobs.queue_view()}
+def _book_ids(body: dict) -> list:
+    book_ids = body.get("book_ids") or []
+    if not isinstance(book_ids, list) or not book_ids:
+        _error(400, "작업할 책을 선택하세요.")
+    return [str(book_id) for book_id in book_ids]
 
 
 @app.post("/api/queue")
 def enqueue_books(body: dict = Body(...)):
-    """책 여러 권을 차례로 작업하게 줄 세운다 — 돌고 있는 작업이 없으면 맨 앞 책부터 바로 시작한다."""
-    book_ids = body.get("book_ids") or []
+    """책 여러 권을 차례로 작업하게 줄 세운다 — 돌고 있는 작업이 없으면 맨 앞 책부터 바로 시작한다. mode가 edited면 고친
+    대사가 아직 그림에 들어가지 않은 쪽만 다시 쓴다. 원고 폴더를 찾지 못한 책은 빼고 그 제목을 missing으로 돌려준다."""
+    book_ids = _book_ids(body)
     mode = body.get("mode") or "resume"
-    if not isinstance(book_ids, list) or not book_ids:
-        _error(400, "작업할 책을 선택하세요.")
-    if mode not in _RUN_MODES:
+    if mode not in (*RUN_MODES, EDITED):
         _error(400, "실행 방식이 올바르지 않습니다.")
     indexed = library.books_by_id()
-    books = [_book_or_404(str(book_id), indexed) for book_id in book_ids]
-    missing = [book["title"] for book in books if not os.path.isdir(book["input_dir"])]
-    if missing:
-        _error(400, f"원고 폴더를 찾지 못한 책이 있습니다: {', '.join(missing)}")
-    if mode != "retypeset" and not translation_cli.resolve_backend():
-        _error(400, _missing_backend_message())
-    added = jobs.enqueue(books, mode)
-    job = jobs.snapshot()
-    return {"added": added, "queue": job["queue"] if job is not None else jobs.queue_view(), "job": job}
+    books = [_book_or_404(book_id, indexed) for book_id in book_ids]
+    ready = [book for book in books if os.path.isdir(book["input_dir"])]
+    missing = [book["title"] for book in books if book not in ready]
+    if not ready:
+        _error(400, f"원고 폴더를 찾지 못했습니다: {', '.join(missing)}")
+    _require_ai([(book, mode) for book in ready])
+    return {"added": jobs.enqueue(ready, mode), "missing": missing, **jobs.snapshot()}
+
+
+@app.post("/api/queue/order")
+def order_queue(body: dict = Body(...)):
+    """기다리는 책을 book_ids 순서대로 다시 세운다."""
+    jobs.reorder(_book_ids(body))
+    return jobs.snapshot()
+
+
+@app.post("/api/queue/resume")
+def resume_queue():
+    """멈춰 둔 대기열을 다시 시작한다."""
+    indexed = library.books_by_id()
+    _require_ai([(indexed[book_id], mode) for book_id, mode in jobs.waiting() if book_id in indexed])
+    jobs.resume()
+    return jobs.snapshot()
+
+
+@app.delete("/api/queue/skipped")
+def dismiss_skipped_books():
+    """넘어간 책 알림을 닫는다."""
+    jobs.dismiss_skipped()
+    return jobs.snapshot()
 
 
 @app.delete("/api/queue")
 def clear_queue():
     jobs.clear_queue()
-    return {"queue": []}
+    return jobs.snapshot()
 
 
 @app.delete("/api/queue/{book_id}")
 def dequeue_book(book_id: str):
-    jobs.dequeue(book_id)
-    return {"queue": jobs.queue_view()}
+    jobs.dequeue({book_id})
+    return jobs.snapshot()
 
 
 @app.post("/api/job/stop")
-def stop_job():
-    """지금 작업을 멈춘다 — 대기열에 기다리던 책도 시작하지 않게 비운다."""
-    return {"ok": jobs.stop()}
+def stop_job(body: dict = Body(default={})):
+    """지금 작업을 멈춘다. then이 next면 이 책만 멈추고 대기열의 다음 책으로 넘어가고, 아니면 대기열도 멈춰 둔다."""
+    return {"ok": jobs.stop(skip=body.get("then") == "next")}
 
 
 @app.get("/api/job/events")
@@ -960,7 +1081,7 @@ async def job_events(request: Request):
             revision, payload = jobs.snapshot_with_revision(after_revision=last)
             if revision != last:
                 last, idle = revision, 0
-                yield f"data: {json.dumps(payload or {}, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
             else:
                 idle += 1
                 if idle % 40 == 0:

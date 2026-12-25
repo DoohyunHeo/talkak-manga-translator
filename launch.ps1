@@ -1,5 +1,10 @@
 ﻿# 딸깍을 켠다. 없는 것(Python, 필요한 패키지, 번역 AI 연결 프로그램)만 받아 설치하고 바로 실행한다.
 # launch.bat이 부른다. Windows에 들어 있는 PowerShell 5.1에서 돌아야 한다.
+# -Connect를 주면 프로그램은 켜지 않고 그 번역 AI의 설치와 로그인만 한다 (켜진 화면의 연결 버튼이 부른다). -Exe는 이미 찾은 실행 파일이다.
+param(
+    [ValidateSet('', 'claude', 'codex', 'agy')][string]$Connect = '',
+    [string]$Exe = ''
+)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Set-Location -LiteralPath $PSScriptRoot
@@ -15,6 +20,7 @@ $TorchIndex = 'https://download.pytorch.org/whl/cu128'
 $ClaudeInstaller = 'https://claude.ai/install.ps1'
 $CodexUrl = 'https://github.com/openai/codex/releases/latest/download/codex-x86_64-pc-windows-msvc.exe.zip'
 $AgyInstaller = 'https://antigravity.google/cli/install.ps1'
+$VcUrl = 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
 
 $Runtime = Join-Path $PSScriptRoot '.runtime'
 $BasePython = Join-Path $Runtime 'python\python.exe'
@@ -27,6 +33,9 @@ $CodexExe = Join-Path $Runtime 'codex\codex.exe'
 $AgyExe = Join-Path $env:LOCALAPPDATA 'agy\bin\agy.exe'
 $PipCache = Join-Path $Runtime 'pip-cache'
 $FreeGbNeeded = 10
+$PathLimit = 110  # 설치하는 파일의 경로가 이 폴더 뒤로 140자 넘게 이어진다 (Windows의 기본 한도는 260자)
+$VcMinimum = [version]'14.40'
+$VcFolder = [Environment]::SystemDirectory
 
 # 내려받는 크기(MB). 설치 목록이 바뀌면 함께 고친다.
 $PythonMb = 14
@@ -36,7 +45,7 @@ $PackagesCpuMb = 230
 # 번역 AI 연결 프로그램 셋 (고르는 순서대로). Mb는 내려받는 크기, Login은 로그인 창에서 돌릴 명령, Check는 로그인 확인 명령.
 $Clis = [ordered]@{
     claude = @{ Menu = 'Claude'; Name = 'Claude Code'; Account = 'Claude'; Mb = 360; Login = @('auth', 'login'); Check = @('auth', 'status') }
-    codex  = @{ Menu = 'ChatGPT (Codex)'; Name = 'Codex CLI'; Account = 'ChatGPT'; Mb = 190; Login = @('login'); Check = @('login', 'status') }
+    codex  = @{ Menu = 'ChatGPT (Codex)'; Name = 'Codex CLI'; Account = 'ChatGPT'; Mb = 210; Login = @('login'); Check = @('login', 'status') }
     agy    = @{ Menu = 'Gemini (Antigravity)'; Name = 'Antigravity CLI'; Account = '구글'; Mb = 270; Login = @(); Check = @('models') }
 }
 
@@ -85,6 +94,14 @@ function Test-Run([string]$exe, [string[]]$arguments) {
     }
 }
 
+# 새 창으로 실행한다 (Start-Process는 경로의 대괄호를 자리표로 읽어 파일을 찾지 못한다)
+function Start-Window([string]$path, [string[]]$arguments, [string]$verb = '') {
+    $start = New-Object Diagnostics.ProcessStartInfo $path, ($arguments -join ' ')
+    $start.UseShellExecute = $true
+    $start.Verb = $verb
+    return [Diagnostics.Process]::Start($start)
+}
+
 function Get-File([string]$url, [string]$path) {
     $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
     if ($curl) {
@@ -101,10 +118,25 @@ function Format-Size([int]$megabytes) {
 
 function Assert-FreeSpace {
     $drive = Get-PSDrive -Name ([IO.Path]::GetPathRoot($PSScriptRoot).Substring(0, 1)) -ErrorAction SilentlyContinue
-    if ($drive -and $drive.Free -lt $FreeGbNeeded * 1GB) {
-        $free = [math]::Round($drive.Free / 1GB, 1)
-        throw "디스크에 빈자리가 모자랍니다 (남은 공간 ${free}GB, 필요한 공간 ${FreeGbNeeded}GB). 자리를 비운 뒤 다시 실행해 주세요."
+    if (-not $drive -or $drive.Free -ge $FreeGbNeeded * 1GB) { return }
+    # 받다가 끊겼거나 업데이트하는 중이면 이미 받아 둔 만큼은 더 들지 않는다
+    $kept = 0
+    foreach ($folder in $Runtime, $Venv) {
+        if (Test-Path -LiteralPath $folder) {
+            $kept += (Get-ChildItem -LiteralPath $folder -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+        }
     }
+    $needed = $FreeGbNeeded * 1GB - $kept
+    if ($drive.Free -lt $needed) {
+        throw ('디스크에 빈자리가 모자랍니다 (남은 공간 {0:0.0}GB, 필요한 공간 {1:0.0}GB). 자리를 비운 뒤 다시 실행해 주세요.' -f ($drive.Free / 1GB), ($needed / 1GB))
+    }
+}
+
+function Assert-PathLength {
+    if ($PSScriptRoot.Length -le $PathLimit) { return }
+    $system = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -ErrorAction SilentlyContinue
+    if ($system.LongPathsEnabled -eq 1) { return }
+    throw "폴더 위치가 너무 깊어 설치할 수 없습니다 (경로 $($PSScriptRoot.Length)자, ${PathLimit}자까지). 이 폴더를 C:\TALKAK처럼 짧은 위치로 옮긴 뒤 다시 실행해 주세요."
 }
 
 function Install-Python {
@@ -153,6 +185,44 @@ function Test-BasePythonReady {
     return (Test-Path -LiteralPath $BasePython) -and (Test-Run $BasePython @('-c', 'import venv, ensurepip'))
 }
 
+# 창 안을 잘못 눌러도 글자 고르기가 시작되지 않게 한다 — 고르는 동안에는 출력이 막혀 설치와 번역이 멈춘다
+function Disable-QuickEdit {
+    $code = 'import ctypes as c; k = c.windll.kernel32; h = k.GetStdHandle(-10); m = c.c_ulong(); k.GetConsoleMode(h, c.byref(m)) and k.SetConsoleMode(h, m.value & ~0x40 | 0x80)'
+    [void](Test-Run $Python @('-c', $code))
+}
+
+# Microsoft Visual C++ 런타임의 버전. 없으면 0.0
+function Get-VcVersion {
+    foreach ($name in 'vcruntime140_1.dll', 'msvcp140.dll') {
+        $dll = Join-Path $VcFolder $name
+        if (-not (Test-Path -LiteralPath $dll)) { return [version]'0.0' }
+    }
+    $file = (Get-Item -LiteralPath $dll).VersionInfo
+    return New-Object version $file.FileMajorPart, $file.FileMinorPart
+}
+
+# 글자 인식과 그리기 모듈이 쓰는 Microsoft Visual C++ 런타임은 Windows에 들어 있지 않다. 없으면 프로그램이 켜지지 않는다.
+function Install-VcRuntime {
+    if ((Get-VcVersion) -ge $VcMinimum) { return }
+    Write-Note 'Microsoft Visual C++ 런타임을 설치합니다 (25MB). 관리자 승인 창이 뜨면 "예"를 눌러 주세요.'
+    $installer = Join-Path $Runtime 'vc_redist.x64.exe'
+    New-Item -ItemType Directory -Force $Runtime | Out-Null
+    try {
+        Get-File $VcUrl $installer
+        $signature = Get-AuthenticodeSignature -LiteralPath $installer
+        if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw '받은 파일이 깨졌습니다.' }
+        (Start-Window $installer @('/install', '/passive', '/norestart') 'runas').WaitForExit()
+    } catch {
+        Write-Note "설치하지 못했습니다: $($_.Exception.Message)"
+    } finally {
+        if (Test-Path -LiteralPath $installer) { Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue }
+    }
+    $version = Get-VcVersion
+    if ($version -ge $VcMinimum) { return }
+    if ($version.Major -eq 0) { throw "Microsoft Visual C++ 런타임이 필요합니다. $VcUrl 에서 받아 설치한 뒤 다시 실행해 주세요." }
+    Write-Note "이전 버전으로 계속합니다. 프로그램이 저절로 꺼지면 컴퓨터를 다시 시작하거나 $VcUrl 에서 받아 설치해 주세요."
+}
+
 function Test-NvidiaCard {
     if (Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue) { return $true }
     try {
@@ -192,6 +262,7 @@ function Install-Packages {
 
 # 번역 AI 연결 프로그램의 실행 파일 경로. 없으면 아무것도 돌려주지 않는다.
 function Find-Cli([string]$key) {
+    if ($Exe -and $key -eq $Connect) { return $Exe }
     $found = Get-Command $key -CommandType Application -ErrorAction SilentlyContinue |
         Where-Object { $_.Extension -in '.exe', '.cmd' } | Select-Object -First 1
     if ($found) { return $found.Source }
@@ -224,6 +295,23 @@ function Select-Cli([string[]]$keys, [string]$question) {
     }
 }
 
+# 실패한 스크립트의 출력에서 까닭만 남긴다 — PowerShell이 오류마다 붙이는 위치 정보(다음 빈 줄까지)는 뺀다
+function Get-FailureText($output) {
+    $skip = $false
+    $reason = ''
+    foreach ($line in $output) {
+        $text = "$line"
+        if (-not $text.Trim()) { $skip = $false; continue }
+        if ($text -match '^\s*(\+ |At .+:\d+ char:|위치 .+:\d+ 문자:)') { $skip = $true }
+        if ($skip) { continue }
+        $reason += $text -replace '^(\S.*\.ps1|[\w-]+) : ', ''
+        if ($text.Length -lt 79) { $reason += ' ' }  # 창 너비에서 꺾인 줄은 낱말 가운데일 수 있어 붙여 잇는다
+    }
+    $reason = $reason.Trim()
+    if ($reason.Length -gt 300) { $reason = '…' + $reason.Substring($reason.Length - 300) }
+    return $reason
+}
+
 # 제공사가 올려 둔 설치 스크립트를 받아 돌린다. 스크립트가 내는 말은 실패했을 때만 끝부분을 보여 준다.
 function Invoke-Installer([string]$url) {
     $installer = Join-Path $env:TEMP "talkak-install-$PID.ps1"
@@ -236,8 +324,7 @@ function Invoke-Installer([string]$url) {
         $code = $LASTEXITCODE
         $ErrorActionPreference = $previous
         if ($code -ne 0) {
-            $lines = @($output | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) | Select-Object -Last 3
-            throw "설치 스크립트가 실패했습니다. $($lines -join ' ')"
+            throw "설치 스크립트가 실패했습니다. $(Get-FailureText $output)"
         }
     } finally {
         $ErrorActionPreference = $previous
@@ -280,11 +367,7 @@ function Start-CliLogin([string]$key) {
     $exe = Find-Cli $key
     if (Test-Run $exe $cli.Check) { return }
     Write-Note "$($cli.Name) 로그인 창을 엽니다. $($cli.Account) 계정으로 로그인하면 자동으로 다음으로 넘어갑니다."
-    $window = if ($cli.Login.Count) {
-        Start-Process -FilePath $exe -ArgumentList $cli.Login -PassThru
-    } else {
-        Start-Process -FilePath $exe -PassThru
-    }
+    $window = Start-Window $exe $cli.Login
     $deadline = (Get-Date).AddMinutes(10)
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Seconds 3
@@ -296,7 +379,7 @@ function Start-CliLogin([string]$key) {
         }
         if ($closed) { break }
     }
-    Write-Note '로그인을 확인하지 못했습니다. 다시 실행하면 로그인 창이 다시 열립니다.'
+    Write-Note '로그인을 확인하지 못했습니다. 화면이 열리면 설정의 "번역"에서 다시 로그인할 수 있습니다.'
 }
 
 # 번역 AI 연결 프로그램을 준비한다. 하나도 없어 고른 것($choice)이 있으면 설치하고, 로그인된 것이 없으면 로그인 창을 띄운다.
@@ -319,7 +402,7 @@ function Initialize-TranslationCli([string]$choice) {
         Start-CliLogin $key
     } catch {
         Write-Note "번역 AI를 준비하지 못했습니다: $($_.Exception.Message)"
-        Write-Note '프로그램은 그대로 켭니다. 번역하려면 다시 실행해 주세요.'
+        Write-Note '프로그램은 그대로 켭니다. 화면이 열리면 거기서 다시 연결할 수 있습니다.'
     }
 }
 
@@ -344,6 +427,7 @@ function Confirm-Install {
         Write-Host "$($parts -join ' / ')를 내려받아 설치합니다." -ForegroundColor Yellow
         return $true
     }
+    Assert-PathLength
     Assert-FreeSpace
     Write-Host "추가 설치가 필요합니다. 디스크 공간이 약 ${FreeGbNeeded}GB 필요합니다." -ForegroundColor Yellow
     while ($true) {
@@ -353,12 +437,40 @@ function Confirm-Install {
     }
 }
 
+# 이미 켜져 있으면 브라우저 화면만 다시 연다. 다른 번호로 열려 있어 찾지 못하면 $false.
+function Open-RunningApp {
+    $port = if ($env:TALKAK_PORT) { $env:TALKAK_PORT } else { 7860 }
+    try {
+        $page = Invoke-WebRequest -Uri "http://127.0.0.1:$port/" -UseBasicParsing -TimeoutSec 5
+        if ($page.Content -notmatch '<title>TALKAK</title>') { return $false }
+        Start-Process "http://127.0.0.1:$port/"
+        return $true
+    } catch {
+        return $false
+    }
+}
+
+# 화면이 부른 연결 — 마지막 줄이 화면에 보일 까닭이다
+if ($Connect) {
+    [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
+    try {
+        if (-not (Find-Cli $Connect)) { Install-Cli $Connect }
+        Start-CliLogin $Connect
+        exit 0
+    } catch {
+        Write-Host $_.Exception.Message
+        exit 1
+    }
+}
+
 $installLease = $null
 try {
     try {
         $installLease = Enter-LauncherLock $Requirements
         if ($null -eq $installLease) {
-            Write-Host '이 설치 경로에서 프로그램이 이미 준비 또는 실행 중입니다. 기존 창을 이용해 주세요.'
+            if (Open-RunningApp) { exit 0 }
+            Write-Host '프로그램이 이미 켜져 있거나 준비하는 중입니다. 먼저 열린 실행 창을 확인해 주세요.'
+            Write-Host '브라우저 화면을 닫았다면 그 창에 적힌 주소(http://127.0.0.1:...)를 브라우저에 입력하면 다시 열립니다.'
             exit 2
         }
         if (-not (Confirm-Install)) {
@@ -370,6 +482,8 @@ try {
             $choice = Select-Cli @($Clis.Keys) '번역에 쓸 AI를 고르세요. 고른 AI의 구독 계정이 있어야 합니다.'
         }
         Initialize-Python
+        Disable-QuickEdit
+        Install-VcRuntime
         Install-Packages
         Initialize-TranslationCli $choice
     } catch {

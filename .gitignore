@@ -17,6 +17,7 @@ config.json
 config.json.bak
 library.json
 library_folders.json
+queue.json
 settings_reviewed
 dictionary.json
 *.corrupt

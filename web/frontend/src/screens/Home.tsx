@@ -6,9 +6,10 @@ import { go, useDocumentTitle } from '../hooks'
 import { FolderIcon, PlusIcon } from '../icons'
 import { NewFolderDialog } from '../FolderDialogs'
 import { FolderTile, groupFolders } from '../folders'
+import { QueuePanel } from '../QueuePanel'
 
 export function Home({ manual }: { manual: boolean }) {
-  const { books, shelfFolders, booksLoaded, job, pickAndOpen, openFolder, refreshBooks, toast } = useApp()
+  const { books, shelfFolders, booksLoaded, work, pickAndOpen, openFolder, refreshBooks, toast } = useApp()
   const [typing, setTyping] = useState(manual)
   const [path, setPath] = useState('')
   const [error, setError] = useState('')
@@ -122,7 +123,7 @@ export function Home({ manual }: { manual: boolean }) {
         <section className="welcome" aria-labelledby="welcome-title">
           <h1 id="welcome-title">번역할 만화 폴더를 고르세요</h1>
           <p><Prose>
-            만화 그림 파일(jpg, png, webp)이 든 폴더를 고르세요. 책장에 추가되며, ‘번역 시작’을 누르면 번역합니다. 번역본은
+            만화 그림 파일(jpg, png, webp)이 든 폴더를 고르세요. 압축 파일(zip, cbz)은 먼저 압축을 풀어야 합니다. 책장에 추가되며, ‘번역 시작’을 누르면 번역합니다. 번역본은
             그 폴더 옆의 ‘폴더 이름_번역’ 폴더에 같은 파일 이름으로 저장됩니다. 여러 권을 추가하려면 ‘여러 권 추가’를 눌러
             권별 폴더가 모여 있는 상위 폴더를 고르세요.
           </Prose></p>
@@ -173,10 +174,11 @@ export function Home({ manual }: { manual: boolean }) {
         </div>
       </header>
       {pathForm}
+      <QueuePanel />
       <section aria-label="폴더 목록">
         <div className="shelf folders">
           {folders.map((folder) => (
-            <FolderTile key={folder.id} folder={folder} job={job} />
+            <FolderTile key={folder.id} folder={folder} work={work} />
           ))}
         </div>
       </section>

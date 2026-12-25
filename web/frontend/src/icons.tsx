@@ -18,6 +18,11 @@ export const PlusIcon = ({ size = 18 }: Props) => (
     <path d="M12 5v14M5 12h14" />
   </svg>
 )
+export const MinusIcon = ({ size = 18 }: Props) => (
+  <svg {...base(size)}>
+    <path d="M5 12h14" />
+  </svg>
+)
 export const FolderIcon = ({ size = 18 }: Props) => (
   <svg {...base(size)}>
     <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
@@ -60,6 +65,16 @@ export const ChevronLeft = ({ size = 18 }: Props) => (
 export const ChevronRight = ({ size = 18 }: Props) => (
   <svg {...base(size)}>
     <path d="M9 6l6 6-6 6" />
+  </svg>
+)
+export const ChevronUp = ({ size = 18 }: Props) => (
+  <svg {...base(size)}>
+    <path d="M6 15l6-6 6 6" />
+  </svg>
+)
+export const ChevronDown = ({ size = 18 }: Props) => (
+  <svg {...base(size)}>
+    <path d="M6 9l6 6 6-6" />
   </svg>
 )
 export const CloseIcon = ({ size = 18 }: Props) => (

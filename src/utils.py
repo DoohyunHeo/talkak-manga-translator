@@ -27,22 +27,34 @@ def replace_file(src: str, dst: str, attempts: int = 20, wait_sec: float = 0.05)
             time.sleep(wait_sec)
 
 
-def read_json_to_rewrite(path: str, attempts: int = 20, wait_sec: float = 0.05):
-    """고쳐서 다시 쓸 JSON 파일을 읽는다 — 없으면 None. 다른 프로그램이 잠깐 잡고 있으면 기다렸다 다시 읽고, 끝내 못
-    읽으면 오류를 그대로 낸다 (빈 내용으로 여기고 저장하면 있던 내용이 모두 사라진다). 깨진 파일은 옆에 옮겨 두고 None."""
+def read_json_patiently(path: str, attempts: int = 20, wait_sec: float = 0.05):
+    """JSON 파일을 읽는다 — 없으면 None. 다른 프로그램이 잠깐 잡고 있으면 기다렸다 다시 읽고, 끝내 못 읽으면 OSError,
+    내용이 깨졌으면 ValueError를 그대로 낸다."""
     for attempt in range(attempts):
         try:
             with open(path, encoding="utf-8") as f:
                 return json.load(f)
         except FileNotFoundError:
             return None
-        except ValueError:
-            replace_file(path, f"{path}.{time.strftime('%Y%m%d-%H%M%S')}.corrupt")
-            return None
         except OSError:
             if attempt == attempts - 1:
                 raise
             time.sleep(wait_sec)
+
+
+def set_aside_broken(path: str):
+    """내용이 깨진 파일을 지우지 않고 옆에 옮겨 둔다."""
+    replace_file(path, f"{path}.{time.strftime('%Y%m%d-%H%M%S')}.corrupt")
+
+
+def read_json_to_rewrite(path: str):
+    """고쳐서 다시 쓸 JSON 파일을 읽는다 — 없으면 None. 끝내 못 읽으면 OSError를 그대로 낸다 (빈 내용으로 여기고
+    저장하면 있던 내용이 모두 사라진다). 깨진 파일은 옆에 옮겨 두고 None."""
+    try:
+        return read_json_patiently(path)
+    except ValueError:
+        set_aside_broken(path)
+        return None
 
 
 _DIGIT_RUNS = re.compile(r"(\d+)")

@@ -10,7 +10,6 @@ import torch
 from src import break_request, config, detection, fit_translation, model_files, model_loader, phrase_rules, serialization
 from src.checkpoint import CheckpointManager
 from src.font_relative import apply_book_styles, harmonize_typeset_freeforms, prepare_book_styles
-from src.glossary import load_dictionary
 from src.pass1_stage import Pass1Stage
 from src.pass2_stage import Pass2Stage
 from src.progress import EventLevel, ProgressCallback, ProgressEvent, PipelinePhase, StageClock, noop_callback
@@ -137,6 +136,7 @@ class MangaTranslationPipeline:
         os.makedirs(self.output_dir, exist_ok=True)
         # UI에서 실행 중 출력 폴더를 바꿔도 Pass 1 산출물(JSON)이 같은 폴더로 가도록 동기화
         self.pass1_stage.output_dir = self.output_dir
+        self.pass1_stage.dictionary_unread = False
 
         image_paths = list_page_images(config.INPUT_DIR)
         if not image_paths:
@@ -238,7 +238,14 @@ class MangaTranslationPipeline:
         if mode == RunMode.FRESH:  # 지문을 맞추기 전에 비운다 — 바뀐 쪽이 있으면 읽을 수 없는 대사집을 읽다가 멈춘다
             logger.info("새로 번역: 기존 대사집은 백업하고 처음부터 시작합니다.")
             ckpt.reset_for_new_run()
-        changed = ckpt.sync_input_fingerprints(image_paths)
+        changed, absent = ckpt.sync_input_fingerprints(image_paths)
+        if absent:
+            self.callback(ProgressEvent(
+                PipelinePhase.LOADING_MODELS, 0, 0,
+                f"원고 폴더에서 빠진 {len(absent)}쪽은 건너뜁니다. 번역은 남겨 두었으니 그림을 되돌려 놓고 ‘이어서 번역’을 누르면 "
+                "다시 번역하지 않고 씁니다",
+                level=EventLevel.WARNING, extras={"absent_pages": absent},
+            ))
         if changed and mode != RunMode.FRESH:
             self.callback(ProgressEvent(
                 PipelinePhase.LOADING_MODELS, 0, 0,
@@ -260,7 +267,10 @@ class MangaTranslationPipeline:
         else:
             logger.info("식자만 다시: 저장된 번역으로 지우기·식자만 합니다 (번역 요청 없음)%s.",
                         f" — {len(only_pages)}쪽만" if only_pages else "")
-            ckpt.reset_pass2(only_pages or None)
+            if only_pages:
+                ckpt.redraw_pages(only_pages)
+            else:
+                ckpt.reset_pass2()
         all_page_data = self.pass1_stage.sort_page_data_by_input_order(ckpt.load_pass1_data(), image_paths)
         if not all_page_data:
             message = (f"저장된 번역이 없어 {'줄바꿈을 다듬을' if rebreak else '식자만 다시 할'} 수 없습니다 — "
@@ -368,7 +378,7 @@ class MangaTranslationPipeline:
             with self.clock.measure("짧은 번역"):
                 record = fit_translation.shorten_hard_bubbles(
                     book_pages, typeset_pages, self.output_dir, config.INPUT_DIR, ckpt.json_path,
-                    model_loader.load_translator_session, load_dictionary(config.DICTIONARY_PATH),
+                    model_loader.load_translator_session, self.pass1_stage.dictionary(),
                 )
         except Exception as exc:  # noqa: BLE001 — 다듬기일 뿐, 실패해도 받은 번역으로 식자한다
             logger.warning("말풍선 번역 줄이기를 완료하지 못했습니다.")

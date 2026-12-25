@@ -1505,9 +1505,13 @@ class TranslationPool:
                 self.finished += 1
                 self.busy_seconds += time.perf_counter() - started
         progress = self.progress()
+        # 묶음의 대사를 하나도 못 받았는지 — 몇 줄이 빠진 것과 달리 번역 AI가 답하지 않는 상태(사용량 한도, 연결 끊김)다
+        failed = bool(keyed_items) and all(element.translation_status == TranslationStatus.FAILED
+                                           for element in keyed_items.values())
         self._notify(ProgressEvent(
             PipelinePhase.TRANSLATION, progress["requests_done"], progress["requests_total"],
             f"{label} 번역을 받았습니다 ({progress['requests_done']}/{progress['requests_total']})",
+            extras={"batch_failed": failed},
         ))
         return True
 

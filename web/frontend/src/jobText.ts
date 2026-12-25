@@ -1,4 +1,4 @@
-import type { Job, QueueItem } from './api'
+import type { Job } from './api'
 import { formatDuration } from './hooks'
 
 /** 멈추기를 누른 뒤 무엇을 마치고 멈추는지 — 단계마다 다르다. */
@@ -18,17 +18,10 @@ export function translationLeft(job: Job): number | null {
   return job.translation && job.translation.total ? job.translation.total - job.translation.done : null
 }
 
-/** 기다리는 책 이름 — 셋까지 적고 나머지는 권 수로. */
-export function queueNames(queue: QueueItem[]): string {
-  const names = queue.slice(0, 3).map((item) => `‘${item.title}’`).join(', ')
-  return queue.length > 3 ? `${names} 외 ${queue.length - 3}권` : names
-}
-
-/** 지금 작업이 어디까지 왔는지 한 문장으로 — 끝났을 때 읽어 주는 알림과 작업 표시의 풀이. 기다리는 책이 있으면 권 수를 덧붙인다. */
-export function jobLine(job: Job): string {
+/** 지금 작업이 어디까지 왔는지 한 문장으로 — 끝났을 때 읽어 주는 알림과 작업 표시의 풀이. waiting은 기다리는 책의 권 수. */
+export function jobLine(job: Job, waiting = 0): string {
   const line = jobStateLine(job)
-  const waiting = job.status === 'running' && !job.stopping ? job.queue?.length ?? 0 : 0
-  return waiting ? `${line} · ${waiting}권 대기 중` : line
+  return waiting && job.status === 'running' && !job.stopping ? `${line} · ${waiting}권 대기 중` : line
 }
 
 function jobStateLine(job: Job): string {

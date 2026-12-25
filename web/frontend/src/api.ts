@@ -1,6 +1,14 @@
 // 파이썬 서버(web/server.py)와 주고받는 모양과 부르는 함수.
 
-export type PageInfo = { name: string; typeset: boolean; translated: boolean; version: number }
+// failed_lines: 번역을 받지 못한 대사 수, edited_at: 이 쪽 그림에 아직 들어가지 않은 고침을 저장한 시각(초, 없으면 0)
+export type PageInfo = {
+  name: string
+  typeset: boolean
+  translated: boolean
+  failed_lines: number
+  version: number
+  edited_at: number
+}
 
 export type BookStatus = 'new' | 'partial' | 'needs_retry' | 'done' | 'missing'
 
@@ -18,7 +26,9 @@ export type Book = {
   typeset_count: number
   translated_count: number
   line_count: number
-  failed_lines: number
+  failed_lines: number // 요청했지만 번역을 받지 못한 대사 수
+  edited_count: number // 고친 대사가 아직 그림에 들어가지 않은 쪽 수
+  last_read: string | null // 마지막으로 읽던 쪽 이름
   cover: string | null
   cover_version?: number // 표지로 쓰는 쪽의 그림 버전 (아직 쓴 쪽이 없으면 0)
   pages?: PageInfo[]
@@ -102,7 +112,7 @@ export type Job = {
   elapsed_sec: number
   stage_elapsed_sec: number
   done_pages: { name: string; at: number }[]
-  notices: { level: string; message: string }[]
+  notices: { level: string; message: string; settings: string }[] // settings: 알림을 풀 설정 영역 (없으면 빈 값)
   log: string[]
   message: string
   error_kind: string
@@ -111,14 +121,24 @@ export type Job = {
   download: { label: string; done: number; total: number; index: number; count: number } | null // 처음 한 번 받는 모델 파일
   started_at: number
   version: number
-  queue?: QueueItem[] // 이 작업 다음에 차례로 할 책들
   received_at?: number
 }
 
-export type QueueItem = { book_id: string; title: string; mode: RunMode }
+export type QueueItem = { book_id: string; title: string; mode: QueueMode }
 
 // rebreak: 줄바꿈 다듬기 — 번역은 그대로 두고 끊어 읽을 자리만 물어 글자를 다시 쓴다
 export type RunMode = 'resume' | 'fresh' | 'retypeset' | 'rebreak'
+// edited: 고친 대사가 아직 그림에 들어가지 않은 쪽만 다시 쓴다 (차례가 오면 그 쪽들을 고른 retypeset 작업이 된다)
+export type QueueMode = RunMode | 'edited'
+
+// 서버가 흘려보내는 상태 — 마지막 작업과 대기열
+export type Work = {
+  job: Job | null
+  queue: QueueItem[] // 차례를 기다리는 책
+  paused: string // 대기열을 멈춘 까닭 (멈추지 않았으면 빈 글) — 멈춘 동안에도 고친 쪽(edited)은 다시 쓴다
+  skipped: { book_id: string; title: string; message: string }[] // 끝내지 못하고 넘어간 책
+  revision: number // 작업이나 대기열이 바뀔 때마다 느는 번호
+}
 
 // horizontal_scale (읽기 전용): 말풍선 안 보통 크기 대사를 그 글씨체로 그릴 때의 장평 — 미리보기가 따른다
 // can_turn_off = 따로 글꼴을 쓰지 않게 끌 수 있는 칸, off = 꺼 둠 (저장할 때는 plain_styles에 { 칸: 끌지 })
@@ -139,7 +159,7 @@ export type Settings = {
   translation_models: Record<string, string>
   translation_efforts: Record<string, string>
   translation_effort_default: string // 읽기 전용 — 권장 표시와 저장 값이 없을 때 쓰는 값 (config.DEFAULT_TRANSLATION_EFFORT)
-  translation_backends: TranslationBackend[]
+  translation_backends: TranslationBackend[] // 모델 목록을 아직 못 읽은 것은 ready가 false — /api/settings/translation-backends로 받는다
   sessions: number
   sessions_range: [number, number]
   sessions_default: number
@@ -183,7 +203,6 @@ export type Settings = {
   dialogue_width?: { value: number; range: [number, number]; default: number; step: number }
   font_files: string[]
   font_labels?: Record<string, string> // 윈도우에 설치된 글꼴의 화면 이름 (파일 이름 → 글꼴 이름)
-  locked: boolean
 }
 
 // 말풍선 밖 글 맞춤 설정의 예시 — image는 그 설정으로 식자한 PNG(data URL), size_percent는 그린 글자 크기(원문의 %),
@@ -195,13 +214,12 @@ export type DictionaryEntry = { source: string; target: string }
 // 이 책이 원문을 어떻게 옮겼는지 — old 짐작한 표기(모르면 빈 값, 새 표기와 같을 수 있음), lines 그 원문이 나오는 번역한 대사 수,
 // current 사전에 이미 있는 표기(없으면 빈 값)
 export type DictionaryGuess = { old: string; lines: number; current: string }
-// 사전에 넣은 결과 — lines 바꾼 대사 수, pages 대사가 바뀐 쪽, job 다시 쓰는 작업, retypeset_error 다른 작업 중이라 다시 쓰지 못한 까닭
+// 사전에 넣은 결과 — lines 바꾼 대사 수, pages 다시 쓸 쪽, revision 그때의 작업 상태 번호
 export type DictionaryAdd = DictionaryEntry & {
   lines: number
   pages: string[]
   terms: DictionaryEntry[]
-  job: Job | null
-  retypeset_error?: string
+  revision: number
 }
 
 export type System = {
@@ -209,11 +227,27 @@ export type System = {
   agy_path: string | null
   translation_found: boolean
   translation_backend: string | null
-  translation_label: string | null
-  translation_path: string | null
+  translation_login: boolean | null // 그 AI에 로그인돼 있는지 — 아직 확인하지 못했으면 null
   settings_reviewed: boolean // 처음 실행 때 설정을 끝까지 훑어봤는지
   gpu: string | null
   busy: boolean
+}
+
+/** 번역 AI 하나의 연결 상태 (web/ai_connect.py). */
+export type Ai = {
+  id: string
+  service: string // AI 이름 (Claude · ChatGPT · Gemini)
+  label: string // 그 AI를 쓰게 해 주는 프로그램 이름
+  account: string // 로그인할 계정
+  found: boolean
+  login: boolean | null // 아직 확인하지 못했으면 null
+  command: string // 직접 연결할 때 쓰는 명령
+}
+// connecting: 지금 하는 연결(설치 중 · 로그인 기다림), failure: 마지막 연결이 실패한 까닭
+export type AiStatus = {
+  backends: Ai[]
+  connecting: { id: string; stage: 'install' | 'login' } | null
+  failure: { id: string; message: string } | null
 }
 
 export type Choice = { id: string; label: string }
@@ -222,6 +256,7 @@ export type TranslationBackend = {
   label: string
   found: boolean
   path: string | null
+  ready: boolean // 모델 목록을 다 읽었는지 — 아니면 models와 efforts가 비어 있다
   models: (Choice & { efforts?: Choice[] })[] // 첫 항목은 id ''(기본). efforts가 있으면 그 모델은 그 값만 받는다
   efforts: Choice[] // 비면 생각 깊이 칸을 숨긴다
 }
@@ -238,7 +273,8 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   let res: Response
   try {
     res = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...init })
-  } catch {
+  } catch (e) {
+    if ((e as Error).name === 'TimeoutError') throw new ApiError('프로그램이 응답하지 않습니다. 잠시 뒤 다시 시도하세요.', 0)
     throw new ApiError('프로그램과 연결이 끊겼습니다. 딸깍을 실행한 창이 켜져 있는지 확인하세요.', 0)
   }
   const data = await res.json().catch(() => undefined)

@@ -1,8 +1,11 @@
+import copy
 import json
 import os
 import re
 import shutil
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field, fields
 from enum import Enum
 from threading import RLock
@@ -542,6 +545,51 @@ def _get_config() -> PipelineConfig:
             return _config
 
 
+# ── 화면에서 고른 설정 ──
+# 작업은 시작할 때의 설정으로 끝까지 간다. 그동안 화면에서 바꾼 설정은 _chosen에 따로 두고, 그 작업이 끝나면 _config가 된다.
+# 화면의 요청(for_screen 안)에서는 설정을 읽는 모든 코드가 고른 설정을 본다
+
+_chosen: Optional[PipelineConfig] = None
+_on_screen = ContextVar("settings_on_screen", default=False)
+
+
+@contextmanager
+def for_screen():
+    """이 안에서는 작업이 쓰는 설정이 아니라 화면에서 고른 설정을 읽는다. 여기서 시작한 스레드에는 이어지지 않는다."""
+    token = _on_screen.set(True)
+    try:
+        yield
+    finally:
+        _on_screen.reset(token)
+
+
+def current() -> PipelineConfig:
+    """지금 읽을 설정 — 화면의 요청에서는 고른 설정, 그 밖에서는 작업이 쓰는 설정."""
+    chosen = _chosen
+    return chosen if chosen is not None and _on_screen.get() else _get_config()
+
+
+def draft() -> PipelineConfig:
+    """고쳐서 choose로 넘길 사본 — 마지막으로 고른 설정에서 시작한다."""
+    chosen = _chosen
+    return copy.deepcopy(chosen if chosen is not None else _get_config())
+
+
+def choose(settings: PipelineConfig):
+    """고른 설정을 저장한다. 작업이 쓰는 설정은 apply_chosen을 부를 때까지 그대로다."""
+    global _chosen
+    settings.save()
+    _chosen = settings
+
+
+def apply_chosen():
+    """고른 설정을 쓰기 시작한다 — 작업이 도는 동안에는 부르지 않는다."""
+    global _config, _chosen
+    with _CONFIG_LOCK:
+        if _chosen is not None:
+            _config, _chosen = _chosen, None
+
+
 def scaled_model_batch(base: int) -> int:
     """기존 배율을 고정 모델 묶음의 상한에도 적용한다."""
     if type(base) is not int or base < 1:
@@ -559,9 +607,7 @@ def scaled_model_batch(base: int) -> int:
 
 def typeset_settings():
     """식자에 필요한 현재 설정과 모듈에 직접 지정한 값을 복사한다. 번역 지침과 CLI 설정은 제외한다."""
-    from copy import copy
-
-    cfg = copy(_get_config())
+    cfg = copy.copy(_get_config())
     for key in list(vars(cfg)):
         if key.startswith(("TRANSLATION_", "AGY_", "DEFAULT_TRANSLATION_")):
             delattr(cfg, key)
@@ -577,13 +623,8 @@ def install_typeset_settings(cfg, overrides):
 
 def translation_guide() -> str:
     """번역에 쓸 지침 — 화면에서 고친 지침, 없으면 기본 지침(prompt.txt)."""
-    cfg = _get_config()
+    cfg = current()
     return cfg.TRANSLATION_GUIDE or cfg.DEFAULT_TRANSLATION_GUIDE
-
-
-def save():
-    """현재 설정을 JSON 파일로 저장합니다."""
-    _get_config().save()
 
 
 def __getattr__(name):
@@ -595,13 +636,13 @@ def __getattr__(name):
 
         return torch
     try:
-        current = _config
+        settings = _config if _chosen is None else current()
     except NameError:
         if (name.startswith("__") or (name not in PipelineConfig.__dataclass_fields__
                                      and not hasattr(PipelineConfig, name))):
             raise AttributeError(f"module 'src.config' has no attribute '{name}'")
-        current = _get_config()
+        settings = _get_config()
     try:
-        return getattr(current, name)
+        return getattr(settings, name)
     except AttributeError:
         raise AttributeError(f"module 'src.config' has no attribute '{name}'")

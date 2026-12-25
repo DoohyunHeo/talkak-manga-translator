@@ -7,7 +7,8 @@
 - 번역을 비우면 '번역 제외' — 원문을 지우지 않고 그대로 둔다
 - 글꼴(글꼴 폴더의 파일 이름)·글자 크기(px)·글씨체 칸·기울여 쓰기·회전 각도를 정하면 식자가 그대로 쓴다 — 비우면
   다시 자동(글씨체 판정·원문 크기·뾰족한 말풍선 규칙·원문 기울기). 회전은 가로로 쓰는 글에만 먹는다
-저장한 뒤에는 그 쪽만 '식자만 다시'로 다시 쓴다 (web/jobs.py → pipeline.only_pages).
+대사를 고친 쪽은 다시 그려야 하는 쪽으로 결과 폴더에 적어 두고(src/edited_pages.py), 그 쪽들만 '식자만 다시'로 다시 쓴다
+(web/jobs.py → pipeline.only_pages).
 
 사람이 넣는 사전(config.DICTIONARY_PATH)도 여기서 보여 주고 고친다 — 번역 고치기에서 원문 조각을 사전에 넣을 때 이
 책이 그 원문을 어떻게 옮겼는지 짐작해 보여 주고, 그 표기로 쓴 대사를 새 표기로 바꾼다(조사 받침도 맞춤).
@@ -19,13 +20,14 @@ from typing import Dict, List, Optional, Union
 
 from PIL import ExifTags, Image
 
-from src import config, font_relative, system_fonts
+from src import config, edited_pages, font_relative, system_fonts
 from src.data_models import AUTO_WEIGHT, TranslationStatus
-from src.glossary import (clean_entry, dictionary_to_edit, guess_rendering, load_dictionary, normalize_source, rename,
+from src.glossary import (clean_entry, dictionary_to_edit, guess_rendering, normalize_source, read_dictionary, rename,
                           save_dictionary, term_appears)
 from src.pass2_stage import SIZES_FILE, STYLES_FILE
 from src.serialization import load_page_data_json, save_page_data_json
 from src.text_filters import dialogue_size, exclusion_reason
+from src.utils import list_page_images
 
 _DICTIONARY_LOCK = threading.Lock()  # 사전 파일을 읽고 고쳐 쓰는 동안
 
@@ -35,6 +37,10 @@ def _dictionary_to_edit() -> Dict[str, str]:
         return dictionary_to_edit(config.DICTIONARY_PATH)
     except OSError:
         raise ValueError("사전 파일을 읽지 못해 바꾸지 않았습니다. 잠시 뒤에 다시 시도하세요.") from None
+
+
+class DictionaryUnreadable(Exception):
+    """사전 파일이 있는데 읽지 못했다 — 화면에 보일 까닭을 담는다."""
 
 
 class Conflict(Exception):
@@ -144,6 +150,12 @@ def _drawn(output_dir: str, record: str, name: str) -> dict:
     return rows if isinstance(rows, dict) else {}
 
 
+def _in_folder(book: dict, pages) -> list:
+    """대사집의 쪽 가운데 원고 폴더에 그림이 있는 쪽 — 그림이 빠진 쪽의 번역도 대사집에는 남아 있다."""
+    names = {os.path.basename(path) for path in list_page_images(book["input_dir"])}
+    return [page for page in pages if page.source_page in names]
+
+
 def _known_looks(book: dict, pages, page) -> Dict[str, tuple]:
     """그 쪽 대사의 {대사 번호: (자동일 때 그리는 글씨체 칸, 대사로 쓸 때의 칸(모르면 빈 값), 지난번에 그린 크기(모르면 None))} —
     지난번 식자의 기록에서, 없으면 책의 글씨체 판정 기록에서, 그것도 없으면 대사집의 값. 식자의 기록은 원문 글 상자로 찾는다
@@ -161,7 +173,7 @@ def _known_looks(book: dict, pages, page) -> Dict[str, tuple]:
         speech, size = str(row.get("speech")), row.get("size")
         looks[key] = (row["style"], speech if speech in WEIGHT_LABELS else "", size if isinstance(size, int) else None)
     if any(element.translation_status == TranslationStatus.TRANSLATED for _, element in missing):
-        judged = font_relative.recorded_styles(pages, page, book["output_dir"], book["input_dir"])
+        judged = font_relative.recorded_styles(_in_folder(book, pages), page, book["output_dir"], book["input_dir"])
         for key, element in missing:
             if id(element) in judged:
                 style, speech = judged[id(element)]
@@ -169,8 +181,8 @@ def _known_looks(book: dict, pages, page) -> Dict[str, tuple]:
     return looks
 
 
-def page_lines(book: dict, name: str) -> Optional[dict]:
-    """쪽 하나의 대사 목록 (그림 크기·자리·원문·번역·상태·글자 모양·탐지 점수). 대사집이 없으면 None.
+def page_lines(book: dict, name: str) -> dict:
+    """쪽 하나의 대사 목록 (그림 크기·자리·원문·번역·상태·글자 모양·탐지 점수). 대사집이 없으면 대사 없이 그림 크기만.
 
     font = 고른 글꼴 파일 이름(빈 값 = 자동 — 글씨체 칸의 글꼴, 쪽의 style_fonts), size = 정한 크기(없으면
     null = 자동), size_drawn = 지난번 식자가 그린 크기(아직 안 그렸으면 null), size_source = 원문에서 잰 크기,
@@ -181,9 +193,7 @@ def page_lines(book: dict, name: str) -> Optional[dict]:
     회전 각도 범위(angle_range)를 함께 준다.
     """
     path = _json_path(book["output_dir"])
-    if not os.path.exists(path):
-        return None
-    pages = load_page_data_json(path)
+    pages = load_page_data_json(path) if os.path.exists(path) else []
     page = next((p for p in pages if p.source_page == name), None)
     with Image.open(os.path.join(book["input_dir"], name)) as image:
         size = list(image.size)
@@ -290,9 +300,28 @@ def _apply_look_edit(element, edit: dict, auto: str) -> bool:
     return changed
 
 
+def _save_edited(book: dict, pages, names):
+    """고친 대사집을 저장한다 — names는 대사가 바뀐 쪽. 다시 그려야 한다는 기록을 먼저 남겨, 도중에 꺼져도 고친 대사가 그림에
+    들어가지 않은 채 잊히지 않게 한다."""
+    edited_pages.mark(book["output_dir"], names)
+    save_page_data_json(pages, _json_path(book["output_dir"]))
+
+
+@edited_pages.editing()
+def request_redraw(book: dict, name: str):
+    """저장된 대사 그대로 이 쪽을 다시 그려야 한다고 적는다 (이미 적혀 있으면 그대로). 대사집에 없는 쪽이면 KeyError."""
+    if name in edited_pages.read(book["output_dir"]):
+        return
+    path = _json_path(book["output_dir"])
+    if not os.path.exists(path) or all(page.source_page != name for page in load_page_data_json(path)):
+        raise KeyError("이 쪽은 아직 번역하지 않았습니다.")
+    edited_pages.mark(book["output_dir"], [name])
+
+
+@edited_pages.editing()
 def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], expected_version: str) -> int:
     """고친 번역·글자 모양을 저장하고 바꾼 대사 수를 돌려준다. 불러온 뒤 대사집이 바뀌었으면 Conflict, 글자 모양 값이
-    올바르지 않으면 ValueError.
+    올바르지 않으면 ValueError. 바꾼 대사가 있으면 그 쪽은 다시 그려야 하는 쪽이 된다.
 
     edits = {대사 번호: 번역 글} 또는 {대사 번호: {"translation"?: 글, "font"?: 파일 이름|빈 값, "size"?: px|null,
     "style"?: 글씨체|빈 값, "weight"?: 굵기|빈 값, "offset"?: [가로, 세로]|null, "slant"?: true|false|null, "angle"?: °|null}}."""
@@ -330,16 +359,23 @@ def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], e
                 touched = True
         changed += touched
     if changed:
-        save_page_data_json(pages, path)
+        _save_edited(book, pages, [name])
     return changed
 
 
 # ── 사전 ──
 
 def dictionary_entries() -> List[dict]:
-    """사전 항목 — 원문 순."""
-    return [{"source": source, "target": target}
-            for source, target in sorted(load_dictionary(config.DICTIONARY_PATH).items())]
+    """사전 항목 — 원문 순. 사전 파일을 읽지 못하면 까닭을 담은 DictionaryUnreadable."""
+    try:
+        terms = read_dictionary(config.DICTIONARY_PATH)
+    except OSError:
+        raise DictionaryUnreadable("사전 파일을 읽지 못했습니다. 다른 프로그램에서 열어 두었다면 닫고 다시 시도하세요.") from None
+    except ValueError:
+        raise DictionaryUnreadable(
+            f"사전 파일({os.path.basename(config.DICTIONARY_PATH)})의 내용이 깨져 읽지 못했습니다. "
+            "항목을 새로 추가하면 깨진 파일은 따로 남겨 두고 사전을 새로 만듭니다.") from None
+    return [{"source": source, "target": target} for source, target in sorted(terms.items())]
 
 
 def _translated_pairs(pages):
@@ -350,7 +386,10 @@ def _translated_pairs(pages):
 def guess_book_rendering(book: dict, source: str, target: str = "") -> dict:
     """이 책에서 source를 어떻게 옮겼는지 — {old: 짐작한 표기(모르면 빈 값), lines: source가 나오는 번역한 대사 수,
     current: 사전에 이미 있는 표기(없으면 빈 값)}. target(새 표기)이 비었으면 가나 원문의 소리로만 짐작한다."""
-    current = load_dictionary(config.DICTIONARY_PATH).get(normalize_source(source), "")
+    try:
+        current = read_dictionary(config.DICTIONARY_PATH).get(normalize_source(source), "")
+    except (OSError, ValueError):
+        current = ""  # 이미 있는 표기를 모를 뿐 짐작은 할 수 있다 — 사전을 읽지 못한 까닭은 설정의 사전이 알린다
     path = _json_path(book["output_dir"])
     if not os.path.exists(path):
         return {"old": "", "lines": 0, "current": current}
@@ -364,7 +403,7 @@ def guess_book_rendering(book: dict, source: str, target: str = "") -> dict:
 def add_dictionary_entry(source: str, target: str, book: Optional[dict] = None, old: str = "",
                          expected_version: Optional[str] = None) -> dict:
     """사전에 '원문 → 표기'를 넣는다 (있으면 바꾼다). book과 old(그 책에서 쓴 표기)를 주면 그 책에서 source가 나오는
-    대사의 old를 새 표기로 바꾼다. 바꾼 대사 수(lines), 대사가 바뀐 쪽 이름(pages), 저장한 원문·표기를 돌려준다.
+    대사의 old를 새 표기로 바꾼다. 바꾼 대사 수(lines), 대사가 바뀌어 다시 쓸 쪽 이름(pages), 저장한 원문·표기를 돌려준다.
     항목이 모양에 맞지 않으면 ValueError, 그 책 대사집이 불러온 뒤 바뀌었으면 Conflict."""
     pair = clean_entry(source, target)
     if pair is None:
@@ -373,16 +412,16 @@ def add_dictionary_entry(source: str, target: str, book: Optional[dict] = None, 
     result = {"source": source, "target": target, "lines": 0, "pages": []}
     old = " ".join(str(old or "").split())
     if book is not None and old and old != target and os.path.exists(_json_path(book["output_dir"])):
-        if expected_version is not None and str(expected_version) != version(book["output_dir"]):
-            raise Conflict()
-        path = _json_path(book["output_dir"])
-        pages = load_page_data_json(path)
-        changed = {id(element) for element in rename(pages, source, old, target)}
-        if changed:
-            save_page_data_json(pages, path)
+        with edited_pages.editing():
+            if expected_version is not None and str(expected_version) != version(book["output_dir"]):
+                raise Conflict()
+            pages = load_page_data_json(_json_path(book["output_dir"]))
+            changed = {id(element) for element in rename(pages, source, old, target)}
+            touched = [page for page in pages if any(id(element) in changed for element in page.text_elements())]
+            if changed:
+                _save_edited(book, pages, [page.source_page for page in touched])
         result["lines"] = len(changed)
-        result["pages"] = [page.source_page for page in pages
-                           if any(id(element) in changed for element in page.text_elements())]
+        result["pages"] = [page.source_page for page in _in_folder(book, touched)]
     with _DICTIONARY_LOCK:
         terms = _dictionary_to_edit()
         terms[source] = target

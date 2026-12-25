@@ -1,60 +1,88 @@
-import { useEffect, useState } from 'react'
-import { api, post, type Job } from '../api'
+import { useEffect, useRef, useState } from 'react'
+import { api, post, type Book, type RunMode, type Work } from '../api'
 import { useApp } from '../App'
 import { ConfirmDialog } from '../ConfirmDialog'
 import { failedLine, ImportDialog, MoveDialog } from '../FolderDialogs'
 import { BookTile, finishedCount, groupFolders } from '../folders'
 import { go, useDocumentTitle } from '../hooks'
-import { ChevronLeft, PlusIcon } from '../icons'
+import { AlertIcon, ChevronLeft, PlusIcon } from '../icons'
 import { MoreMenu } from '../MoreMenu'
 import { Prose } from '../Prose'
+import { QueuePanel } from '../QueuePanel'
 
-type Open = null | 'import' | 'move' | 'remove'
+type Open = null | 'import' | 'move' | 'retypeset' | 'remove'
 
-/** 책장 폴더 하나 — 그 안의 책들. 책 폴더를 가져오고, 골라서 다른 폴더로 옮기고, 남은 책을 한 번에 차례로 번역한다. */
+/** 책장 폴더 하나 — 그 안의 책들. 책 폴더를 가져오고, 골라서 다른 폴더로 옮기고, 남은 책을 차례로 번역하거나 번역해 둔 책의
+ * 글자를 한꺼번에 다시 쓴다. */
 export function FolderScreen({ id }: { id: string }) {
-  const { books, shelfFolders, booksLoaded, job, refreshBooks, toast } = useApp()
+  const { books, shelfFolders, booksLoaded, work, job, receive, refreshBooks, toast, fail } = useApp()
   const [queueing, setQueueing] = useState(false)
   const [open, setOpen] = useState<Open>(null)
   // 옮길 책을 고르는 중이면 고른 책들, 아니면 null
   const [picked, setPicked] = useState<Set<string> | null>(null)
   const folder = groupFolders(books, shelfFolders).find((f) => f.id === id)
-  useDocumentTitle(folder?.title ?? '')
-
-  // 책장에 없는 폴더(책장에서 뺐거나 주소가 틀림)면 책장으로
   const gone = booksLoaded && !folder
+  useDocumentTitle(folder?.title ?? (gone ? '폴더를 찾지 못했습니다' : ''))
+
+  // 보고 있던 폴더가 책장에서 사라지면(책을 모두 옮겼거나 뺌) 책장으로. 처음부터 없는 주소면 아래에서 알린다
+  const seen = useRef(false)
+  if (folder) seen.current = true
   useEffect(() => {
-    if (gone) go('')
+    if (gone && seen.current) go('')
   }, [gone])
-  if (!folder) return null
+  if (!folder) {
+    return gone && !seen.current ? (
+      <>
+        <a className="crumb" href="#/">
+          <ChevronLeft />
+          책장
+        </a>
+        <div className="notice error" role="alert">
+          <AlertIcon />
+          <span className="grow">책장에 없는 폴더입니다. 책장에서 뺐거나, 안에 있던 책을 모두 옮긴 폴더일 수 있습니다.</span>
+          <a className="btn small" href="#/">
+            책장으로
+          </a>
+        </div>
+      </>
+    ) : null
+  }
 
   const running = job?.status === 'running'
-  const busyIds = new Set(running ? [job.book_id, ...(job.queue ?? []).map((item) => item.book_id)] : [])
+  const busyIds = new Set(work.queue.filter((item) => item.mode !== 'edited').map((item) => item.book_id))
+  if (running) busyIds.add(job.book_id)
   const working = folder.books.some((book) => running && book.id === job.book_id)
   const todo = folder.books.filter((book) => book.status !== 'done' && book.status !== 'missing' && !busyIds.has(book.id))
+  // 글자만 다시 쓸 수 있는 책 — 저장된 번역이 있어야 한다
+  const translated = folder.books.filter((book) => book.translated_count > 0 && book.status !== 'missing')
+  const rewritable = translated.filter((book) => !busyIds.has(book.id))
   const finished = finishedCount(folder)
   const count = folder.books.length
   // 고르는 동안 책장에서 빠진 책은 세지 않는다
   const pickedIds = picked ? folder.books.filter((book) => picked.has(book.id)).map((book) => book.id) : []
 
-  const queueAll = async () => {
+  const queueAll = async (list: Book[], mode: RunMode) => {
     if (queueing) return
     setQueueing(true)
     try {
-      const result = await post<{ added: number; job: Job | null }>('/api/queue', {
-        book_ids: todo.map((book) => book.id),
-        mode: 'resume',
+      const result = await post<Work & { added: number; missing: string[] }>('/api/queue', {
+        book_ids: list.map((book) => book.id),
+        mode,
       })
+      receive(result)
+      if (result.missing.length) toast(`원고 폴더를 찾지 못한 책은 뺐습니다: ${result.missing.join(', ')}`, 'error')
       toast(
         !result.added
           ? '새로 추가한 책이 없습니다. 이미 작업 중이거나 대기 중입니다.'
           : running
             ? `${result.added}권을 대기열에 추가했습니다.`
-            : `${result.added}권을 차례로 번역합니다.`,
+            : mode === 'retypeset'
+              ? `${result.added}권의 글자를 차례로 다시 씁니다.`
+              : `${result.added}권을 차례로 번역합니다.`,
       )
       if (!running && result.job?.status === 'running') go(`book/${result.job.book_id}`)
     } catch (e) {
-      toast((e as Error).message, 'error')
+      fail(e)
     } finally {
       setQueueing(false)
     }
@@ -134,12 +162,22 @@ export function FolderScreen({ id }: { id: string }) {
               </button>
             )}
             {todo.length > 0 && (
-              <button className="btn primary" onClick={queueAll} aria-disabled={queueing}>
+              <button className="btn primary" onClick={() => queueAll(todo, 'resume')} aria-disabled={queueing}>
                 {queueing && <span className="spinner" aria-hidden="true" />}
                 {running ? `${todo.length}권 대기열에 추가` : `남은 ${todo.length}권 번역 시작`}
               </button>
             )}
             <MoreMenu>
+              {translated.length > 0 && (
+                <button
+                  role="menuitem"
+                  onClick={() => setOpen('retypeset')}
+                  disabled={!rewritable.length || queueing}
+                  title={rewritable.length ? undefined : '번역한 책이 모두 작업 중이거나 대기열에 있습니다'}
+                >
+                  모두 글자만 다시 쓰기…
+                </button>
+              )}
               <button role="menuitem" onClick={openInExplorer}>
                 탐색기에서 폴더 열기
               </button>
@@ -151,6 +189,8 @@ export function FolderScreen({ id }: { id: string }) {
         )}
       </header>
 
+      <QueuePanel />
+
       {count ? (
         <section aria-label="책 목록">
           <div className="shelf">
@@ -158,7 +198,7 @@ export function FolderScreen({ id }: { id: string }) {
               <BookTile
                 key={book.id}
                 book={book}
-                job={job}
+                work={work}
                 onPick={picked ? () => togglePick(book.id) : undefined}
                 picked={picked?.has(book.id)}
               />
@@ -195,6 +235,21 @@ export function FolderScreen({ id }: { id: string }) {
             setPicked(null)
             toast(`${result.books.length}권을 ‘${target.title}’ 폴더로 옮겼습니다.`)
             if (result.failed.length) toast(failedLine(result.failed), 'error')
+          }}
+        />
+      )}
+      {open === 'retypeset' && (
+        <ConfirmDialog
+          title={`번역한 책 ${rewritable.length}권의 글자를 다시 쓸까요?`}
+          body={
+            '저장된 번역을 지금 글꼴 설정으로 그림에 다시 씁니다. 번역은 바뀌지 않고 번역 AI에 요청하지 않습니다. 책을 한 권씩 차례로 하며, 도중에 멈출 수 있습니다.' +
+            (running ? ` 지금 하는 ‘${job.title}’ 작업이 끝난 뒤에 시작합니다.` : '')
+          }
+          confirmLabel={running ? '대기열에 추가' : '글자만 다시 쓰기'}
+          onCancel={() => setOpen(null)}
+          onConfirm={() => {
+            setOpen(null)
+            queueAll(rewritable, 'retypeset')
           }}
         />
       )}

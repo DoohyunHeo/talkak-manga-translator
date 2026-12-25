@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
-import { api, ApiError, post, type Book, type Job, type ShelfFolder, type System } from './api'
-import { go, setTitleProgress, useJob, useRoute } from './hooks'
+import { api, ApiError, post, type Book, type Job, type ShelfFolder, type System, type Work } from './api'
+import { go, setTitleProgress, useRoute, useWork } from './hooks'
 import { typesetPercent } from './jobText'
 import { BookScreen } from './screens/BookScreen'
 import { FolderScreen } from './screens/FolderScreen'
@@ -8,9 +8,7 @@ import { Home } from './screens/Home'
 import { SettingsScreen } from './screens/SettingsScreen'
 import { SetupScreen } from './screens/SetupScreen'
 import { Rail } from './Rail'
-
-type Tone = 'info' | 'error'
-type Toast = { id: number; text: string; tone: Tone }
+import { Toasts, type Toast, type ToastAction, type Tone } from './Toasts'
 
 type AppContext = {
   system: System | null
@@ -21,18 +19,25 @@ type AppContext = {
   booksError: string
   booksLoading: boolean
   refreshBooks: () => Promise<void>
-  job: Job | null
-  toast: (text: string, tone?: Tone) => void
+  work: Work
+  job: Job | null // work.job
+  receive: (state: Work) => void
+  catchUp: (revision: number) => Promise<void>
+  toast: (text: string, tone?: Tone, action?: ToastAction) => void
+  fail: (error: unknown) => void // 하려던 일이 실패한 까닭을 알린다 — 번역 AI를 연결해야 하면 가는 길도 붙인다
   openFolder: (path: string) => Promise<void>
   pickAndOpen: () => Promise<void>
 }
+
+const AI_NEEDED = 428 // 번역 AI를 연결해야 할 수 있는 일 (web/server.py)
 
 const Ctx = createContext<AppContext | null>(null)
 export const useApp = () => useContext(Ctx)!
 
 export function App() {
   const route = useRoute()
-  const [job, connected] = useJob()
+  const { work, connected, receive, catchUp } = useWork()
+  const { job } = work
   const [system, setSystem] = useState<System | null>(null)
   const [shelf, setShelf] = useState<{ books: Book[]; folders: ShelfFolder[] } | null>(null)
   const [booksError, setBooksError] = useState('')
@@ -46,11 +51,20 @@ export function App() {
   const [toasts, setToasts] = useState<Toast[]>([])
   const [skipSetup, setSkipSetup] = useState(false)
 
-  const toast = useCallback((text: string, tone: Tone = 'info') => {
+  const toast = useCallback((text: string, tone: Tone = 'info', action?: ToastAction) => {
     const id = Date.now() + Math.random()
-    setToasts((list) => [...list, { id, text, tone }])
-    window.setTimeout(() => setToasts((list) => list.filter((t) => t.id !== id)), tone === 'error' ? 6500 : 2600)
+    // 같은 오류가 되풀이되면 쌓지 않고 새것 하나만 둔다
+    setToasts((list) => [...list.filter((t) => tone !== 'error' || t.tone !== 'error' || t.text !== text), { id, text, tone, action }])
   }, [])
+  const closeToast = useCallback((id: number) => setToasts((list) => list.filter((t) => t.id !== id)), [])
+
+  const fail = useCallback(
+    (error: unknown) => {
+      const connect = error instanceof ApiError && error.status === AI_NEEDED
+      toast((error as Error).message, 'error', connect ? { label: '연결하기', run: () => go('settings/translate') } : undefined)
+    },
+    [toast],
+  )
 
   const refreshSystem = useCallback(async () => {
     try {
@@ -81,6 +95,16 @@ export function App() {
   useEffect(() => {
     refreshSystem()
   }, [refreshSystem])
+  // 로그인 상태는 프로그램이 켜진 뒤 몇 초 지나야 안다 — 모르는 동안 몇 번만 다시 묻는다
+  const loginAsked = useRef(0)
+  useEffect(() => {
+    if (!system?.translation_found || system.translation_login !== null || loginAsked.current >= 3) return
+    const timer = window.setTimeout(() => {
+      ++loginAsked.current
+      refreshSystem()
+    }, 5000)
+    return () => window.clearTimeout(timer)
+  }, [system, refreshSystem])
   useEffect(() => {
     shelfActive.current = true
     return () => {
@@ -91,7 +115,7 @@ export function App() {
   }, [])
 
   // 작업이 시작되거나 끝날 때, 끊겼던 연결이 돌아올 때 책장 상태를 한 번 다시 읽는다 (쪽마다 다시 읽지는 않는다) — 두 변화가 함께 와도 한 번만 읽는다.
-  const jobKey = job ? `${job.book_id}:${job.status}` : ''
+  const jobKey = job ? `${job.book_id}:${job.started_at}:${job.status}` : ''
   useEffect(() => {
     const previous = shelfTrigger.current
     shelfTrigger.current = { jobKey, connected }
@@ -107,6 +131,16 @@ export function App() {
     const percent = job ? typesetPercent(job) : null
     setTitleProgress(job?.status === 'running' ? `(${percent !== null ? `${percent}%` : '진행 중'}) ` : '')
   }, [job])
+
+  // 설정을 고쳐야 풀리는 알림(깨진 사전 등)은 그 책 화면 밖에서도 놓치지 않게 닫을 때까지 띄운다. 작업마다 한 번
+  const told = useRef('')
+  const fixable = job?.status === 'running' ? job.notices.find((notice) => notice.settings) : undefined
+  const watching = route[0] === 'book' && route[1] === job?.book_id && !route[2]
+  useEffect(() => {
+    if (!fixable || told.current === jobId) return
+    told.current = jobId
+    if (!watching) toast(fixable.message, 'error', { label: '설정 보기', run: () => go(`settings/${fixable.settings}`) })
+  }, [fixable, jobId, watching, toast])
 
   const openFolder = useCallback(
     async (path: string) => {
@@ -157,7 +191,14 @@ export function App() {
   if (needsSetup) screen = <SetupScreen onSkip={() => setSkipSetup(true)} />
   else if (needsReview) screen = <SettingsScreen area="" onReviewed={finishReview} />
   else if (route[0] === 'book' && route[1])
-    screen = <BookScreen key={route[1]} id={route[1]} page={route[2] === 'page' ? Number(route[3]) || null : null} />
+    screen = (
+      <BookScreen
+        key={route[1]}
+        id={route[1]}
+        page={route[2] === 'page' ? Number(route[3]) || null : null}
+        resume={route[2] === 'read'}
+      />
+    )
   else if (route[0] === 'settings') screen = <SettingsScreen area={route[1] ?? ''} />
   else if (!booksLoaded) screen = shelfFailure ?? <p role="status">책장을 불러오는 중…</p>
   else {
@@ -168,7 +209,7 @@ export function App() {
   }
 
   return (
-    <Ctx.Provider value={{ system, refreshSystem, books, shelfFolders, booksLoaded, booksError, booksLoading, refreshBooks, job, toast, openFolder, pickAndOpen }}>
+    <Ctx.Provider value={{ system, refreshSystem, books, shelfFolders, booksLoaded, booksError, booksLoading, refreshBooks, work, job, receive, catchUp, toast, fail, openFolder, pickAndOpen }}>
       <a
         className="skip-link"
         href="#main"
@@ -185,19 +226,13 @@ export function App() {
         </div>
       )}
       <div className="app">
-        <Rail route={route} job={showJob ? job : null} onDismiss={() => setDismissed(jobId)} guided={needsReview} />
+        <Rail route={route} job={showJob ? job : null} onDismiss={() => setDismissed(jobId)} guided={needsSetup || needsReview} />
         <main className="main" id="main" tabIndex={-1}>
           {showShelfRefreshError && shelfFailure}
           {screen}
         </main>
       </div>
-      <div className="toasts" aria-live="polite">
-        {toasts.map((t) => (
-          <div key={t.id} className={`toast ${t.tone}`} role={t.tone === 'error' ? 'alert' : 'status'}>
-            {t.text}
-          </div>
-        ))}
-      </div>
+      <Toasts list={toasts} onClose={closeToast} />
     </Ctx.Provider>
   )
 }
