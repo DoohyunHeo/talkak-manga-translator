@@ -20,7 +20,7 @@ import sys
 SRC = os.path.dirname(os.path.abspath(__file__))
 
 LAYERS = [
-    ("바탕", ["font_extensions", "font_family", "system_fonts", "config", "utils", "progress", "data_models", "model_files",
+    ("바탕", ["font_extensions", "font_family", "system_fonts", "config", "page_source", "utils", "progress", "data_models", "model_files",
         "kana_hangul"]),
     ("그림·글을 재는 도구", ["bubble_contours", "bubble_shape", "reading_order", "glyph_bands", "glyph_metrics",
         "text_filters", "artwork_guard", "freeform_frame", "source_rim", "ocr_spaces", "phrase_worker",

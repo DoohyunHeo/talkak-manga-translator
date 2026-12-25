@@ -1,12 +1,18 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ApiError, post, type Added, type ShelfFolder } from './api'
-import { failedLine, NO_PICKER, PickFolderDialog, pickFolders } from './FolderDialogs'
+import { useApp } from './App'
+import { failedLine, NO_PICKER, PickFolderDialog, pickPaths } from './FolderDialogs'
 import { go } from './hooks'
+import { PlusIcon } from './icons'
+import { MoreMenu } from './MoreMenu'
 import { Prose } from './Prose'
 import type { ToastAction, Tone } from './Toasts'
 
-const PAGE_FILE = /^[^.].*\.(jpe?g|png|webp|bmp|tiff?)$/i // 쪽으로 보는 그림 파일 — 서버와 같다 (src/utils.py)
-const ARCHIVE = /\.(zip|cbz|rar|cbr|7z|cb7)$/i
+// 쪽으로 보는 그림과 압축 파일의 이름 — 서버와 같다 (src/page_source.py)
+const PAGE_FILE = /^[^.].*\.(jpe?g|png|webp|bmp|tiff?)$/i
+const ARCHIVE = /^(?!\._).*\.(zip|cbz)$/i
+const NEEDS_UNPACKING = /^(?!\._).*\.(rar|cbr|7z|cb7)$/i
+const isOurs = (name: string) => [PAGE_FILE, ARCHIVE, NEEDS_UNPACKING].some((kind) => kind.test(name))
 const MOST_FILES = 50_000
 
 type PageFile = [path: string, size: number, modified: number]
@@ -27,14 +33,16 @@ const listed = (directory: FileSystemDirectoryEntry) => {
   })
 }
 
-/** 놓은 폴더 안의 그림 파일마다 폴더 안 경로와 크기, 수정 시각 — 그림의 내용은 읽지 않는다. */
+const fileOf = (entry: FileSystemFileEntry) => new Promise<File>((resolve, reject) => entry.file(resolve, reject))
+
+/** 놓은 폴더 안의 그림과 압축 파일마다 폴더 안 경로와 크기, 수정 시각 — 내용은 읽지 않는다. */
 async function pageFiles(root: FileSystemDirectoryEntry): Promise<PageFile[]> {
   const found: PageFile[] = []
   const walk = async (directory: FileSystemDirectoryEntry) => {
     const entries = await listed(directory)
-    const pages = entries.filter((entry): entry is FileSystemFileEntry => entry.isFile && PAGE_FILE.test(entry.name))
+    const pages = entries.filter((entry): entry is FileSystemFileEntry => entry.isFile && isOurs(entry.name))
     if (found.length + pages.length > MOST_FILES) throw new Error('놓은 폴더에 파일이 너무 많습니다. 작품 폴더를 하나씩 놓아 주세요.')
-    const files = await Promise.all(pages.map((entry) => new Promise<File>((resolve, reject) => entry.file(resolve, reject))))
+    const files = await Promise.all(pages.map(fileOf))
     files.forEach((file, at) => found.push([pages[at].fullPath.slice(root.fullPath.length + 1), file.size, file.lastModified]))
     for (const entry of entries) if (entry.isDirectory) await walk(entry as FileSystemDirectoryEntry)
   }
@@ -49,13 +57,43 @@ type Needs = {
 /** 놓는 곳 — 책장 폴더 안이면 그 폴더, 받을 수 없는 화면이면 blocked. */
 type Place = { folder: ShelfFolder | null; blocked: boolean }
 
-/** 만화 넣기 — 단추로 폴더를 고르거나 화면 어디에든 폴더를 끌어다 놓는다. 원본은 제자리에 두고 위치만 적는다.
- * layer는 화면 위에 그릴 것(놓을 자리 표시, 위치를 찾지 못한 폴더를 고르는 창). */
+type AddMenuProps = { className?: string; face?: ReactNode }
+
+/** ‘만화 넣기’ 단추 — 누르면 폴더와 압축 파일 가운데 무엇을 고를지 묻는다. Windows의 폴더 고르기 창에는 압축 파일이 보이지
+ * 않아 창이 둘이다. */
+export function AddMenu({ className = 'btn primary', face }: AddMenuProps) {
+  const { adding, addBooks } = useApp()
+  return (
+    <div className="add-menu">
+      <MoreMenu
+        label="만화 넣기"
+        className={className}
+        busy={adding}
+        face={
+          <>
+            {adding ? <span className="spinner" aria-hidden="true" /> : <PlusIcon size={face ? 22 : 18} />}
+            {face ?? '만화 넣기'}
+          </>
+        }
+      >
+        <button role="menuitem" onClick={() => addBooks(false)}>
+          폴더 고르기…
+        </button>
+        <button role="menuitem" onClick={() => addBooks(true)}>
+          압축 파일(zip, cbz) 고르기…
+        </button>
+      </MoreMenu>
+    </div>
+  )
+}
+
+/** 만화 넣기 — 단추로 폴더나 압축 파일을 고르거나 화면 어디에든 끌어다 놓는다. 원본은 제자리에 두고 위치만 적는다.
+ * layer는 화면 위에 그릴 것(놓을 자리 표시, 위치를 찾지 못한 것을 고르는 창). */
 export function useAddBooks({ toast, refreshBooks }: Needs, { folder, blocked }: Place) {
   const [adding, setAdding] = useState(false)
   const working = useRef(false)
-  const [over, setOver] = useState(false) // 폴더를 끌고 화면 위에 있는지
-  const [reading, setReading] = useState(false) // 놓은 폴더를 살펴보는 중
+  const [over, setOver] = useState(false) // 파일을 끌고 화면 위에 있는지
+  const [reading, setReading] = useState(false) // 놓은 것을 살펴보는 중
   const [asking, setAsking] = useState<{ names: string[]; typing: boolean; folder: ShelfFolder | null } | null>(null)
 
   const run = useCallback(
@@ -103,12 +141,13 @@ export function useAddBooks({ toast, refreshBooks }: Needs, { folder, blocked }:
     [finish],
   )
 
-  /** 폴더 고르기 창을 열어 고른 폴더들을 넣는다. */
+  /** 고르기 창을 열어 고른 폴더들(archives면 압축 파일들)을 넣는다. */
   const pick = useCallback(
-    () =>
+    (archives: boolean) =>
       run(async () => {
         try {
-          const paths = await pickFolders('만화 폴더 고르기 (여러 개를 함께 골라도 됩니다)', true, true)
+          const title = `${archives ? '만화 압축 파일' : '만화 폴더'} 고르기 (여러 개를 함께 골라도 됩니다)`
+          const paths = await pickPaths(title, { archives, several: true, preload: true })
           if (paths.length) await add(paths, folder)
         } catch (e) {
           if (!(e instanceof ApiError && e.status === NO_PICKER)) throw e
@@ -120,15 +159,22 @@ export function useAddBooks({ toast, refreshBooks }: Needs, { folder, blocked }:
 
   const take = useCallback(
     async (entries: FileSystemEntry[]) => {
-      const folders = entries.filter((entry) => entry.isDirectory) as FileSystemDirectoryEntry[]
-      if (entries.some((entry) => entry.isFile && ARCHIVE.test(entry.name))) toast('압축 파일은 바로 넣을 수 없습니다. 압축을 푼 폴더를 놓아 주세요.', 'error')
-      else if (folders.length < entries.length || !entries.length) toast('파일이 아니라 만화 그림이 든 폴더를 놓아 주세요.', 'error')
-      if (!folders.length) return
+      const usable = entries.filter((entry) => entry.isDirectory || ARCHIVE.test(entry.name))
+      if (entries.some((entry) => entry.isFile && NEEDS_UNPACKING.test(entry.name)))
+        toast('RAR과 7Z는 바로 넣을 수 없습니다. 압축을 풀어 폴더로 넣어 주세요. ZIP과 CBZ는 바로 넣을 수 있습니다.', 'error')
+      else if (usable.length < entries.length || !entries.length) toast('만화 그림이 든 폴더나 압축 파일(zip, cbz)을 놓아 주세요.', 'error')
+      if (!usable.length) return
       await run(async () => {
         setReading(true)
         try {
           const items: Dropped[] = []
-          for (const entry of folders) items.push({ name: entry.name, files: await pageFiles(entry) })
+          for (const entry of usable) {
+            if (entry.isDirectory) items.push({ name: entry.name, files: await pageFiles(entry as FileSystemDirectoryEntry) })
+            else {
+              const file = await fileOf(entry as FileSystemFileEntry)
+              items.push({ name: entry.name, files: [['', file.size, file.lastModified]] })
+            }
+          }
           const full = items.filter((item) => item.files.length)
           const empty = items.filter((item) => !item.files.length)
           if (empty.length) toast(`만화 그림 파일이 없는 폴더입니다: ${empty.map((item) => item.name).join(', ')}`, 'error')
@@ -137,7 +183,7 @@ export function useAddBooks({ toast, refreshBooks }: Needs, { folder, blocked }:
           await finish(result, folder)
           if (missing.length) setAsking({ names: missing, typing: false, folder })
         } catch (e) {
-          throw e instanceof DOMException ? new Error('놓은 폴더를 읽지 못했습니다. ‘만화 넣기’로 폴더를 골라 주세요.') : e
+          throw e instanceof DOMException ? new Error('놓은 것을 읽지 못했습니다. ‘만화 넣기’로 골라 주세요.') : e
         } finally {
           setReading(false)
         }
@@ -189,15 +235,17 @@ export function useAddBooks({ toast, refreshBooks }: Needs, { folder, blocked }:
         <div className="drop-layer" role="status">
           <div>
             {reading && <span className="spinner" aria-hidden="true" />}
-            <b>{reading ? '놓은 폴더를 살펴보는 중…' : folder ? `‘${folder.title}’에 만화 넣기` : '책장에 만화 넣기'}</b>
-            {!reading && <span>만화 폴더를 여기에 놓으세요. 원본은 지금 자리에 그대로 둡니다.</span>}
+            <b>{reading ? '놓은 만화를 살펴보는 중…' : folder ? `‘${folder.title}’에 만화 넣기` : '책장에 만화 넣기'}</b>
+            {!reading && <span>만화 폴더나 압축 파일(zip, cbz)을 여기에 놓으세요. 원본은 지금 자리에 그대로 둡니다.</span>}
           </div>
         </div>
       )}
       {asking && (
         <PickFolderDialog
-          title={asking.typing ? '만화 넣기' : '폴더를 한 번 더 골라 주세요'}
+          title={asking.typing ? '만화 넣기' : '한 번 더 골라 주세요'}
           pickTitle={asking.typing ? '만화 폴더 고르기' : `놓은 폴더 고르기: ${asking.names.join(', ')}`}
+          archiveTitle={asking.typing ? '만화 압축 파일 고르기' : `놓은 압축 파일 고르기: ${asking.names.join(', ')}`}
+          archiveFirst={asking.names.length > 0 && asking.names.every((name) => ARCHIVE.test(name))}
           typing={asking.typing}
           several
           onCancel={() => setAsking(null)}
@@ -212,8 +260,8 @@ export function useAddBooks({ toast, refreshBooks }: Needs, { folder, blocked }:
           <p>
             <Prose>
               {asking.typing
-                ? '만화 그림 파일이 든 폴더의 경로를 입력하세요. 권마다 폴더가 나뉘어 있으면 그 위의 작품 폴더를 입력해도 됩니다.'
-                : '놓은 폴더가 이 컴퓨터의 어디에 있는지 확인하지 못했습니다. 아래 폴더를 직접 골라 주세요.'}
+                ? '만화 그림이 든 폴더나 압축 파일(zip, cbz)의 경로를 입력하세요. 권마다 나뉘어 있으면 그 위의 작품 폴더를 입력해도 됩니다.'
+                : '놓은 만화가 이 컴퓨터의 어디에 있는지 확인하지 못했습니다. 아래 만화를 직접 골라 주세요.'}
             </Prose>
           </p>
           {asking.names.length > 0 && (

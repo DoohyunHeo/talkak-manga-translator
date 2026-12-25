@@ -13,6 +13,7 @@
 사람이 넣는 사전(config.DICTIONARY_PATH)도 여기서 보여 주고 고친다 — 번역 고치기에서 원문 조각을 사전에 넣을 때 이
 책이 그 원문을 어떻게 옮겼는지 짐작해 보여 주고, 그 표기로 쓴 대사를 새 표기로 바꾼다(조사 받침도 맞춤).
 """
+import io
 import json
 import os
 import threading
@@ -24,6 +25,7 @@ from src import config, edited_pages, font_relative, system_fonts
 from src.data_models import AUTO_WEIGHT, TranslationStatus
 from src.glossary import (clean_entry, dictionary_to_edit, guess_rendering, normalize_source, read_dictionary, rename,
                           save_dictionary, term_appears)
+from src.page_source import read_page
 from src.pass2_stage import SIZES_FILE, STYLES_FILE
 from src.serialization import load_page_data_json, save_page_data_json
 from src.text_filters import dialogue_size, exclusion_reason
@@ -151,7 +153,7 @@ def _drawn(output_dir: str, record: str, name: str) -> dict:
 
 
 def _in_folder(book: dict, pages) -> list:
-    """대사집의 쪽 가운데 원고 폴더에 그림이 있는 쪽 — 그림이 빠진 쪽의 번역도 대사집에는 남아 있다."""
+    """대사집의 쪽 가운데 원고에 그림이 있는 쪽 — 그림이 빠진 쪽의 번역도 대사집에는 남아 있다."""
     names = {os.path.basename(path) for path in list_page_images(book["input_dir"])}
     return [page for page in pages if page.source_page in names]
 
@@ -195,7 +197,7 @@ def page_lines(book: dict, name: str) -> dict:
     path = _json_path(book["output_dir"])
     pages = load_page_data_json(path) if os.path.exists(path) else []
     page = next((p for p in pages if p.source_page == name), None)
-    with Image.open(os.path.join(book["input_dir"], name)) as image:
+    with Image.open(io.BytesIO(read_page(os.path.join(book["input_dir"], name)))) as image:
         size = list(image.size)
         if image.getexif().get(ExifTags.Base.Orientation) in (5, 6, 7, 8):  # 눕혀 찍은 그림 — 번역과 화면은 돌려서 읽는다
             size.reverse()

@@ -8,6 +8,7 @@ from typing import List, Optional, Tuple
 
 from src import edited_pages
 from src.data_models import PageData
+from src.page_source import read_page
 from src.serialization import (
     InvalidPageData, load_page_data_json, append_page_data_json, save_page_data_json,
     save_translations,
@@ -20,13 +21,13 @@ CHECKPOINT_VERSION = 1
 META_FILENAME = "checkpoint_meta.json"
 
 
-def _file_fingerprint(path: str) -> str:
+def fingerprint(page: bytes) -> str:
     """입력 이미지 내용 지문 — 같은 이름에 다른 그림이 들어오면 달라진다."""
-    digest = hashlib.sha1()
-    with open(path, 'rb') as f:
-        for chunk in iter(lambda: f.read(1 << 20), b''):
-            digest.update(chunk)
-    return digest.hexdigest()
+    return hashlib.sha1(page).hexdigest()
+
+
+def _file_fingerprint(path: str) -> str:
+    return fingerprint(read_page(path))
 
 # 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
 file_fingerprint = _file_fingerprint
@@ -200,7 +201,7 @@ class CheckpointManager:
         absent = saved - {os.path.basename(path) for path in image_paths}
         if saved and absent == saved:
             raise CheckpointUnreadable(
-                "원고 폴더에서 전에 번역한 쪽을 하나도 찾지 못해 멈췄습니다. 다른 그림이 들어 있거나 그림 파일 이름이 바뀌지 "
+                "원고에서 전에 번역한 쪽을 하나도 찾지 못해 멈췄습니다. 다른 그림이 들어 있거나 그림 파일 이름이 바뀌지 "
                 "않았는지 확인하세요. 받아 둔 번역은 그대로 있습니다. 지금 그림으로 새로 번역하려면 ‘처음부터 다시 번역’을 "
                 "누르세요. 전의 번역은 백업해 둡니다."
             )
@@ -215,7 +216,7 @@ class CheckpointManager:
             for key in ("pass1_completed_pages", "pass2_completed_pages"):
                 self._meta[key] = [name for name in self._meta.get(key, []) if name not in undone]
         if absent:
-            logger.warning("원고 폴더에서 빠진 %d쪽의 번역은 남겨 둡니다.", len(absent))
+            logger.warning("원고에서 빠진 %d쪽의 번역은 남겨 둡니다.", len(absent))
         if changed:
             dropped = set(changed)
             with edited_pages.editing():  # 글자만 다시 쓰는 동안에는 다른 쪽의 대사를 고칠 수 있다

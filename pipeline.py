@@ -242,7 +242,7 @@ class MangaTranslationPipeline:
         if absent:
             self.callback(ProgressEvent(
                 PipelinePhase.LOADING_MODELS, 0, 0,
-                f"원고 폴더에서 빠진 {len(absent)}쪽은 건너뜁니다. 번역은 남겨 두었으니 그림을 되돌려 놓고 ‘이어서 번역’을 누르면 "
+                f"원고에서 빠진 {len(absent)}쪽은 건너뜁니다. 번역은 남겨 두었으니 그림을 되돌려 놓고 ‘이어서 번역’을 누르면 "
                 "다시 번역하지 않고 씁니다",
                 level=EventLevel.WARNING, extras={"absent_pages": absent},
             ))

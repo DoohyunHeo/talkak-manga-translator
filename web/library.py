@@ -2,9 +2,9 @@
 
 책장은 프로그램 폴더 안의 '책장' 폴더 하나다. 그 안의 폴더가 화면의 책장 폴더이고, book.json이 든 폴더가 책 한 권의
 번역본이다(책장 바로 아래의 책은 폴더에 넣지 않은 책이다). 책 목록을 따로 적지 않으므로 탐색기에서 이름을 바꾸거나 옮겨도
-그대로 따라온다. book.json에는 바뀌지 않는 책 번호, 원고 폴더의 위치, 넣은 때와 최근에 연 때, 읽던 쪽을 적는다.
-원고는 어디에 있는지만 적어 두고 읽기만 한다. 책의 상태는 번역본 폴더의 기록과 원고 폴더의 그림 이름으로 계산하며, 그
-파일들이 바뀐 책만 다시 계산한다.
+그대로 따라온다. book.json에는 바뀌지 않는 책 번호, 원고의 위치, 넣은 때와 최근에 연 때, 읽던 쪽을 적는다.
+원고는 폴더나 압축 파일이며(src/page_source.py) 어디에 있는지만 적어 두고 읽기만 한다. 책의 상태는 번역본 폴더의 기록과
+원고의 그림 이름으로 계산하며, 그 파일들이 바뀐 책만 다시 계산한다.
 
 예전 방식의 책(원고 폴더 옆의 '<이름>_번역', 목록은 library.json)은 책장으로 옮기기 전까지 제자리에서 그대로 쓴다
 (옮기는 일은 web/old_library.py).
@@ -14,7 +14,6 @@ import glob
 import hashlib
 import json
 import os
-import re
 import shutil
 import tempfile
 import threading
@@ -25,8 +24,9 @@ from typing import Dict, List, Optional, Set, Tuple
 from src import edited_pages
 from src.checkpoint import META_FILENAME
 from src.data_models import TranslationStatus
+from src.page_source import FORBIDDEN_NAME_CHARS, RESERVED_NAME, page_image_names, page_stamp, split_archive
 from src.serialization import load_page_data_json
-from src.utils import list_page_images, natural_key, page_image_names, read_json_patiently, read_json_to_rewrite, replace_file
+from src.utils import list_page_images, natural_key, read_json_patiently, read_json_to_rewrite, replace_file
 from web import sources, windows
 from web.sources import BOOK_FILENAME, ROOT, read_meta
 
@@ -39,8 +39,6 @@ _PATH_MAX = 259  # Windows가 긴 경로를 따로 허용하지 않을 때의 �
 _LONGEST_RECORD = 48  # 번역본 폴더에 생기는 기록 파일 이름의 길이 한도
 MOVING_SUFFIX = ".옮기는중"  # 폴더를 복사해 오는 동안의 이름 — 다 옮기기 전에는 책으로 보이지 않는다
 _SYSTEM_FILES = ("desktop.ini", "thumbs.db")
-_FORBIDDEN_NAME_CHARS = '<>:"/\\|?*'
-_RESERVED_NAME = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)(\..*)?", re.IGNORECASE)
 _RENAME_TRIES = 20
 _SPARE_BYTES = 200 * 1024 * 1024  # 디스크에 남겨 둘 여유
 # 계산해 둔 상태(쪽 목록은 빼고)를 남겨 두는 파일 — 다시 켰을 때도 바뀐 책만 계산하게. 없어지면 다시 계산할 뿐이다
@@ -242,9 +240,9 @@ def _checked_name(name, what: str) -> str:
         raise LibraryError(f"{what} 이름을 입력하세요.")
     if len(name) > NAME_MAX:
         raise LibraryError(f"{what} 이름은 {NAME_MAX}자까지 쓸 수 있습니다.")
-    if any(ch in _FORBIDDEN_NAME_CHARS or ord(ch) < 32 for ch in name):
+    if any(ch in FORBIDDEN_NAME_CHARS or ord(ch) < 32 for ch in name):
         raise LibraryError(f'{what} 이름에는 \\ / : * ? " < > | 를 쓸 수 없습니다.')
-    if _RESERVED_NAME.fullmatch(name) or name.endswith(MOVING_SUFFIX):
+    if RESERVED_NAME.fullmatch(name) or name.endswith(MOVING_SUFFIX):
         raise LibraryError("Windows에서 폴더 이름으로 쓸 수 없는 이름입니다. 다른 이름을 입력하세요.")
     return name
 
@@ -268,11 +266,7 @@ def _vacant(parent: str, name: str, longest_inside: int) -> str:
 
 def _longest_inside(input_dir: str, files=()) -> int:
     """번역본 폴더 안 파일 이름의 최대 길이 — 이미 있는 files와, 앞으로 번역하면 원고와 같은 이름으로 생길 쪽을 함께 센다."""
-    pages = []
-    if os.path.isdir(input_dir):
-        with contextlib.suppress(OSError):
-            pages = page_image_names(input_dir)
-    return max([_LONGEST_RECORD, *map(len, files), *map(len, pages)])
+    return max([_LONGEST_RECORD, *map(len, files), *map(len, _pages_at(input_dir))])
 
 
 def _rename(src: str, dest: str, longest_inside: int = 0):
@@ -426,11 +420,13 @@ def add_books(found: List[sources.Source], folder: Optional[dict] = None) -> dic
     책들, "failed": [{"title", "message"}]}."""
     result = {"added": [], "already": [], "linked": [], "resumed": [], "failed": []}
     with _arranging:
-        linked = _link_lost([normalize(source.path) for source in found])
+        linked = _link_lost([normalize(source.path) for source in found if not source.problem])
         by_source = {_key(book["input_dir"]): book for book in list_books() if book["input_dir"]}
         for source in found:
             path = normalize(source.path)
             try:
+                if source.problem:
+                    raise LibraryError(source.problem)
                 known = by_source.get(_key(path))
                 if known is not None:
                     result["linked" if known["id"] in linked else "already"].append(known)
@@ -441,7 +437,7 @@ def add_books(found: List[sources.Source], folder: Optional[dict] = None) -> dic
             except LibraryError as error:
                 result["failed"].append({"title": source.title, "message": str(error)})
             except OSError:
-                result["failed"].append({"title": source.title, "message": "폴더를 읽거나 책장에 쓰지 못했습니다."})
+                result["failed"].append({"title": source.title, "message": "원본을 읽거나 책장에 쓰지 못했습니다."})
     return result
 
 
@@ -468,7 +464,7 @@ def _add(source: sources.Source, path: str, folder: Optional[dict]) -> Tuple[str
     refuse_on_shelf(path)
     name = folder["title"] if folder else cut_name(source.folder) if source.folder else ""
     if not name:  # 폴더를 정하지 않은 책이라도 원고가 놓인 폴더와 이름이 같은 책장 폴더가 있으면 거기에 — 그 작품의 다른 권이다
-        beside = os.path.basename(os.path.dirname(path))
+        beside = os.path.basename(sources.container(path))
         if beside and os.path.isdir(os.path.join(SHELF_DIR, beside)) and not sources.is_result_dir(os.path.join(SHELF_DIR, beside)):
             name = beside
     beside = os.path.join(os.path.dirname(path), os.path.basename(path) + sources.OLD_OUTPUT_SUFFIX)
@@ -554,17 +550,16 @@ def remove_book(book: dict):
 
 
 def link_source(book: dict, input_dir: str) -> List[dict]:
-    """원고 폴더의 위치를 다시 정한다. 원고가 같은 폴더에 나란히 있던 다른 책도 원고를 잃었고 새 자리에 이름이 같은 폴더가
-    있으면 함께 연결한다 — 작품 폴더를 통째로 옮긴 것이다. 연결한 책들을 준다 (첫째가 book)."""
+    """원고의 위치를 다시 정한다. 원고가 같은 폴더에 나란히 있던 다른 책도 원고를 잃었고 새 자리에 이름이 같은 폴더나 압축
+    파일이 있으면 함께 연결한다 — 작품 폴더를 통째로 옮긴 것이다. 연결한 책들을 준다 (첫째가 book)."""
     refuse_on_shelf(input_dir)
     beside = []
     if book["input_dir"]:
         books = [other for other in list_books() if other["input_dir"] and other["id"] != book["id"]]
         used = {_key(input_dir), *(_key(other["input_dir"]) for other in books)}
-        before, after = _key(os.path.dirname(book["input_dir"])), os.path.dirname(input_dir)
         beside = [(other, path) for other in books
-                  if _key(os.path.dirname(other["input_dir"])) == before and not has_source(other)
-                  and _key(path := os.path.join(after, os.path.basename(other["input_dir"]))) not in used]
+                  if (path := sources.follow(book["input_dir"], input_dir, other["input_dir"]))
+                  and _key(path) not in used and not has_source(other)]
     linked = [_set_source(book, input_dir)]
     for other, path in beside:
         with contextlib.suppress(OSError, LibraryError):
@@ -644,7 +639,7 @@ def old_books() -> List[dict]:
 
 def _old_folder(entry: dict) -> str:
     """예전 방식의 책이 옮겨 갈 책장 폴더의 이름 — 폴더에 넣지 않을 책이면 빈 글."""
-    name = os.path.basename(entry["folder"] if "folder" in entry else os.path.dirname(normalize(entry["input_dir"])))
+    name = os.path.basename(entry["folder"] if "folder" in entry else sources.container(normalize(entry["input_dir"])))
     return os.path.basename(_folder_dir(cut_name(name))) if name else ""
 
 
@@ -686,23 +681,23 @@ def _old_page(output_dir: str) -> Optional[str]:
 
 # ── 책의 상태 ──
 
-def _source_names(book: dict) -> List[str]:
-    """원고 폴더의 쪽 그림 이름 (순서 없이) — 폴더가 없거나 비었으면 빈 목록."""
+def _pages_at(input_dir: str) -> List[str]:
+    """원고의 쪽 그림 이름 (순서 없이) — 원고가 없거나 비었거나 읽을 수 없으면 빈 목록."""
     try:
-        return page_image_names(book["input_dir"]) if book["input_dir"] else []
+        return page_image_names(input_dir) if input_dir else []
     except OSError:
         return []
 
 
 def has_source(book: dict) -> bool:
-    return bool(_source_names(book))
+    return bool(_pages_at(book["input_dir"]))
 
 
 def lacks_room(book: dict) -> bool:
     """번역본을 저장할 공간이 모자랄 것 같은지 — 아직 완성하지 않은 쪽마다 원고 그림의 두 배를 쓴다고 어림한다."""
     done = set(read_meta(book["output_dir"]).get("pass2_completed_pages") or [])
     try:
-        needed = 2 * sum(os.path.getsize(path) for path in list_page_images(book["input_dir"])
+        needed = 2 * sum(page_stamp(path)[1] for path in list_page_images(book["input_dir"])
                          if os.path.basename(path) not in done)
         there = book["output_dir"] if os.path.isdir(book["output_dir"]) else os.path.dirname(book["output_dir"])
         return shutil.disk_usage(there).free < needed + _SPARE_BYTES
@@ -731,19 +726,19 @@ def _finished_pages(book: dict, meta: dict) -> List[str]:
 
 
 def page_names(book: dict) -> List[str]:
-    """책의 쪽 이름 — 원고 폴더의 그림. 원고를 찾지 못하면 번역본 폴더에 완성해 둔 쪽."""
-    return sorted(_source_names(book) or _finished_pages(book, read_meta(book["output_dir"])), key=natural_key)
+    """책의 쪽 이름 — 원고의 그림. 원고를 찾지 못하면 번역본 폴더에 완성해 둔 쪽."""
+    return sorted(_pages_at(book["input_dir"]) or _finished_pages(book, read_meta(book["output_dir"])), key=natural_key)
 
 
 def pages_to_redraw(book: dict) -> List[str]:
-    """대사를 고쳤지만 아직 그림에 들어가지 않은 쪽 (원고 폴더에 있는 쪽만, 쪽 순서대로)."""
+    """대사를 고쳤지만 아직 그림에 들어가지 않은 쪽 (원고에 있는 쪽만, 쪽 순서대로)."""
     edited = edited_pages.read(book["output_dir"])
     return [name for name in map(os.path.basename, list_page_images(book["input_dir"])) if name in edited] if edited else []
 
 
 def _state(book: dict, with_pages: bool) -> dict:
     output_dir = book["output_dir"]
-    source = _source_names(book)
+    source = _pages_at(book["input_dir"])
     # 쪽 그림을 새로 쓰면 진행 기록도 새로 쓰고, 파일이 생기거나 없어지면 폴더의 시각이 바뀐다
     stamps = [_stamp(os.path.join(output_dir, name)) for name in ("", META_FILENAME, _JSON_FILENAME, edited_pages.FILENAME)]
     fingerprint = hashlib.sha1(repr((source, stamps)).encode("utf-8", "surrogatepass")).hexdigest()
@@ -752,7 +747,8 @@ def _state(book: dict, with_pages: bool) -> dict:
         known = _states[output_dir] = (fingerprint, _compute_state(book, source))
     folder_id, folder_title = _folder_of(book)
     return {**{key: value for key, value in book.items() if key not in ("page", "folder")}, **known[1],
-            "folder_id": folder_id, "folder_title": folder_title, "last_read": book["page"]}
+            "folder_id": folder_id, "folder_title": folder_title, "last_read": book["page"],
+            "archived": bool(book["input_dir"]) and split_archive(book["input_dir"]) is not None}
 
 
 def book_state(book: dict) -> dict:
@@ -806,8 +802,9 @@ def _save_states(states: Dict[str, Tuple[str, dict]]):
 
 
 def _compute_state(book: dict, source: List[str]) -> dict:
-    """번역본 폴더의 기록과 원고 폴더의 그림 이름(source)으로 계산하는 상태. failed_lines는 요청했지만 번역을 받지 못한 대사
-    수다 — 멈춰서 아직 요청하지 않은 대사는 세지 않는다."""
+    """번역본 폴더의 기록과 원고의 그림 이름(source)으로 계산하는 상태. failed_lines는 요청했지만 번역을 받지 못한 대사
+    수다 — 멈춰서 아직 요청하지 않은 대사는 세지 않는다. complete는 모든 쪽을 완성했는지다 — 원고를 찾지 못한 책은 전체 쪽
+    수를 알 수 없어 진행 기록을 따른다."""
     output_dir = book["output_dir"]
     meta = read_meta(output_dir)
     typeset = set(meta.get("pass2_completed_pages") or [])
@@ -852,6 +849,7 @@ def _compute_state(book: dict, source: List[str]) -> dict:
         "status": status,
         "page_count": len(names),
         "typeset_count": typeset_count,
+        "complete": typeset_count == len(names) if source else bool(finished) and meta.get("pass2_complete") is True,
         "translated_count": len(translated_pages),
         "line_count": lines,
         "failed_lines": sum(failed.values()),

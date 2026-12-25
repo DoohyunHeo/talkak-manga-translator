@@ -464,8 +464,13 @@ code.cmd { display: block; padding: 10px 12px; background: var(--raised); border
 .toast .close { width: 41px; margin-left: 4px; display: grid; place-items: center; }
 .toast.error { background: var(--danger-ink); }
 @keyframes rise { from { transform: translateY(6px); opacity: 0; } to { transform: none; opacity: 1; } }
-.menu { position: absolute; top: calc(100% + 6px); right: 0; min-width: 240px; background: var(--sheet); border: var(--line) solid var(--edge); z-index: 20; display: flex; flex-direction: column; transform-origin: top right; animation: open-menu var(--t-ui) var(--ease-out); }
+.menu { position: absolute; top: calc(100% + 6px); right: 0; min-width: 240px; background: var(--sheet); border: var(--line) solid var(--edge); z-index: 20; display: flex; flex-direction: column; transform-origin: top right; scroll-margin: 14px; animation: open-menu var(--t-ui) var(--ease-out); }
 @keyframes open-menu { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+/* '만화 넣기' 단추에서 펼치는 메뉴 — 기둥에서는 기둥 밖으로 나오게 화면에 붙인다 */
+.add-menu { position: relative; display: flex; }
+.actions > .add-menu + .btn, .actions > .btn + .add-menu { margin-left: calc(-1 * var(--line)); }
+.menu.from-left, .welcome .add-menu .menu { right: auto; left: 0; transform-origin: top left; }
+.rail .add-menu .menu { --sheet: #000000; --edge: #ffffff; position: fixed; top: auto; right: auto; bottom: 20px; left: calc(var(--rail) + 8px); }
 .menu button { text-align: left; height: 40px; padding: 0 14px; border: none; background: none; cursor: pointer; color: var(--ink); font-weight: 600; }
 .menu button:hover, .menu button:focus-visible { background: var(--ink); color: var(--on-ink); outline: none; }
 .menu button:disabled { background: none; color: var(--tone); cursor: not-allowed; }
@@ -703,6 +708,7 @@ code.cmd { display: block; padding: 10px 12px; background: var(--raised); border
   .rail-job-close { position: static; width: 32px; height: 44px; }
   .rail-new { width: 44px; height: 44px; margin-left: 4px; }
   .rail-new .label { display: none; }
+  .rail .add-menu .menu { top: 62px; right: 16px; bottom: auto; left: auto; }
   .main { padding-top: 26px; padding-bottom: 48px; gap: 26px; }
   .btn { min-height: 42px; }
   .btn.small { min-height: 40px; }
@@ -755,7 +761,7 @@ code.cmd { display: block; padding: 10px 12px; background: var(--raised); border
   .shelf { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 22px 14px; }
   .blank-shelf { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
   .blank-shelf .slot:nth-child(n + 3) { display: none; }
-  .shelf-head .actions .primary { order: -1; } /* 좁으면 기본 단추가 맨 앞 */
+  .shelf-head .actions .add-menu { order: -1; } /* 좁으면 기본 단추가 맨 앞 */
   .progress { grid-template-columns: minmax(0, 1fr); gap: 14px; }
   .font-row { grid-template-columns: 1fr; gap: 6px; }
   /* 번역 AI 연결 — 단추와 명령은 이름 아래로 */

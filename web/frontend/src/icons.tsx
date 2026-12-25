@@ -28,6 +28,11 @@ export const FolderIcon = ({ size = 18 }: Props) => (
     <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
   </svg>
 )
+export const ArchiveIcon = ({ size = 18 }: Props) => (
+  <svg {...base(size)}>
+    <path d="M4 3.5h16V9H4zM5.5 9v11.5h13V9M10 13h4" />
+  </svg>
+)
 export const PauseIcon = ({ size = 18 }: Props) => (
   <svg {...base(size)}>
     <path d="M9 6v12M15 6v12" />

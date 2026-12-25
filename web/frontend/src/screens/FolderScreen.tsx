@@ -1,21 +1,22 @@
 import { useEffect, useRef, useState } from 'react'
+import { AddMenu } from '../AddBooks'
 import { api, post, put, type Book, type RunMode, type ShelfFolder, type Work } from '../api'
 import { useApp } from '../App'
 import { ConfirmDialog } from '../ConfirmDialog'
-import { failedLine, MoveDialog, NameDialog } from '../FolderDialogs'
+import { ExportFolderDialog, failedLine, MoveDialog, NameDialog } from '../FolderDialogs'
 import { BookTile, finishedCount, groupFolders } from '../folders'
 import { go, replaceRoute, useDocumentTitle } from '../hooks'
-import { AlertIcon, ChevronLeft, PlusIcon } from '../icons'
+import { AlertIcon, ChevronLeft } from '../icons'
 import { MoreMenu } from '../MoreMenu'
 import { Prose } from '../Prose'
 import { QueuePanel } from '../QueuePanel'
 
-type Open = null | 'rename' | 'move' | 'retypeset' | 'remove'
+type Open = null | 'rename' | 'move' | 'retypeset' | 'export' | 'remove'
 
 /** 책장 폴더 하나 — 그 안의 책들. 만화를 넣고, 책을 골라서 다른 폴더로 옮기고, 남은 책을 차례로 번역하거나 번역해 둔 책의
  * 글자를 한꺼번에 다시 쓴다. */
 export function FolderScreen({ id }: { id: string }) {
-  const { books, shelfFolders, booksLoaded, work, job, receive, refreshBooks, toast, fail, adding, addBooks } = useApp()
+  const { books, shelfFolders, booksLoaded, work, job, receive, refreshBooks, toast, fail } = useApp()
   const [queueing, setQueueing] = useState(false)
   const [open, setOpen] = useState<Open>(null)
   // 옮길 책을 고르는 중이면 고른 책들, 아니면 null
@@ -71,7 +72,7 @@ export function FolderScreen({ id }: { id: string }) {
         mode,
       })
       receive(result)
-      if (result.missing.length) toast(`원본 폴더를 찾지 못한 책은 뺐습니다: ${result.missing.join(', ')}`, 'error')
+      if (result.missing.length) toast(`원본을 찾지 못한 책은 뺐습니다: ${result.missing.join(', ')}`, 'error')
       toast(
         !result.added
           ? '새로 추가한 책이 없습니다. 이미 작업 중이거나 대기 중입니다.'
@@ -166,10 +167,7 @@ export function FolderScreen({ id }: { id: string }) {
           </div>
         ) : (
           <div className="actions">
-            <button className={`btn${count ? '' : ' primary'}`} onClick={addBooks} aria-disabled={adding}>
-              {adding ? <span className="spinner" aria-hidden="true" /> : <PlusIcon />}
-              만화 넣기
-            </button>
+            <AddMenu className={`btn${count ? '' : ' primary'}`} />
             {count > 0 && (
               <button className="btn" onClick={() => setPicked(new Set())}>
                 책 옮기기
@@ -190,6 +188,11 @@ export function FolderScreen({ id }: { id: string }) {
                   title={rewritable.length ? undefined : '번역한 책이 모두 작업 중이거나 대기열에 있습니다'}
                 >
                   모두 글자만 다시 쓰기…
+                </button>
+              )}
+              {folder.books.some((book) => book.complete) && (
+                <button role="menuitem" onClick={() => setOpen('export')}>
+                  번역본 내보내기(CBZ, ZIP)…
                 </button>
               )}
               {!folder.old && (
@@ -229,7 +232,7 @@ export function FolderScreen({ id }: { id: string }) {
       ) : (
         <section className="empty-folder" aria-label="책 목록">
           <p>
-            <Prose>아직 책이 없습니다. ‘만화 넣기’로 만화 폴더를 고르거나 이 화면에 끌어다 놓으세요. 원본은 지금 자리에 그대로 둡니다.</Prose>
+            <Prose>아직 책이 없습니다. ‘만화 넣기’로 만화 폴더나 압축 파일(zip, cbz)을 고르거나 이 화면에 끌어다 놓으세요. 원본은 지금 자리에 그대로 둡니다.</Prose>
           </p>
         </section>
       )}
@@ -248,6 +251,16 @@ export function FolderScreen({ id }: { id: string }) {
             setPicked(null)
             toast(`${moved.length}권을 ${where} 옮겼습니다.`)
             if (failed.length) toast(failedLine(failed, '옮기지'), 'error')
+          }}
+        />
+      )}
+      {open === 'export' && (
+        <ExportFolderDialog
+          folder={folder}
+          onCancel={() => setOpen(null)}
+          onStarted={() => {
+            setOpen(null)
+            toast('내려받기를 시작했습니다. 다 받으면 브라우저의 다운로드 목록에서 열 수 있습니다.')
           }}
         />
       )}
@@ -271,7 +284,7 @@ export function FolderScreen({ id }: { id: string }) {
           title={`‘${folder.title}’ 폴더를 책장에서 뺄까요?`}
           body={
             count
-              ? `안에 든 번역본 ${count}권을 Windows 휴지통으로 보냅니다. 원본 폴더는 그대로 둡니다.`
+              ? `안에 든 번역본 ${count}권을 Windows 휴지통으로 보냅니다. 원본은 그대로 둡니다.`
               : '빈 폴더를 Windows 휴지통으로 보냅니다.'
           }
           confirmLabel="휴지통으로 보내기"

@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
-import { ApiError, post, type Book, type Failed, type ShelfFolder } from './api'
+import { ApiError, downloadExport, post, type Book, type ExportFormat, type Failed, type ShelfFolder } from './api'
 import { useApp } from './App'
 import { Modal } from './ConfirmDialog'
-import { groupFolders } from './folders'
-import { FolderIcon } from './icons'
+import { groupFolders, type Folder } from './folders'
+import { ArchiveIcon, FolderIcon } from './icons'
 import { Prose } from './Prose'
 
 /** 책과 폴더 이름의 길이 한도 — 서버와 같다 (web/library.py). */
@@ -15,11 +15,13 @@ export const failedLine = (failed: Failed, verb: string) =>
     ? `‘${failed[0].title}’: ${failed[0].message}`
     : `${failed.length}개를 ${verb} 못했습니다. 그중 ‘${failed[0].title}’: ${failed[0].message}`
 
-export const NO_PICKER = 501 // 폴더 고르기 창을 띄울 수 없는 컴퓨터 (web/server.py)
+export const NO_PICKER = 501 // 고르기 창을 띄울 수 없는 컴퓨터 (web/server.py)
 
-/** Windows의 폴더 고르기 창 — 고른 폴더들의 경로 (취소하면 빈 목록). */
-export const pickFolders = async (title: string, several = false, preload = false) =>
-  (await post<{ paths: string[] }>('/api/dialog/folder', { title, several, preload })).paths
+type PickOptions = { archives?: boolean; several?: boolean; preload?: boolean }
+
+/** Windows의 폴더 고르기 창(archives면 압축 파일 고르기 창) — 고른 것들의 경로 (취소하면 빈 목록). */
+export const pickPaths = async (title: string, options: PickOptions) =>
+  (await post<{ paths: string[] }>('/api/dialog/folder', { title, ...options })).paths
 
 /** 창 안에서 하는 일 하나 — picking 동안에는 창을 닫을 수 있고(결과는 버린다), changing 동안에는 닫을 수 없다. */
 type Phase = 'picking' | 'changing'
@@ -150,38 +152,57 @@ type PickProps = {
   children: ReactNode
   /** 폴더 고르기 창의 제목 */
   pickTitle: string
+  /** 압축 파일 고르기 창의 제목 — 주면 압축 파일도 고를 수 있다 */
+  archiveTitle?: string
+  /** 압축 파일 고르기를 기본 단추로 */
+  archiveFirst?: boolean
   several?: boolean
-  /** 경로를 적는 칸부터 연다 — 폴더 고르기 창을 띄울 수 없을 때 */
+  /** 경로를 적는 칸부터 연다 — 고르기 창을 띄울 수 없을 때 */
   typing?: boolean
   onCancel: () => void
-  /** 고른 폴더로 할 일 — 실패하면 까닭을 담은 오류를 던진다. 창에 보이고 다른 폴더를 고를 수 있다 */
+  /** 고른 것으로 할 일 — 실패하면 까닭을 담은 오류를 던진다. 창에 보이고 다른 것을 고를 수 있다 */
   onPicked: (paths: string[]) => Promise<void>
 }
 
-/** 무슨 폴더를 고를지 알려 주고 고르게 하는 창. Windows의 폴더 고르기 창을 띄울 수 없으면 경로를 적게 한다. */
-export function PickFolderDialog({ title, children, pickTitle, several, typing: typed = false, onCancel, onPicked }: PickProps) {
+/** 무슨 폴더나 압축 파일을 고를지 알려 주고 고르게 하는 창. Windows의 고르기 창을 띄울 수 없으면 경로를 적게 한다. */
+export function PickFolderDialog({ title, children, pickTitle, archiveTitle, archiveFirst, several, typing: typed = false, onCancel, onPicked }: PickProps) {
   const [typing, setTyping] = useState(typed)
   const [path, setPath] = useState('')
+  const [pickingArchives, setPickingArchives] = useState(false)
   const action = useDialogAction(onCancel)
   const first = useRef<HTMLButtonElement & HTMLInputElement>(null)
   useEffect(() => {
     first.current?.focus()
   }, [typing])
 
-  const pick = () =>
+  const pick = (archives: boolean) => {
+    if (action.busy) return
+    setPickingArchives(archives)
     action.run(async (to) => {
       try {
-        const paths = await pickFolders(pickTitle, several)
+        const paths = await pickPaths(archives && archiveTitle ? archiveTitle : pickTitle, { archives, several })
         if (paths.length && to('changing')) await onPicked(paths)
       } catch (e) {
         if (e instanceof ApiError && e.status === NO_PICKER) setTyping(true)
         throw e
       }
     }, 'picking')
+  }
+  const what = archiveTitle ? '폴더나 압축 파일' : '폴더'
   const submit = (event: FormEvent) => {
     event.preventDefault()
     if (path.trim()) action.run(() => onPicked([path.trim()]))
-    else action.setError('폴더의 경로를 입력하세요.')
+    else action.setError(`${what}의 경로를 입력하세요.`)
+  }
+  const pickButton = (archives: boolean, primary: boolean) => {
+    const mine = action.busy && pickingArchives === archives
+    const icon = archives ? <ArchiveIcon /> : <FolderIcon />
+    return (
+      <button className={`btn${primary ? ' primary' : ''}`} type="button" ref={primary ? first : undefined} onClick={() => pick(archives)} disabled={action.busy}>
+        {mine ? <span className="spinner" aria-hidden="true" /> : icon}
+        {mine && action.changing ? '확인하는 중…' : archives ? '압축 파일 고르기…' : '폴더 고르기…'}
+      </button>
+    )
   }
 
   return (
@@ -191,7 +212,7 @@ export function PickFolderDialog({ title, children, pickTitle, several, typing: 
       <form className="field" onSubmit={submit} noValidate>
         {typing && (
           <>
-            <label htmlFor="pick-dialog-path">폴더 경로</label>
+            <label htmlFor="pick-dialog-path">{what} 경로</label>
             <input
               id="pick-dialog-path"
               name="pick-dialog-path"
@@ -224,10 +245,10 @@ export function PickFolderDialog({ title, children, pickTitle, several, typing: 
               확인
             </button>
           ) : (
-            <button className="btn primary" type="button" ref={first} onClick={pick} disabled={action.busy}>
-              {action.busy ? <span className="spinner" aria-hidden="true" /> : <FolderIcon />}
-              {action.changing ? '확인하는 중…' : '폴더 고르기…'}
-            </button>
+            <>
+              {archiveTitle && pickButton(!archiveFirst, false)}
+              {pickButton(!!archiveTitle && !!archiveFirst, true)}
+            </>
           )}
         </div>
       </form>
@@ -300,7 +321,7 @@ export function MoveDialog({ bookIds, fromId, title, onCancel, onMoved }: MovePr
     <Modal labelledBy="move-dialog-title" onCancel={action.cancel}>
       <h2 id="move-dialog-title">{title}</h2>
       <p>
-        <Prose>번역본만 옮깁니다. 원본 폴더는 그대로 둡니다.</Prose>
+        <Prose>번역본만 옮깁니다. 원본은 그대로 둡니다.</Prose>
       </p>
       <form className="field" onSubmit={submit} noValidate>
         <div className="folder-pick" role="radiogroup" aria-labelledby="move-dialog-title" ref={listRef}>
@@ -340,6 +361,64 @@ export function MoveDialog({ bookIds, fromId, title, onCancel, onMoved }: MovePr
           <button className="btn primary" type="submit" disabled={action.busy}>
             {action.busy && <span className="spinner" aria-hidden="true" />}
             옮기기
+          </button>
+        </div>
+      </form>
+    </Modal>
+  )
+}
+
+type ExportProps = { folder: Folder; onCancel: () => void; onStarted: () => void }
+
+/** 폴더에서 모든 쪽을 완성한 책들을 파일 하나로 내보내는 창 — 권마다 CBZ로 담을지 그림 폴더로 담을지 고른다. */
+export function ExportFolderDialog({ folder, onCancel, onStarted }: ExportProps) {
+  const [format, setFormat] = useState<ExportFormat>('cbz')
+  const formRef = useRef<HTMLFormElement>(null)
+  useEffect(() => {
+    formRef.current?.querySelector<HTMLInputElement>('input:checked')?.focus()
+  }, [])
+  const ready = folder.books.filter((book) => book.complete)
+  const left = folder.books.filter((book) => !book.complete)
+  const edited = ready.reduce((sum, book) => sum + book.edited_count, 0)
+  const option = (value: ExportFormat, label: string, note: string) => (
+    <label>
+      <input type="radio" name="export-format" checked={format === value} onChange={() => setFormat(value)} />
+      <span className="name">{label}</span>
+      <span className="num">{note}</span>
+    </label>
+  )
+  return (
+    <Modal labelledBy="export-dialog-title" onCancel={onCancel}>
+      <h2 id="export-dialog-title">{`번역본 ${ready.length}권을 내보낼까요?`}</h2>
+      <p>
+        <Prose>
+          {[
+            'ZIP 파일 하나로 묶어 내려받습니다. 완성된 그림만 담습니다.',
+            left.length > 0 && `아직 덜 끝난 ${left.length}권은 빠집니다.`,
+            edited > 0 && `고친 대사가 아직 그림에 들어가지 않은 ${edited}쪽은 고치기 전 그림으로 담깁니다.`,
+          ].filter(Boolean).join(' ')}
+        </Prose>
+      </p>
+      {left.length > 0 && <span className="made-path">빠지는 책: {left.map((book) => book.title).join(', ')}</span>}
+      <form
+        className="field"
+        ref={formRef}
+        onSubmit={(event) => {
+          event.preventDefault()
+          downloadExport(`folders/${folder.id}`, format)
+          onStarted()
+        }}
+      >
+        <div className="folder-pick" role="radiogroup" aria-labelledby="export-dialog-title">
+          {option('cbz', '권마다 CBZ 파일로', '만화 뷰어용')}
+          {option('zip', '권마다 폴더로', '그림 파일')}
+        </div>
+        <div className="row">
+          <button className="btn" type="button" onClick={onCancel}>
+            취소
+          </button>
+          <button className="btn primary" type="submit">
+            내보내기
           </button>
         </div>
       </form>

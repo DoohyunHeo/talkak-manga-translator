@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { MoreIcon } from './icons'
 
 type Props = {
@@ -7,17 +7,25 @@ type Props = {
   label?: string
   face?: ReactNode
   className?: string
+  /** 메뉴를 열 수 없는 동안 */
+  busy?: boolean
 }
 
 /** ‘더 보기’ 단추와 그 아래로 펼쳐지는 메뉴. 항목(role="menuitem" 단추)을 누르면 닫힌다.
  * 열면 첫 항목으로 초점, 위·아래 화살표로 옮기고, 바깥을 누르거나 Esc면 닫는다. */
-export function MoreMenu({ children, label = '더 보기', face = <MoreIcon />, className = 'btn icon' }: Props) {
+export function MoreMenu({ children, label = '더 보기', face = <MoreIcon />, className = 'btn icon', busy = false }: Props) {
   const [open, setOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
+  // 오른쪽 끝을 맞춰 펼치면 화면 왼쪽을 벗어나는 자리에서는 왼쪽 끝을 맞춘다
+  const [fromLeft, setFromLeft] = useState(false)
+  useLayoutEffect(() => {
+    setFromLeft(open && menuRef.current!.getBoundingClientRect().left < 0)
+  }, [open])
   useEffect(() => {
     if (!open) return
     menuRef.current?.querySelector<HTMLButtonElement>('button:not([disabled])')?.focus()
+    menuRef.current?.scrollIntoView({ block: 'nearest' }) // 창이 낮아 아래로 넘치면 메뉴가 다 보이게 내린다
     const close = (focusButton: boolean) => {
       setOpen(false)
       if (focusButton) buttonRef.current?.focus()
@@ -61,13 +69,14 @@ export function MoreMenu({ children, label = '더 보기', face = <MoreIcon />, 
         aria-label={label}
         aria-haspopup="menu"
         aria-expanded={open}
-        onClick={() => setOpen((was) => !was)}
+        aria-disabled={busy || undefined}
+        onClick={() => setOpen((was) => !was && !busy)}
       >
         {face}
       </button>
       {open && (
         <div
-          className="menu"
+          className={`menu${fromLeft ? ' from-left' : ''}`}
           role="menu"
           ref={menuRef}
           onClick={() => {

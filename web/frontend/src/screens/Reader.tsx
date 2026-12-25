@@ -197,7 +197,7 @@ export function Reader({ book, index, fresh, next, onIndex, onRefresh, onClose }
   const name = page?.name ?? ''
   const zoom = useZoom(stageRef, name, natural, ratio)
   const typeset = !!page && (page.typeset || fresh.has(name))
-  const noSource = book.status === 'missing' // 원고 폴더를 찾지 못해 번역본만 있다 — 다시 쓸 수 없으므로 고치지도 않는다
+  const noSource = book.status === 'missing' // 원고를 찾지 못해 번역본만 있다 — 다시 쓸 수 없으므로 고치지도 않는다
   const version = fresh.get(name) ?? page?.version ?? 0
   const pending = Object.keys(edits).length
   const mine = job?.book_id === book.id ? job : null
@@ -676,7 +676,7 @@ export function Reader({ book, index, fresh, next, onIndex, onRefresh, onClose }
         </span>
         <span className="spacer" />
         {noSource ? (
-          <span className="note">원본 폴더를 찾지 못해 번역본만 보입니다</span>
+          <span className="note">원본을 찾지 못해 번역본만 보입니다</span>
         ) : typeset ? (
           <div className="seg" role="radiogroup" aria-label="보기">
             {MODES.map((m) => (

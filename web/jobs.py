@@ -349,7 +349,7 @@ class JobManager:
         if book is None:
             return None, None, ""
         if not library.has_source(book):
-            return book, None, "원본 폴더를 찾지 못해 건너뛰었습니다."
+            return book, None, "원본을 찾지 못해 건너뛰었습니다."
         if library.lacks_room(book):
             return book, None, "번역본을 저장할 공간이 부족해 건너뛰었습니다."
         if item.mode != EDITED:

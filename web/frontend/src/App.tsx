@@ -27,7 +27,7 @@ type AppContext = {
   toast: (text: string, tone?: Tone, action?: ToastAction) => void
   fail: (error: unknown) => void // 하려던 일이 실패한 까닭을 알린다 — 번역 AI를 연결해야 하면 가는 길도 붙인다
   adding: boolean // 만화를 넣는 중
-  addBooks: () => Promise<void> // 폴더 고르기 창을 열어 만화 넣기 — 책장 폴더를 보고 있으면 그 폴더에
+  addBooks: (archives: boolean) => Promise<void> // 폴더나 압축 파일 고르기 창을 열어 만화 넣기 — 책장 폴더를 보고 있으면 그 폴더에
 }
 
 const AI_NEEDED = 428 // 번역 AI를 연결해야 할 수 있는 일 (web/server.py)

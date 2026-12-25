@@ -1,15 +1,20 @@
-"""원고 폴더 — 고른 폴더에서 책 찾기, 끌어다 놓은 폴더의 위치 찾기, 다시 연결할 폴더가 같은 원고인지 보기.
+"""원고 — 고른 폴더나 압축 파일(zip · cbz)에서 책 찾기, 끌어다 놓은 것의 위치 찾기, 다시 연결할 것이 같은 원고인지 보기.
 
-원고는 읽기만 한다. 여기서는 어떤 파일도 만들거나 고치지 않는다.
+압축 파일은 그 안의 폴더들이 압축 파일의 자리에 풀려 있는 것처럼 본다. 원고는 읽기만 한다. 여기서는 어떤 파일도 만들거나
+고치지 않는다.
 """
 import json
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
-from src.checkpoint import META_FILENAME, file_fingerprint
-from src.utils import PAGE_IMAGE_EXTENSIONS, natural_key, page_image_names
+from src.checkpoint import META_FILENAME, fingerprint
+from src.page_source import (
+    ARCHIVE_EXTENSIONS, PACKED_EXTENSIONS, ArchiveError, archive_folders, is_archive, is_page_image, page_image_names,
+    read_pages, split_archive,
+)
+from src.utils import natural_key
 from web import windows
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -17,6 +22,7 @@ BOOK_FILENAME = "book.json"  # 책장에 든 번역본 폴더의 표시이자 �
 OLD_OUTPUT_SUFFIX = "_번역"  # 예전 방식의 결과 폴더 이름 — 원고 폴더 옆 '<원고 폴더 이름>_번역'
 _DEEPEST, _MOST_DIRS = 6, 5000  # 그림을 찾아 내려가는 깊이와 살펴보는 폴더 수의 한도
 _TIME_SLACK_MS = 2  # 브라우저와 파일 시스템이 수정 시각을 끊는 자리가 달라 생기는 차이
+NEEDS_UNPACKING = "RAR과 7Z는 바로 넣을 수 없습니다. 압축을 풀어 폴더로 넣어 주세요. ZIP과 CBZ는 바로 넣을 수 있습니다."
 
 
 class TooManyFolders(Exception):
@@ -24,10 +30,12 @@ class TooManyFolders(Exception):
 
 
 class Source(NamedTuple):
-    """책 한 권의 원고 — folder는 넣을 책장 폴더의 이름(고른 폴더가 곧 책이면 빈 글)."""
+    """책 한 권의 원고 — folder는 넣을 책장 폴더의 이름(고른 것이 곧 책이면 빈 글). problem이 있으면 그 까닭으로 넣을 수 없는
+    압축 파일이다."""
     folder: str
     title: str
     path: str
+    problem: str = ""
 
 
 @dataclass
@@ -35,11 +43,14 @@ class _Dir:
     name: str
     path: str
     pages: int = 0
-    children: List["_Dir"] = field(default_factory=list)  # 그림이 나오는 하위 폴더만
+    children: List["_Dir"] = field(default_factory=list)  # 그림이 나오는 하위 폴더와 압축 파일만
+    problem: str = ""
+    packed: bool = False  # 압축 파일인지
 
     @property
-    def most_below(self) -> int:
-        return max((max(child.pages, child.most_below) for child in self.children), default=0)
+    def most_below(self) -> float:
+        """가장 큰 하위 폴더의 그림 수. 압축 파일은 절반으로 친다 — 책 폴더에 그 책을 묶은 것이나 부록을 함께 두기도 한다."""
+        return max((max(child.pages, child.most_below) / (2 if child.packed else 1) for child in self.children), default=0)
 
     @property
     def is_book(self) -> bool:
@@ -52,32 +63,66 @@ def is_result_dir(folder: str) -> bool:
     return any(os.path.isfile(os.path.join(folder, name)) for name in (BOOK_FILENAME, META_FILENAME))
 
 
+def container(input_dir: str) -> str:
+    """원고가 놓인 폴더 — 압축 파일 안의 원고면 그 압축 파일이 놓인 폴더."""
+    inside = split_archive(input_dir)
+    return os.path.dirname(inside[0] if inside else input_dir)
+
+
+def follow(before: str, after: str, other: str) -> str:
+    """원고가 before에서 after로 옮겨졌을 때 그 옆에 있던 다른 책의 원고 other가 있을 자리 — 옆에 있던 것이 아니면 빈 글.
+    같은 폴더, 같은 압축 파일, 압축 파일들이 놓인 같은 폴더 순서로 본다."""
+    for place in (os.path.dirname, _archive_or_container, container):
+        if os.path.normcase(place(other)) == os.path.normcase(place(before)):
+            return os.path.normpath(os.path.join(place(after), os.path.relpath(other, place(other))))
+    return ""
+
+
+def _archive_or_container(input_dir: str) -> str:
+    inside = split_archive(input_dir)
+    return inside[0] if inside else os.path.dirname(input_dir)
+
+
+def page_folders(picked: str) -> List[str]:
+    """고른 것에서 그림이 바로 든 곳들 — 폴더면 그 폴더, 압축 파일이면 그 안의 폴더들. 쓸 수 없는 압축 파일이면 ArchiveError."""
+    if os.path.isdir(picked):
+        return [picked] if page_image_names(picked) else []
+    if not is_archive(picked):
+        raise ArchiveError(NEEDS_UNPACKING)
+    return [os.path.join(picked, folder.path) if folder.path else picked for folder in archive_folders(picked).values()]
+
+
 def find_books(picked: str, one_folder: bool = False) -> List[Source]:
-    """고른 폴더가 가리키는 책들. 그림이 든 폴더면 그 한 권이고, 아니면 그림이 나오는 곳까지 내려가 찾은 폴더마다 한 권이다.
+    """고른 폴더나 압축 파일이 가리키는 책들. 그림이 바로 들었으면 그 한 권이고, 아니면 그림이 나오는 곳까지 내려가 찾은 폴더와
+    압축 파일마다 한 권이다.
 
     책 폴더를 묶은 폴더의 이름이 책장 폴더의 이름이 된다. 하위 묶음의 이름에 모두 숫자가 들어 있으면(1권, 2권…) 한 작품을 나눈
     것으로 보고 위 폴더 하나에 모으며, 책 이름에 그 묶음의 이름을 붙인다. one_folder면 늘 그렇게 모은다."""
     budget = [_MOST_DIRS]
-    found = _look(_Dir(os.path.basename(picked), picked), _DEEPEST, budget)
-    if found.is_book:
-        return [Source("", found.name, found.path)]
+    if os.path.isfile(picked):
+        found = _look_in_archive(picked, budget)
+    else:
+        found = _look(_Dir(os.path.basename(picked), picked), _DEEPEST, budget)
+    if found.is_book or found.problem:
+        return [Source("", found.name, found.path, found.problem)]
     return list(_books_below(found, found.name, one_folder))
 
 
 def _look(folder: _Dir, depth: int, budget: List[int]) -> _Dir:
-    """폴더와 그 아래의 그림 수를 센다 — 번역본 폴더와 이 프로그램 폴더, 바로 가기로 이어진 폴더에는 들어가지 않는다."""
-    budget[0] -= 1
-    if budget[0] < 0:
-        raise TooManyFolders
-    below = []
+    """폴더와 그 아래의 그림 수를 센다 — 번역본 폴더와 이 프로그램 폴더, 바로 가기로 이어진 폴더에는 들어가지 않는다. 같은
+    자리에 압축을 풀어 둔 폴더가 있는 압축 파일은 뺀다 — 이름이 압축 파일과 같거나, 이름과 그림 수가 그 안의 폴더와 같다."""
+    _spend(budget)
+    below, archives = [], []
     try:
         with os.scandir(folder.path) as entries:
             for entry in entries:
                 if entry.is_dir():
                     if not entry.is_symlink() and not entry.is_junction():
                         below.append(_Dir(entry.name, entry.path))
-                elif _is_page(entry.name):
+                elif is_page_image(entry.name):
                     folder.pages += 1
+                elif is_packed(entry.name):
+                    archives.append(entry.path)
     except OSError:  # 열 수 없는 폴더(드라이브 맨 위의 시스템 폴더 등)
         return folder
     if depth:
@@ -88,32 +133,81 @@ def _look(folder: _Dir, depth: int, budget: List[int]) -> _Dir:
             _look(child, depth - 1, budget)
             if child.pages or child.children:
                 folder.children.append(child)
+        unpacked = {os.path.normcase(child.name): child.pages for child in folder.children}
+        for path in archives:
+            if os.path.normcase(_stem(path)) in unpacked:
+                continue
+            child = _look_in_archive(path, budget)
+            inside = {os.path.basename(child.path): child.pages} if child.pages else {each.name: each.pages for each in child.children}
+            if child.problem or any(unpacked.get(os.path.normcase(name)) != pages for name, pages in inside.items()):
+                folder.children.append(child)
     return folder
 
 
+def _spend(budget: List[int], count: int = 1):
+    budget[0] -= count
+    if budget[0] < 0:
+        raise TooManyFolders
+
+
+def _look_in_archive(path: str, budget: List[int]) -> _Dir:
+    """압축 파일 안의 폴더들. 맨 위에 폴더 하나만 들어 있으면 그 폴더가 압축 파일의 이름으로 풀려 있는 것으로 본다."""
+    try:
+        if not is_archive(path):
+            raise ArchiveError(NEEDS_UNPACKING)
+        found = archive_folders(path)
+    except ArchiveError as error:
+        return _Dir(os.path.basename(path), path, problem=str(error), packed=True)
+    except OSError:
+        return _Dir(os.path.basename(path), path, problem="압축 파일을 열지 못했습니다. 다른 프로그램에서 쓰고 있는지 확인하세요.",
+                    packed=True)
+    _spend(budget, 1 + len(found))
+    top, placed = _Dir(_stem(path), path), {}
+    for folder in found.values():
+        place, names = top, folder.path.split(os.sep) if folder.path else []
+        if len(names) > _DEEPEST:
+            continue
+        for name in names:
+            below = _Dir(name, os.path.join(place.path, name))
+            if placed.setdefault(os.path.normcase(below.path), below) is below:
+                place.children.append(below)
+            place = placed[os.path.normcase(below.path)]
+        place.pages = len(folder.pages)
+    while not top.pages and len(top.children) == 1:
+        top = replace(top.children[0], name=top.name)
+    return replace(top, packed=True)
+
+
+def _stem(path: str) -> str:
+    return os.path.splitext(os.path.basename(path))[0]
+
+
 def _books_below(parent: _Dir, folder: str, one_folder: bool, prefix: str = ""):
-    together = one_folder or all(re.search(r"\d", child.name) for child in parent.children if not child.is_book)
+    groups = [child for child in parent.children if not child.is_book and not child.problem]
+    together = one_folder or all(re.search(r"\d", child.name) for child in groups)
     for child in sorted(parent.children, key=lambda child: natural_key(child.name)):
-        if child.is_book:
-            yield Source(folder, prefix + child.name, child.path)
+        if child.is_book or child.problem:
+            yield Source(folder, prefix + child.name, child.path, child.problem)
         elif together:
             yield from _books_below(child, folder, True, f"{prefix}{child.name} ")
         else:
             yield from _books_below(child, child.name, False)
 
 
-def _is_page(name: str) -> bool:
-    return not name.startswith(".") and name.lower().endswith(PAGE_IMAGE_EXTENSIONS)
+def is_packed(name: str) -> bool:
+    """압축 파일의 이름인지 — 맥이 끼워 넣는 '._' 파일은 뺀다."""
+    return not os.path.basename(name).startswith("._") and name.lower().endswith(ARCHIVE_EXTENSIONS + PACKED_EXTENSIONS)
 
 
-# ── 끌어다 놓은 폴더 ──
+# ── 끌어다 놓은 것 ──
 
 def locate(items: List[dict], places: List[str]) -> List[Optional[str]]:
-    """끌어다 놓은 폴더마다 이 컴퓨터에서의 위치 — 찾지 못하면 None.
+    """끌어다 놓은 폴더와 압축 파일마다 이 컴퓨터에서의 위치 — 찾지 못하면 None.
 
-    브라우저는 놓은 폴더의 위치를 알려 주지 않으므로 {"name": 폴더 이름, "files": [[폴더 안 경로, 크기, 수정 시각(ms)], …]}만
-    받는다. 끌어온 폴더는 탐색기에 고른 채로 남아 있으니 그 폴더를 먼저 보고, 다음에 places(전에 원고를 넣은 상위 폴더)의 바로
-    아래를 본다. 그림 파일이 하나도 빠짐없이 같을 때만 그 폴더로 정한다 — 이름만 같은 다른 폴더를 넣지 않게."""
+    브라우저는 놓은 것의 위치를 알려 주지 않으므로 {"name": 이름, "files": [[폴더 안 경로, 크기, 수정 시각(ms)], …]}만 받는다
+    (압축 파일이면 files는 그 파일 하나이고 경로는 빈 글이다). 끌어온 것은 탐색기에 고른 채로 남아 있으니 그것을 먼저 보고,
+    다음에 places(전에 원고를 넣은 상위 폴더)의 바로 아래를 본다. 그림과 압축 파일이 하나도 빠짐없이 같을 때만 그것으로 정한다
+    — 이름만 같은 다른 폴더를 넣지 않게."""
     selected = windows.explorer_selection()
     located = []
     for item in items:
@@ -125,28 +219,32 @@ def locate(items: List[dict], places: List[str]) -> List[Optional[str]]:
     return located
 
 
-def _holds(folder: str, files: dict) -> bool:
-    """folder의 그림 파일이 files와 모두 같은지 — 이름과 크기, 수정 시각을 견준다."""
+def _holds(place: str, files: dict) -> bool:
+    """place(폴더나 압축 파일)의 그림과 압축 파일이 files와 모두 같은지 — 이름과 크기, 수정 시각을 견준다."""
+    if os.path.isfile(place):
+        return files.keys() == {""} and _same_file(place, files[""])
     found = 0
-    for base, _dirs, names in os.walk(folder):
+    for base, _dirs, names in os.walk(place):
         for name in names:
-            if not _is_page(name):
+            if not is_page_image(name) and not is_packed(name):
                 continue
             path = os.path.join(base, name)
-            expected = files.get(os.path.relpath(path, folder).replace(os.sep, "/"))
-            if expected is None:
-                return False
-            try:
-                stat = os.stat(path)
-            except OSError:
-                return False
-            if stat.st_size != expected[0] or abs(stat.st_mtime_ns // 1_000_000 - expected[1]) > _TIME_SLACK_MS:
+            if not _same_file(path, files.get(os.path.relpath(path, place).replace(os.sep, "/"))):
                 return False
             found += 1
     return found > 0 and found == len(files)
 
 
-# ── 다시 연결할 폴더 ──
+def _same_file(path: str, expected: Optional[tuple]) -> bool:
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return False
+    return (expected is not None and stat.st_size == expected[0]
+            and abs(stat.st_mtime_ns // 1_000_000 - expected[1]) <= _TIME_SLACK_MS)
+
+
+# ── 다시 연결할 원고 ──
 
 def read_meta(output_dir: str) -> dict:
     """번역본 폴더의 진행 기록 — 없거나 읽지 못하면 빈 dict."""
@@ -172,7 +270,26 @@ def is_same_source(output_dir: str, folder: str) -> bool:
     """folder가 이 번역본의 원고인지 — 번역한 쪽마다 파일 이름과 그림 내용이 같아야 한다. 견줄 기록이 없으면 False."""
     pages, recorded = _translated_from(output_dir)
     return (bool(pages) and pages <= recorded.keys() and pages <= set(page_image_names(folder))
-            and all(file_fingerprint(os.path.join(folder, name)) == recorded[name] for name in pages))
+            and all(fingerprint(data) == recorded[name] for name, data in read_pages(folder, pages)))
+
+
+def choose(output_dir: str, before: str, folders: List[str]) -> str:
+    """한 압축 파일 안의 folders 가운데 이 번역본의 원고 — 정하지 못하면 빈 글. 전의 원고(before)와 압축 파일 안의 경로나 이름이
+    같은 것을 먼저 보고, 다르면 번역한 쪽이 모두 같은 것을 찾는다. 견줄 기록이 없는데 여럿이 들어맞으면 정할 수 없다."""
+    if len(folders) == 1:
+        return folders[0]
+    _, inner = split_archive(before) or ("", "")
+    name = os.path.normcase(os.path.basename(before))
+    alike = ([folder for folder in folders if inner and os.path.normcase(split_archive(folder)[1]) == os.path.normcase(inner)]
+             or [folder for folder in folders if os.path.normcase(os.path.basename(folder)) == name])
+    same_place = alike[0] if len(alike) == 1 else ""
+    if same_place and not mismatch(output_dir, same_place):
+        return same_place
+    pages, recorded = _translated_from(output_dir)
+    if pages and pages <= recorded.keys():
+        return next((folder for folder in folders if is_same_source(output_dir, folder)), same_place)
+    fitting = [folder for folder in folders if not mismatch(output_dir, folder)]
+    return fitting[0] if len(fitting) == 1 else same_place
 
 
 def mismatch(output_dir: str, folder: str) -> str:
@@ -180,12 +297,11 @@ def mismatch(output_dir: str, folder: str) -> str:
     pages, recorded = _translated_from(output_dir)
     present = set(page_image_names(folder))
     missing = pages - present
-    changed = {name for name in pages & present
-               if name in recorded and file_fingerprint(os.path.join(folder, name)) != recorded[name]}
+    changed = {name for name, data in read_pages(folder, pages & present & recorded.keys()) if fingerprint(data) != recorded[name]}
     if not missing and not changed:
         return ""
     if missing and {recorded.get(name) for name in missing} <= {
-            file_fingerprint(os.path.join(folder, name)) for name in present - pages}:
+            fingerprint(data) for _, data in read_pages(folder, present - pages)}:
         return f"그림은 같지만 파일 이름이 바뀌었습니다. 번역할 때의 이름({_names(missing)})으로 되돌린 뒤 다시 지정하세요."
     if missing == pages:
         return f"이 책의 원본이 아닌 것 같습니다. 번역한 {len(pages)}쪽과 이름이 같은 그림이 하나도 없습니다."
@@ -194,7 +310,7 @@ def mismatch(output_dir: str, folder: str) -> str:
         problems.append(f"{len(pages)}쪽 가운데 {len(missing)}쪽이 없습니다({_names(missing)}).")
     if changed:
         problems.append(f"{len(pages)}쪽 가운데 {len(changed)}쪽은 그림이 다릅니다({_names(changed)}).")
-    return "이 폴더에는 " + " ".join(problems)
+    return "고른 원본에는 " + " ".join(problems)
 
 
 def _names(names) -> str:

@@ -10,8 +10,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-
-PAGE_IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff")
+from src.page_source import page_image_names, read_page
 
 
 def replace_file(src: str, dst: str, attempts: int = 20, wait_sec: float = 0.05):
@@ -72,26 +71,22 @@ def nfkc_without_whitespace(value):
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", value or ""))
 
 
-def page_image_names(folder):
-    """폴더에서 쪽으로 칠 그림 파일의 이름 — 순서는 정하지 않는다. 하위 폴더, Thumbs.db 같은 파일, '.'으로 시작하는 숨김
-    파일(맥이 압축에 끼워 넣는 '._001.jpg' 등)은 뺀다. 폴더를 열 수 없으면 OSError."""
-    with os.scandir(folder) as entries:
-        return [entry.name for entry in entries
-                if not entry.name.startswith(".") and entry.name.lower().endswith(PAGE_IMAGE_EXTENSIONS)
-                and entry.is_file()]
-
-
 def list_page_images(folder):
-    """원고 폴더에서 쪽으로 칠 그림 파일(page_image_names)의 경로를 이름의 숫자 순으로."""
-    if not folder or not os.path.isdir(folder):
+    """원고(폴더나 압축 파일)에서 쪽으로 칠 그림 파일의 경로를 이름의 숫자 순으로 — 원고가 없거나 쓸 수 없는 압축 파일이면
+    빈 목록. 있는 폴더를 열 수 없으면 OSError."""
+    try:
+        names = page_image_names(folder) if folder else []
+    except OSError:
+        if os.path.isdir(folder):
+            raise
         return []
-    return [os.path.join(folder, name) for name in sorted(page_image_names(folder), key=natural_key)]
+    return [os.path.join(folder, name) for name in sorted(names, key=natural_key)]
 
 
 def read_image_bgr(path, *, expected_sha1=None):
-    """cv2.imread와 같지만 한글·일본어 등이 든 경로도 읽는다 (실패하면 None)."""
+    """cv2.imread와 같지만 한글·일본어 등이 든 경로와 압축 파일에 든 쪽도 읽는다 (실패하면 None)."""
     try:
-        data = np.fromfile(path, dtype=np.uint8)
+        data = np.frombuffer(read_page(path), dtype=np.uint8)
     except OSError:
         return None
     # 비교하는 바이트와 실제 디코딩하는 바이트는 같아야 한다. 파일을 두 번 열지 않는다.

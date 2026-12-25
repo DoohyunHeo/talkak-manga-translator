@@ -16,6 +16,7 @@ export type Book = {
   id: string
   title: string
   input_dir: string
+  archived: boolean // 원본이 압축 파일인지
   output_dir: string
   old: boolean // 아직 책장으로 옮기지 않은 예전 방식의 책
   // 이 책이 든 책장 폴더 — 폴더에 넣지 않은 책은 둘 다 빈 글
@@ -25,15 +26,26 @@ export type Book = {
   status: BookStatus
   page_count: number
   typeset_count: number
+  complete: boolean // 모든 쪽을 완성했는지
   translated_count: number
   line_count: number
   failed_lines: number // 요청했지만 번역을 받지 못한 대사 수
   edited_count: number // 고친 대사가 아직 그림에 들어가지 않은 쪽 수
-  absent_count: number // 완성해 두었는데 원본 폴더에서 그림이 빠져 보이지 않는 쪽 수
+  absent_count: number // 완성해 두었는데 원본에서 그림이 빠져 보이지 않는 쪽 수
   last_read: string | null // 마지막으로 읽던 쪽 이름
   cover: string | null
   cover_version?: number // 표지로 쓰는 쪽의 그림 버전 (아직 쓴 쪽이 없으면 0)
   pages?: PageInfo[]
+}
+
+export type ExportFormat = 'cbz' | 'zip'
+
+/** 완성한 쪽만 묶은 파일을 브라우저로 내려받는다 — what은 'books/번호'나 'folders/번호'. */
+export function downloadExport(what: string, format: ExportFormat) {
+  const link = document.createElement('a')
+  link.href = `/api/${what}/export/${format}`
+  link.download = ''
+  link.click()
 }
 
 /** 책장 폴더 — 책장 안의 실제 폴더(dir)라 책이 없어도 남는다. old면 아직 책장으로 옮기지 않은 예전 방식의 책이 들어 있다. */

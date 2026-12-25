@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { api, pageUrl, post, put, type Book, type Job, type RunMode, type Work } from '../api'
+import { api, downloadExport, pageUrl, post, put, type Book, type ExportFormat, type Job, type RunMode, type Work } from '../api'
 import { useApp } from '../App'
 import { ConfirmDialog } from '../ConfirmDialog'
 import { failedLine, MoveDialog, NameDialog, PickFolderDialog } from '../FolderDialogs'
@@ -14,7 +14,7 @@ import { stoppingLine, translationLeft } from '../jobText'
 import { MODE_TEXT, QueuePanel } from '../QueuePanel'
 import { Reader } from './Reader'
 
-type Open = null | 'fresh' | 'remove' | 'rename' | 'move' | 'relink'
+type Open = null | 'fresh' | 'remove' | 'rename' | 'move' | 'relink' | ExportFormat
 type StopRequest = { startedAt: number; accepted: boolean }
 type StopPhase = 'requesting' | 'stopping' | null
 
@@ -264,6 +264,15 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
     }
   }
 
+  // 덜 끝났거나 고친 대사가 아직 그림에 들어가지 않은 책은 무엇이 담기는지 먼저 알린다
+  const exportsAll = book.complete && !editedCount
+  const exportAs = (format: ExportFormat) => (exportsAll ? download(format) : setOpen(format))
+  const download = (format: ExportFormat) => {
+    setOpen(null)
+    downloadExport(`books/${id}`, format)
+    toast('내려받기를 시작했습니다. 다 받으면 브라우저의 다운로드 목록에서 열 수 있습니다.')
+  }
+
   const remove = async () => {
     setOpen(null)
     try {
@@ -329,7 +338,7 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
     refreshBooks()
   }
 
-  // 제목 아래 한 줄: 쪽 수, 지금 상태, 원본 폴더
+  // 제목 아래 한 줄: 쪽 수, 지금 상태, 원본의 위치
   const line = statusLine(book, work)
   const state =
     running || queuedAt >= 0 || (book.status !== 'done' && book.status !== 'new')
@@ -384,6 +393,16 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
                 처음부터 읽기
               </button>
             )}
+            {!running && book.typeset_count > 0 && (
+              <>
+                <button role="menuitem" onClick={() => exportAs('cbz')}>
+                  {`CBZ로 내보내기${exportsAll ? '' : '…'}`}
+                </button>
+                <button role="menuitem" onClick={() => exportAs('zip')}>
+                  {`ZIP으로 내보내기${exportsAll ? '' : '…'}`}
+                </button>
+              </>
+            )}
             {!running && book.translated_count > 0 && (
               <button role="menuitem" onClick={() => run('retypeset')} {...rerun}>
                 글자만 다시 쓰기 (번역은 그대로)
@@ -401,7 +420,7 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
             )}
             {book.status !== 'missing' && (
               <button role="menuitem" onClick={() => openFolder('input')}>
-                원본 폴더 열기
+                {book.archived ? '원본 파일 위치 열기' : '원본 폴더 열기'}
               </button>
             )}
             {!running && (
@@ -435,7 +454,7 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
           <AlertIcon />
           <span className="grow">
             <Prose>
-              원본 폴더를 찾지 못했습니다.
+              원본을 찾지 못했습니다.
               {book.input_dir && <span className="sentence path">{book.input_dir}</span>}
               {`${firstReady >= 0 ? '번역본은 그대로 읽을 수 있습니다. ' : ''}이어서 번역하거나 고치려면 원본의 위치를 다시 지정하세요.`}
             </Prose>
@@ -449,7 +468,7 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
         <div className="notice warning" role="status">
           <AlertIcon />
           <span className="grow">
-            <Prose>{`번역해 둔 ${book.absent_count}쪽의 원본 그림이 원본 폴더에서 없어져 그 쪽은 보이지 않습니다. 번역본은 지우지 않았습니다. 그림을 원래 이름으로 되돌려 놓으면 다시 보입니다.`}</Prose>
+            <Prose>{`번역해 둔 ${book.absent_count}쪽의 그림이 원본에서 없어져 그 쪽은 보이지 않습니다. 번역본은 지우지 않았습니다. 그림을 원래 이름으로 되돌려 놓으면 다시 보입니다.`}</Prose>
           </span>
         </div>
       )}
@@ -573,9 +592,16 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
         <NameDialog title="책 이름 바꾸기" label="책 이름" initial={book.title} confirmLabel="바꾸기" onCancel={() => setOpen(null)} onSubmit={rename} />
       )}
       {open === 'relink' && (
-        <PickFolderDialog title="원본 위치 다시 지정" pickTitle="원본 폴더 고르기" onCancel={() => setOpen(null)} onPicked={relink}>
+        <PickFolderDialog
+          title="원본 위치 다시 지정"
+          pickTitle="원본 폴더 고르기"
+          archiveTitle="원본 압축 파일 고르기"
+          archiveFirst={book.archived}
+          onCancel={() => setOpen(null)}
+          onPicked={relink}
+        >
           <p>
-            <Prose>이 책을 번역할 때 쓴 원본 그림이 든 폴더를 고르세요. 파일 이름과 그림이 그때와 같은지 확인한 뒤에 연결합니다.</Prose>
+            <Prose>이 책을 번역할 때 쓴 원본 그림이 든 폴더나 압축 파일(zip, cbz)을 고르세요. 파일 이름과 그림이 그때와 같은지 확인한 뒤에 연결합니다.</Prose>
           </p>
           {book.input_dir && <span className="made-path">전에 있던 곳: {book.input_dir}</span>}
         </PickFolderDialog>
@@ -595,10 +621,22 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
           }}
         />
       )}
+      {(open === 'cbz' || open === 'zip') && (
+        <ConfirmDialog
+          title={book.complete ? '고친 대사를 반영하기 전입니다' : `완성한 ${book.typeset_count}쪽만 내보낼까요?`}
+          body={[
+            !book.complete && `전체 ${book.page_count}쪽 가운데 완성한 쪽만 담습니다. 모두 담으려면 번역을 끝낸 뒤에 내보내세요.`,
+            editedCount > 0 && `고친 대사가 아직 그림에 들어가지 않은 ${editedCount}쪽은 고치기 전 그림으로 담깁니다.`,
+          ].filter(Boolean).join(' ')}
+          confirmLabel={open === 'cbz' ? 'CBZ로 내보내기' : 'ZIP으로 내보내기'}
+          onCancel={() => setOpen(null)}
+          onConfirm={() => download(open)}
+        />
+      )}
       {open === 'remove' && (
         <ConfirmDialog
           title="책장에서 뺄까요?"
-          body="번역본을 Windows 휴지통으로 보냅니다. 원본 폴더는 그대로 둡니다. 휴지통에서 되돌리면 책장에 다시 나타납니다."
+          body="번역본을 Windows 휴지통으로 보냅니다. 원본은 그대로 둡니다. 휴지통에서 되돌리면 책장에 다시 나타납니다."
           confirmLabel="휴지통으로 보내기"
           danger
           onCancel={() => setOpen(null)}
