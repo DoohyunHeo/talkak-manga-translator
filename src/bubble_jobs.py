@@ -29,7 +29,7 @@ from src.speech_groups import attached_boxes, bubble_panels, panel_sides, same_s
 from src.speech_weights import unify_speech_styles
 from src.bubble_geometry import (
     TARGET_MIN_WIDTH, TONED_PAPER_LUMA, box_around_text, bubble_anchor, bubble_target_rect, flat_ends, outward_rect,
-    own_room, paper_interior, paper_width,
+    own_room, paper_interior, paper_width, taller_room,
 )
 
 logger = logging.getLogger(__name__)
@@ -85,6 +85,9 @@ class TextJob:
     # 말풍선만: 글 덩어리를 벽 쪽으로 옮긴 일감의 (옮긴 거리, 옮기기 전 목표 영역) — 옮긴 자리에서 검수가 글을 줄이거나 줄바꿈을
     # 나쁘게 고치면 옮기기 전 자리로 되돌린다 (job_finalize.finalize_bubble)
     wall_pull: Optional[tuple] = field(default=None, compare=False)
+    # 말풍선만: 위아래로 넓힌 상자(bubble_geometry.taller_room)로 맞춘 일감 — 검수를 거친 결과가 이 일감보다 나쁘지 않으면 대신
+    # 쓴다 (job_finalize.prefer_taller)
+    taller: Optional["TextJob"] = field(default=None, compare=False)
     roomy: bool = False  # 말풍선만: 가로를 온전히 쓰려고 말풍선의 넓은 높이로 옮긴 글 (_move_to_spot)
     # 말풍선만: 말풍선 안쪽 모양으로 키운 글의 키우기 전 크기 — 검수를 거친 결과가 키우기 전 크기로 검수한 결과보다 크지 않거나
     # 줄바꿈이 나빠지면 키우기 전 크기로 되돌린다 (job_finalize.finalize_bubble)
@@ -512,26 +515,23 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
     slanted_bubbles = _slanted_bubbles(page_data, interiors, page_gray)
     bubble_rims = _bubble_rims(page_data, page_gray)
     page_height = page_data.image_rgb.shape[0] if page_data.image_rgb is not None else math.inf
-    for index, bubble in enumerate(page_data.speech_bubbles):
-        element = bubble.text_element
-        if not element.translated_text:
-            continue
 
+    def planned(index, bubble, box, interior, gray):
+        """box를 말풍선 상자로, interior를 그 안쪽 흰 영역으로 삼아 맞춘 일감. gray가 None이면 안쪽 흰 폭에 맞추지 않는다."""
+        element = bubble.text_element
         font_path = element_font_path(element)
         ref_size, entry_size = _reference_size(element), float(element.font_size or 0)  # 키운 사본이 크기를 덮어쓰기 전에
         element = prepare_element(element, font_path)
 
-        stretched = boxes[index] is not bubble.bubble_box
-        if stretched:
-            bubble = replace(bubble, bubble_box=boxes[index])
-        interior = interiors[index]
+        if box is not bubble.bubble_box:
+            bubble = replace(bubble, bubble_box=box)
         if interior is None:
             # 검게 칠한 상자는 탐지 상자가 실제 상자보다 좁을 수 있다 — 그림에서 잰 테두리까지를 말풍선 상자로 쓴다
             bubble = replace(bubble, bubble_box=bubble_shape.dark_box(page_gray, bubble.bubble_box) or bubble.bubble_box)
         anchor = bubble_anchor(bubble.bubble_box, interior)
         center = anchor if interior is not None else None
         target_width, target_height, wide_width = _bubble_target_size(
-            bubble, element, None if stretched else page_gray, raw_interior, inner_width)
+            bubble, element, gray, raw_interior, inner_width)
         logger.debug(
             f"[bubble] 글자 {len(element.translated_text)}개 "
             f"bubble=({bubble.bubble_box[2] - bubble.bubble_box[0]}x{bubble.bubble_box[3] - bubble.bubble_box[1]}) "
@@ -614,7 +614,7 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
                 target_rect=bubble_target_rect(bubble.bubble_box, first_width, target_height, center),
                 margin_ratio=_TEXT_MARGIN_RATIO,
             )
-        jobs.append(TextJob(
+        return TextJob(
             kind="bubble", index=index, element=element, font_path=font_path, style=style if plan.vertical else across,
             plan=plan,
             target_width=target_width, target_height=target_height, emphasis=grown,
@@ -625,11 +625,27 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
             fixed_size=fixed, margin_ratio=margin_ratio,
             name_cut_plan=name_cut_plan, halved_name_plan=halved_name_plan, upright=spare,
             seam_wrapped=_split_at_seams(element, plan),
-        ))
-    _restore_short_lines(jobs)
-    _restore_wrapped_lines(jobs)
-    _choose_directions(jobs)
-    _pull_to_walls(page_data, jobs, page_gray)
+        )
+
+    texts = [element for element in page_data.text_elements() if element.translated_text]
+    tallers = {}
+    for index, box in boxes.items():
+        bubble = page_data.speech_bubbles[index]
+        detected = box is bubble.bubble_box
+        jobs.append(planned(index, bubble, box, interiors[index], page_gray if detected else None))
+        if detected:
+            others = [element.text_box for element in texts if element is not bubble.text_element]
+            room = taller_room(page_gray, bubble, others, raw_interior, inner_width)
+            if room is not None:
+                tallers[index] = planned(index, bubble, *room, page_gray)
+    spares = list(tallers.values())
+    for tried in (jobs, spares):
+        _restore_short_lines(tried)
+        _restore_wrapped_lines(tried)
+        _choose_directions(tried)
+        _pull_to_walls(page_data, tried, page_gray)
+    for job in jobs:
+        job.taller = next((spare for spare in spares if spare.index == job.index), None)
     return jobs
 
 

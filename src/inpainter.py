@@ -1701,12 +1701,36 @@ _LINE_LETTER = 1.2         # 글자 한 자의 크기 상한
 _LINE_BAR = (0.25, 1.5, 5) # 줄표의 굵기 상한, 길이의 하한과 상한
 
 
+def _attached_dash(labels, label, light, span, em, upright):
+    """글자와 한 덩어리로 붙은 줄표 — 덩어리(label)에서 글 상자(span: 글줄 방향의 두 끝) 밖으로 나간 부분이 한쪽으로만 뻗은 곧은
+    막대이고 둘레가 밝으면 그 부분(bool, labels 크기), 아니면 None. 글자를 지우는 자리와 틈이 나지 않게 상자 안으로 조금 겹친다."""
+    piece = labels == label
+    along = piece if upright else piece.T
+    along[span[0]:span[1]] = False   # 상자 안은 글자로 이미 지운다
+    rows, cols = np.nonzero(along)
+    if not len(rows) or rows.min() < span[0] and rows.max() >= span[1]:
+        return None
+    wide, long = np.ptp(cols) + 1, np.ptp(rows) + 1
+    if (wide > _LINE_BAR[0] * em or not _LINE_BAR[1] * em <= long <= _LINE_BAR[2] * em
+            or len(rows) < _LINE_SOLID * wide * long):
+        return None
+    bar = piece.astype(np.uint8)
+    rim = (cv2.dilate(bar, np.ones((7, 7), np.uint8)) > 0) & (cv2.dilate(bar, np.ones((3, 3), np.uint8)) == 0)
+    (rim if upright else rim.T)[span[0]:span[1]] = False
+    if light[rim].mean() < _LINE_RIM[1]:
+        return None
+    dash = labels == label
+    (dash if upright else dash.T)[span[0] + _GLYPH_DILATE_PX:max(0, span[1] - _GLYPH_DILATE_PX)] = False
+    return dash
+
+
 def _strokes_on_line(image, element, box, glyph, others, over_art=False):
     """글줄 위에 놓였는데 모델이 놓쳤거나 글 상자(box)가 자른 획 — (칸 (x1, y1, x2, y2), 획 bool). 없으면 None.
 
     모델이 글자로 본 획(glyph — box 크기)에서 시작해, 둘레가 밝아 그림과 떨어져 있고 한 글자나 줄표만 한 획을 같은 줄에서
-    가까운 것부터 차례로 잇는다. 상자 밖으로는 상자가 자른 글자의 나머지와 줄표만 본다. 그림 위에 얹은 글(over_art)은 글줄
-    방향으로만 상자 밖을 본다 — 옆으로 나간 획은 곁의 그림이다. 다른 글의 상자(others)에 걸친 획은 잇지 않는다."""
+    가까운 것부터 차례로 잇는다. 상자 밖으로는 상자가 자른 글자의 나머지와 줄표만 본다 — 글자와 한 덩어리로 붙은 줄표는 상자
+    밖의 부분만 더한다 (_attached_dash). 그림 위에 얹은 글(over_art)은 글줄 방향으로만 상자 밖을 본다 — 옆으로 나간 획은 곁의
+    그림이다. 다른 글의 상자(others)에 걸친 획은 잇지 않는다."""
     em = _source_size(element)
     if glyph is None or not em or em < 5 or (element.look or {}).get("polarity") == "light":
         return None
@@ -1744,10 +1768,13 @@ def _strokes_on_line(image, element, box, glyph, others, over_art=False):
         cut &= (low >= near - 1) & (high <= far + 1)
     missed = (letter & (held | cut) | bar) & (~read | (inside < area)) & whole & (area >= _PAPER_DOT_AREA)
     missed[0] = read[0] = False
-    if not missed.any() or not read.any():
+    # 글자 한 자의 폭 안에서 상자 밖으로 길게 나간 덩어리 — 줄표가 붙은 글자
+    dashed = read & whole & ~missed & (wide <= _LINE_LETTER * em) & (long >= _LINE_BAR[1] * em)
+    if not read.any() or not (missed | dashed).any():
         return None
     for a, t, c, d in others:
-        missed[np.unique(labels[max(0, int(t) - top):max(0, int(d) - top), max(0, int(a) - left):max(0, int(c) - left)])] = False
+        over = np.unique(labels[max(0, int(t) - top):max(0, int(d) - top), max(0, int(a) - left):max(0, int(c) - left)])
+        missed[over] = dashed[over] = False
     ink = labels > 0
     half = cv2.distanceTransform(np.pad(ink, 1).astype(np.uint8), cv2.DIST_L2, 5)[1:-1, 1:-1]
     letters = read[labels] & ink
@@ -1775,7 +1802,14 @@ def _strokes_on_line(image, element, box, glyph, others, over_art=False):
                 waiting.remove(label)
                 linked.append(label)
                 found.append(label)
-    return (window, np.isin(labels, found)) if found else None
+    strokes = np.isin(labels, found)
+    a, t, c, d = (int(round(v)) for v in element.text_box[:4])
+    span = (max(0, t - top), max(0, d - top)) if upright else (max(0, a - left), max(0, c - left))
+    for label in np.flatnonzero(dashed):
+        dash = _attached_dash(labels, label, light, span, em, upright)
+        if dash is not None and half[dash].max() >= _LINE_STROKE * stroke and np.median(gray[dash]) <= _LINE_INK:
+            strokes |= dash
+    return (window, strokes) if strokes.any() else None
 
 
 def _with_strokes(glyph, box, strokes):
@@ -1787,10 +1821,12 @@ def _with_strokes(glyph, box, strokes):
     return glyph | found[y - top:b - top, x - left:r - left]
 
 
-def _erase_strokes(image, mask, pieces, others, fill=None):
+def _erase_strokes(image, mask, pieces, others, fill=None, paper=None):
     """글줄에서 찾은 획들 [(칸, 획)]을 둘레의 번짐까지 지울 곳에 더하고, 더한 자리의 상자들을 돌려준다.
 
-    이미 칠할 곳(fill)에 든 획과 다른 글의 상자(others)에 걸친 획은 그대로 두고, 번짐도 그 자리로는 넓히지 않는다."""
+    이미 칠할 곳(fill)에 든 획과 다른 글의 상자(others)에 걸친 획은 그대로 두고, 번짐도 그 자리로는 넓히지 않는다. paper(글을
+    칠할 곳과 종이색)를 주면 둘레가 그 종이색인 획은 지울 곳 대신 칠할 곳에 더한다 — 빈 종이에서 지우기 모델은 곁의 테두리에
+    이어지는 선을 새로 그린다."""
     added, pad = [], _GLYPH_DILATE_PX
     disc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad + 1,) * 2)
     for (left, top, right, bottom), strokes in pieces:
@@ -1806,7 +1842,13 @@ def _erase_strokes(image, mask, pieces, others, fill=None):
             stroke = labels == label
             near, grown = (cv2.dilate(stroke.astype(np.uint8), kernel) > 0 for kernel in (np.ones((3, 3), np.uint8), disc))
             whole = near | grown & light
-            mask[roi][whole & ~held] = 255
+            spot = whole & ~held
+            ground = image[roi][spot & ~near].astype(np.int16)
+            if (paper is not None and len(ground)
+                    and (np.abs(ground - paper[1].astype(np.int16)).max(axis=1) <= _PAPER_TONE_GAP).mean() >= _LINE_RIM[1]):
+                paper[0][roi] |= spot
+            else:
+                mask[roi][spot] = 255
             rows, cols = np.nonzero(whole)
             added.append(_clip_coords_to_image(image, (left + cols.min(), top + rows.min(),
                                                        left + cols.max() + 1, top + rows.max() + 1)))
@@ -3929,7 +3971,7 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
         fill = _framed_paper_fill(page_data.image_rgb, full_page_mask, box, grown or box, glyph, keep_out)
         fill = _keep_side_lines(page_data.image_rgb, full_page_mask, ff_text, box, grown or box, keep_out, fill)
         found = ([strokes] if strokes is not None else []) + _dash_stroke(page_data.image_rgb, full_page_mask, ff_text)
-        areas = _erase_strokes(page_data.image_rgb, full_page_mask, found, keep_out)
+        areas = _erase_strokes(page_data.image_rgb, full_page_mask, found, keep_out, paper=fill)
         _widen(all_coords_to_erase, slot, areas)
         _widen(own_regions, slot, areas)
         if fill is not None:

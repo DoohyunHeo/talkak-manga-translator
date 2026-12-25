@@ -17,7 +17,7 @@ from src.alpha_contact import (
 from src.break_marks import tight_boundaries
 from src.fit_boundaries import (
     breaks_at as _breaks_at, close_pair_offsets, count_glued_breaks, count_phrase_joins, count_single_word_breaks,
-    glued_boundaries, guarded_cuts, tight_break_weight, worsens_breaks, PLACING, REFLOW,
+    glued_boundaries, guarded_cuts, tight_break_weight, worsens_breaks, PLACING, READING, REFLOW,
 )
 from src.text_fitting import (
     GLUED_BREAK_PENALTY, PHRASE_JOIN_PENALTY, SHORT_RUN_CHARS, SHORT_RUN_PENALTY, TIGHT_BREAK_PENALTY, keeps_name_whole,
@@ -1115,6 +1115,68 @@ def finalize_bubble(job: TextJob, img_size, finalized, report):
         return spare, other
     report.elements[-1] = first
     return job, rendered
+
+
+# 다른 글과의 틈이 글자 크기의 이 배보다 좁으면 한 글의 줄 사이만큼 붙어 이어 읽힌다
+_APART_MIN = 0.5
+
+
+def _ink_gap(rendered, others):
+    """그린 글과 다른 글들(others) 사이의 가장 가까운 거리(px). 견줄 잉크가 없으면 무한대."""
+    if rendered.ink_bbox is None:
+        return math.inf
+    x, y, r, b = rendered.ink_bbox
+    reach, nearest = 2 * int(math.ceil(rendered.plan.font_size)), math.inf
+    space = np.ones((b - y + 2 * reach, r - x + 2 * reach), np.uint8)
+    space[reach:reach + b - y, reach:reach + r - x][rendered.ink_mask > 0] = 0
+    away = cv2.distanceTransform(space, cv2.DIST_L2, 5)
+    for other in others:
+        if other.ink_bbox is None:
+            continue
+        left, top, right, bottom = other.ink_bbox
+        l, t, c, d = max(left, x - reach), max(top, y - reach), min(right, r + reach), min(bottom, b + reach)
+        if l < c and t < d:
+            ink = other.ink_mask[t - top:d - top, l - left:c - left] > 0
+            nearest = min(nearest, float(away[t - y + reach:d - y + reach, l - x + reach:c - x + reach][ink].min(initial=math.inf)))
+    return nearest
+
+
+def prefer_taller(jobs, img_size):
+    """탐지 상자로 맞춘 말풍선 일감을 위아래로 넓힌 상자로 맞춘 일감(TextJob.taller)과 저마다 검수한 결과로 견줘, 넓힌 쪽이 나쁘지
+    않으면 바꿔 넣는다. 허리가 잘록한 말풍선은 넓힌 상자의 가운데가 좁은 허리에 와 글자가 작아진다. 끝내 그려질 크기
+    (_contained_size)가 작아지거나, 테두리에 걸리지 않던 글이 걸리거나, 줄바꿈이 나빠지거나, 옆 글에 다가서 _APART_MIN보다
+    가까워지면 그대로 둔다. 크기가 같으면 줄이 늘거나 가로가 세로로 바뀔 때도 그대로 둔다. 세로로 그릴 글은 넓힌 쪽의 가로가
+    이렇게 떨어지면 그 한 단 세로도 견준다. 쪽 안 크기를 맞추기 전에 해야 옆 글도 고른 상자의 크기에 맞는다."""
+    def settled(job):
+        report = typeset_qa.PageTypesetReport()
+        used, rendered = finalize_bubble(replace(job), img_size, (), report)
+        row = report.elements[-1]
+        return rendered, _contained_size(used, rendered, row, img_size), row.final.ok
+
+    for at, job in enumerate(jobs):
+        if job.taller is None:
+            continue
+        drawn, size, clean = settled(job)
+        plan, tries, others = drawn.plan, [job.taller], None
+        if plan.vertical and job.taller.upright is not None and not job.taller.plan.vertical:
+            tries.append(job.taller.upright)
+        for tried in tries:
+            taller, taller_size, taller_clean = settled(tried)
+            if (taller_size < size or clean and not taller_clean
+                    or worsens_breaks(job.element.translated_text, plan.text, taller.plan.text,
+                                      PLACING if taller_size > size else READING)):
+                continue
+            if taller_size == size and (_line_count(taller.plan) > _line_count(plan)
+                                        or taller.plan.vertical and not plan.vertical):
+                continue
+            if others is None:
+                others = [settled(other)[0] for other in jobs if other is not job]
+            if _ink_gap(taller, others) < min(_ink_gap(drawn, others), _APART_MIN * taller.plan.font_size):
+                continue
+            if tried is not job.taller:
+                tried.across = job.taller
+            jobs[at] = tried
+            break
 
 
 def _line_count(plan):

@@ -2,6 +2,7 @@
 
 import math
 
+import cv2
 import numpy as np
 
 from src import bubble_shape
@@ -100,6 +101,42 @@ def box_around_text(page_gray, bubble):
     if float(same.mean()) < _STRETCH_PAPER:
         return box
     return [x1, y1, x2, y2]
+
+
+def taller_room(page_gray, bubble, others, raw_interior, inner_width):
+    """탐지 상자가 말풍선의 위나 아래 일부만 잡았을 때 대신 써 볼 (글 상자의 위아래 끝까지 넓힌 상자, 그 안쪽 거리 지도 —
+    bubble_shape.bubble_interior의 꼴). 넓힐 까닭이 없거나 안쪽을 잴 수 없으면 None.
+
+    글 상자가 상자 높이의 _STRETCH_MIN배 넘게 위아래로 나가 있고, 글 폭 안에서 새로 든 곳이 흰 종이일 때만 넓힌다. others(같은
+    쪽의 다른 글 상자들) 가운데 넓힌 상자 안에 놓인 글의 자리는 안쪽에서 뺀다 — 넓힌 가운데에 놓은 글이 그 글과 겹치지 않게.
+    page_gray는 글을 지운 흑백 쪽."""
+    box, text = bubble.bubble_box, bubble.text_element.text_box
+    if page_gray is None or bubble.text_element.ruled_box is not None:
+        return None
+    if max(0.0, box[1] - text[1]) + max(0.0, text[3] - box[3]) <= _STRETCH_MIN * (box[3] - box[1]):
+        return None
+    height, width = page_gray.shape
+    left, right = max(0, int(max(box[0], text[0]))), min(width, int(np.ceil(min(box[2], text[2]))))
+    top, bottom = max(0, int(min(box[1], text[1]))), min(height, int(np.ceil(max(box[3], text[3]))))
+    ground = np.concatenate([page_gray[top:max(top, int(box[1])), left:right].ravel(),
+                             page_gray[min(bottom, int(np.ceil(box[3]))):bottom, left:right].ravel()])
+    if not ground.size or float((ground >= TONED_PAPER_LUMA).mean()) < _STRETCH_PAPER:
+        return None
+    taller = [box[0], top, box[2], bottom]
+    interior = paper_interior(page_gray, taller, text, raw_interior, inner_width)
+    if interior is None:
+        return None
+    dist, x, y = interior
+    clear = dist > 0
+    for other in others:
+        if _holds_center(taller, other):
+            clear[max(0, int(other[1]) - y):max(0, int(np.ceil(other[3])) - y),
+                  max(0, int(other[0]) - x):max(0, int(np.ceil(other[2])) - x)] = False
+    labels = cv2.connectedComponents(clear.astype(np.uint8), connectivity=4)[1]
+    own = _region_under(labels, text, x, y)
+    if not own:
+        return None
+    return taller, (cv2.distanceTransform((labels == own).astype(np.uint8), cv2.DIST_L2, 3), x, y)
 
 
 # 탐지 상자 하나가 맞닿은 두 말풍선을 함께 덮으면, 상자 가운데에 놓은 글이 옆 말풍선의 글과 겹치고 자기 말풍선은 빈다. 상자가 다른

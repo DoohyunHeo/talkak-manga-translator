@@ -47,6 +47,7 @@ from src.speech_lead import place_speech_leads
 from src.stroke_restore import restore_source_strokes
 from src.job_finalize import (
     balance_final_ink, boundary_choices, boundary_reach, boundary_variants, finalize_bubble, finalize_job,
+    prefer_taller,
 )
 from src.alpha_contact import dark_background_ink_counts as _dark_background_ink_counts
 from src.glyph_metrics import freeform_body_angle, source_ink_middle
@@ -1249,6 +1250,7 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     # 붙은 말풍선 무리는 한 번만 잰다 — 말풍선 목록과 쪽 그림은 글을 합성하기 전까지 그대로다
     joined = joined_bubble_groups(page_data.speech_bubbles, page_gray)
     bubble_jobs = plan_speech_bubbles(page_data, page_gray, skip_steps, trace, joined)
+    prefer_taller(bubble_jobs, img_size)
     unify_joined_directions(page_data, bubble_jobs, page_gray, joined)
     # 한 단 세로 예비 일감도 함께 키운다 — 검수 뒤 방향을 다시 고를 때 가로와 세로를 끝내 그려질 크기로 견준다
     spares = [job.upright for job in bubble_jobs if job.upright is not None and not job.plan.vertical]
