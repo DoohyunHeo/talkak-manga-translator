@@ -60,7 +60,7 @@ from src.utils import Letterbox, read_image_bgr, replace_file
 logger = logging.getLogger(__name__)
 
 STYLE_FILE = "font_style.json"
-_MEASURE_VERSION = 23
+_MEASURE_VERSION = 24
 _MEASURE_PAD_PX = 8          # 글자 폭은 상자를 이만큼 넓힌 조각에서 잰다 (가장자리에 닿는 바탕 덩어리를 가려내려고)
 _INNER_INK_MIN_SHARE = 0.3   # 가장자리에 닿지 않는 잉크가 이 비율 이상 남을 때만 바탕 덩어리를 뺀다
 _GLYPH_HINT_RATIO = 1.5
@@ -774,10 +774,10 @@ def _measure_book(book_pages, input_dir, size_model=None, *, only=None, captions
     # 작업자는 서로 독립인 CPU 계측만 한다. 대기열의 크기를 제한하고
     # 원래 순서로 결과를 꺼내 모델 묶음과 저장 기록이 바뀌지 않게 한다.
     def measure_cpu(item):
-        _, _, crop_pil, padded, _, _, _ = item
+        _, element, crop_pil, padded, _, _, _ = item
         plain, glyph = measure_glyph(crop_pil, padded)
         stem = measure_stem(crop_pil)
-        return plain, glyph, stem, int(round(estimate_text_angle(crop_pil)))
+        return plain, glyph, stem, int(round(estimate_text_angle(crop_pil, _char_count(element))))
 
     def measured():
         workers = min(int(getattr(config, "PASS1_IMAGE_LOAD_WORKERS", 1)), len(wanted), os.cpu_count() or 1)

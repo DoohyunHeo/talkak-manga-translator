@@ -35,7 +35,7 @@ def ink_mask(gray):
 
 # 기울기 측정 문턱
 _TILT_SEARCH_LIMIT = 30        # 찾는 범위 ±도 (2도 간격으로 찾고 0.5도로 다듬는다)
-_TILT_MAX = 28.0               # 이보다 크면 글이 아니라 그림·효과음의 선을 잡은 것으로 본다
+_TILT_MAX = 28.0               # 이보다 크면 그림·효과음의 선을 잡은 것일 수 있어 _steep_tilt로 따로 확인한다
 _TILT_MIN_GAIN = 1.08          # 0도 대비 투영 선명도 이득
 _TILT_GLYPH_MIN_GAIN = 1.05    # 글자 조각만으로 잴 때의 이득 (획 방향도 같은 쪽이어야 한다)
 _TILT_GLYPH_MIN_PIECES = 6
@@ -56,6 +56,12 @@ _SHORT_ROW_MIN_TILT = 5.0
 _SHORT_ROW_MIN_GAIN = 1.10
 _SHORT_ROW_STROKE_AGREE = (0.5, 1.8)
 _SHORT_ROW_MIN_CONCENTRATION = 0.15
+# _TILT_MAX를 넘는 기울기는 비스듬한 팻말·꼬리표의 글이거나 획·그림의 선이다. 글은 줄과 획이 함께 돌아가므로 글자 조각이
+# 넉넉하고, 줄이 훨씬 선명해지고, 획도 뚜렷이 같은 쪽으로 기운 글만 그 각도로 본다. 한 글자는 줄이 없어 재지 않고, 45도에서
+# 5도 안쪽은 가로줄과 세로줄을 가를 수 없어 재지 않는다
+_STEEP_SEARCH_LIMIT = 44
+_STEEP_MAX = 40.0
+_STEEP_MIN_GAIN = 1.5
 
 
 def _glyph_ink(gray):
@@ -95,10 +101,10 @@ def _glyph_ink(gray):
 glyph_ink = _glyph_ink
 
 
-def _projection_tilt(ink):
+def _projection_tilt(ink, limit=_TILT_SEARCH_LIMIT):
     """후보 각도로 돌렸을 때 행·열 투영이 가장 선명해지는(줄·단이 가로·세로로 선) 각도의 부호 반전.
 
-    (기울기(렌더러 규약), 0도 대비 선명도 이득).
+    (기울기(렌더러 규약), 0도 대비 선명도 이득). limit은 찾는 범위 ±도.
     """
     h, w = ink.shape
     pad = int(0.3 * max(h, w))
@@ -138,7 +144,7 @@ def _projection_tilt(ink):
         values = np.var(rows, axis=1) + np.var(cols, axis=1)
         sharpness.update(zip(todo, map(float, values)))
 
-    measure([0.0] + [float(a) for a in range(-_TILT_SEARCH_LIMIT, _TILT_SEARCH_LIMIT + 1, 2) if a])
+    measure([0.0] + [float(a) for a in range(-limit, limit + 1, 2) if a])
     best_angle = max(sharpness, key=sharpness.get)
     measure([best_angle + step * 0.5 for step in range(-4, 5)])
     best_angle = max(sharpness, key=sharpness.get)
@@ -221,6 +227,20 @@ def _short_row_tilt(gray, glyphs, pieces):
     return tilt
 
 
+def _steep_tilt(gray, glyphs, pieces, letters):
+    """_TILT_MAX보다 크게 기운 글의 기울기 — 글자 조각의 줄과 획이 함께 뚜렷이 기울었을 때만, 아니면 0 (_STEEP_*)."""
+    if pieces < _TILT_GLYPH_MIN_PIECES or letters == 1:
+        return 0.0
+    tilt, gain = _projection_tilt(glyphs, _STEEP_SEARCH_LIMIT)
+    if not _TILT_MAX < abs(tilt) <= _STEEP_MAX or gain < _STEEP_MIN_GAIN:
+        return 0.0
+    stroke, concentration = _stroke_tilt(gray, glyphs)
+    if (concentration < _SHORT_ROW_MIN_CONCENTRATION
+            or not _SHORT_ROW_STROKE_AGREE[0] <= stroke / tilt <= _SHORT_ROW_STROKE_AGREE[1]):
+        return 0.0
+    return tilt
+
+
 # 말줄임표의 점 줄 — 크기가 비슷한 둥근 작은 덩어리 셋이 고른 간격으로 한 줄에 선 것. 글을 돌려 그렸으면 점 줄도 같이
 # 돌아가므로, 점 줄이 가로·세로로 똑바르면 줄 기울기는 글자 모양·단끼리 어긋난 높이가 만든 것이다
 _DOT_MAX_SIZE = 0.4            # 가장 큰 덩어리 대비 점의 크기
@@ -280,7 +300,7 @@ def _unless_dots_upright(tilt, ink):
     return tilt
 
 
-def estimate_text_angle(crop_pil) -> float:
+def estimate_text_angle(crop_pil, letters=None) -> float:
     """원문 글의 기울기(°, 렌더러 규약: 양수 = 반시계)를 잰다. 기울지 않았거나 잴 수 없으면 0.
 
     - 줄 기울기: 행·열 투영이 가장 선명해지는 각도. 0도보다 8% 넘게 선명해져야 믿는다. 잉크 조각이
@@ -290,10 +310,10 @@ def estimate_text_angle(crop_pil) -> float:
     - 세로쓰기인데 획 방향이 줄 기울기와 맞지 않고 줄이 조금만(_COLUMN_MIN_TILT 미만) 비스듬하면 0 — 손글씨의 줄이
       흐른 것이라, 따라 기울이면 원문에 없던 기울기가 된다. 그보다 크게 기울었으면 말풍선·상자째 돌린 글로 보고 따른다.
       가로쓰기는 줄 기울기를 따른다 (비스듬한 간판·올라가는 대사).
-    - 28도를 넘으면 글이 아니라 그림·효과음의 선을 잡은 것으로 보고 0.
+    - 28도를 넘으면 그림·효과음의 선을 잡은 것일 수 있어, 줄과 획이 함께 뚜렷이 기운 글만 따르고 아니면 0 (_steep_tilt).
     - 말줄임표의 점 줄이 가로·세로로 똑바르면 0 (_ellipsis_lean) — 돌려 그린 글은 점 줄도 같이 돈다.
     글자 조각이 3~5개뿐이면 옆으로 긴 한 줄이고 줄과 획이 함께 5도 넘게 기울었을 때만 그 기울기를 쓴다 (_short_row_tilt).
-    글자 1~2개짜리 크롭은 기준선이 없어 0이 된다.
+    글자 1~2개짜리 크롭은 기준선이 없어 0이 된다. letters는 부호를 뺀 글자 수 (모르면 None).
     """
     gray = np.array(crop_pil.convert("L"), dtype=np.uint8)
     h, w = gray.shape
@@ -314,7 +334,7 @@ def estimate_text_angle(crop_pil) -> float:
     if by_ink and gain >= _TILT_MIN_GAIN:
         # 정상 투영은 2~5도 사이 세로쓰기에서만 획 검사가 필요하다.
         if abs(tilt) > _TILT_MAX:
-            return 0.0
+            return _unless_dots_upright(_steep_tilt(gray, glyphs, pieces, letters), ink)
         if 2 < abs(tilt) < _COLUMN_MIN_TILT and _is_column(glyphs, tilt):
             stroke, concentration = _stroke_tilt(gray, glyphs)
             if not (_STROKE_AGREE[0] <= stroke / tilt <= _STROKE_AGREE[1]
@@ -330,7 +350,9 @@ def estimate_text_angle(crop_pil) -> float:
             if concentration < _STROKE_MIN_CONCENTRATION or abs(stroke) < _GLYPH_RETRY_MIN_STROKE_TILT:
                 return 0.0
             tilt, gain = _projection_tilt(glyphs)
-        if abs(tilt) > _TILT_MAX or gain < _TILT_GLYPH_MIN_GAIN or abs(tilt) <= 1e-6:
+        if abs(tilt) > _TILT_MAX:
+            return _unless_dots_upright(_steep_tilt(gray, glyphs, pieces, letters), ink)
+        if gain < _TILT_GLYPH_MIN_GAIN or abs(tilt) <= 1e-6:
             return 0.0
         if not (_STROKE_AGREE[0] <= stroke / tilt <= _STROKE_AGREE[1]
                 and concentration >= _STROKE_MIN_CONCENTRATION):

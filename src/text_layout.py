@@ -1113,8 +1113,9 @@ def plan_freeform_text(element, bubble_text_rects, img_size, font_path, style, p
             plan = across(geometry, element.copy_with(text_box=[left, y, right, b]))
     if screen_row or not (element.translated_text or "").strip():
         return plan, geometry
+    backdrop = page_gray if frame_gray is None else frame_gray
     if not is_column_box(element.text_box):
-        column = _slat_column(element, geometry, plan, font_path, style, page_gray if frame_gray is None else frame_gray)
+        column = _slat_column(element, geometry, plan, font_path, style, backdrop)
         if column is not None:
             plan = place_freeform_plan(element, geometry, column[0], column[1], True, font_path, style,
                                        bubble_text_rects, img_size)
@@ -1153,7 +1154,8 @@ def plan_freeform_text(element, bubble_text_rects, img_size, font_path, style, p
         yield_ratio = DIRECTION_MIN_RATIO
     if follow is not None:
         yield_ratio = follow if yield_ratio is None else min(yield_ratio, follow)
-    column = _upright_column(level, geometry, flat, font_path, style, yield_ratio)
+    column = (_upright_column(level, geometry, flat, font_path, style, yield_ratio)
+              or _slat_column(level, geometry, flat, font_path, style, backdrop, DIRECTION_MIN_RATIO))
     if column is not None:
         return place_freeform_plan(element, geometry, column[0], column[1], True, font_path, style,
                                    bubble_text_rects, img_size), geometry
@@ -1376,15 +1378,17 @@ def _settle_block(element, plan, page_gray, occupied, neighbors, bubbles, img_si
     return free[0], _RUINED_MIN_RATIO
 
 
-def _slat_column(element, geometry, plan, font_path, style, gray):
+def _slat_column(element, geometry, plan, font_path, style, gray, yield_ratio=_SLAT_MIN_RATIO):
     """기울여 세운 좁은 판의 세로 한 줄을 가로로 놓아 판 밖으로 나갈 때 쓸 한 단 세로 (_upright_column 값) — 아니면 None."""
     if gray is None or geometry.frame or element.line_box or element.look_chosen or element.keeps_breaks:
         return None
+    if sum(ch.isalnum() for ch in element.translated_text or "") < 2:
+        return None  # 한 글자는 세워도 부호만 아래로 떨어진다
     angle = element.angle if element.source_angle is None else element.source_angle
     slat = leaning_slat(gray, element.text_box, element.font_size, angle)
     if slat is None or measure_text(plan.text, font_path, plan.font_size, style)[0] <= slat[0]:
         return None
-    return _upright_column(element, replace(geometry, column_span=None), plan, font_path, style, _SLAT_MIN_RATIO, slat)
+    return _upright_column(element, replace(geometry, column_span=None), plan, font_path, style, yield_ratio, slat)
 
 
 def _upright_column(element, geometry, plan, font_path, style, yield_ratio, extent=None):

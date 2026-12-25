@@ -246,8 +246,8 @@ _SLAT_SHARE = 0.8      # 테두리가 글 높이의 이 비율 이상 이어져�
 
 
 def leaning_slat(gray, box, size, angle):
-    """기울여 세운 좁은 판에 세로 한 줄로 적은 글의 (폭, 높이) — 바로 세워 잰다. 양옆 가까이에 글과 나란한 테두리가 둘 다
-    없으면 None. 판 바탕의 무늬는 가리지 않는다."""
+    """기울여 세운 좁은 판에 세로 한 줄로 적은 글이 쓸 수 있는 (폭, 높이) — 바로 세워 잰다. 양옆 가까이에 글과 나란한 테두리가
+    둘 다 없으면 None. 판 바탕의 무늬는 가리지 않는다."""
     x, y, r, b = map(float, box[:4])
     if not 2 < abs(angle) <= 40 or not size:
         return None
@@ -263,9 +263,11 @@ def leaning_slat(gray, box, size, angle):
     turn[:, 2] += np.array([cols, rows])/2 - center
     dark = (cv2.warpAffine(gray, turn, (cols, rows), borderValue=255) < _SLAT_DARK).astype(np.uint8)
     lines = cv2.dilate(dark, np.ones((1, 5), np.uint8)).mean(axis=0) >= _SLAT_SHARE
-    if not lines[:reach+inset].any() or not lines[cols-reach-inset:].any():
+    left, right = np.flatnonzero(lines[:reach+inset]), np.flatnonzero(lines[cols-reach-inset:])
+    if not len(left) or not len(right):
         return None
-    return width, height
+    # 글자 획이 판보다 더 기울면 글 상자로 편 폭이 좁게 나오므로, 두 테두리 사이가 더 넓으면 그 폭을 쓴다
+    return max(width, float(cols - reach - inset + right[0] - left[-1] - 1)), height
 
 
 def find_frame(gray, box, size, expected=None):
