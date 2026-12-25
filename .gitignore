@@ -16,13 +16,16 @@ __pycache__/
 config.json
 config.json.bak
 library.json
+library.json.bak
 library_folders.json
+library_folders.json.bak
 queue.json
 settings_reviewed
 dictionary.json
 *.corrupt
 translation_data.json
 /data
+/책장
 /ModelTrain
 /runs
 /scripts

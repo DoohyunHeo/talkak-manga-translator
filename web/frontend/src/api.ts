@@ -17,7 +17,8 @@ export type Book = {
   title: string
   input_dir: string
   output_dir: string
-  // 이 책이 든 책장 폴더 — 원고 폴더가 놓인 실제 폴더
+  old: boolean // 아직 책장으로 옮기지 않은 예전 방식의 책
+  // 이 책이 든 책장 폴더 — 폴더에 넣지 않은 책은 둘 다 빈 글
   folder_id: string
   folder_title: string
   opened_at?: number
@@ -28,14 +29,32 @@ export type Book = {
   line_count: number
   failed_lines: number // 요청했지만 번역을 받지 못한 대사 수
   edited_count: number // 고친 대사가 아직 그림에 들어가지 않은 쪽 수
+  absent_count: number // 완성해 두었는데 원본 폴더에서 그림이 빠져 보이지 않는 쪽 수
   last_read: string | null // 마지막으로 읽던 쪽 이름
   cover: string | null
   cover_version?: number // 표지로 쓰는 쪽의 그림 버전 (아직 쓴 쪽이 없으면 0)
   pages?: PageInfo[]
 }
 
-/** 책장 폴더 — 디스크의 실제 폴더(dir). 책장에서 만든 폴더는 책이 없어도 남는다. */
-export type ShelfFolder = { id: string; title: string; dir: string; created_at: number }
+/** 책장 폴더 — 책장 안의 실제 폴더(dir)라 책이 없어도 남는다. old면 아직 책장으로 옮기지 않은 예전 방식의 책이 들어 있다. */
+export type ShelfFolder = { id: string; title: string; dir: string; created_at: number; old: boolean }
+
+export type Failed = { title: string; message: string }[]
+
+/** 책을 넣은 결과 — 새로 넣은 책, 이미 있던 책, 원본의 위치만 다시 연결한 책, 전에 번역해 둔 것을 이어받은 책, 넣지 못한 것. */
+export type Added = { added: Book[]; already: Book[]; linked: Book[]; resumed: Book[]; failed: Failed }
+
+/** 아직 책장으로 옮기지 않은 예전 방식의 책 (web/old_library.py) — resumed는 옮기다 멈춘 적이 있는지, moving은 지금 옮기는 중일 때의 진행. */
+export type OldLibrary = {
+  books: number
+  bytes: number
+  resumed: boolean
+  moving: { done: number; total: number; title: string } | null
+  failed: Failed
+}
+
+/** 이전 딸깍 폴더에서 가져올 수 있는 것 — 책 수와 크기, 사전 항목 수, 설정이 있는지. */
+export type OldProgram = { path: string; books: number; bytes: number; terms: number; settings: boolean }
 
 export type JobStatus = 'running' | 'done' | 'incomplete' | 'stopped' | 'error'
 export type JobStage = 'preparing' | 'reading' | 'translating' | 'typesetting'
@@ -228,7 +247,6 @@ export type System = {
   translation_found: boolean
   translation_backend: string | null
   translation_login: boolean | null // 그 AI에 로그인돼 있는지 — 아직 확인하지 못했으면 null
-  settings_reviewed: boolean // 처음 실행 때 설정을 끝까지 훑어봤는지
   gpu: string | null
   busy: boolean
 }

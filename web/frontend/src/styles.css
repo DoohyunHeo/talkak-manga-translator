@@ -238,7 +238,8 @@ a { color: inherit; }
 .notice.warning { background: var(--warn-tint); color: var(--warn-ink); }
 .notice.error { background: var(--danger-tint); color: var(--danger-ink); }
 .notice.info { background: var(--blue-tint); color: var(--blue-ink); }
-.notice .grow { flex: 1; }
+.notice .grow { flex: 1; min-width: 0; }
+.notice .path { display: block; overflow-wrap: anywhere; text-wrap: wrap; }
 /* 대기열 — 알림 줄 아래, 굵은 먹줄 밑에 가는 줄로 나눈 책 이름. 길면 안에서만 넘긴다 */
 .queue { display: flex; flex-direction: column; gap: 10px; }
 .queue .notice ul { margin: 0; padding: 0; list-style: none; min-width: 0; max-height: 132px; overflow-y: auto; overflow-wrap: anywhere; }
@@ -278,7 +279,6 @@ details.log pre { margin: 10px 0 0; max-height: 240px; overflow: auto; font-fami
 .shelf-head { display: flex; align-items: flex-end; gap: 20px 32px; flex-wrap: wrap; }
 .shelf-head .titles { flex: 1 1 240px; min-width: 0; display: flex; align-items: flex-end; gap: 18px; }
 .shelf-head .titles p { padding-bottom: 5px; font-size: 18px; font-weight: 700; color: var(--tone); }
-.shelf-head .actions .link { margin-right: 20px; }
 .shelf { display: grid; grid-template-columns: repeat(auto-fill, minmax(172px, 1fr)); gap: 34px 26px; }
 .shelf-item { display: flex; flex-direction: column; gap: 10px; text-decoration: none; color: inherit; min-width: 0; }
 .shelf-item .sheet { position: relative; aspect-ratio: 5 / 7; border: 1px solid var(--ink); background: #fff; overflow: hidden; transition: box-shadow var(--t-hover) ease; }
@@ -287,15 +287,16 @@ details.log pre { margin: 10px 0 0; max-height: 240px; overflow: auto; font-fami
 .cover-veil { position: absolute; left: 0; right: 0; bottom: 0; background: var(--paper-veil); border-top: 3px solid var(--blue); }
 .cover-veil.whole { border-top: 0; }
 .shelf-item b { margin-top: 2px; font-size: 16px; font-weight: 800; letter-spacing: -0.015em; line-height: 1.35; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.shelf-item b svg { margin-right: 5px; vertical-align: -2px; }
 .shelf-item > span { font-size: 13.5px; color: var(--tone); margin-top: -6px; }
 .shelf-item > span.active { color: var(--blue-ink); font-weight: 700; }
 /* 폴더 — 책 더미. 표지 뒤로 종이 두 장까지 어긋나게 겹쳐 보인다 (한 권이면 겹치지 않는다) */
 .shelf.folders { gap: 40px 34px; }
-.shelf-item.folder .sheet { overflow: visible; }
+.shelf-item.folder .sheet { overflow: visible; min-height: 0; }
 .shelf-item.folder .sheet img { position: relative; }
 .shelf-item.folder.depth-2 .sheet { box-shadow: 7px -7px 0 -1px var(--sheet), 7px -7px 0 0 var(--ink); }
 .shelf-item.folder.depth-3 .sheet { box-shadow: 7px -7px 0 -1px var(--sheet), 7px -7px 0 0 var(--ink), 14px -14px 0 -1px var(--sheet), 14px -14px 0 0 var(--ink); }
-.shelf-item.folder { padding-top: 14px; }
+.shelf.folders .shelf-item { padding-top: 14px; } /* 겹친 종이가 올라오는 만큼 — 폴더에 넣지 않은 책도 같은 높이에 */
 /* 빈 폴더 — 아직 아무것도 놓지 않은 자리: 점선 안에 옅은 망점 */
 .shelf-item.folder.empty .sheet { border-style: dashed; background: var(--dots); }
 .empty-folder p { max-width: 34em; font-size: 16px; line-height: 1.65; color: var(--tone); }
@@ -317,7 +318,6 @@ details.log pre { margin: 10px 0 0; max-height: 240px; overflow: auto; font-fami
 .welcome h1 { font-size: clamp(30px, 3.6vw, 48px); font-weight: 900; letter-spacing: -0.045em; line-height: 1.1; }
 .welcome p { font-size: 16px; line-height: 1.65; color: var(--tone); max-width: 34em; }
 .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-.path-form { max-width: 760px; }
 .field label { font-size: 14px; font-weight: 800; }
 /* 적는 칸 — 가는 먹선 */
 .input {
@@ -338,16 +338,6 @@ details.log pre { margin: 10px 0 0; max-height: 240px; overflow: auto; font-fami
 @media (hover: hover) and (pointer: fine) {
   .settings-nav a:hover { color: var(--ink); }
 }
-/* 처음 실행의 훑어보기 — 영역 목록은 순서 표시(지나온 영역만 되돌아갈 수 있다), 아래에 넘기는 줄 */
-ol.settings-nav { list-style: none; margin: 0; padding: 0; }
-.settings-nav li { border-bottom: 1px solid var(--rule); }
-.settings-nav button { width: 100%; height: 44px; padding: 0 2px 0 14px; border: 0; background: none; display: flex; align-items: center; gap: 10px; flex: none; font: inherit; font-size: 15px; font-weight: 700; color: var(--tone); white-space: nowrap; text-align: left; transition: color var(--t-hover) ease; }
-.settings-nav button .num { width: 18px; display: inline-flex; justify-content: flex-start; color: var(--tone); }
-.settings-nav button.seen { color: var(--ink); cursor: pointer; }
-.settings-nav button[aria-current='step'] { color: var(--ink); font-weight: 900; box-shadow: inset 4px 0 0 var(--blue); }
-.settings-nav button[aria-current='step'] .num { color: var(--blue-ink); }
-.review-bar .grow { flex: 1; }
-.review-bar { display: flex; align-items: center; gap: 8px; margin-top: 16px; padding-top: 20px; border-top: 1px solid var(--ink); font-size: 14px; color: var(--tone); }
 .settings-body { display: flex; flex-direction: column; gap: 20px; min-width: 0; padding-top: 8px; border-top: 4px solid var(--ink); }
 .settings-body > .panel { padding: 0; border: 0; gap: 22px; }
 .settings-body > .panel h2 { font-size: 28px; font-weight: 900; letter-spacing: -0.035em; line-height: 44px; }
@@ -490,19 +480,30 @@ code.cmd { display: block; padding: 10px 12px; background: var(--raised); border
 .dialog form { display: flex; flex-direction: column; gap: 10px; }
 .dialog form .input { flex: none; }
 .dialog form label:not(:first-child) { margin-top: 6px; }
-/* 경로 칸과 그 옆에 붙여 세운 '찾아보기' */
-.pick-path { display: flex; }
-.pick-path .input { flex: 1 1 auto; }
-.pick-path .btn { height: 40px; flex-shrink: 0; margin-left: -1px; border-width: 1px; }
-/* 만들거나 옮겨질 실제 경로 한 줄 */
+/* 실제 폴더 경로 한 줄 */
 .made-path { font-size: 13.5px; color: var(--tone); overflow-wrap: anywhere; }
 /* 옮길 폴더 고르기 — 한 줄에 폴더 하나, 많으면 이 안에서만 스크롤 */
 .folder-pick { display: flex; flex-direction: column; max-height: min(46vh, 320px); overflow-y: auto; overscroll-behavior: contain; border-top: 1px solid var(--rule); }
 .folder-pick label { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 6px 4px; border-bottom: 1px solid var(--rule); font-size: 15px; font-weight: 700; cursor: pointer; }
 .folder-pick input { width: 18px; height: 18px; margin: 0; flex-shrink: 0; accent-color: var(--ink); cursor: pointer; }
 .folder-pick .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.folder-pick .name small { display: block; font-size: 12.5px; font-weight: 500; color: var(--tone); }
 .folder-pick .num { flex-shrink: 0; font-size: 13.5px; font-weight: 500; color: var(--tone); }
+
+/* 직접 골라야 하는 폴더, 가져올 것의 목록 */
+.missing-folders { margin: 0; padding: 0; list-style: none; max-height: min(30vh, 220px); overflow-y: auto; overscroll-behavior: contain; border-top: 1px solid var(--rule); }
+.missing-folders li { padding: 9px 4px; border-bottom: 1px solid var(--rule); font-size: 15px; font-weight: 700; overflow-wrap: anywhere; }
+
+/* ── 끌어다 놓기 — 화면 전체가 놓을 자리: 점선 테두리 안에 큰 글자 ── */
+.drop-layer { position: fixed; inset: 0; z-index: 45; padding: 24px; background: color-mix(in srgb, var(--board) 90%, transparent); pointer-events: none; animation: appear var(--t-hover) ease; }
+.drop-layer > div { height: 100%; padding: 24px; border: 3px dashed var(--ink); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; text-align: center; }
+.drop-layer b { font-size: clamp(28px, 4vw, 52px); font-weight: 900; letter-spacing: -0.045em; line-height: 1.15; overflow-wrap: anywhere; }
+.drop-layer span:not(.spinner) { font-size: 16px; font-weight: 600; color: var(--tone); }
+@keyframes appear { from { opacity: 0; } }
+
+/* 예전 번역본을 책장으로 옮기는 중 */
+.moving-old { display: flex; flex-direction: column; gap: 10px; padding: 18px 0 20px; border-top: 4px solid var(--ink); border-bottom: 1px solid var(--ink); }
+.moving-old b { font-size: 18px; font-weight: 800; letter-spacing: -0.02em; }
+.moving-old > span { font-size: 14px; color: var(--tone); overflow-wrap: anywhere; }
 
 /* ── 읽기 (라이트박스, 늘 어둡게) — 위 줄, 쪽, 오른쪽 대사 칸(흰 시트), 아래 쪽 띠 ── */
 .reader { position: fixed; inset: 0; z-index: 30; display: flex; flex-direction: column; background: var(--lightbox); color: var(--lightbox-ink); color-scheme: dark; overscroll-behavior: contain; }
@@ -755,7 +756,6 @@ code.cmd { display: block; padding: 10px 12px; background: var(--raised); border
   .blank-shelf { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
   .blank-shelf .slot:nth-child(n + 3) { display: none; }
   .shelf-head .actions .primary { order: -1; } /* 좁으면 기본 단추가 맨 앞 */
-  .shelf-head .actions .link { order: 1; margin: 0 0 0 16px; }
   .progress { grid-template-columns: minmax(0, 1fr); gap: 14px; }
   .font-row { grid-template-columns: 1fr; gap: 6px; }
   /* 번역 AI 연결 — 단추와 명령은 이름 아래로 */

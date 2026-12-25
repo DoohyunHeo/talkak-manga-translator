@@ -33,7 +33,7 @@ RUN_MODES = ("resume", "fresh", "retypeset", "rebreak")
 # 대기열에만 있는 실행 방식 — 고친 대사가 아직 그림에 들어가지 않은 쪽만 다시 쓴다. 어느 쪽인지는 차례가 왔을 때 결과 폴더의
 # 기록에서 읽으므로(library.pages_to_redraw), 기다리는 동안 더 고친 쪽도 함께 쓴다
 EDITED = "edited"
-QUEUE_PATH = os.path.join(os.path.dirname(library.LIBRARY_PATH), "queue.json")
+QUEUE_PATH = os.path.join(library.ROOT, "queue.json")
 _SKIPPED_LIMIT = 50
 # 대기열을 멈춘 까닭 — 화면에 그대로 보인다
 _PAUSED_BY_USER = "대기열을 멈췄습니다."
@@ -323,6 +323,12 @@ class JobManager:
         self._save()
         self._start_next()
 
+    def wake(self):
+        """작업을 막던 일이 끝났다 — 기다리는 책이 있으면 맨 앞부터 시작한다."""
+        with self._lock:
+            self._revision += 1
+        self._start_next()
+
     def dismiss_skipped(self):
         with self._lock:
             self.skipped = []
@@ -342,8 +348,10 @@ class JobManager:
         book = library.get_book(item.book_id)
         if book is None:
             return None, None, ""
-        if not os.path.isdir(book["input_dir"]):
-            return book, None, "원고 폴더를 찾지 못해 건너뛰었습니다."
+        if not library.has_source(book):
+            return book, None, "원본 폴더를 찾지 못해 건너뛰었습니다."
+        if library.lacks_room(book):
+            return book, None, "번역본을 저장할 공간이 부족해 건너뛰었습니다."
         if item.mode != EDITED:
             return book, Job(book, item.mode), ""
         pages = library.pages_to_redraw(book)
@@ -375,6 +383,8 @@ class JobManager:
                 self._claim = None
                 if self._next_locked() is not item:
                     continue
+                if library.is_moving(item.book_id):  # 다 옮기면 wake가 다시 부른다
+                    return
                 if job is not None and not self._activate_locked(job):
                     return
                 self.queue.remove(item)
@@ -385,7 +395,7 @@ class JobManager:
             if job is None:
                 continue
             try:
-                launched = self._launch(job, book)
+                launched = self._launch(job)
             except Exception:  # noqa: BLE001 — 실패한 작업은 이미 종료 상태다.
                 self._pause(_PAUSED_NOT_READY)
                 return
@@ -423,7 +433,7 @@ class JobManager:
         job = Job(book, mode)
         with self._lock:
             if library.is_moving(job.book_id):
-                raise RuntimeError("책을 다른 폴더로 옮기는 중입니다. 끝난 뒤에 다시 시도하세요.")
+                raise RuntimeError("번역본 폴더를 옮기는 중입니다. 끝난 뒤에 다시 시도하세요.")
             if self._claim is not None or not self._activate_locked(job):
                 raise RuntimeError("다른 작업을 하는 중입니다. 끝나거나 멈춘 뒤에 다시 시도하세요.")
             for item in [item for item in self.queue if item.book_id == job.book_id]:
@@ -431,13 +441,18 @@ class JobManager:
             self._forget_skipped_locked(job.book_id)
             self._queue_changed_locked()
         self._save()
-        if not self._launch(job, book):
+        if not self._launch(job):
             self._start_next()
         return job
 
-    def _launch(self, job: Job, book: dict) -> bool:
-        """자리를 잡은 작업의 스레드를 띄운다 — 그 전에 멈춰 달라고 했으면 멈춘 것으로 끝내고 False."""
+    def _launch(self, job: Job) -> bool:
+        """자리를 잡은 작업의 스레드를 띄운다 — 그 전에 멈춰 달라고 했으면 멈춘 것으로 끝내고 False. 자리를 잡은 뒤에는 책의
+        폴더가 바뀌지 않으므로, 준비하는 사이에 이름이나 자리가 바뀌었을 수 있는 책 정보는 여기서 다시 읽는다."""
         try:
+            book = library.get_book(job.book_id)
+            if book is None:
+                self._complete(job, "error", "책장에서 뺀 책이라 번역을 시작하지 않았습니다.", "error")
+                return False
             if not app_state.stop_requested:
                 app_state.initialize_pipeline()
             if app_state.stop_requested:

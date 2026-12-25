@@ -812,12 +812,8 @@ const AREAS = [
   { id: 'computer', label: '컴퓨터' },
 ] as const
 
-/** onReviewed를 주면 처음 실행의 훑어보기 — 영역을 주소가 아니라 순서대로 넘기고, 마지막 영역에서 onReviewed를 부른다. */
-export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?: () => Promise<void> }) {
+export function SettingsScreen({ area }: { area: string }) {
   const { toast, system, refreshSystem, job } = useApp()
-  const review = !!onReviewed
-  const [step, setStep] = useState(0)
-  const [finishing, setFinishing] = useState(false)
   const [settings, setSettings] = useState<Settings | null>(null)
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState('')
@@ -828,22 +824,8 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
   const pathOrder = useRef(0)
   const [editPath, setEditPath] = useState(false)
   const [path, setPath] = useState('')
-  const current = review ? AREAS[step] : AREAS.find((a) => a.id === area) ?? AREAS[0]
-  useDocumentTitle(review ? `처음 설정 — ${current.label}` : `${current.label} 설정`)
-  const last = step === AREAS.length - 1
-
-  const moveTo = (next: number) => {
-    setStep(next)
-    window.scrollTo(0, 0)
-    document.getElementById('main')?.focus()
-  }
-
-  const finish = async () => {
-    if (finishing || !onReviewed) return
-    setFinishing(true)
-    await onReviewed()
-    setFinishing(false)
-  }
+  const current = AREAS.find((a) => a.id === area) ?? AREAS[0]
+  useDocumentTitle(`${current.label} 설정`)
 
   const load = useCallback(async () => {
     const order = ++readOrder.current
@@ -926,7 +908,7 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
       </button>
     </div>
   ) : null
-  const heading = <h1>{review ? '처음 설정' : '설정'}</h1>
+  const heading = <h1>설정</h1>
   if (!settings) {
     return (
       <div className="settings">
@@ -997,39 +979,17 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
       <header>
         {heading}
         <p><Prose>
-          {review
-            ? '번역을 시작하기 전에 설정을 한 번씩 확인합니다. 그대로 두고 넘어가도 되고, 나중에 언제든 바꿀 수 있습니다. 바꾸면 바로 저장됩니다. 번역 지침은 ‘저장’을 눌러야 저장됩니다.'
-            : '바꾸면 바로 저장되고 다음 작업부터 적용됩니다. 번역 지침은 ‘저장’을 눌러야 저장됩니다. 여기에 없는 값은 여러 작품으로 시험해서 정해 두었습니다.'}
+          바꾸면 바로 저장되고 다음 작업부터 적용됩니다. 번역 지침은 ‘저장’을 눌러야 저장됩니다. 여기에 없는 값은 여러 작품으로
+          시험해서 정해 두었습니다.
         </Prose></p>
       </header>
-      {review ? (
-        <ol className="settings-nav" aria-label="설정 순서">
-          {AREAS.map((a, index) => (
-            <li key={a.id}>
-              <button
-                type="button"
-                className={index < step ? 'seen' : undefined}
-                aria-current={index === step ? 'step' : undefined}
-                disabled={index > step}
-                onClick={() => moveTo(index)}
-              >
-                <span className="num" aria-hidden="true">
-                  {index < step ? <CheckIcon size={14} /> : index + 1}
-                </span>
-                {a.label}
-              </button>
-            </li>
-          ))}
-        </ol>
-      ) : (
-        <nav className="settings-nav" aria-label="설정 영역">
-          {AREAS.map((a) => (
-            <a key={a.id} href={`#/settings/${a.id}`} aria-current={a.id === current.id ? 'page' : undefined}>
-              {a.label}
-            </a>
-          ))}
-        </nav>
-      )}
+      <nav className="settings-nav" aria-label="설정 영역">
+        {AREAS.map((a) => (
+          <a key={a.id} href={`#/settings/${a.id}`} aria-current={a.id === current.id ? 'page' : undefined}>
+            {a.label}
+          </a>
+        ))}
+      </nav>
       <div className="settings-body">
         {loadFailure}
         {job?.status === 'running' && (
@@ -1625,30 +1585,6 @@ export function SettingsScreen({ area, onReviewed }: { area: string; onReviewed?
               </div>
             )}
           </section>
-        )}
-
-        {review && (
-          <div className="review-bar">
-            <span className="num">
-              {step + 1} / {AREAS.length}
-            </span>
-            <span className="grow" />
-            {step > 0 && (
-              <button className="btn" onClick={() => moveTo(step - 1)}>
-                이전
-              </button>
-            )}
-            {last ? (
-              <button className="btn primary" onClick={finish} aria-disabled={finishing}>
-                {finishing && <span className="spinner" aria-hidden="true" />}
-                설정 마치고 책장 열기
-              </button>
-            ) : (
-              <button className="btn primary" onClick={() => moveTo(step + 1)}>
-                다음: {AREAS[step + 1].label}
-              </button>
-            )}
-          </div>
         )}
       </div>
     </div>

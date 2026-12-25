@@ -44,13 +44,14 @@ type Props = {
   title: string
   body: string
   confirmLabel: string
+  cancelLabel?: string
   danger?: boolean
   onCancel: () => void
   onConfirm: () => void
 }
 
 /** 되돌리기 어려운 일을 하기 전에 한 번 묻는 창. Esc·바깥 누르기 = 그만두기. */
-export function ConfirmDialog({ title, body, confirmLabel, danger, onCancel, onConfirm }: Props) {
+export function ConfirmDialog({ title, body, confirmLabel, cancelLabel = '취소', danger, onCancel, onConfirm }: Props) {
   const cancelRef = useRef<HTMLButtonElement>(null)
   useEffect(() => {
     cancelRef.current?.focus()
@@ -63,7 +64,7 @@ export function ConfirmDialog({ title, body, confirmLabel, danger, onCancel, onC
       </p>
       <div className="row">
         <button className="btn" ref={cancelRef} onClick={onCancel}>
-          취소
+          {cancelLabel}
         </button>
         <button className={`btn primary${danger ? ' danger' : ''}`} onClick={onConfirm}>
           {confirmLabel}

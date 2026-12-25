@@ -429,6 +429,16 @@ def add_dictionary_entry(source: str, target: str, book: Optional[dict] = None, 
     return result
 
 
+def add_missing_entries(path: str):
+    """다른 사전 파일(path)의 항목 가운데 이 사전에 없는 것을 넣는다. 그 파일을 읽지 못하면 아무것도 하지 않는다."""
+    try:
+        others = read_dictionary(path)
+    except (OSError, ValueError):
+        return
+    with _DICTIONARY_LOCK:
+        save_dictionary(config.DICTIONARY_PATH, {**others, **_dictionary_to_edit()})
+
+
 def remove_dictionary_entry(source: str) -> bool:
     """사전 항목 하나를 지운다 — 이미 번역한 대사는 그대로 둔다. 없던 원문이면 False."""
     with _DICTIONARY_LOCK:

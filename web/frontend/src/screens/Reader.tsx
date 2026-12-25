@@ -676,7 +676,7 @@ export function Reader({ book, index, fresh, next, onIndex, onRefresh, onClose }
         </span>
         <span className="spacer" />
         {noSource ? (
-          <span className="note">원고 폴더를 찾지 못해 번역본만 보입니다</span>
+          <span className="note">원본 폴더를 찾지 못해 번역본만 보입니다</span>
         ) : typeset ? (
           <div className="seg" role="radiogroup" aria-label="보기">
             {MODES.map((m) => (

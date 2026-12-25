@@ -1,40 +1,47 @@
 import type { Book, ShelfFolder, Work } from './api'
 import { bookProgress, Cover, statusLine } from './bookStatus'
-import { CheckIcon } from './icons'
+import { CheckIcon, FolderIcon } from './icons'
 
-/** 책장 폴더(디스크의 실제 폴더 dir)와 그 안의 책 — 책이 없는 빈 폴더도 있다. */
-export type Folder = { id: string; title: string; dir: string; books: Book[] }
+/** 책장 폴더(책장 안의 실제 폴더 dir)와 그 안의 책 — 책이 없는 빈 폴더도 있다. */
+export type Folder = ShelfFolder & { books: Book[] }
+
+/** 책장 첫 화면에 놓는 것 — 폴더이거나, 폴더에 넣지 않은 책. */
+export type ShelfItem = { folder: Folder; book?: undefined } | { book: Book; folder?: undefined }
 
 /** 폴더 안에서 책을 놓는 차례 — 이름의 숫자 순. */
 const byTitle = (a: Book, b: Book) => a.title.localeCompare(b.title, 'ko', { numeric: true })
 
+/** 폴더에 넣지 않은 책끼리 한 작품의 다른 권인지 — 이름에서 숫자만 다르다. */
+const sameSeries = (a: Book, b: Book) => /\d/.test(a.title) && a.title.replace(/\d+/g, '#') === b.title.replace(/\d+/g, '#')
+
 /** 같은 폴더에서 이 책 다음에 놓인 책 — 마지막 책이면 null. */
 export function nextVolume(books: Book[], book: Book): Book | null {
-  const siblings = books.filter((other) => other.folder_id === book.folder_id).sort(byTitle)
+  const siblings = books.filter((other) => other.folder_id === book.folder_id && (book.folder_id || sameSeries(other, book))).sort(byTitle)
   const at = siblings.findIndex((other) => other.id === book.id)
   return at < 0 ? null : (siblings[at + 1] ?? null)
 }
 
-/** 책 목록(최근에 연 책부터)을 책장 폴더에 담는다 — 폴더는 가장 최근에 연 책 순, 빈 폴더는 그 뒤에 새로 만든 것부터.
- * 폴더 안은 이름의 숫자 순. */
-export function groupFolders(books: Book[], shelfFolders: ShelfFolder[]): Folder[] {
-  const dirs = new Map(shelfFolders.map((folder) => [folder.id, folder.dir]))
-  const folders = new Map<string, Folder>()
+/** 책 목록(최근에 연 책부터)을 책장에 놓는 차례로 — 폴더는 그 안에서 가장 최근에 연 책의 자리에, 빈 폴더는 맨 뒤에 새로 만든
+ * 것부터. 폴더 안은 이름의 숫자 순. */
+export function shelfItems(books: Book[], shelfFolders: ShelfFolder[]): ShelfItem[] {
+  const folders = new Map(shelfFolders.map((folder): [string, Folder] => [folder.id, { ...folder, books: [] }]))
+  const items: ShelfItem[] = []
   for (const book of books) {
-    let folder = folders.get(book.folder_id)
-    if (!folder) {
-      folder = { id: book.folder_id, title: book.folder_title, dir: dirs.get(book.folder_id) ?? '', books: [] }
-      folders.set(folder.id, folder)
+    const folder = folders.get(book.folder_id)
+    if (!folder) items.push({ book })
+    else {
+      if (!folder.books.length) items.push({ folder })
+      folder.books.push(book)
     }
-    folder.books.push(book)
   }
   for (const folder of folders.values()) folder.books.sort(byTitle)
-  const empty = shelfFolders
-    .filter((folder) => !folders.has(folder.id))
-    .sort((a, b) => b.created_at - a.created_at)
-    .map((folder) => ({ id: folder.id, title: folder.title, dir: folder.dir, books: [] }))
-  return [...folders.values(), ...empty]
+  const empty = [...folders.values()].filter((folder) => !folder.books.length).sort((a, b) => b.created_at - a.created_at)
+  return [...items, ...empty.map((folder) => ({ folder }))]
 }
+
+/** 책장의 폴더들 — shelfItems와 같은 차례. */
+export const groupFolders = (books: Book[], shelfFolders: ShelfFolder[]): Folder[] =>
+  shelfItems(books, shelfFolders).flatMap((item) => item.folder ?? [])
 
 /** 표지 아래에서부터 덮는 망점 — 아직 안 쓴 만큼 (0~1, 통째로면 whole). */
 function Veil({ left }: { left: number }) {
@@ -84,13 +91,16 @@ export function BookTile({ book, work, onPick, picked }: TileProps) {
 /** 폴더 안에서 번역이 끝난 책 수. */
 export const finishedCount = (folder: Folder) => folder.books.filter((book) => book.status === 'done').length
 
-/** 폴더 한 줄 상태 — 번역 중인 책이 있으면 그 책의 진행, 한 권뿐이면 그 책의 상태, 아니면 몇 권 가운데 몇 권이 끝났는지. */
+/** 폴더 한 줄 상태 — 번역 중인 책이 있으면 그 책의 진행, 아니면 몇 권 가운데 몇 권이 끝났는지. */
 function folderLine(folder: Folder, work: Work): { text: string; tone: string } {
   if (!folder.books.length) return { text: '빈 폴더', tone: '' }
   const { job } = work
   const running = job?.status === 'running' ? folder.books.find((book) => book.id === job.book_id) : undefined
   if (running) return statusLine(running, work)
-  if (folder.books.length === 1) return statusLine(folder.books[0], work)
+  if (folder.books.length === 1) {
+    const line = statusLine(folder.books[0], work)
+    return { ...line, text: `1권, ${line.text}` }
+  }
   const finished = finishedCount(folder)
   const count = folder.books.length
   if (finished === count) return { text: `${count}권 모두 완료`, tone: '' }
@@ -112,7 +122,10 @@ export function FolderTile({ folder, work }: { folder: Folder; work: Work }) {
         {folder.books.length > 0 && <Cover book={folder.books[0]} width={320} />}
         <Veil left={left} />
       </div>
-      <b>{folder.title}</b>
+      <b>
+        <FolderIcon size={16} />
+        {folder.title}
+      </b>
       <span className={`num ${line.tone}`}>{line.text}</span>
     </a>
   )

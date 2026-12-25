@@ -3,8 +3,9 @@ import { createPortal } from 'react-dom'
 import { api, pageUrl, post, put, type Book, type Job, type RunMode, type Work } from '../api'
 import { useApp } from '../App'
 import { ConfirmDialog } from '../ConfirmDialog'
-import { MoveDialog } from '../FolderDialogs'
+import { failedLine, MoveDialog, NameDialog, PickFolderDialog } from '../FolderDialogs'
 import { MoreMenu } from '../MoreMenu'
+import { Prose } from '../Prose'
 import { formatDuration, go, replaceRoute, useDocumentTitle, useNow } from '../hooks'
 import { awaitsRedraw, pageNumbers, statusLine, unfinishedReason } from '../bookStatus'
 import { nextVolume } from '../folders'
@@ -13,7 +14,7 @@ import { stoppingLine, translationLeft } from '../jobText'
 import { MODE_TEXT, QueuePanel } from '../QueuePanel'
 import { Reader } from './Reader'
 
-type Confirm = null | 'fresh' | 'remove'
+type Open = null | 'fresh' | 'remove' | 'rename' | 'move' | 'relink'
 type StopRequest = { startedAt: number; accepted: boolean }
 type StopPhase = 'requesting' | 'stopping' | null
 
@@ -22,8 +23,7 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
   const { work, job, books, shelfFolders, receive, toast, fail, refreshBooks } = useApp()
   const [book, setBook] = useState<Book | null>(null)
   const [error, setError] = useState('')
-  const [moving, setMoving] = useState(false)
-  const [confirm, setConfirm] = useState<Confirm>(null)
+  const [open, setOpen] = useState<Open>(null)
   const [starting, setStarting] = useState(false)
   const startInFlight = useRef(false)
   const stopInFlight = useRef<StopRequest | null>(null)
@@ -265,15 +265,16 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
   }
 
   const remove = async () => {
-    setConfirm(null)
+    setOpen(null)
     try {
       await api(`/api/books/${id}`, { method: 'DELETE' })
       await refreshBooks()
-      // 마지막 책을 빼면 그 폴더도 책장에서 사라진다 — 책장에서 만든 폴더만 비어도 남는다
-      const stays =
-        books.some((other) => other.id !== id && other.folder_id === book?.folder_id) ||
-        shelfFolders.some((folder) => folder.id === book?.folder_id && folder.created_at > 0)
-      go(stays ? `folder/${book?.folder_id}` : '')
+      toast('책장에서 뺐습니다. 번역본은 휴지통에서 되돌릴 수 있습니다.')
+      // 책장 폴더는 비어도 남는다. 아직 옮기지 않은 예전 책의 폴더는 마지막 책을 빼면 사라진다
+      const stays = shelfFolders.some(
+        (folder) => folder.id === book.folder_id && (!folder.old || books.some((other) => other.id !== id && other.folder_id === folder.id)),
+      )
+      go(stays ? `folder/${book.folder_id}` : '')
     } catch (e) {
       toast((e as Error).message, 'error')
     }
@@ -314,13 +315,26 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
     )
   }
 
-  // 제목 아래 한 줄: 쪽 수, 지금 상태, 결과 폴더 이름 (전체 경로는 가리키면 보인다)
+  const rename = async (name: string) => {
+    setBook(await put<Book>(`/api/books/${id}/title`, { title: name }))
+    setOpen(null)
+    refreshBooks()
+  }
+
+  const relink = async ([path]: string[]) => {
+    const { linked_beside: beside, ...latest } = await put<Book & { linked_beside: number }>(`/api/books/${id}/source`, { path })
+    setBook(latest)
+    setOpen(null)
+    toast(`원본을 다시 연결했습니다. ${beside ? `원본이 같은 폴더에 있던 다른 ${beside}권도 함께 연결했습니다.` : '이어서 번역하고 고칠 수 있습니다.'}`)
+    refreshBooks()
+  }
+
+  // 제목 아래 한 줄: 쪽 수, 지금 상태, 원본 폴더
   const line = statusLine(book, work)
   const state =
     running || queuedAt >= 0 || (book.status !== 'done' && book.status !== 'new')
       ? line
       : { text: book.status === 'done' ? '번역 완료' : '시작 전', tone: '' }
-  const outputName = book.output_dir.split(/[\\/]/).filter(Boolean).pop() ?? book.output_dir
 
   const refreshNotice = error ? (
     <div className="notice warning" role="status" style={{ flexShrink: 0, flexWrap: 'wrap' }}>
@@ -338,24 +352,22 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
     <>
       <header className="book-head" ref={bookHeader}>
         <div className="titles">
-          <a className="crumb" href={`#/folder/${book.folder_id}`}>
+          <a className="crumb" href={book.folder_id ? `#/folder/${book.folder_id}` : '#/'}>
             <ChevronLeft />
-            {book.folder_title}
+            {book.folder_id ? book.folder_title : '책장'}
           </a>
           <h1>{book.title}</h1>
           <div className="facts">
             <span className="num">{book.page_count}쪽</span>
             {book.status !== 'missing' && <span className={`num ${state.tone}`}>{state.text}</span>}
-            <span className="path" title={book.output_dir}>
-              결과 폴더: {outputName}
-            </span>
+            {book.status !== 'missing' && <span className="path">원본: {book.input_dir}</span>}
           </div>
         </div>
         <div className="actions">
           {book.typeset_count > 0 && !running && (
             <button className="btn" onClick={() => openFolder('output')}>
               <FolderIcon />
-              결과 폴더 열기
+              번역본 폴더 열기
             </button>
           )}
           {/* 완성된 쪽이 하나라도 있으면 언제든 읽을 수 있다 — 더 할 일이 없는 책에서는 기본 단추 */}
@@ -383,20 +395,32 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
               </button>
             )}
             {!running && book.status !== 'new' && (
-              <button role="menuitem" onClick={() => setConfirm('fresh')} {...rerun}>
+              <button role="menuitem" onClick={() => setOpen('fresh')} {...rerun}>
                 처음부터 다시 번역…
               </button>
             )}
-            <button role="menuitem" onClick={() => openFolder('input')}>
-              원고 폴더 열기
-            </button>
+            {book.status !== 'missing' && (
+              <button role="menuitem" onClick={() => openFolder('input')}>
+                원본 폴더 열기
+              </button>
+            )}
             {!running && (
-              <button role="menuitem" onClick={() => setMoving(true)} disabled={queuedAt >= 0 || queuedEdits} title={queuedAt >= 0 || queuedEdits ? '대기열에 있는 책은 옮길 수 없습니다' : undefined}>
+              <button role="menuitem" onClick={() => setOpen('relink')}>
+                원본 위치 다시 지정…
+              </button>
+            )}
+            {!running && !book.old && (
+              <button role="menuitem" onClick={() => setOpen('rename')}>
+                책 이름 바꾸기…
+              </button>
+            )}
+            {!running && (
+              <button role="menuitem" onClick={() => setOpen('move')}>
                 다른 폴더로 옮기기…
               </button>
             )}
             {!running && (
-              <button role="menuitem" className="danger" onClick={() => setConfirm('remove')}>
+              <button role="menuitem" className="danger" onClick={() => setOpen('remove')}>
                 책장에서 빼기…
               </button>
             )}
@@ -409,7 +433,24 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
       {book.status === 'missing' && (
         <div className="notice error" role="alert">
           <AlertIcon />
-          <span className="grow">원고 폴더를 찾지 못했습니다: {book.input_dir} — 폴더를 옮겼다면 ‘새 책’으로 다시 추가하세요.{firstReady >= 0 && ' 완성된 쪽은 그대로 읽을 수 있습니다.'}</span>
+          <span className="grow">
+            <Prose>
+              원본 폴더를 찾지 못했습니다.
+              {book.input_dir && <span className="sentence path">{book.input_dir}</span>}
+              {`${firstReady >= 0 ? '번역본은 그대로 읽을 수 있습니다. ' : ''}이어서 번역하거나 고치려면 원본의 위치를 다시 지정하세요.`}
+            </Prose>
+          </span>
+          <button className="btn small" onClick={() => setOpen('relink')}>
+            원본 위치 다시 지정…
+          </button>
+        </div>
+      )}
+      {book.absent_count > 0 && book.status !== 'missing' && (
+        <div className="notice warning" role="status">
+          <AlertIcon />
+          <span className="grow">
+            <Prose>{`번역해 둔 ${book.absent_count}쪽의 원본 그림이 원본 폴더에서 없어져 그 쪽은 보이지 않습니다. 번역본은 지우지 않았습니다. 그림을 원래 이름으로 되돌려 놓으면 다시 보입니다.`}</Prose>
+          </span>
         </div>
       )}
       {failedPages.length > 0 && (
@@ -514,35 +555,54 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
         />
       )}
 
-      {moving && (
+      {open === 'move' && (
         <MoveDialog
           bookIds={[id]}
           fromId={book.folder_id}
           title="이 책을 어느 폴더로 옮길까요?"
-          onCancel={() => setMoving(false)}
-          onMoved={(folder, result) => {
-            setMoving(false)
-            toast(`‘${folder.title}’ 폴더로 옮겼습니다.`)
-            // 폴더를 옮기면 책 번호가 바뀐다 — 주소를 새 번호로 바꿔 같은 책을 그대로 보인다
-            if (result.books[0].id === id) load()
-            else replaceRoute(`book/${result.books[0].id}`)
+          onCancel={() => setOpen(null)}
+          onMoved={(where, _, failed) => {
+            setOpen(null)
+            toast(`책을 ${where} 옮겼습니다.`)
+            if (failed.length) toast(failedLine(failed, '옮기지'), 'error')
+            load()
           }}
         />
       )}
-
-      {confirm && (
+      {open === 'rename' && (
+        <NameDialog title="책 이름 바꾸기" label="책 이름" initial={book.title} confirmLabel="바꾸기" onCancel={() => setOpen(null)} onSubmit={rename} />
+      )}
+      {open === 'relink' && (
+        <PickFolderDialog title="원본 위치 다시 지정" pickTitle="원본 폴더 고르기" onCancel={() => setOpen(null)} onPicked={relink}>
+          <p>
+            <Prose>이 책을 번역할 때 쓴 원본 그림이 든 폴더를 고르세요. 파일 이름과 그림이 그때와 같은지 확인한 뒤에 연결합니다.</Prose>
+          </p>
+          {book.input_dir && <span className="made-path">전에 있던 곳: {book.input_dir}</span>}
+        </PickFolderDialog>
+      )}
+      {open === 'fresh' && (
         <ConfirmDialog
-          title={confirm === 'fresh' ? '처음부터 다시 번역할까요?' : '책장에서 뺄까요?'}
+          title="처음부터 다시 번역할까요?"
           body={
-            confirm === 'fresh'
-              ? '지금 번역문은 결과 폴더에 날짜를 붙여 백업합니다. 완성된 그림은 백업하지 않고 새 그림으로 바꿉니다. 글자 찾기부터 번역까지 다시 합니다. 번역 요청을 다시 보내므로 시간이 걸립니다.' +
-                (otherRunning ? ` 지금 하는 ‘${job.title}’ 작업이 끝난 뒤에 시작합니다.` : '')
-              : '책장 목록에서만 뺍니다. 원고 폴더와 결과 폴더의 파일은 그대로 남습니다.'
+            '지금 번역문은 번역본 폴더에 날짜를 붙여 백업합니다. 완성된 그림은 백업하지 않고 새 그림으로 바꿉니다. 글자 찾기부터 번역까지 다시 합니다. 번역 요청을 다시 보내므로 시간이 걸립니다.' +
+            (otherRunning ? ` 지금 하는 ‘${job.title}’ 작업이 끝난 뒤에 시작합니다.` : '')
           }
-          confirmLabel={confirm === 'remove' ? '책장에서 빼기' : otherRunning ? '대기열에 추가' : '처음부터 다시 번역'}
-          danger={confirm === 'remove'}
-          onCancel={() => setConfirm(null)}
-          onConfirm={() => (confirm === 'fresh' ? (setConfirm(null), run('fresh')) : remove())}
+          confirmLabel={otherRunning ? '대기열에 추가' : '처음부터 다시 번역'}
+          onCancel={() => setOpen(null)}
+          onConfirm={() => {
+            setOpen(null)
+            run('fresh')
+          }}
+        />
+      )}
+      {open === 'remove' && (
+        <ConfirmDialog
+          title="책장에서 뺄까요?"
+          body="번역본을 Windows 휴지통으로 보냅니다. 원본 폴더는 그대로 둡니다. 휴지통에서 되돌리면 책장에 다시 나타납니다."
+          confirmLabel="휴지통으로 보내기"
+          danger
+          onCancel={() => setOpen(null)}
+          onConfirm={remove}
         />
       )}
     </>

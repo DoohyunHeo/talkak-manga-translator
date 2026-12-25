@@ -1,197 +1,108 @@
-import { useRef, useState, type FormEvent } from 'react'
-import { Prose } from '../Prose'
-import { ApiError, post, type Book } from '../api'
+import { useState } from 'react'
 import { useApp } from '../App'
-import { go, useDocumentTitle } from '../hooks'
-import { FolderIcon, PlusIcon } from '../icons'
 import { NewFolderDialog } from '../FolderDialogs'
-import { FolderTile, groupFolders } from '../folders'
+import { BookTile, FolderTile, shelfItems } from '../folders'
+import { go, useDocumentTitle } from '../hooks'
+import { PlusIcon } from '../icons'
+import { CarryDialog, MoveOldBooks, useOldLibrary } from '../OldLibrary'
+import { Prose } from '../Prose'
 import { QueuePanel } from '../QueuePanel'
 
-export function Home({ manual }: { manual: boolean }) {
-  const { books, shelfFolders, booksLoaded, work, pickAndOpen, openFolder, refreshBooks, toast } = useApp()
-  const [typing, setTyping] = useState(manual)
-  const [path, setPath] = useState('')
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
-  const importing = useRef(false)
-  const [naming, setNaming] = useState(false)
-  useDocumentTitle(books.length || shelfFolders.length ? '책장' : '')
+/** 책장 — 폴더와 폴더에 넣지 않은 책을 최근에 연 것부터 놓는다. */
+export function Home() {
+  const { books, shelfFolders, work, adding, addBooks } = useApp()
+  const { status, setStatus } = useOldLibrary()
+  const [open, setOpen] = useState<null | 'folder' | 'carry'>(null)
+  const items = shelfItems(books, shelfFolders)
+  useDocumentTitle(items.length ? '책장' : '')
 
-  const runImport = async (action: () => Promise<void>, onError: (error: unknown) => void) => {
-    if (importing.current) return
-    importing.current = true
-    setBusy(true)
-    try {
-      await action()
-    } catch (e) {
-      onError(e)
-    } finally {
-      importing.current = false
-      setBusy(false)
-    }
-  }
-
-  const showImportError = (e: unknown) => setError((e as Error).message)
-  const toastImportError = (e: unknown) => toast((e as Error).message, 'error')
-  const submit = (event: FormEvent) => {
-    event.preventDefault()
-    if (importing.current) return
-    const folder = path.trim()
-    if (!folder) {
-      setError('원고 폴더 경로를 입력하세요.')
-      return
-    }
-    return runImport(() => openFolder(folder), showImportError)
-  }
-
-  const pick = () => runImport(pickAndOpen, toastImportError)
-
-  // 상위 폴더 하나 → 그림이 든 하위 폴더마다 책 한 권. 책장에 넣고 그 폴더를 연다 (한 권뿐이면 그 책)
-  const addMany = async (parent: string) => {
-    const result = await post<{ books: Book[] }>('/api/books/batch', { parent_dir: parent })
-    await refreshBooks()
-    if (result.books.length === 1) go(`book/${result.books[0].id}`)
-    else if (result.books.length) go(`folder/${result.books[0].folder_id}`)
-  }
-
-  const pickMany = () => runImport(async () => {
-    const picked = await post<{ path: string | null }>('/api/dialog/folder', {})
-    if (picked.path) await addMany(picked.path)
-  }, (e) => {
-    if (e instanceof ApiError && e.status === 501) setTyping(true) // 폴더 고르기 창을 못 띄우면 경로를 적게
-    toastImportError(e)
-  })
-
-  const typedMany = () => {
-    if (importing.current) return
-    const folder = path.trim()
-    if (!folder) {
-      setError('여러 권이 든 폴더의 경로를 입력하세요.')
-      return
-    }
-    return runImport(() => addMany(folder), showImportError)
-  }
-
-  // 책 목록을 받기 전에는 그리지 않는다 — 첫 방문 인사말이 잠깐 떴다가 바뀌지 않게 (받는 데 보통 0.1초 안)
-  if (!booksLoaded) return null
-  // 책장은 책을 폴더로 묶어 보인다 — 폴더는 원고 폴더가 놓인 실제 폴더이고, 책장에서 새로 만들 수도 있다
-  const folders = groupFolders(books, shelfFolders)
-
-  const typeLink = !typing && (
-    <button className="link" onClick={() => setTyping(true)}>
-      경로 직접 입력
+  const addButton = (
+    <button className="btn primary" onClick={addBooks} aria-disabled={adding}>
+      {adding ? <span className="spinner" aria-hidden="true" /> : <PlusIcon />}
+      만화 넣기
     </button>
   )
-  const pathForm = typing && (
-    <form onSubmit={submit} className="field path-form">
-      <label htmlFor="folder-path">원고 폴더 경로</label>
-      <div className="row">
-        <input
-          id="folder-path"
-          name="folder-path"
-          className="input"
-          value={path}
-          onChange={(e) => {
-            setPath(e.target.value)
-            setError('')
+  const dialogs = (
+    <>
+      {open === 'folder' && (
+        <NewFolderDialog
+          onCancel={() => setOpen(null)}
+          onCreated={(folder) => {
+            // 만든 폴더 안으로 바로 들어간다 — 거기서 만화를 넣는다
+            setOpen(null)
+            go(`folder/${folder.id}`)
           }}
-          placeholder="D:\만화\예시 만화 03권…"
-          autoComplete="off"
-          spellCheck={false}
-          autoFocus
         />
-        <button className="btn" type="submit" disabled={busy}>
-          열기
-        </button>
-        <button className="btn" type="button" onClick={typedMany} disabled={busy}>
-          하위 폴더를 한 권씩
-        </button>
-      </div>
-      {error && (
-        <span className="error-text" role="alert">
-          {error}
-        </span>
       )}
-    </form>
+      {open === 'carry' && (
+        <CarryDialog
+          onCancel={() => setOpen(null)}
+          onStarted={(started) => {
+            setOpen(null)
+            setStatus(started)
+          }}
+        />
+      )}
+    </>
   )
 
   // 처음: 안내와 단추, 그 아래 아직 아무것도 없는 책장 (점선 안에 옅은 망점만)
-  if (!folders.length) {
+  if (!items.length) {
     return (
       <>
         <section className="welcome" aria-labelledby="welcome-title">
-          <h1 id="welcome-title">번역할 만화 폴더를 고르세요</h1>
+          <h1 id="welcome-title">번역할 만화를 넣으세요</h1>
           <p><Prose>
-            만화 그림 파일(jpg, png, webp)이 든 폴더를 고르세요. 압축 파일(zip, cbz)은 먼저 압축을 풀어야 합니다. 책장에 추가되며, ‘번역 시작’을 누르면 번역합니다. 번역본은
-            그 폴더 옆의 ‘폴더 이름_번역’ 폴더에 같은 파일 이름으로 저장됩니다. 여러 권을 추가하려면 ‘여러 권 추가’를 눌러
-            권별 폴더가 모여 있는 상위 폴더를 고르세요.
+            만화 그림 파일(jpg, png, webp)이 든 폴더를 고르거나 이 화면에 끌어다 놓으세요. 권마다 폴더가 나뉘어 있으면 작품 폴더를
+            통째로 넣어도 됩니다. 압축 파일(zip, cbz)은 먼저 압축을 풀어야 합니다. 원본은 지금 자리에 그대로 두고, 번역본은 딸깍 폴더
+            안의 ‘책장’에 따로 저장합니다.
           </Prose></p>
-          <div className="row">
-            <button className="btn primary" onClick={pick} disabled={busy}>
-              {busy ? <span className="spinner" aria-hidden="true" /> : <FolderIcon />}
-              폴더 고르기
+          <div className="row">{addButton}</div>
+          <p>
+            <button className="link" onClick={() => setOpen('carry')}>
+              이전 딸깍 폴더에서 가져오기…
             </button>
-            <button className="btn" onClick={pickMany} disabled={busy}>
-              <FolderIcon />
-              여러 권 추가…
-            </button>
-            {typeLink}
-          </div>
-          {pathForm}
+          </p>
         </section>
         <div className="blank-shelf" aria-hidden="true">
           {[0, 1, 2, 3, 4, 5].map((slot) => (
             <div key={slot} className="slot" />
           ))}
         </div>
+        {dialogs}
       </>
     )
   }
 
+  const folders = items.filter((item) => item.folder).length
   return (
     <>
       <header className="shelf-head">
         <div className="titles">
           <h1 className="page-title">책장</h1>
-          <p className="num">
-            폴더 {folders.length}개, {books.length}권
-          </p>
+          <p className="num">{folders ? `폴더 ${folders}개, ${books.length}권` : `${books.length}권`}</p>
         </div>
         <div className="actions">
-          {typeLink}
-          <button className="btn" onClick={() => setNaming(true)}>
+          <button className="btn" onClick={() => setOpen('folder')}>
             새 폴더…
           </button>
-          <button className="btn" onClick={pickMany} disabled={busy}>
-            <FolderIcon />
-            여러 권 추가…
-          </button>
-          <button className="btn primary" onClick={pick} disabled={busy}>
-            {busy ? <span className="spinner" aria-hidden="true" /> : <PlusIcon />}
-            새 책 추가
-          </button>
+          {addButton}
         </div>
       </header>
-      {pathForm}
+      <MoveOldBooks status={status} onStatus={setStatus} />
       <QueuePanel />
-      <section aria-label="폴더 목록">
+      <section aria-label="책 목록">
         <div className="shelf folders">
-          {folders.map((folder) => (
-            <FolderTile key={folder.id} folder={folder} work={work} />
-          ))}
+          {items.map((item) =>
+            item.folder ? (
+              <FolderTile key={item.folder.id} folder={item.folder} work={work} />
+            ) : (
+              <BookTile key={item.book.id} book={item.book} work={work} />
+            ),
+          )}
         </div>
       </section>
-      {naming && (
-        <NewFolderDialog
-          onCancel={() => setNaming(false)}
-          onCreated={(folder) => {
-            // 만든 폴더 안으로 바로 들어간다 — 거기서 책을 가져온다
-            setNaming(false)
-            go(`folder/${folder.id}`)
-          }}
-        />
-      )}
+      {dialogs}
     </>
   )
 }

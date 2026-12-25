@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
-import { api, ApiError, post, type Book, type Job, type ShelfFolder, type System, type Work } from './api'
+import { useAddBooks } from './AddBooks'
+import { api, ApiError, type Book, type Job, type ShelfFolder, type System, type Work } from './api'
 import { go, setTitleProgress, useRoute, useWork } from './hooks'
 import { typesetPercent } from './jobText'
 import { BookScreen } from './screens/BookScreen'
@@ -25,8 +26,8 @@ type AppContext = {
   catchUp: (revision: number) => Promise<void>
   toast: (text: string, tone?: Tone, action?: ToastAction) => void
   fail: (error: unknown) => void // 하려던 일이 실패한 까닭을 알린다 — 번역 AI를 연결해야 하면 가는 길도 붙인다
-  openFolder: (path: string) => Promise<void>
-  pickAndOpen: () => Promise<void>
+  adding: boolean // 만화를 넣는 중
+  addBooks: () => Promise<void> // 폴더 고르기 창을 열어 만화 넣기 — 책장 폴더를 보고 있으면 그 폴더에
 }
 
 const AI_NEEDED = 428 // 번역 AI를 연결해야 할 수 있는 일 (web/server.py)
@@ -66,10 +67,12 @@ export function App() {
     [toast],
   )
 
+  const [systemFailed, setSystemFailed] = useState(false)
   const refreshSystem = useCallback(async () => {
     try {
       setSystem(await api<System>('/api/system'))
     } catch (error) {
+      setSystemFailed(true)
       toast((error as Error).message, 'error')
     }
   }, [toast])
@@ -79,9 +82,9 @@ export function App() {
     const request = ++shelfRequest.current
     setBooksLoading(true)
     try {
-      const latest = await api<{ books: Book[]; folders?: ShelfFolder[] }>('/api/books')
+      const latest = await api<{ books: Book[]; folders: ShelfFolder[] }>('/api/books')
       if (request !== shelfRequest.current) return
-      setShelf({ books: latest.books, folders: latest.folders ?? [] })
+      setShelf({ books: latest.books, folders: latest.folders })
       setBooksError('')
     } catch (error) {
       if (request === shelfRequest.current) {
@@ -142,39 +145,13 @@ export function App() {
     if (!watching) toast(fixable.message, 'error', { label: '설정 보기', run: () => go(`settings/${fixable.settings}`) })
   }, [fixable, jobId, watching, toast])
 
-  const openFolder = useCallback(
-    async (path: string) => {
-      const book = await post<Book>('/api/books', { input_dir: path })
-      await refreshBooks()
-      go(`book/${book.id}`)
-    },
-    [refreshBooks],
-  )
-
-  const pickAndOpen = useCallback(async () => {
-    try {
-      const picked = await post<{ path: string | null }>('/api/dialog/folder', {})
-      if (picked.path) await openFolder(picked.path)
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 501) go('new')
-      toast((error as Error).message, 'error')
-    }
-  }, [openFolder, toast])
-
   // 먹 기둥의 작업 표시는 그 책 화면 밖에서만 (책 화면에는 진행 띠가 있다)
   const showJob = !!job && dismissed !== jobId && !(route[0] === 'book' && route[1] === job.book_id)
-  const needsSetup = system !== null && !system.translation_found && !skipSetup
-  // 처음 실행이면 설정 영역을 차례로 한 번 훑은 뒤에 책장을 연다
-  const needsReview = system !== null && !needsSetup && !system.settings_reviewed
-  const finishReview = async () => {
-    try {
-      await post('/api/system/settings-reviewed')
-      await refreshSystem()
-      go('')
-    } catch (error) {
-      toast((error as Error).message, 'error')
-    }
-  }
+  // 번역 AI가 하나도 없거나, 처음 실행인데(책장이 비어 있다) 아직 로그인한 AI가 없으면 연결부터 한다. 연결돼 있으면 바로 책장으로
+  const firstRun = booksLoaded && !books.length && !shelfFolders.length
+  const needsSetup = system !== null && !skipSetup && (!system.translation_found || (firstRun && !system.translation_login))
+  const shownFolder = route[0] === 'folder' ? shelfFolders.find((folder) => folder.id === route[1]) ?? null : null
+  const adder = useAddBooks({ toast, refreshBooks }, { folder: shownFolder, blocked: needsSetup || !booksLoaded })
   const shelfFailure = booksError ? (
     <div className={booksLoaded ? 'notice warning' : 'notice error'} role={booksLoaded ? 'status' : 'alert'}>
       <span className="grow">
@@ -189,7 +166,6 @@ export function App() {
   let screen
   let showShelfRefreshError = false
   if (needsSetup) screen = <SetupScreen onSkip={() => setSkipSetup(true)} />
-  else if (needsReview) screen = <SettingsScreen area="" onReviewed={finishReview} />
   else if (route[0] === 'book' && route[1])
     screen = (
       <BookScreen
@@ -200,16 +176,15 @@ export function App() {
       />
     )
   else if (route[0] === 'settings') screen = <SettingsScreen area={route[1] ?? ''} />
-  else if (!booksLoaded) screen = shelfFailure ?? <p role="status">책장을 불러오는 중…</p>
+  else if (!booksLoaded || (firstRun && !system && !systemFailed)) screen = shelfFailure ?? <p role="status">책장을 불러오는 중…</p>
   else {
     showShelfRefreshError = true
     if (route[0] === 'folder' && route[1]) screen = <FolderScreen key={route[1]} id={route[1]} />
-    // #/new(폴더 고르기 창을 못 띄울 때 가는 곳)로 오면 경로 칸이 열린 채로 새로 그린다
-    else screen = <Home key={route[0] === 'new' ? 'new' : 'home'} manual={route[0] === 'new'} />
+    else screen = <Home />
   }
 
   return (
-    <Ctx.Provider value={{ system, refreshSystem, books, shelfFolders, booksLoaded, booksError, booksLoading, refreshBooks, work, job, receive, catchUp, toast, fail, openFolder, pickAndOpen }}>
+    <Ctx.Provider value={{ system, refreshSystem, books, shelfFolders, booksLoaded, booksError, booksLoading, refreshBooks, work, job, receive, catchUp, toast, fail, adding: adder.adding, addBooks: adder.pick }}>
       <a
         className="skip-link"
         href="#main"
@@ -226,12 +201,13 @@ export function App() {
         </div>
       )}
       <div className="app">
-        <Rail route={route} job={showJob ? job : null} onDismiss={() => setDismissed(jobId)} guided={needsSetup || needsReview} />
+        <Rail route={route} job={showJob ? job : null} onDismiss={() => setDismissed(jobId)} guided={needsSetup} />
         <main className="main" id="main" tabIndex={-1}>
           {showShelfRefreshError && shelfFailure}
           {screen}
         </main>
       </div>
+      {adder.layer}
       <Toasts list={toasts} onClose={closeToast} />
     </Ctx.Provider>
   )

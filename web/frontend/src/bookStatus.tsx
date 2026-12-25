@@ -25,7 +25,7 @@ export function statusLine(book: Book, { job, queue, paused }: Work): { text: st
     case 'partial':
       return { text: `${book.typeset_count} / ${book.page_count}쪽`, tone: '' }
     case 'missing':
-      return { text: '원고 폴더를 찾지 못했습니다', tone: 'attention' }
+      return { text: '원본 폴더를 찾지 못했습니다', tone: 'attention' }
     default:
       return { text: `시작 전 (${book.page_count}쪽)`, tone: '' }
   }

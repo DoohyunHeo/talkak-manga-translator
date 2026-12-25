@@ -1,21 +1,21 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, post, type Book, type RunMode, type Work } from '../api'
+import { api, post, put, type Book, type RunMode, type ShelfFolder, type Work } from '../api'
 import { useApp } from '../App'
 import { ConfirmDialog } from '../ConfirmDialog'
-import { failedLine, ImportDialog, MoveDialog } from '../FolderDialogs'
+import { failedLine, MoveDialog, NameDialog } from '../FolderDialogs'
 import { BookTile, finishedCount, groupFolders } from '../folders'
-import { go, useDocumentTitle } from '../hooks'
+import { go, replaceRoute, useDocumentTitle } from '../hooks'
 import { AlertIcon, ChevronLeft, PlusIcon } from '../icons'
 import { MoreMenu } from '../MoreMenu'
 import { Prose } from '../Prose'
 import { QueuePanel } from '../QueuePanel'
 
-type Open = null | 'import' | 'move' | 'retypeset' | 'remove'
+type Open = null | 'rename' | 'move' | 'retypeset' | 'remove'
 
-/** 책장 폴더 하나 — 그 안의 책들. 책 폴더를 가져오고, 골라서 다른 폴더로 옮기고, 남은 책을 차례로 번역하거나 번역해 둔 책의
+/** 책장 폴더 하나 — 그 안의 책들. 만화를 넣고, 책을 골라서 다른 폴더로 옮기고, 남은 책을 차례로 번역하거나 번역해 둔 책의
  * 글자를 한꺼번에 다시 쓴다. */
 export function FolderScreen({ id }: { id: string }) {
-  const { books, shelfFolders, booksLoaded, work, job, receive, refreshBooks, toast, fail } = useApp()
+  const { books, shelfFolders, booksLoaded, work, job, receive, refreshBooks, toast, fail, adding, addBooks } = useApp()
   const [queueing, setQueueing] = useState(false)
   const [open, setOpen] = useState<Open>(null)
   // 옮길 책을 고르는 중이면 고른 책들, 아니면 null
@@ -26,9 +26,10 @@ export function FolderScreen({ id }: { id: string }) {
 
   // 보고 있던 폴더가 책장에서 사라지면(책을 모두 옮겼거나 뺌) 책장으로. 처음부터 없는 주소면 아래에서 알린다
   const seen = useRef(false)
+  const renaming = useRef(false) // 이름을 바꾸면 폴더 번호도 바뀐다 — 새 번호의 주소로 옮겨 가는 동안
   if (folder) seen.current = true
   useEffect(() => {
-    if (gone && seen.current) go('')
+    if (gone && seen.current && !renaming.current) go('')
   }, [gone])
   if (!folder) {
     return gone && !seen.current ? (
@@ -39,7 +40,7 @@ export function FolderScreen({ id }: { id: string }) {
         </a>
         <div className="notice error" role="alert">
           <AlertIcon />
-          <span className="grow">책장에 없는 폴더입니다. 책장에서 뺐거나, 안에 있던 책을 모두 옮긴 폴더일 수 있습니다.</span>
+          <span className="grow">책장에 없는 폴더입니다. 이름을 바꿨거나 책장에서 뺀 폴더일 수 있습니다.</span>
           <a className="btn small" href="#/">
             책장으로
           </a>
@@ -70,7 +71,7 @@ export function FolderScreen({ id }: { id: string }) {
         mode,
       })
       receive(result)
-      if (result.missing.length) toast(`원고 폴더를 찾지 못한 책은 뺐습니다: ${result.missing.join(', ')}`, 'error')
+      if (result.missing.length) toast(`원본 폴더를 찾지 못한 책은 뺐습니다: ${result.missing.join(', ')}`, 'error')
       toast(
         !result.added
           ? '새로 추가한 책이 없습니다. 이미 작업 중이거나 대기 중입니다.'
@@ -96,12 +97,25 @@ export function FolderScreen({ id }: { id: string }) {
     }
   }
 
+  const rename = async (name: string) => {
+    renaming.current = true
+    try {
+      const renamed = await put<ShelfFolder>(`/api/folders/${folder.id}/title`, { title: name })
+      await refreshBooks()
+      setOpen(null)
+      if (renamed.id !== folder.id) replaceRoute(`folder/${renamed.id}`)
+    } catch (e) {
+      renaming.current = false
+      throw e
+    }
+  }
+
   const remove = async () => {
     setOpen(null)
     try {
       await api(`/api/folders/${folder.id}`, { method: 'DELETE' })
       await refreshBooks()
-      toast(`‘${folder.title}’ 폴더를 책장에서 뺐습니다.`)
+      toast(`‘${folder.title}’ 폴더를 책장에서 뺐습니다.${folder.old ? '' : ' 휴지통에서 되돌릴 수 있습니다.'}`)
       go('')
     } catch (e) {
       toast((e as Error).message, 'error')
@@ -130,7 +144,7 @@ export function FolderScreen({ id }: { id: string }) {
               <>
                 {count > 0 && <span className="num">{count}권</span>}
                 {count > 0 && <span className="num">{finished === count ? '모두 완료' : `${finished}권 완료`}</span>}
-                <span className="path">{folder.dir}</span>
+                {folder.old ? <span>아직 책장으로 옮기지 않은 책이 있습니다</span> : <span className="path">{folder.dir}</span>}
               </>
             )}
           </div>
@@ -152,9 +166,9 @@ export function FolderScreen({ id }: { id: string }) {
           </div>
         ) : (
           <div className="actions">
-            <button className="btn" onClick={() => setOpen('import')}>
-              <PlusIcon />
-              책 가져오기…
+            <button className={`btn${count ? '' : ' primary'}`} onClick={addBooks} aria-disabled={adding}>
+              {adding ? <span className="spinner" aria-hidden="true" /> : <PlusIcon />}
+              만화 넣기
             </button>
             {count > 0 && (
               <button className="btn" onClick={() => setPicked(new Set())}>
@@ -178,9 +192,16 @@ export function FolderScreen({ id }: { id: string }) {
                   모두 글자만 다시 쓰기…
                 </button>
               )}
-              <button role="menuitem" onClick={openInExplorer}>
-                탐색기에서 폴더 열기
-              </button>
+              {!folder.old && (
+                <button role="menuitem" onClick={() => setOpen('rename')} disabled={working} title={working ? '작업 중인 책이 있습니다' : undefined}>
+                  폴더 이름 바꾸기…
+                </button>
+              )}
+              {!folder.old && (
+                <button role="menuitem" onClick={openInExplorer}>
+                  탐색기에서 폴더 열기
+                </button>
+              )}
               <button role="menuitem" className="danger" onClick={() => setOpen('remove')} disabled={working} title={working ? '작업 중인 책이 있습니다' : undefined}>
                 책장에서 빼기…
               </button>
@@ -208,21 +229,13 @@ export function FolderScreen({ id }: { id: string }) {
       ) : (
         <section className="empty-folder" aria-label="책 목록">
           <p>
-            <Prose>아직 책이 없습니다. ‘책 가져오기’로 책 폴더를 고르면 이 폴더 안으로 옮겨 옵니다.</Prose>
+            <Prose>아직 책이 없습니다. ‘만화 넣기’로 만화 폴더를 고르거나 이 화면에 끌어다 놓으세요. 원본은 지금 자리에 그대로 둡니다.</Prose>
           </p>
         </section>
       )}
 
-      {open === 'import' && (
-        <ImportDialog
-          folder={folder}
-          onCancel={() => setOpen(null)}
-          onDone={(result) => {
-            setOpen(null)
-            toast(`${result.books.length}권을 ‘${folder.title}’ 폴더로 가져왔습니다.`)
-            if (result.failed.length) toast(failedLine(result.failed), 'error')
-          }}
-        />
+      {open === 'rename' && (
+        <NameDialog title="폴더 이름 바꾸기" label="폴더 이름" initial={folder.title} confirmLabel="바꾸기" onCancel={() => setOpen(null)} onSubmit={rename} />
       )}
       {open === 'move' && (
         <MoveDialog
@@ -230,11 +243,11 @@ export function FolderScreen({ id }: { id: string }) {
           fromId={folder.id}
           title={`책 ${pickedIds.length}권을 어느 폴더로 옮길까요?`}
           onCancel={() => setOpen(null)}
-          onMoved={(target, result) => {
+          onMoved={(where, moved, failed) => {
             setOpen(null)
             setPicked(null)
-            toast(`${result.books.length}권을 ‘${target.title}’ 폴더로 옮겼습니다.`)
-            if (result.failed.length) toast(failedLine(result.failed), 'error')
+            toast(`${moved.length}권을 ${where} 옮겼습니다.`)
+            if (failed.length) toast(failedLine(failed, '옮기지'), 'error')
           }}
         />
       )}
@@ -258,10 +271,10 @@ export function FolderScreen({ id }: { id: string }) {
           title={`‘${folder.title}’ 폴더를 책장에서 뺄까요?`}
           body={
             count
-              ? `안에 든 책 ${count}권도 함께 책장에서 뺍니다. 폴더와 그 안의 파일은 그대로 남습니다.`
-              : '책장 목록에서만 뺍니다. 폴더는 그대로 남습니다.'
+              ? `안에 든 번역본 ${count}권을 Windows 휴지통으로 보냅니다. 원본 폴더는 그대로 둡니다.`
+              : '빈 폴더를 Windows 휴지통으로 보냅니다.'
           }
-          confirmLabel="책장에서 빼기"
+          confirmLabel="휴지통으로 보내기"
           danger
           onCancel={() => setOpen(null)}
           onConfirm={remove}

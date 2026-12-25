@@ -1,9 +1,10 @@
 """웹 화면 서버 — FastAPI. 빌드한 화면(web/dist)과 화면이 쓰는 API(/api)를 내준다.
 
 이 컴퓨터(127.0.0.1)에서만 열고, 다른 사이트가 이 서버를 부르지 못하게 Host·Origin 머리글을 확인한다.
-그림은 책장에 등록된 책의 원고·결과 폴더 안 쪽 그림만 내준다.
+그림은 책장에 든 책의 원고·번역본 폴더 안 쪽 그림만 내준다.
 """
 import asyncio
+import contextlib
 import hashlib
 import json
 import os
@@ -12,7 +13,6 @@ import sys
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 import cv2
@@ -23,15 +23,13 @@ from fastapi.staticfiles import StaticFiles
 from src import config, translation_cli
 from src.font_family import MIDDLE_SHARE
 from src.utils import list_page_images, read_image_bgr, write_image_bgr
-from web import ai_connect, editor, folder_dialog, library
+from web import ai_connect, editor, folder_dialog, library, old_library, sources
 from web.jobs import EDITED, RUN_MODES, jobs
 from web.state import app_state
 
 DIST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
 THUMB_DIR = os.path.join(tempfile.gettempdir(), "talkak_thumbs")
 THUMB_LIMIT = 200 * 1024 * 1024  # THUMB_DIR에 남겨 둘 크기의 상한(바이트)
-# 처음 실행 때 설정 영역을 끝까지 훑어봤다는 표시 — 설정이 아니라 기록이라 config.json 밖의 빈 파일로 둔다
-REVIEWED_PATH = os.path.join(os.path.dirname(config.CONFIG_PATH), "settings_reviewed")
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 # 화면의 설정 이름 → config 필드. 저장되는 설정(config.USER_SETTINGS)은 빠짐없이 여기 있어야 한다
@@ -110,10 +108,11 @@ def _warm_translation_options():
             translation_cli.backend_options(backend, path)
 
 
-@asynccontextmanager
+@contextlib.asynccontextmanager
 async def _lifespan(_app):
     _trim_thumbnails()  # 화면이 그림을 부르기 전에 — 내주려던 그림을 지우지 않게
     app_state.initialize_pipeline()  # 모델은 번역할 책을 넣거나 열 때 뒤에서, 늦어도 번역을 시작할 때 읽는다
+    old_library.tidy()
     jobs.restore()
     # 로그인된 번역 CLI를 쓰고 설정에서 모델을 바로 고를 수 있게, 로그인 상태와 모델 목록을 뒤에서 미리 읽어 둔다 (몇 초)
     threading.Thread(target=_warm_translation_options, daemon=True).start()
@@ -162,16 +161,7 @@ def system():
             "translation_found": active is not None,
             "translation_backend": active[0] if active else None,
             "translation_login": translation_cli.login_state(*active) if active else None,  # 아직 모르면 None
-            "settings_reviewed": os.path.exists(REVIEWED_PATH),
             "gpu": gpu, "busy": jobs.is_running()}
-
-
-@app.post("/api/system/settings-reviewed")
-def settings_reviewed():
-    """처음 실행 때 설정 영역을 끝까지 훑어봤다고 적어 둔다 — 다음부터는 책장부터 연다."""
-    with open(REVIEWED_PATH, "w", encoding="utf-8"):
-        pass
-    return {"settings_reviewed": True}
 
 
 @app.get("/api/ai")
@@ -207,12 +197,14 @@ def cancel_ai():
 
 @app.post("/api/dialog/folder")
 def pick_folder(body: dict = Body(default={})):
-    """이 컴퓨터의 폴더 고르기 창 — 고른 경로 path(취소하면 null)와 고른 경로 모두 paths. title은 창 제목, several을 켜면
-    여러 폴더를 한 번에 고를 수 있고, preload를 끄면 읽기 모델을 미리 읽지 않는다."""
+    """이 컴퓨터의 폴더 고르기 창 — 고른 경로 path(취소하면 null)와 고른 경로 모두 paths. title은 창 제목, initial은 처음
+    보일 폴더(비우면 마지막으로 원고를 넣은 곳), several을 켜면 여러 폴더를 한 번에 고를 수 있고, preload를 끄면 읽기
+    모델을 미리 읽지 않는다."""
     if body.get("preload", True):
         app_state.preload_models()  # 새 책을 고르는 동안 읽기 모델을 미리 읽어 둔다
     try:
-        paths = folder_dialog.pick(str(body.get("title") or "원고 폴더 고르기")[:60], str(body.get("initial") or ""),
+        paths = folder_dialog.pick(str(body.get("title") or "만화 폴더 고르기")[:60],
+                                   str(body.get("initial") or next(iter(_source_places()), "")),
                                    several=body.get("several") is True)
     except folder_dialog.DialogUnavailable:
         _error(501, "폴더 고르기 창을 열 수 없습니다. 경로를 직접 입력하세요.")
@@ -591,8 +583,8 @@ def freeform_preview(mode: str = None, shrink: int = None, widen: float = None):
 @app.get("/api/books")
 def books():
     running, queued = jobs.active_book_ids()
-    return {"books": [library.summary(book) for book in library.list_books()],
-            # 책장 폴더 (책이 없는 빈 폴더도 든다) — 책마다 든 폴더는 folder_id
+    return {"books": library.summaries(),
+            # 책장 폴더 (책이 없는 빈 폴더도 든다) — 책마다 든 폴더는 folder_id (폴더에 넣지 않은 책은 빈 글)
             "folders": library.list_folders(),
             "running_book": running, "queued_books": queued}
 
@@ -600,48 +592,120 @@ def books():
 _ARCHIVES = (".zip", ".cbz", ".rar", ".cbr", ".7z", ".cb7")
 
 
-def _picked_folder(value) -> str:
-    """원고로 넣으려고 고른 폴더 — 폴더가 아니거나(압축 파일이면 풀라고 알린다) 번역 결과 폴더면 오류로 답한다."""
-    folder = str(value or "").strip().strip('"')
+def _source_places() -> list:
+    """원고 폴더가 놓여 있던 곳들 — 최근에 넣은 책의 것부터."""
+    recent = sorted(library.list_books(), key=lambda book: book["added_at"], reverse=True)
+    return list(dict.fromkeys(os.path.dirname(book["input_dir"]) for book in recent if book["input_dir"]))
+
+
+def _sources_in(path: str, one_folder: bool) -> list:
+    """원고로 넣으려고 고른 폴더에서 찾은 책들 — 책이 없으면 까닭을 담은 LibraryError."""
+    folder = path.strip().strip('"')
+    if not folder:
+        raise library.LibraryError("만화 그림이 든 폴더의 경로를 입력하세요.")
     if not os.path.isdir(folder):
         if folder.lower().endswith(_ARCHIVES):
-            _error(400, "압축 파일은 바로 열 수 없습니다. 압축을 푼 폴더를 넣어 주세요.")
+            raise library.LibraryError("압축 파일은 바로 넣을 수 없습니다. 압축을 푼 폴더를 넣어 주세요.")
         if os.path.isfile(folder):
-            _error(400, "파일이 아니라 만화 그림이 든 폴더를 넣어 주세요.")
-        _error(400, "폴더를 찾지 못했습니다. 경로를 다시 확인하세요.")
-    if library.is_result_dir(folder):
-        _error(400, "번역 결과가 저장된 폴더입니다. 원고 그림이 든 폴더를 고르세요.")
-    return folder
+            raise library.LibraryError("파일이 아니라 만화 그림이 든 폴더를 넣어 주세요.")
+        raise library.LibraryError("폴더를 찾지 못했습니다. 경로를 다시 확인하세요.")
+    folder = library.normalize(folder)
+    if sources.is_result_dir(folder):
+        raise library.LibraryError("번역본이 저장된 폴더입니다. 원본 그림이 든 폴더를 넣어 주세요.")
+    try:
+        found = sources.find_books(folder, one_folder)
+        if not found:
+            if any(name.lower().endswith(_ARCHIVES) for name in os.listdir(folder)):
+                raise library.LibraryError("이 폴더에는 만화 그림이 없고 압축 파일이 있습니다. 압축을 푼 폴더를 넣어 주세요.")
+            raise library.LibraryError("이 폴더에는 만화 그림 파일(jpg, png, webp 등)이 없습니다.")
+    except sources.TooManyFolders:
+        raise library.LibraryError("하위 폴더가 너무 많아 책을 다 찾지 못했습니다. 작품 폴더를 골라 주세요.") from None
+    except OSError:
+        raise library.LibraryError("폴더를 열지 못했습니다. 폴더 권한을 확인하세요.") from None
+    return found
 
 
-def _no_pages(folder: str, message: str):
-    """고른 폴더에서 만화 그림을 찾지 못했다고 답한다 — 압축 파일이 들어 있으면 풀라고 알린다."""
-    if any(name.lower().endswith(_ARCHIVES) for name in os.listdir(folder)):
-        message = "이 폴더에는 만화 그림이 없고 압축 파일이 있습니다. 압축을 푼 폴더를 넣어 주세요."
-    _error(400, message)
+def _add_books(paths: list, folder_id) -> dict:
+    """고른 폴더들에서 찾은 책을 모두 책장에 넣은 결과 (library.add_books) — 책마다 지금 상태로."""
+    folder = _folder_or_404(folder_id) if folder_id else None
+    # 원고와 그 옆의 예전 번역본(_번역)을 함께 골랐으면 번역본은 원고를 넣을 때 따라온다
+    paths = [str(path) for path in paths]
+    beside = {path + sources.OLD_OUTPUT_SUFFIX for path in paths}
+    found, failed = [], []
+    for path in paths:
+        if path in beside:
+            continue
+        try:
+            found += _sources_in(path, one_folder=folder is not None)
+        except library.LibraryError as error:
+            failed.append({"title": os.path.basename(path.rstrip("\\/")), "message": str(error)})
+    result = library.add_books(found, folder)
+    if result["added"] or result["resumed"]:
+        app_state.preload_models()
+    return {**{kind: [library.summary(book) for book in books] for kind, books in result.items() if kind != "failed"},
+            "failed": failed + result["failed"]}
 
 
 @app.post("/api/books")
-def add_book(body: dict = Body(...)):
-    folder = _picked_folder(body.get("input_dir"))
-    if not list_page_images(folder):
-        _no_pages(folder, "이 폴더에는 만화 그림 파일(jpg, png, webp 등)이 없습니다.")
-    app_state.preload_models()
-    return library.book_state(library.add_book(folder))
-
-
-@app.post("/api/books/batch")
 def add_books(body: dict = Body(...)):
-    """상위 폴더 하나로 책 여러 권 — 그림이 든 하위 폴더마다 한 권 (결과는 하위 폴더마다 옆의 '_번역' 폴더).
-    하위 폴더에 그림이 없고 고른 폴더에 바로 그림이 있으면 그 폴더 한 권. 파일은 제자리에 둔다."""
-    folder = _picked_folder(body.get("parent_dir"))
-    folders = library.child_book_dirs(folder)
-    if not folders:
-        if not list_page_images(folder):
-            _no_pages(folder, "이 폴더 안에는 만화 그림이 든 폴더가 없습니다.")
-        folders = [folder]
-    app_state.preload_models()
-    return {"books": [library.book_state(library.add_book(path)) for path in folders]}
+    """고른 폴더들(paths)의 책을 책장에 넣는다 — folder_id를 주면 그 책장 폴더에. 원고는 제자리에 두고 위치만 적는다."""
+    paths = body.get("paths")
+    if not isinstance(paths, list) or not paths:
+        _error(400, "넣을 폴더를 고르세요.")
+    return _add_books(paths, body.get("folder_id"))
+
+
+def _dropped_items(items) -> list:
+    """끌어다 놓은 폴더들 — 모양이 다르면 400."""
+    try:
+        return [{"name": str(item["name"]),
+                 "files": [(str(path), int(size), int(modified)) for path, size, modified in item["files"]]}
+                for item in items]
+    except (TypeError, KeyError, ValueError):
+        _error(400, "놓은 폴더의 정보를 읽지 못했습니다.")
+
+
+@app.post("/api/books/dropped")
+def add_dropped_books(body: dict = Body(...)):
+    """화면에 끌어다 놓은 폴더들(items)의 위치를 찾아 책을 넣는다 (sources.locate). 찾지 못한 폴더의 이름은 missing."""
+    items = _dropped_items(body.get("items"))
+    located = sources.locate(items, _source_places())
+    return {**_add_books([path for path in located if path], body.get("folder_id")),
+            "missing": [item["name"] for item, path in zip(items, located) if path is None]}
+
+
+@contextlib.contextmanager
+def _arranging(book_ids):
+    """이 책들의 번역본 폴더를 옮기거나 빼는 동안 — 작업 중인 책이 있으면 409. 그사이 차례가 온 책은 끝난 뒤에 시작한다."""
+    ids = set(book_ids)
+    if any(library.is_moving(book_id) for book_id in ids):
+        _error(409, "번역본 폴더를 옮기는 중인 책입니다. 끝난 뒤에 다시 시도하세요.")
+    try:
+        with library.moving(ids):
+            running, _ = jobs.active_book_ids()
+            if running in ids:
+                _error(409, "번역하는 중인 책은 옮기거나 뺄 수 없습니다. 끝나거나 멈춘 뒤에 다시 시도하세요.")
+            yield
+    finally:
+        jobs.wake()
+
+
+@app.post("/api/books/move")
+def move_books(body: dict = Body(...)):
+    """책들(book_ids)의 번역본을 책장의 다른 폴더(folder_id, 비우면 폴더 밖)로 옮긴다. 원고는 그대로 둔다."""
+    book_ids = _book_ids(body)
+    folder = _folder_or_404(body.get("folder_id")) if body.get("folder_id") else None
+    moved, failed = [], []
+    with _arranging(book_ids):
+        indexed = library.books_by_id()
+        for book in [_book_or_404(book_id, indexed) for book_id in book_ids]:
+            try:
+                moved.append(old_library.bring(book, folder["title"] if folder else "") if book["old"]
+                             else library.move_book(book, folder))
+            except (library.LibraryError, OSError) as error:
+                failed.append({"title": book["title"], "message": str(error) if isinstance(error, library.LibraryError)
+                               else "번역본 폴더를 옮기지 못했습니다."})
+    return {"books": [library.summary(book) for book in moved], "failed": failed}
 
 
 @app.get("/api/books/{book_id}")
@@ -654,87 +718,83 @@ def book(book_id: str):
 
 @app.delete("/api/books/{book_id}")
 def remove_book(book_id: str):
-    _book_or_404(book_id)
-    if _busy_with(book_id):
-        _error(409, "번역 중이거나 옮기는 중인 책은 책장에서 뺄 수 없습니다.")
-    library.remove_book(book_id)
+    """번역본을 휴지통으로 보내 책장에서 뺀다. 원고는 그대로 둔다."""
+    with _arranging([book_id]):
+        library.remove_book(_book_or_404(book_id))
     jobs.dequeue({book_id})
     return {"ok": True}
 
 
+@app.put("/api/books/{book_id}/title")
+def rename_book(book_id: str, body: dict = Body(...)):
+    """책 이름(번역본 폴더의 이름)을 바꾼다 — 책 번호는 그대로다."""
+    book = _book_or_404(book_id)
+    if book["old"]:
+        _error(409, "먼저 책장으로 옮긴 뒤에 이름을 바꾸세요.")
+    with _arranging([book_id]):
+        renamed = library.rename_book(_book_or_404(book_id), body.get("title"))
+    return library.book_state(renamed)
+
+
+@app.put("/api/books/{book_id}/source")
+def link_source(book_id: str, body: dict = Body(...)):
+    """원고 폴더의 위치(path)를 다시 정한다 — 번역한 쪽의 그림이 모두 그대로일 때만. 하나라도 빠지거나 다르면 바꾸지 않고
+    까닭을 알린다. 그대로 이어서 번역하면 그 쪽의 번역을 잃기 때문이다. 함께 옮겨진 다른 권도 연결한다(linked_beside권)."""
+    book = _book_or_404(book_id)
+    folder = str(body.get("path") or "").strip().strip('"')
+    if not os.path.isdir(folder):
+        _error(400, "폴더를 찾지 못했습니다. 경로를 다시 확인하세요.")
+    folder = library.normalize(folder)
+    if sources.is_result_dir(folder) or not list_page_images(folder):
+        _error(400, "원본 그림이 바로 들어 있는 폴더를 고르세요.")
+    owner = next((other for other in library.list_books() if other["id"] != book_id and other["input_dir"]
+                  and os.path.normcase(other["input_dir"]) == os.path.normcase(folder)), None)
+    if owner:
+        _error(409, f"‘{owner['title']}’에서 쓰고 있는 원본 폴더입니다.")
+    with _arranging([book_id]):
+        library.refuse_on_shelf(folder)
+        try:
+            difference = sources.mismatch(book["output_dir"], folder)
+        except OSError:
+            _error(409, "이 폴더의 그림을 읽지 못했습니다. 다른 프로그램에서 그림을 열어 두었는지 확인한 뒤 다시 시도하세요.")
+        if difference:
+            _error(409, difference + " 원본의 위치는 바꾸지 않았습니다. 이 폴더로 새로 번역하려면 ‘만화 넣기’로 새 책으로 넣으세요.")
+        linked = library.link_source(book, folder)
+        return {**library.book_state(linked[0]), "linked_beside": len(linked) - 1}
+
+
+# ── 책장 폴더 ──
+
 def _folder_or_404(folder_id: str) -> dict:
-    folder = library.get_folder(folder_id)
+    folder = library.get_folder(str(folder_id))
     if not folder:
         _error(404, "책장에 없는 폴더입니다.")
     return folder
 
 
-def _busy_book_ids() -> set:
-    """번역 중이거나 대기 중인 책 — 이 책들의 폴더는 옮기지 않는다."""
-    running, queued = jobs.active_book_ids()
-    ids = set(queued)
-    if running is not None:
-        ids.add(running)
-    return ids
-
-
-def _bring(folder_id: str, sources: list, ids: set) -> dict:
-    """원고 폴더들을 책장 폴더 안으로 옮겨 넣은 결과 — 넣은 책들의 상태와 못 넣은 책들. ids는 그 책들의 번호."""
-    with library.moving(ids):  # 먼저 적어 두고 번역 중인지 본다 — 그사이 시작한 번역도 걸리게
-        if _busy_book_ids() & ids:
-            _error(409, "번역 중이거나 대기열에 있는 책은 옮길 수 없습니다. 끝난 뒤나 대기열에서 뺀 뒤에 옮기세요.")
-        try:
-            result = library.bring_books(folder_id, sources)
-        except library.LibraryError as error:
-            _error(400, str(error))
-    return {"books": [library.book_state(book) for book in result["books"]], "failed": result["failed"]}
-
-
 @app.post("/api/folders")
 def create_folder(body: dict = Body(...)):
-    """parent_dir 안에 name이라는 실제 폴더를 만들어 책장 폴더로 둔다. 이미 책이 든 폴더면 그 책들도 책장에 넣는다."""
-    try:
-        folder = library.create_folder(str(body.get("parent_dir") or ""), str(body.get("name") or ""))
-    except library.LibraryError as error:
-        _error(400, str(error))
-    for path in library.child_book_dirs(folder["dir"]):
-        library.add_book(path)
-    return folder
+    """책장 폴더를 만든다."""
+    return library.create_folder(body.get("name"))
 
 
-@app.post("/api/folders/{folder_id}/import")
-def import_books(folder_id: str, body: dict = Body(...)):
-    """고른 폴더의 책을 이 책장 폴더 안으로 옮겨 넣는다 — 고른 폴더에 그림이 바로 있으면 그 한 권,
-    책 폴더가 여러 개 든 폴더면 그 안의 책 모두. 번역 결과 폴더가 있으면 함께 옮긴다."""
-    _folder_or_404(folder_id)
-    folder = _picked_folder(body.get("path"))
-    sources = library.book_dirs_in(folder)
-    if not sources:
-        _no_pages(folder, "이 폴더에는 만화 그림 파일도, 만화 그림이 든 폴더도 없습니다.")
-    app_state.preload_models()
-    return _bring(folder_id, sources, {library.book_id_for(library.output_dir_for(path)) for path in sources})
-
-
-@app.post("/api/folders/{folder_id}/books")
-def move_books(folder_id: str, body: dict = Body(...)):
-    """책장에 있는 책들을 이 책장 폴더로 옮긴다 — 원고 폴더와 번역 결과 폴더를 이 폴더 안으로 옮긴다."""
-    _folder_or_404(folder_id)
-    ids = body.get("book_ids")
-    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
-        _error(400, "옮길 책을 고르세요.")
-    books = [book for book in library.list_books() if book["id"] in set(ids)]
-    return _bring(folder_id, [book["input_dir"] for book in books], set(ids))
+@app.put("/api/folders/{folder_id}/title")
+def rename_folder(folder_id: str, body: dict = Body(...)):
+    """책장 폴더의 이름을 바꾼다 — 폴더 번호도 바뀐다."""
+    folder = _folder_or_404(folder_id)
+    if folder["old"]:
+        _error(409, "아직 책장으로 옮기지 않은 책이 들어 있습니다. 옮긴 뒤에 이름을 바꾸세요.")
+    with _arranging(book["id"] for book in library.folder_books(folder_id)):
+        return library.rename_folder(folder, body.get("title"))
 
 
 @app.delete("/api/folders/{folder_id}")
 def remove_folder(folder_id: str):
-    """책장 폴더와 그 안의 책을 모두 책장에서 뺀다 (디스크의 폴더와 파일은 그대로)."""
-    _folder_or_404(folder_id)
+    """책장 폴더와 그 안의 번역본을 휴지통으로 보낸다. 원고는 그대로 둔다."""
+    folder = _folder_or_404(folder_id)
     ids = {book["id"] for book in library.folder_books(folder_id)}
-    running, _ = jobs.active_book_ids()
-    if running in ids:
-        _error(409, "번역 중인 책이 있는 폴더는 책장에서 뺄 수 없습니다.")
-    library.remove_folder(folder_id)
+    with _arranging(ids):
+        library.remove_folder(folder)
     jobs.dequeue(ids)
     return {"ok": True}
 
@@ -744,17 +804,55 @@ def open_shelf_folder(folder_id: str):
     """책장 폴더를 탐색기로 연다."""
     folder = _folder_or_404(folder_id)
     if not os.path.isdir(folder["dir"]):
-        _error(404, "폴더를 찾지 못했습니다. 폴더를 옮기거나 지웠는지 확인하세요.")
+        _error(404, "아직 책장으로 옮기지 않은 폴더입니다.")
     _open_in_file_manager(folder["dir"])
     return {"ok": True}
 
 
+# ── 예전 방식의 책 ──
+
+@app.get("/api/old-library")
+def old_library_status():
+    """아직 책장으로 옮기지 않은 예전 방식의 책 (old_library.status)."""
+    return old_library.status()
+
+
+@app.post("/api/old-library/move")
+def move_old_library():
+    """예전 방식의 책을 뒤에서 한 권씩 책장으로 옮긴다."""
+    old_library.start(jobs.wake)
+    return old_library.status()
+
+
+@app.post("/api/old-library/look")
+def look_in_old_program(body: dict = Body(...)):
+    """이전 딸깍 폴더(path)에서 가져올 수 있는 책 수와 크기, 사전 항목 수, 설정이 있는지."""
+    found = old_library.look_in(str(body.get("path") or ""))
+    return {**found, "books": len(found["books"])}
+
+
+@app.post("/api/old-library/carry")
+def carry_from_old_program(body: dict = Body(...)):
+    """이전 딸깍 폴더(path)의 사전과 설정을 가져오고 책을 뒤에서 한 권씩 책장으로 옮긴다."""
+    if jobs.is_running():
+        _error(409, "번역하는 동안에는 가져올 수 없습니다. 끝나거나 멈춘 뒤에 다시 시도하세요.")
+    found = old_library.look_in(str(body.get("path") or ""))
+    old_library.carry_from(found)
+    jobs.settings_chosen()
+    if found["books"]:
+        old_library.start(jobs.wake)
+    return old_library.status()
+
+
 @app.post("/api/books/{book_id}/open")
 def open_folder(book_id: str, body: dict = Body(default={})):
+    """원고 폴더(which가 input)나 번역본 폴더를 탐색기로 연다."""
     book = _book_or_404(book_id)
-    folder = book["input_dir"] if body.get("which") == "input" else book["output_dir"]
+    of_source = body.get("which") == "input"
+    folder = book["input_dir"] if of_source else book["output_dir"]
     if not os.path.isdir(folder):
-        _error(404, "아직 결과 폴더가 없습니다. 번역을 시작하면 만들어집니다.")
+        _error(404, "원본 폴더를 찾지 못했습니다." if of_source
+               else "아직 번역본 폴더가 없습니다. 번역을 시작하면 만들어집니다.")
     _open_in_file_manager(folder)
     return {"ok": True}
 
@@ -826,16 +924,10 @@ def _page_or_404(book: dict, name: str):
         _error(404, "쪽을 찾을 수 없습니다.")
 
 
-def _busy_with(book_id: str) -> bool:
-    """번역하거나 다시 쓰는 중이거나, 다른 폴더로 옮기는 중인 책."""
-    running, _ = jobs.active_book_ids()
-    return running == book_id or library.is_moving(book_id)
-
-
 def _need_editable(book_id: str):
     """대사를 고칠 수 없는 때면 오류로 답한다 — 다른 책을 작업하는 동안과, 이 책의 글자만 다시 쓰는 동안에는 고칠 수 있다."""
     if library.is_moving(book_id):
-        _error(409, "책을 다른 폴더로 옮기는 중입니다. 끝난 뒤에 고치세요.")
+        _error(409, "번역본 폴더를 옮기는 중입니다. 끝난 뒤에 고치세요.")
     if jobs.translating(book_id):
         _error(409, "이 책을 번역하는 동안에는 고칠 수 없습니다. 끝난 뒤에 고치세요.")
 
@@ -883,7 +975,7 @@ def retypeset_page(book_id: str, name: str):
     book = _book_or_404(book_id)
     _page_or_404(book, name)
     if library.is_moving(book_id):
-        _error(409, "책을 다른 폴더로 옮기는 중입니다. 끝난 뒤에 다시 시도하세요.")
+        _error(409, "번역본 폴더를 옮기는 중입니다. 끝난 뒤에 다시 시도하세요.")
     _request_redraw(book, name)
     jobs.enqueue([book], EDITED)
     return {"revision": jobs.revision()}
@@ -995,8 +1087,10 @@ def run_book(book_id: str, body: dict = Body(default={})):
     mode = body.get("mode") or "resume"
     if mode not in RUN_MODES:
         _error(400, "실행 방식이 올바르지 않습니다.")
-    if not os.path.isdir(book["input_dir"]):
-        _error(400, "원고 폴더를 찾지 못했습니다. 폴더를 옮기거나 지웠는지 확인하세요.")
+    if not library.has_source(book):
+        _error(400, "원본 폴더를 찾지 못했습니다. ‘원본 위치 다시 지정’으로 연결하세요.")
+    if library.lacks_room(book):
+        _error(507, "번역본을 저장할 공간이 부족합니다. 책장이 있는 드라이브의 공간을 비운 뒤 다시 시도하세요.")
     _require_ai([(book, mode)])
     try:
         jobs.start(book, mode)
@@ -1023,10 +1117,10 @@ def enqueue_books(body: dict = Body(...)):
         _error(400, "실행 방식이 올바르지 않습니다.")
     indexed = library.books_by_id()
     books = [_book_or_404(book_id, indexed) for book_id in book_ids]
-    ready = [book for book in books if os.path.isdir(book["input_dir"])]
+    ready = [book for book in books if library.has_source(book)]
     missing = [book["title"] for book in books if book not in ready]
     if not ready:
-        _error(400, f"원고 폴더를 찾지 못했습니다: {', '.join(missing)}")
+        _error(400, f"원본 폴더를 찾지 못했습니다: {', '.join(missing)}")
     _require_ai([(book, mode) for book in ready])
     return {"added": jobs.enqueue(ready, mode), "missing": missing, **jobs.snapshot()}
 
@@ -1099,7 +1193,7 @@ async def _http_error(request: Request, exc: HTTPException):
 
 @app.exception_handler(library.LibraryError)
 async def _library_error(request: Request, exc: library.LibraryError):
-    return JSONResponse({"message": str(exc)}, status_code=503)
+    return JSONResponse({"message": str(exc)}, status_code=409)
 
 
 if os.path.isdir(DIST_DIR):

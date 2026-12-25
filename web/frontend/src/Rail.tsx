@@ -1,24 +1,15 @@
-import { useState } from 'react'
 import type { Job } from './api'
 import { useApp } from './App'
 import { AlertIcon, CheckIcon, CloseIcon, Lettering, PauseIcon, PlusIcon } from './icons'
 import { jobLine, jobShort, typesetPercent } from './jobText'
 
-/** 왼쪽 먹 기둥 — 세로 제호, 책장·설정, 지금 작업, 새 책. 좁은 창에서는 위쪽 한 줄로 눕는다.
+/** 왼쪽 먹 기둥 — 세로 제호, 책장·설정, 지금 작업, 만화 넣기. 좁은 창에서는 위쪽 한 줄로 눕는다.
     job은 보여 줄 작업(그 책 화면이거나 닫은 알림이면 null). */
 export function Rail(props: { route: string[]; job: Job | null; onDismiss: () => void; guided?: boolean }) {
   const { route, job, onDismiss, guided } = props
-  const { system, work, pickAndOpen } = useApp()
+  const { system, work, adding, addBooks } = useApp()
   const waiting = work.queue.length
-  const [picking, setPicking] = useState(false)
-  const onShelf = !route[0] || route[0] === 'new'
-
-  const newBook = async () => {
-    if (picking) return
-    setPicking(true)
-    await pickAndOpen()
-    setPicking(false)
-  }
+  const onShelf = route[0] !== 'book' && route[0] !== 'settings' // 책장과 폴더 화면에는 그 화면의 ‘만화 넣기’ 단추가 있다
 
   return (
     <header className="rail">
@@ -30,7 +21,7 @@ export function Rail(props: { route: string[]; job: Job | null; onDismiss: () =>
         </span>
       </a>
       <nav className="rail-nav" aria-label="화면" hidden={guided}>
-        <a href="#/" aria-current={onShelf ? 'page' : undefined}>
+        <a href="#/" aria-current={route[0] ? undefined : 'page'}>
           책장
         </a>
         <a href="#/settings" aria-current={route[0] === 'settings' ? 'page' : undefined}>
@@ -52,9 +43,9 @@ export function Rail(props: { route: string[]; job: Job | null; onDismiss: () =>
       )}
       {job && <RailJob job={job} waiting={work.paused ? 0 : waiting} onDismiss={onDismiss} />}
       {!onShelf && !guided && (
-        <button className="rail-new" onClick={newBook} aria-disabled={picking} aria-label="새 책 추가">
-          {picking ? <span className="spinner" aria-hidden="true" /> : <PlusIcon size={22} />}
-          <span className="label">새 책</span>
+        <button className="rail-new" onClick={addBooks} aria-disabled={adding} aria-label="만화 넣기">
+          {adding ? <span className="spinner" aria-hidden="true" /> : <PlusIcon size={22} />}
+          <span className="label">넣기</span>
         </button>
       )}
     </header>
