@@ -1571,9 +1571,11 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
                 element.font_style_scores = {shape: r["x"][shape], **element.font_style_scores}
             element.font_style_reason = reason
             element.style_inverted = bool(r.get("inv"))  # 어두운 바탕을 뒤집어 잰 흰 글자 (채팅 화면 줄 묶음에 쓴다)
-            # 손글씨·장식 글씨를 굵은 대사의 획 폭 쪽으로 얼마나 키울지 — 글꼴은 그대로 두고 획만 키워 그린다 (text_layout)
+            # 손글씨·장식 글씨를 굵은 대사의 획 폭 쪽으로 얼마나 키울지 — 글꼴은 그대로 두고 획만 키워 그린다 (text_layout).
+            # 말풍선 밖 글은 톤·그림 위에서 낮게 재지므로 굵기 칸을 가를 때와 같은 점수를 쓴다
             element.stroke_gain = (
-                _stroke_gain(bold_rule.score(r["w"], r.get("size"), _char_count(element)))
+                _stroke_gain(_free_weight(r, bold_rule, _char_count(element)) if id(element) in loose
+                             else bold_rule.score(r["w"], r.get("size"), _char_count(element)))
                 if style not in OWN_WEIGHT_STYLES and bold_rule is not None and _judgeable(r) else None)
             # 번역 고치기에서 글씨체만 대사로 정한 글의 굵기 칸
             tier = _speech_tier(r, bold_rule, _char_count(element), id(element) not in loose, kanji)
