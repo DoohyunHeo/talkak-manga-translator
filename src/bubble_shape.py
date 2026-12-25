@@ -2,19 +2,12 @@
 import cv2
 import numpy as np
 
-from src.bubble_contours import (
-    shape_solidity as _from_shape_solidity,
-    hollow_count as _from_hollow_count,
-    sharp_corners as _from_sharp_corners,
-)
+from src import bubble_contours
 
 # 말풍선 가운데 띠(높이의 가운데 이 비율)에서 가운데를 지나는 흰 구간 폭의 하위 20%를 안쪽 폭으로 본다.
 # 물결·뾰족 테두리는 탐지 상자 안쪽으로 들어와 있어 상자 기준 폭으로는 글자가 테두리에 닿는다
 _INNER_BAND = 0.6
-_INNER_WHITE = 200
-
-# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
-INNER_WHITE = _INNER_WHITE
+INNER_WHITE = 200
 
 
 def inner_width(gray, bubble_box):
@@ -28,7 +21,7 @@ def inner_width(gray, bubble_box):
         return None
     cx = (x1 + x2) // 2
     band = int((y2 - y1) * (1 - _INNER_BAND) / 2)
-    rows = gray[y1 + band:y2 - band:2, x1:x2] >= _INNER_WHITE
+    rows = gray[y1 + band:y2 - band:2, x1:x2] >= INNER_WHITE
     c = cx - x1
     rows = rows[rows[:, c]]
     if len(rows) < 5:
@@ -51,7 +44,7 @@ _SHOW_THROUGH_RATIO = 0.5    # 가운데를 지나는 흰 구간이 메운 안�
 
 def white_regions(gray):
     """이어진 흰 칸마다 번호를 붙인 지도 (0은 흰 바탕이 아닌 곳). 테두리의 한두 화소 틈으로 옆 칸과 이어지지 않게 1화소씩 깎는다."""
-    white = cv2.erode((gray >= _INNER_WHITE).astype(np.uint8), np.ones((3, 3), np.uint8))
+    white = cv2.erode((gray >= INNER_WHITE).astype(np.uint8), np.ones((3, 3), np.uint8))
     return cv2.connectedComponents(white, connectivity=4)[1]
 
 
@@ -74,7 +67,7 @@ def bubble_interior(gray, bubble_box, text_box, bridged=False):
     x1, y1, x2, y2 = max(0, x1 - _INTERIOR_PAD), max(0, y1 - _INTERIOR_PAD), min(w, x2 + _INTERIOR_PAD), min(h, y2 + _INTERIOR_PAD)
     if x2 - x1 < 8 or y2 - y1 < 8:
         return None
-    white = (gray[y1:y2, x1:x2] >= _INNER_WHITE).astype(np.uint8)
+    white = (gray[y1:y2, x1:x2] >= INNER_WHITE).astype(np.uint8)
     _, labels = cv2.connectedComponents(white, connectivity=4)
     tx1, ty1 = max(0, int(text_box[0]) - x1), max(0, int(text_box[1]) - y1)
     tx2, ty2 = min(x2 - x1, int(text_box[2]) - x1), min(y2 - y1, int(text_box[3]) - y1)
@@ -136,7 +129,7 @@ def is_paper_middle(gray, bubble_box):
     x1, y1, x2, y2 = (int(round(v)) for v in bubble_box[:4])
     quarter_w, quarter_h = (x2 - x1) // 4, (y2 - y1) // 4
     middle = gray[max(0, y1 + quarter_h):max(0, y2 - quarter_h), max(0, x1 + quarter_w):max(0, x2 - quarter_w)]
-    return middle.size == 0 or float((middle >= _INNER_WHITE).mean()) >= _PAPER_MIDDLE_SHARE
+    return middle.size == 0 or float((middle >= INNER_WHITE).mean()) >= _PAPER_MIDDLE_SHARE
 
 
 def interior_center(interior):
@@ -224,14 +217,9 @@ def dark_box(gray, bubble_box):
 _SMOOTH_MIN_SOLIDITY = 0.95
 
 
-def _shape_solidity(interior):
-    """안쪽 흰 모양 넓이 ÷ 그 모양을 감싼 볼록한 테두리 넓이 — 잴 수 없으면 None."""
-    return _from_shape_solidity(interior)
-
-
 def is_smooth_shape(interior):
     """안쪽 흰 모양이 매끈한지 (가시·물결 테두리가 아닌지)."""
-    solidity = _shape_solidity(interior)
+    solidity = bubble_contours.solidity(bubble_contours.outline(interior))
     return solidity is not None and solidity >= _SMOOTH_MIN_SOLIDITY
 
 
@@ -242,11 +230,6 @@ _SPIKY_MAX_SOLIDITY = 0.92
 _ROUGH_MAX_SOLIDITY = 0.95
 _ROUGH_MIN_HOLLOWS = 3
 _HOLLOW_MIN_SHARE = 0.1
-
-
-def _hollow_count(interior):
-    """흰 모양과 그 볼록한 테두리 사이 빈 곳(가시 사이 골·꼬리 양옆)의 수 — 가장 큰 빈 곳의 _HOLLOW_MIN_SHARE 이상만."""
-    return _from_hollow_count(interior, _HOLLOW_MIN_SHARE)
 
 
 # 각진 말풍선(곧거나 살짝 들어간 변이 뾰족한 모서리에서 꺾이는 다각형·톱니 상자)은 볼록한 테두리를 거의 채워
@@ -271,7 +254,7 @@ def _crossed_share(gray, interior, text_box):
     dist, x0, y0 = interior
     region = dist > 0
     h, w = region.shape
-    dark = gray[y0:y0 + h, x0:x0 + w] < _INNER_WHITE
+    dark = gray[y0:y0 + h, x0:x0 + w] < INNER_WHITE
     tx1, ty1 = min(w, max(0, int(text_box[0]) - x0)), min(h, max(0, int(text_box[1]) - y0))
     tx2, ty2 = min(w, max(0, int(text_box[2]) - x0)), min(h, max(0, int(text_box[3]) - y0))
     lines = crossed = 0
@@ -289,15 +272,10 @@ def _crossed_share(gray, interior, text_box):
     return crossed / lines if lines else 0.0
 
 
-def _sharp_corners(interior):
-    """흰 모양 테두리에서 (바깥으로 뾰족한 모서리 수, 안으로 패인 골 수)."""
-    return _from_sharp_corners(interior, _CORNER_STEP, _CORNER_SHARP)
-
-
 def is_burst_shape(interior):
     """안쪽 흰 모양이 가시처럼 터진 말풍선인지 — 뾰족한 말풍선 가운데 볼록한 테두리를 가장 덜 채우는 것만
     (덜 뾰족한 말풍선·각진 말풍선은 아니다). 잴 수 없으면 아니다."""
-    solidity = _shape_solidity(interior) if interior is not None else None
+    solidity = bubble_contours.solidity(bubble_contours.outline(interior)) if interior is not None else None
     return solidity is not None and solidity < _SPIKY_MAX_SOLIDITY
 
 
@@ -305,17 +283,18 @@ def is_spiky_shape(interior, gray, text_box):
     """안쪽 흰 모양이 뾰족한(가시·폭발·각진) 말풍선인지 — 잴 수 없으면 아니다 (gray: interior를 잰 흑백 쪽)."""
     if interior is None:
         return False
-    solidity = _shape_solidity(interior)
+    outline = bubble_contours.outline(interior)
+    solidity = bubble_contours.solidity(outline)
     if solidity is None or solidity >= _ANGULAR_MAX_SOLIDITY:
         return False
     if solidity < _SPIKY_MAX_SOLIDITY:
         return True
-    hollows = _hollow_count(interior)
+    hollows = bubble_contours.hollow_count(outline, interior[0].shape, _HOLLOW_MIN_SHARE)
     if solidity < _ROUGH_MAX_SOLIDITY:
         return hollows >= _ROUGH_MIN_HOLLOWS
     if hollows < _ANGULAR_MIN_HOLLOWS or _crossed_share(gray, interior, text_box) >= _ANGULAR_MAX_CROSSED:
         return False
-    corners, cusps = _sharp_corners(interior)
+    corners, cusps = bubble_contours.sharp_corners(outline, _CORNER_STEP, _CORNER_SHARP)
     return corners >= _ANGULAR_MIN_CORNERS and corners >= _ANGULAR_CORNER_RATIO * cusps
 
 
@@ -369,7 +348,7 @@ def is_caption_box(gray, bubble_box, text_box, interior=_UNMEASURED):
 # is_caption_box의 조건을 다 채우지 못한 것. 흰 영역이 이어진 상자는 한 덩어리로 보고, 덩어리 테두리의 _OUTLINE_STRAIGHT 이상이
 # 가로·세로로 곧고, _OUTLINE_LINE 이상에 어두운 선이 붙어 있고, 글자 자리 밖의 _OUTLINE_CLEAN 이상이 흰 바탕이면 네모 상자로 친다.
 # 흰 영역이 말풍선 상자들 밖으로 새면 테두리 선이 옅은 것이므로 더 흰 데만 흰 영역으로 보고 다시 잰다 (_OUTLINE_WHITES)
-_OUTLINE_WHITES = (_INNER_WHITE, 240)
+_OUTLINE_WHITES = (INNER_WHITE, 240)
 _OUTLINE_PAD = 6
 _OUTLINE_STRAIGHT = 0.95
 _OUTLINE_LINE = 0.9

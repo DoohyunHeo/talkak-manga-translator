@@ -28,9 +28,8 @@ from src.text_wrapping import (
 from src.speech_groups import attached_boxes, bubble_panels, panel_sides, same_size_px, speech_px
 from src.speech_weights import unify_speech_styles
 from src.bubble_geometry import (
-    bubble_anchor as _bubble_anchor, outward_rect as _outward_rect, bubble_target_rect as _bubble_target_rect, TARGET_MIN_WIDTH as _TARGET_MIN_WIDTH,
-    own_room, paper_interior as _paper_interior, TONED_PAPER_LUMA as _TONED_PAPER_LUMA, box_around_text as _box_around_text,
-    flat_ends as _flat_ends,
+    TARGET_MIN_WIDTH, TONED_PAPER_LUMA, box_around_text, bubble_anchor, bubble_target_rect, flat_ends, outward_rect,
+    own_room, paper_interior, paper_width,
 )
 
 logger = logging.getLogger(__name__)
@@ -179,9 +178,9 @@ def _bubble_safe_rect(bubble_box, target_width, target_height):
     pad_y = max(0.0, ((y2 - y1) - target_height) / 2)
     inset_x = min(float(config.BUBBLE_EDGE_SAFE_MARGIN), pad_x)
     inset_y = min(float(config.BUBBLE_EDGE_SAFE_MARGIN), pad_y)
-    rect = _outward_rect(x1 + inset_x, y1 + inset_y, x2 - inset_x, y2 - inset_y)
+    rect = outward_rect(x1 + inset_x, y1 + inset_y, x2 - inset_x, y2 - inset_y)
     if rect[2] <= rect[0] or rect[3] <= rect[1]:
-        return _outward_rect(x1, y1, x2, y2)
+        return outward_rect(x1, y1, x2, y2)
     return rect
 
 
@@ -279,26 +278,19 @@ def _final_bubble_plan(element, anchor, target_width, target_height, font_path, 
     return (grown[0], grown[1], True) if grown is not None else (element, plan, False)
 
 
-def _bubble_target_size(bubble, element, page_gray, *, raw_interior=None, inner_width=None):
+def _bubble_target_size(bubble, element, page_gray, raw_interior, inner_width):
     """(목표 폭, 목표 높이, 다시 맞춰 볼 넓은 줄 폭) — 말풍선 상자에서 여백을 빼고, 안쪽 흰 폭을 잴 수 있으면 그 안으로 줄인다."""
     bubble_width = bubble.bubble_box[2] - bubble.bubble_box[0]
     bubble_height = bubble.bubble_box[3] - bubble.bubble_box[1]
     target_width = bubble_width * (1.0 - (config.BUBBLE_PADDING_RATIO * 2))
     target_height = bubble_height * (1.0 - (config.BUBBLE_PADDING_RATIO * 2))
     wide_width = target_width
-    inner = (inner_width or bubble_shape.inner_width)(page_gray, bubble.bubble_box)
     margin = 2 * _TEXT_MARGIN_RATIO * float(element.font_size or 0)
-    if inner is not None and inner - margin < _TARGET_MIN_WIDTH * bubble_width:
-        get_interior = raw_interior or bubble_shape.bubble_interior
-        filled = bubble_shape.interior_width(get_interior(page_gray, bubble.bubble_box, element.text_box, bridged=True))
-        if filled is not None and filled - margin >= _TARGET_MIN_WIDTH * bubble_width:
-            inner = max(inner, filled)
-        elif not bubble_shape.is_paper_middle(page_gray, bubble.bubble_box):
-            inner = None
+    inner = paper_width(page_gray, bubble.bubble_box, element.text_box, raw_interior, inner_width, margin)
     if inner is not None:
         # 안쪽 흰 폭에서 양쪽 여백(글자 크기의 _TEXT_MARGIN_RATIO배)을 뺀 만큼까지만 — 타원 말풍선은 거의 그대로
         box_width = target_width
-        target_width = max(bubble_width * _TARGET_MIN_WIDTH, min(target_width, inner - margin))
+        target_width = max(bubble_width * TARGET_MIN_WIDTH, min(target_width, inner - margin))
         # 다시 맞춰 볼 넓은 줄 폭 — 여백을 테두리 검수 여백(OUTLINE_MARGIN_RATIO)까지만 뺀다 (_WIDE_RETRY_RATIO)
         wide_width = max(target_width, min(box_width, inner - 2 * OUTLINE_MARGIN_RATIO * float(element.font_size or 0)))
     return target_width, target_height, wide_width
@@ -416,7 +408,7 @@ def _toned_bubble_rim(page_gray, element, style, font_path):
         return style
     band = (element.look or {}).get("white_band")
     if band is False or (band is None and (
-            float((region < _TONED_PAPER_LUMA).mean()) < _TONED_SHARE
+            float((region < TONED_PAPER_LUMA).mean()) < _TONED_SHARE
             or float((region < DARK_BACKGROUND_LUMA).mean()) >= _TONED_MAX_DARK)):
         return style
     width = min(_TONED_RIM_PX[1], max(_TONED_RIM_PX[0], _TONED_RIM_RATIO * float(element.font_size or 0)))
@@ -495,7 +487,7 @@ def _speech_geometry_cache(page_gray):
 
 
 def _page_speech_geometry(page_data, page_gray):
-    boxes = {index: _box_around_text(page_gray, bubble)
+    boxes = {index: box_around_text(page_gray, bubble)
              for index, bubble in enumerate(page_data.speech_bubbles) if bubble.text_element.translated_text}
     rooms = {index: own_room(page_gray, page_data.speech_bubbles[index], page_data.speech_bubbles) for index in boxes}
     boxes.update({index: room[0] for index, room in rooms.items() if room})
@@ -504,8 +496,7 @@ def _page_speech_geometry(page_data, page_gray):
     interiors = {}
     for index, box in boxes.items():
         detected = page_data.speech_bubbles[index]
-        interiors[index] = (_paper_interior(page_gray, box, detected.text_element.text_box,
-                                             raw_interior=raw_interior, inner_width=inner_width)
+        interiors[index] = (paper_interior(page_gray, box, detected.text_element.text_box, raw_interior, inner_width)
                             if box is detected.bubble_box else rooms[index][1] if rooms[index] else None)
     return boxes, interiors, raw_interior, inner_width
 
@@ -537,10 +528,10 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
         if interior is None:
             # 검게 칠한 상자는 탐지 상자가 실제 상자보다 좁을 수 있다 — 그림에서 잰 테두리까지를 말풍선 상자로 쓴다
             bubble = replace(bubble, bubble_box=bubble_shape.dark_box(page_gray, bubble.bubble_box) or bubble.bubble_box)
-        anchor = _bubble_anchor(bubble.bubble_box, interior)
+        anchor = bubble_anchor(bubble.bubble_box, interior)
         center = anchor if interior is not None else None
         target_width, target_height, wide_width = _bubble_target_size(
-            bubble, element, None if stretched else page_gray, raw_interior=raw_interior, inner_width=inner_width)
+            bubble, element, None if stretched else page_gray, raw_interior, inner_width)
         logger.debug(
             f"[bubble] 글자 {len(element.translated_text)}개 "
             f"bubble=({bubble.bubble_box[2] - bubble.bubble_box[0]}x{bubble.bubble_box[3] - bubble.bubble_box[1]}) "
@@ -620,7 +611,7 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
                 target_width=first_width, target_height=target_height, emphasis=upright[2], interior=interior,
                 bubble_box=bubble.bubble_box, ref_size=ref_size, entry_size=entry_size,
                 safe_rect=_bubble_safe_rect(bubble.bubble_box, first_width, target_height),
-                target_rect=_bubble_target_rect(bubble.bubble_box, first_width, target_height, center),
+                target_rect=bubble_target_rect(bubble.bubble_box, first_width, target_height, center),
                 margin_ratio=_TEXT_MARGIN_RATIO,
             )
         jobs.append(TextJob(
@@ -630,7 +621,7 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
             interior=interior,
             bubble_box=bubble.bubble_box, ref_size=ref_size, entry_size=entry_size,
             safe_rect=_bubble_safe_rect(bubble.bubble_box, target_width, target_height),
-            target_rect=_bubble_target_rect(bubble.bubble_box, target_width, target_height, center),
+            target_rect=bubble_target_rect(bubble.bubble_box, target_width, target_height, center),
             fixed_size=fixed, margin_ratio=margin_ratio,
             name_cut_plan=name_cut_plan, halved_name_plan=halved_name_plan, upright=spare,
             seam_wrapped=_split_at_seams(element, plan),
@@ -667,7 +658,7 @@ def _restore_short_lines(jobs):
                 or not text or "\n" in text or int(plan.font_size) >= entry
                 or sum(1 for ch in text if ch.isalnum()) > _SHORT_LINE_MAX_LETTERS):
             continue
-        anchor = _bubble_anchor(job.bubble_box, job.interior)
+        anchor = bubble_anchor(job.bubble_box, job.interior)
         probe = job.element.copy_with(room=BubbleRoom(*job.interior, cx=anchor[0], cy=anchor[1],
                                                       margin_ratio=OUTLINE_MARGIN_RATIO))
         size = largest_fitting_size(probe, text, job.target_width, job.target_height, job.font_path, job.style,
@@ -691,7 +682,7 @@ def _restore_wrapped_lines(jobs):
         if (job.fixed_size or plan.vertical or job.interior is None or getattr(job.element, "room", None) is not None
                 or not (plan.text or "").strip() or now >= entry):
             continue
-        anchor = _bubble_anchor(job.bubble_box, job.interior)
+        anchor = bubble_anchor(job.bubble_box, job.interior)
         probe = job.element.copy_with(room=BubbleRoom(*job.interior, cx=anchor[0], cy=anchor[1],
                                                       margin_ratio=_TEXT_MARGIN_RATIO))
         size = largest_fitting_size(probe, plan.text, job.target_width, job.target_height, job.font_path, job.style,
@@ -705,7 +696,7 @@ def _shape_probe(job, margin_ratio):
     테두리와는 글자 크기의 margin_ratio배를 띄운다."""
     if job.interior is None or getattr(job.element, "room", None) is not None:
         return job.element
-    anchor = _bubble_anchor(job.bubble_box, job.interior)
+    anchor = bubble_anchor(job.bubble_box, job.interior)
     return job.element.copy_with(room=BubbleRoom(*job.interior, cx=anchor[0], cy=anchor[1], margin_ratio=margin_ratio))
 
 
@@ -840,7 +831,7 @@ def _wall_pull(job, sides, page_width):
     plan = job.plan
     if job.interior is None or plan.anchor != "mm" or job.element.text_box is None:
         return 0.0
-    ends = _flat_ends(job.interior)
+    ends = flat_ends(job.interior)
     if ends is None:
         return 0.0
 

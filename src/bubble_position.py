@@ -160,8 +160,8 @@ def ease_contacts(ground, gray, image, report, drawn, jobs, groups, screens):
         job = by_index[index]
         e = job.element
         if (e.text_box is None or job.interior is None or not old.ink_bbox
-                or job.fixed_size or job.emphasis or job.displaced or e.user_edited or e.look_chosen
-                or e.keeps_breaks or e.font_style not in DIALOGUE_STYLES or old.plan.vertical
+                or job.fixed_size or job.emphasis or job.displaced or e.user_edited
+                or e.font_style not in DIALOGUE_STYLES or old.plan.vertical
                 or old.plan.align != "center" or old.plan.anchor != "mm" or old.plan.style.item_colors):
             continue
         element = page.speech_bubbles[index].text_element
@@ -338,7 +338,7 @@ def balance_source_center(ground, gray, image, report, drawn, jobs, groups, fixe
         key = page.line_keys.get(id(element))
         source = page.copied_from.get(id(element))
         if (source is None or source.text_box is None or source.line_box is not None or source.user_edited
-                or e.user_edited or e.look_chosen or e.keeps_breaks or e.font_style not in DIALOGUE_STYLES
+                or e.user_edited or e.font_style not in DIALOGUE_STYLES
                 or job.fixed_size or job.displaced or job.emphasis or key is None or counts[key] != 1
                 or source.translated_text != e.translated_text or old.plan.style.item_colors):
             continue
@@ -442,10 +442,10 @@ def settle_asides(ground, gray, image, report, drawn, jobs, fixed, fixed_free):
         if kind != "freeform" or index in fixed_free or not old.ink_bbox or (kind, index) not in rows:
             continue
         element = texts[index]
-        if element.user_edited or element.look_chosen or element.line_box or not _on_lines(old, gray):
+        if element.user_edited or element.line_box or not _on_lines(old, gray):
             continue
         job = _aside_host(element.text_box, jobs)
-        if job is None or job.index in fixed or job.fixed_size or job.element.look_chosen or job.element.user_edited:
+        if job is None or job.index in fixed or job.fixed_size or job.element.user_edited:
             continue
         spot, row = at_bubble.get(job.index), rows.get(("bubble", job.index))
         if spot is None or row is None or not row.final.ok or not layers[spot][2].ink_bbox:
@@ -523,7 +523,7 @@ def avoid_ink(ground, gray, image, report, drawn, jobs, skip, skip_free):
         e = job.element if bubble else report.page.freeform_texts[index]
         plan, row = old.plan, rows[kind, index]
         style = plan.style
-        if (e.user_edited or e.look_chosen or e.size_choice or e.offset_choice or e.line_box or e.keeps_breaks
+        if (e.user_edited or e.line_box
                 or plan.angle or plan.opening or plan.anchor != "mm" or style.stroke_width or style.item_colors
                 or style.outer_color or style.hollow_body or max(style.color[:3]) >= 100
                 or row.final.clipped_px or row.final.collision_px or (job and job.fixed_size)

@@ -214,7 +214,8 @@ def _wrap_candidates(req: FitRequest):
     """줄바꿈 전략들 — 말풍선 모양이 있으면 모양 따라 줄바꿈을 더한다. 줄바꿈을 그대로 둘 글은 그 글 하나뿐이다."""
     if req.keep_lines:
         return [kept_lines]
-    candidates = build_wrap_candidates(req.text, req.bubble_ratio, req.names)
+    # 말풍선 밖 글은 이름을 지켜 다시 맞추지 않으므로(find_best_fit_font), 인용을 열어 글자가 커지면 이름이 갈린다
+    candidates = build_wrap_candidates(req.text, req.bubble_ratio, req.names, open_quotes=req.in_bubble)
     return candidates + [_shape_wrap(req)] if req.room is not None else candidates
 
 

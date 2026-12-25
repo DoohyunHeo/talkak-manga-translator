@@ -4,7 +4,7 @@
 build_wrap_candidates는 텍스트의 길이·문장 부호와 말풍선 종횡비에 따라 전략과 평가 순서를 정한다.
 """
 import re
-from functools import lru_cache
+from functools import lru_cache, partial, update_wrapper
 from itertools import accumulate, chain
 
 from src import phrase_rules
@@ -818,6 +818,15 @@ def _wide_numbers(paragraph, font_path, font_size, style, max_width):
                      if measure_line(value, font_path, font_size, style) > max_width)
 
 
+@lru_cache(maxsize=4096)
+def _spaced_quotes(paragraph):
+    """한 덩어리로 묶는 짧은 인용(_QUOTED_CLUSTER_MAX_CHARS) 가운데 안에 띄어쓰기가 있는 것들."""
+    spans = [paragraph[at:paragraph.find(_BRACKET_PAIRS[ch], at + 1) + 1]
+             for at, ch in enumerate(paragraph) if ch in _BRACKET_PAIRS]
+    return tuple(span for span in spans
+                 if " " in span and len(span.replace(" ", "")) - 2 <= _QUOTED_CLUSTER_MAX_CHARS)
+
+
 def _stretch_clusters(paragraph):
     """모음을 거듭 늘인 어절에서 같은 소리의 연속을 묶는다. 한 음절만 남는 앞뒤 조각도 붙인다."""
     lengths = {}
@@ -848,6 +857,7 @@ def _cached_wrap_clusters(paragraph, verb_tails, names=None, wide=frozenset()):
     - 기호 연속(~~!! 등)은 직전 클러스터에 붙는다 (기호가 줄에 걸쳐 갈라지지 않게)
     - 여는 괄호는 다음 클러스터에 붙는다 (행말 금칙)
     - 수(1,000·3.5)는 한 덩어리 — 줄이 갈리면 다른 수로 읽힌다. 한 줄 폭보다 넓은 수(wide)는 글자마다 가른다
+    - 따옴표·괄호로 감싼 짧은 인용은 한 덩어리 — 한 줄 폭보다 넓은 인용(wide)은 안의 띄어쓰기에서 가른다
     - names가 "whole"이면 이름·지명(_name_spans)도 한 덩어리 — 그 안에서는 줄을 바꾸지 않는다. "halves"면
       반으로 가를 수 있는 이름(_halvable)만 반씩 두 덩어리로 둔다
     공백은 별도 토큰으로 남겨 어절 경계 정보를 보존한다.
@@ -923,7 +933,8 @@ def _cached_wrap_clusters(paragraph, verb_tails, names=None, wide=frozenset()):
                     break
                 j += 1
             if found > 0:
-                paired.append(''.join(units[i:found + 1]))
+                span = ''.join(units[i:found + 1])
+                paired.extend(re.findall(' |[^ ]+', span) if span in wide else [span])
                 i = found + 1
                 continue
         paired.append(unit)
@@ -943,47 +954,31 @@ def _cached_wrap_clusters(paragraph, verb_tails, names=None, wide=frozenset()):
     return tuple(clusters)
 
 
-def wrap_text_chars(text, font_path, font_size, style, max_width):
+def wrap_text_chars(text, font_path, font_size, style, max_width, names=None, open_quotes=False):
     """클러스터 단위 강제 줄바꿈 (금칙·기호 연속·어미 단위·활용 꼬리 보존).
 
     공백 단위 전략들은 긴 단어를 쪼개지 못해 그 단어가 폭에 들어갈 때까지
     폰트를 줄인다. 이 전략은 어디서든 줄을 바꾸는 탈출구 후보를 내되 쪼개면 안 되는
     단위는 클러스터로 묶는다. 단어 중간 줄바꿈은 마지막 수단이라 피팅 스코어러가
     한 곳마다 크게 깎고(text_fitting.MIDWORD_BREAK_PENALTY), 어절이 한 줄에 안 들어갈 때만 이긴다.
+
+    names가 "whole"이면 이름·지명 안에서는 줄을 바꾸지 않고(이름이 한 줄에 안 들어가면 폭을 넘긴다), "halves"면 반으로 가를
+    수 있는 이름(_halvable)만 한가운데에서 바꿀 수 있다. 그 밖은 이름을 따로 다루지 않는다. open_quotes면 한 줄 폭보다 넓은 짧은
+    인용은 안의 띄어쓰기에서 줄을 바꿀 수 있다.
     """
-    return _wrap_by_clusters(text, font_path, font_size, style, max_width, verb_tails=True)
+    return _wrap_by_clusters(text, font_path, font_size, style, max_width, True, names, open_quotes)
 
 
-def wrap_text_chars_loose(text, font_path, font_size, style, max_width):
+def wrap_text_chars_loose(text, font_path, font_size, style, max_width, names=None, open_quotes=False):
     """활용 꼬리를 묶지 않는 클러스터 단위 강제 줄바꿈.
 
     꼬리를 묶으면 좁은 말풍선에서 줄이 늘어 글씨가 작아질 때가 있어 후보로 함께 둔다.
     꼬리 안에서 끊은 줄바꿈은 스코어러가 한 번 더 깎아, 크기 이득이 클 때만 이긴다.
     """
-    return _wrap_by_clusters(text, font_path, font_size, style, max_width, verb_tails=False)
+    return _wrap_by_clusters(text, font_path, font_size, style, max_width, False, names, open_quotes)
 
 
-def wrap_text_chars_names(text, font_path, font_size, style, max_width):
-    """wrap_text_chars와 같되 이름·지명 안에서는 줄을 바꾸지 않는다 — 이름이 한 줄에 안 들어가면 폭을 넘긴다."""
-    return _wrap_by_clusters(text, font_path, font_size, style, max_width, verb_tails=True, names="whole")
-
-
-def wrap_text_chars_loose_names(text, font_path, font_size, style, max_width):
-    """wrap_text_chars_loose와 같되 이름·지명 안에서는 줄을 바꾸지 않는다."""
-    return _wrap_by_clusters(text, font_path, font_size, style, max_width, verb_tails=False, names="whole")
-
-
-def wrap_text_chars_halves(text, font_path, font_size, style, max_width):
-    """wrap_text_chars_names와 같되 반으로 가를 수 있는 이름(_halvable)은 한가운데에서 줄을 바꿀 수 있다."""
-    return _wrap_by_clusters(text, font_path, font_size, style, max_width, verb_tails=True, names="halves")
-
-
-def wrap_text_chars_loose_halves(text, font_path, font_size, style, max_width):
-    """wrap_text_chars_loose_names와 같되 반으로 가를 수 있는 이름(_halvable)은 한가운데에서 줄을 바꿀 수 있다."""
-    return _wrap_by_clusters(text, font_path, font_size, style, max_width, verb_tails=False, names="halves")
-
-
-def _wrap_by_clusters(text, font_path, font_size, style, max_width, verb_tails, names=None):
+def _wrap_by_clusters(text, font_path, font_size, style, max_width, verb_tails, names, open_quotes):
     lines = []
     for paragraph in text.split('\n'):
         paragraph = paragraph.strip()
@@ -993,6 +988,9 @@ def _wrap_by_clusters(text, font_path, font_size, style, max_width, verb_tails, 
                   # 내부 공백을 lookback이 잘라버린다)
         joined = ""  # 실측에만 쓰는 같은 줄의 누적 문자열
         wide = _wide_numbers(paragraph, font_path, font_size, style, max_width)
+        if open_quotes:
+            wide |= {quote for quote in _spaced_quotes(paragraph)
+                     if measure_line(quote, font_path, font_size, style) > max_width}
         for cluster in _cached_wrap_clusters(paragraph, verb_tails, names, wide):
             if cluster == ' ' and not cur:
                 continue
@@ -1386,23 +1384,16 @@ def wrap_text_phrases(text, font_path, font_size, style, max_width):
     return "\n".join(wrap_text_korean(phrase, font_path, font_size, style, max_width) for phrase in phrases)
 
 
-# 이름·지명을 다루는 방식마다의 글자 단위 전략 — "whole"은 이름 안에서 줄을 바꾸지 않고, "halves"는 반으로 가를 수 있는
-# 이름(_halvable)만 한가운데에서 바꿀 수 있다. 그 밖은 이름을 따로 다루지 않는다
-_CHAR_WRAPS = {
-    "whole": (wrap_text_chars_names, wrap_text_chars_loose_names),
-    "halves": (wrap_text_chars_halves, wrap_text_chars_loose_halves),
-}
-
-
-def build_wrap_candidates(text, bubble_ratio, names=None):
-    """텍스트와 말풍선 모양에 맞는 줄바꿈 전략을 평가할 순서대로 돌려준다. names는 글자 단위 전략이 이름·지명을 다루는
-    방식 (_CHAR_WRAPS)."""
+def build_wrap_candidates(text, bubble_ratio, names=None, open_quotes=False):
+    """텍스트와 말풍선 모양에 맞는 줄바꿈 전략을 평가할 순서대로 돌려준다. names와 open_quotes는 글자 단위 전략이 이름·지명과
+    짧은 인용을 다루는 방식 (wrap_text_chars)."""
+    how = {"names": names if names in ("whole", "halves") else None, "open_quotes": open_quotes}
     candidates = [
         wrap_text_korean,
         wrap_keep_determiners,
         # 글자 단위 전략은 어절 경계 전략 뒤에 둔다. 일반 크기 탐색은 점수가 더 클 때만 교체하므로
         # 같은 폭 비율의 동점에서는 앞서 평가한 전략을 유지한다. 고정 크기 재줄바꿈은 별도로 텍스트 사전순을 쓴다.
-        *_CHAR_WRAPS.get(names, (wrap_text_chars, wrap_text_chars_loose)),
+        *(update_wrapper(partial(wrap, **how), wrap) for wrap in (wrap_text_chars, wrap_text_chars_loose)),
     ]
     joined_after_mark = bool(_mark_break_ends(text))
     words = text.split()

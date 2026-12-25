@@ -7,6 +7,7 @@
 - 번역문 속 이름은 낱말로 쓰인 자리만 바꾸고 바로 뒤 조사를 새 표기의 받침에 맞춘다 (replace_rendering)
 - 같은 인물의 ちゃん 호칭 꼴(이름만 / 이름 짱)은 책에서 더 많이 쓴 꼴로 맞춘다 (unify_honorifics)
 - 번역문이 가나 읽기를 소리대로 적었는지 본다 (sounds_like) — 후리가나로 읽힌 이름을 다른 대사가 따랐는지 볼 때 쓴다
+- 소리대로 옮긴 이름이 한 책에서 두 표기로 갈린 대사를 찾는다 (split_spellings) — 번역 묶음마다 새 대화라 갈릴 수 있다
 """
 import difflib
 import json
@@ -14,7 +15,7 @@ import logging
 import re
 import unicodedata
 from collections import Counter
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, NamedTuple, Optional, Sequence, Tuple
 
 from src.data_models import LOOK_CHOICES, TranslationStatus
 from src.kana_hangul import hangul_for_kana, is_hangul_syllable
@@ -365,6 +366,121 @@ def rename(pages, source: str, old: str, new: str) -> list:
                 element.translated_text = fixed
                 changed.append(element)
     return changed
+
+
+# 소리대로 옮겼을 수 있는 원문의 말 — 가타카나 세 글자 이상(두 글자는 감탄사·흔한 말이 많다), 이어진 한자 두 글자 이상.
+# 바로 뒤에 애칭 꼴(っち)이 이어진 것은 이름과 다른 부름말이라 견주지 않는다
+_SOUND_WORD = re.compile(f"(?:[ァ-ヺー]{{3,}}(?![ァ-ヺー])|[{_KANJI}]{{2,}}(?![{_KANJI}]))(?!っち)")
+_KANJI_HONORIFICS = tuple(h for h in _JP_HONORIFICS if _KANJI_CHAR.match(h))
+_SPLIT_MIN_SHARE = 0.6  # 소리로 옮기지 않은 대사들이 이 비율 이상 같은 딴 말을 쓰면 그 말로 갈린 것으로 본다
+
+
+class SplitSpelling(NamedTuple):
+    """한 책에서 갈린 이름 표기 — 원문의 말, 책의 표기와 그 수, {대사 열쇠: 다르게 적은 표기}."""
+    source: str
+    spelling: str
+    count: int
+    others: Dict[str, str]
+
+
+def sound_words(original: str) -> List[str]:
+    """원문에서 소리대로 옮겼을 수 있는 말들 — 한자 이름 뒤에 붙은 호칭은 뗀다."""
+    words = []
+    for word in _SOUND_WORD.findall(normalize_source(original)):
+        for honorific in _KANJI_HONORIFICS:
+            if word.endswith(honorific) and len(word) > len(honorific) + 1:
+                word = word[:-len(honorific)]
+                break
+        if word not in words:
+            words.append(word)
+    return words
+
+
+def _hangul_targets(readings: Sequence[str]) -> List[str]:
+    """읽기(가나)를 소리대로 적은 한글들 — 긴소리를 살린 꼴과 뺀 꼴."""
+    targets = []
+    for reading in readings:
+        kana = "".join(chr(ord(ch) - 0x60) if "ァ" <= ch <= "ヶ" else ch for ch in reading)
+        for form in (kana, _LONG_VOWEL.sub("", kana)):
+            target = _READING_MARKS.sub("", _hangul_comparison(hangul_for_kana(form)))
+            if len(target) > 1 and all(_is_hangul(ch) for ch in target) and target not in targets:
+                targets.append(target)
+    return targets
+
+
+def _spelled_as(translation: str, targets: Sequence[str]) -> Optional[str]:
+    """번역문의 어절 앞부분 가운데 targets와 소리가 가장 닮은 표기 — 뒤가 조사·호칭·어미로 풀릴 때만, 없으면 None."""
+    best = (0.0, 0, None)
+    for word in _HANGUL_WORD.findall(_hangul_comparison(translation)):
+        for target in targets:
+            slack = 0 if len(target) < _SPACED_NAME_MIN else 1
+            wanted = _sound(target)
+            for size in range(max(2, len(target) - slack), min(len(word), len(target) + 1) + 1):
+                if size < len(word) and not _NAME_TAIL.fullmatch(word[size:]):
+                    continue
+                ratio = difflib.SequenceMatcher(None, _sound(word[:size]), wanted).ratio()
+                if ratio >= _SOUND_MIN_SIMILARITY:
+                    best = max(best, (ratio, size, word[:size]), key=lambda item: item[:2])
+    return best[2]
+
+
+def _stretched(a: str, b: str) -> bool:
+    """한 표기가 다른 표기의 끝소리를 늘인 것인지 (하루 / 하루우)."""
+    short, long = sorted((a, b), key=len)
+    return long.startswith(short) and all((ord(ch) - 0xAC00) // 588 == 11 for ch in long[len(short):])
+
+
+def split_spellings(lines: Sequence[Tuple[str, str, str]], readings: Dict[str, str], trusted: Dict[str, str],
+                    reading_of) -> List[SplitSpelling]:
+    """소리대로 옮긴 이름이 한 책에서 두 표기로 갈린 것 (요시다 / 요시타, 소리 / 한자음).
+
+    lines는 (대사 열쇠, 원문, 번역문)을 읽는 순서로. 읽기는 가타카나면 그대로, 한자면 책의 후리가나(readings)와
+    사전(reading_of)에서 얻는다. 책의 표기는 많이 쓴 것(같으면 먼저 쓴 것)이되, 책의 읽기가 확실한 말(trusted)은 그 소리와
+    가장 닮은 것이고, 두 번 이상 나와야 한다. 소리로 옮기지 않은 대사는 둘 이상이 같은 딴 말을 쓸 때만 넣는다 — 이름을 뺀
+    번역은 흠이 아니고, 딴 말이 더 많으면 뜻으로 옮기는 말이다.
+    """
+    where: Dict[str, List[int]] = {}
+    for at, (_, original, _) in enumerate(lines):
+        for word in sound_words(original):
+            where.setdefault(word, []).append(at)
+    found = []
+    stems = [{word[:size] for word in _HANGUL_WORD.findall(text) for size in range(2, len(word) + 1)}
+             for _, _, text in lines]
+    usage = Counter(stem for line in stems for stem in line)
+    for source, places in where.items():
+        if len(places) < 2:
+            continue
+        katakana = bool(_KATAKANA_CHAR.match(source[0]))
+        targets = _hangul_targets([source] if katakana else [r for r in (readings.get(source), reading_of(source)) if r])
+        spelled = {at: _spelled_as(lines[at][2], targets) for at in places} if targets else {}
+        forms = {form for form in spelled.values() if form}
+        for at, form in spelled.items():  # 조사까지 표기로 뽑힌 것은 책에 있는 짧은 표기로
+            shorter = [f for f in forms if form and f != form and form.startswith(f) and _NAME_TAIL.fullmatch(form[len(f):])]
+            spelled[at] = min(shorter, key=len) if shorter else form
+        counts = Counter(form for form in spelled.values() if form)
+        if not counts:
+            continue
+        own_sounds = [_sound(target) for target in _hangul_targets([trusted[source]])] if source in trusted else []
+
+        def rank(form):
+            near = max((difflib.SequenceMatcher(None, _sound(form), sound).ratio() for sound in own_sounds), default=0.0)
+            return round(near, 2), counts[form]  # 같으면 먼저 쓴 표기 (Counter는 넣은 순서를 지킨다)
+
+        spelling = max(counts, key=rank)
+        if counts[spelling] < 2:
+            continue
+        others = {lines[at][0]: form for at, form in spelled.items()
+                  if form and form != spelling and not _stretched(form, spelling)}
+        plain = [at for at, form in spelled.items() if not form]
+        shared = Counter(stem for at in plain for stem in stems[at])
+        shared = {stem: n for stem, n in shared.items()
+                  if 2 <= n <= counts[spelling] and n >= _SPLIT_MIN_SHARE * max(len(plain), usage[stem])}
+        if shared:
+            stem = max(shared, key=lambda item: (shared[item], len(item)))
+            others.update({lines[at][0]: stem for at in plain if stem in stems[at]})
+        if others:
+            found.append(SplitSpelling(source, spelling, counts[spelling], others))
+    return found
 
 
 _CHAN = "ちゃん"

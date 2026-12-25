@@ -34,7 +34,7 @@ from src import config, look_cues
 from src.break_marks import mark_breaks, split_break_marks
 from src.data_models import PageData, TextElement, TranslationStatus
 from src.glossary import PRONOUN_TARGETS as _PRONOUN_TARGETS
-from src.glossary import dictionary_lines, dictionary_terms, sounds_like, term_appears
+from src.glossary import dictionary_lines, dictionary_terms, sounds_like, split_spellings, term_appears
 from src.kana_hangul import KANA
 from src.phrase_rules import attach_auxiliaries
 from src.progress import EventLevel, PipelinePhase, ProgressEvent
@@ -44,7 +44,7 @@ from src.text_filters import (
 )
 from src.translation_cli import TranslationSession, TranslationTimeout, TranslationUnavailable
 from src.utils import nfkc_without_whitespace as _nfkc_without_whitespace
-from src.word_readings import is_own_reading, loose_sound
+from src.word_readings import dictionary_reading, is_own_reading, loose_sound
 
 logger = logging.getLogger(__name__)
 
@@ -167,6 +167,8 @@ id는 '쪽.번호'이고, free가 true면 말풍선 밖 글자, ruby는 원문 �
 - 책의 다른 대사에서 후리가나로 읽혀 그 소리대로 옮긴 한자 이름(why에 그 읽기가 적힘)은, 그 말이 사람·땅·단체 이름이고
   지금 번역이 다른 소리로 옮겼을 때만 그 읽기의 소리대로 고칩니다. 이미 그 소리로 옮겼거나, 뜻이나 한자음으로 옮기는
   것이 맞는 말(보통 낱말, 한자어 용어)이거나, 그 한자를 그렇게 읽을 수 없는 엉뚱한 읽기(글자 인식 오독)면 고치지 않습니다.
+- 책에서 두 표기로 갈린 이름(why에 두 표기가 적힘)은 같은 사람·땅·물건이면 why에 적힌 책의 표기로 맞추고 바로 뒤 조사도
+  맞춥니다. 다른 대상을 가리키거나 문장 뜻에 맞춰 달리 옮긴 말이면 고치지 않습니다.
 - 원문이 !로 끝나는 단정·외침을 되묻는 말('~했다고?!')로 옮겼으면 원문대로 단정으로 고치고, 물음표를 새로 붙이지 않습니다.
   원문이 !로 끝나도 뜻이 물음(~のか!)이면 그대로 둡니다.
 - 말풍선 안의 긴 글인데 번역하지 않은 항목(ko가 빈 값)은 인물이 하는 말·생각이면 옮깁니다. 같은 말을 여러 번 되풀이한
@@ -875,11 +877,12 @@ _KATAKANA_LOOKALIKE_WORD = re.compile(r"[ァ-ヺー口回二力夕工卜八一]{
 _EXCLAIM = re.compile("[!！]")
 _REASK = re.compile("[다라냐]고[?？]")  # 단정을 되묻는 말로 바꾼 꼴 (~했다고?!)
 _NAME_MIN_COUNT = 3  # 이 번 이상 나온 가타카나 낱말만 '책의 이름'으로 보고 한 글자 다르게 읽힌 것을 의심한다
+_NAME_MIN_KANA = 3   # 두 글자 낱말은 한 글자만 달라도 절반이 다르다 — 감탄사·흔한 말(ハイ·オイ·コレ)이 서로 닮은 것으로 걸린다
 
 
 def _one_kana_off(a: str, b: str) -> bool:
-    """길이가 같고 한 글자만 다른 가타카나 낱말인지."""
-    return len(a) == len(b) and sum(x != y for x, y in zip(a, b)) == 1
+    """길이가 같고(_NAME_MIN_KANA자 이상) 한 글자만 다른 가타카나 낱말인지."""
+    return len(a) == len(b) >= _NAME_MIN_KANA and sum(x != y for x, y in zip(a, b)) == 1
 
 
 # 말풍선 안의 긴 글인데 번역 모델이 '번역 불가'로 돌려준 줄은 한 번 더 묻는다 — 한자가 든 긴 글은 효과음이나 그림 조각보다
@@ -947,13 +950,35 @@ def _book_readings(keyed_items: KeyedItems) -> Dict[str, str]:
     return readings
 
 
+def _split_name_notes(done: Dict[str, TextElement], own_readings: Dict[str, str], dictionary=None) -> Dict[str, str]:
+    """소리대로 옮긴 이름이 책에서 두 표기로 갈렸을 때, 책의 표기와 다르게 적은 대사의 까닭 — 사전에 있는 말은 뺀다."""
+    readings = {}
+    for element in done.values():
+        for pair in element.furigana or ():
+            match = _RUBY_PAIR.match(pair)
+            if match and _HIRAGANA.search(match.group(2)):
+                readings.setdefault(match.group(1), Counter())[match.group(2)] += 1
+    readings = {base: counter.most_common(1)[0][0] for base, counter in readings.items()}
+    order = sorted(done, key=_key_order)
+    lines = [(key, request_text(done[key].original_text), done[key].translated_text) for key in order]
+    notes = {}
+    for split in split_spellings(lines, readings, own_readings, lambda word: dictionary_reading(word, word)):
+        if dictionary_terms(dictionary, [split.source]):
+            continue
+        for key, other in split.others.items():
+            notes.setdefault(key, f"'{split.source}'를 이 책의 다른 대사에서는 '{split.spelling}'({split.count}번)로 적었는데 "
+                                  f"여기서는 '{other}' — 같은 이름이면 '{split.spelling}'로")
+    return notes
+
+
 def check_notes(keyed_items: KeyedItems, dictionary=None) -> Dict[str, List[str]]:
     """번역을 마친 대사 가운데 프로그램이 찾을 수 있는 틀림 의심 — {id: [까닭, ...]}.
 
     책에 더 자주 나온 로마자·가타카나 이름과 한두 글자만 다르게 읽힌 낱말, 가타카나를 닮은 한자로 읽힌 이름,
     칸에 잘린 말의 첫 글자(ご·あり·すみ), 대명사 오독(フシ), 원문은 느낌표뿐인데 되묻는 말이 된 번역, 번역문에 남은
     일본 글자·한자, 원문에 사전 원문이 나오는데 사전 표기를 쓰지 않은 번역, 책의 다른 대사에서 후리가나로 읽혀 그 소리대로
-    옮긴 이름(_book_readings)이 후리가나 없이 나왔는데 그 소리로 옮기지 않은 번역. 번역한 대사와, 번역 모델이 건너뛴
+    옮긴 이름(_book_readings)이 후리가나 없이 나왔는데 그 소리로 옮기지 않은 번역, 소리대로 옮긴 이름이 책에서 두 표기로
+    갈린 것(_split_name_notes). 번역한 대사와, 번역 모델이 건너뛴
     말풍선 안의 긴 글과 다른 말풍선에서 옮긴 같은 말(_skipped_speech)을 본다.
     """
     notes: Dict[str, List[str]] = {}
@@ -1006,6 +1031,8 @@ def check_notes(keyed_items: KeyedItems, dictionary=None) -> Dict[str, List[str]
                 notes.setdefault(key, []).append(
                     f"'{base}'는 이 책의 다른 대사에서 후리가나 '{reading}'로 읽혀 그 소리대로 옮긴 이름 — 여기서 다른 소리로 "
                     "옮겼으면 그 읽기대로")
+    for key, note in _split_name_notes(done, own_readings, dictionary).items():
+        notes.setdefault(key, []).append(note)
     flagged ={key: reasons for key, reasons in notes.items() if key in done}
     answered = {_spoken_text(element) for key, element in done.items() if key not in keyed_items.free}
     for key, element in keyed_items.items():
@@ -1120,6 +1147,8 @@ def apply_review(structured: dict, keyed_items: KeyedItems, dictionary=None, may
         reason = " ".join(str(item.get("reason") or "").split())
         raw = item.get("text")
         text = clean_translation(element.original_text, raw, element.furigana or ())
+        if text and text == before:
+            continue  # 지금 번역을 그대로 적은 답은 두겠다는 뜻이다 — skip이 함께 와도 번역 안 함으로 돌리지 않는다
         # 새로 번역하는 글자는 원문 길이로, 고치는 번역은 원래 번역 길이로 잰다
         limit = (len(before) * 1.6 + 6) if before is not None else (len(element.original_text or "") * 2 + 6)
         if item.get("skip") or text in _UNTRANSLATABLE_ANSWERS or _echoes_original(element.original_text, text):

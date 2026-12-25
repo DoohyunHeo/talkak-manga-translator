@@ -482,6 +482,34 @@ def evaluate(rendered: RenderedText, ctx: QAContext) -> QAResult:
     return QAResult(clipped_px=clipped, outside_px=outside, collision_px=collision)
 
 
+def blocked_map(ctx: QAContext, area: Rect, font_size) -> np.ndarray:
+    """area(쪽 좌표) 안에서 잉크가 한 화소라도 놓이면 evaluate를 통과하지 못하는 자리의 지도.
+
+    크기가 font_size인 같은 글을 여러 자리로 옮겨 볼 때, 자리마다 evaluate를 부르는 대신 이 지도와 겹치는지만 보면 된다.
+    evaluate와 같은 기준이라 한쪽을 고치면 다른 쪽도 고친다. 줄 끝 부호를 따로 재는 글(fit_mask)에는 쓸 수 없다."""
+    left, top, right, bottom = area
+    blocked = np.ones((bottom - top, right - left), dtype=bool)
+    x1, y1, x2, y2 = 0, 0, int(ctx.img_size[0]), int(ctx.img_size[1])
+    if ctx.safe_rect is not None:
+        a, b, c, d = (math.ceil(v) for v in ctx.safe_rect)
+        x1, y1, x2, y2 = max(x1, a), max(y1, b), min(x2, c), min(y2, d)
+    if ctx.interior is not None:
+        dist, u, v = ctx.interior
+        x1, y1, x2, y2 = max(x1, u), max(y1, v), min(x2, u + dist.shape[1]), min(y2, v + dist.shape[0])
+    x1, y1, x2, y2 = max(x1, left), max(y1, top), min(x2, right), min(y2, bottom)
+    if x1 < x2 and y1 < y2:
+        blocked[y1 - top:y2 - top, x1 - left:x2 - left] = False if ctx.interior is None else (
+            dist[y1 - v:y2 - v, x1 - u:x2 - u] < max(1.0, ctx.interior_margin_ratio * float(font_size or 0)))
+    for other in ctx.occupied:
+        if other.ink_bbox is None:
+            continue
+        u, v, end, floor = other.ink_bbox
+        x1, y1, x2, y2 = max(left, u), max(top, v), min(right, end), min(bottom, floor)
+        if x1 < x2 and y1 < y2:
+            blocked[y1 - top:y2 - top, x1 - left:x2 - left] |= other.ink_mask[y1 - v:y2 - v, x1 - u:x2 - u]
+    return blocked
+
+
 # ── 배치 이동 ───────────────────────────────────────────────────────────────
 
 @dataclass(frozen=True)
