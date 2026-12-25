@@ -175,6 +175,7 @@ _ABSORB_MIN_TEXT_RATIO = 0.3       # 덩어리 잉크 중 글자로 본 픽셀�
 _ABSORB_MAX_SPAN_RATIO = 0.8       # 말풍선 가로·세로의 이 비율을 넘게 뻗은 덩어리는 테두리 선으로 보고 둔다
 _ABSORB_MIN_INTERIOR_RATIO = 0.5   # 덩어리 둘레 흰 바탕 중 말풍선 속 흰 바탕이 이 비율에 못 미치면 흡수하지 않는다
 _ABSORB_LONG_EM = 0.3              # 글자 크기의 이 배 이상 뻗은 조각은 넓이가 작아도 글자인지, 끊긴 말풍선 선인지 본다
+_ABSORB_APART = 0.1                # 글자 한 자보다 큰 덩어리가 글 상자에 이 비율도 들지 않으면 글 곁의 그림이다
 _ABSORB_LINE_GAP_PX = 4            # 끊긴 말풍선 선은 획을 이만큼 부풀려 틈을 메운다
 
 
@@ -240,7 +241,8 @@ def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=
     - 후보: 텍스트 마스크를 _ABSORB_REACH_PX 만큼 넓힌 영역과 겹치는 잉크 성분
     - 제외: 말풍선 크롭 가장자리에 닿는 성분(테두리 선), 큰 성분(그림), 말풍선만큼 뻗은 성분(안쪽 테두리),
       glyph(말풍선 크롭 크기 글자 모양 마스크)가 오면 글자로 본 픽셀이 적은 _ABSORB_CHECK_MIN_AREA 이상 성분(그림 선),
-      font_size가 오면 길게 뻗은 성분 가운데 글자로 본 픽셀이 적거나 끊긴 말풍선 선인 것
+      font_size가 오면 길게 뻗은 성분 가운데 글자로 본 픽셀이 적거나 끊긴 말풍선 선인 것과
+      글자 한 자보다 크면서 글 상자 밖에 있는 것(글 곁의 얼굴이나 작은 그림), 그 그림 안에 든 조각
     흡수한 조각이 있으면 (말풍선 크롭의 왼쪽 x, 위 y, 크롭 크기 bool)을 돌려준다.
     """
     img_h, img_w = image_rgb.shape[:2]
@@ -305,6 +307,13 @@ def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=
     # 촘촘한 망점은 작은 글자 조각처럼 하나씩 주우면 팽창할 때 한 덩이가 된다.
     # 넓게 본 글자 마스크의 지지가 없는 점 무리만 큰 조각과 같은 검사를 받는다.
     dot_field = _dense_dots(ink.shape, stats, centroids) if glyph is not None else None
+    in_box = np.zeros(ink.shape, dtype=bool)
+    in_box[ty1:ty2, tx1:tx2] = True
+    drawings = []
+    if font_size:
+        for label in np.flatnonzero(valid & (np.minimum(w, h) > font_size)):
+            if label and in_box[labels == label].mean() < _ABSORB_APART:
+                drawings.append((x[label], y[label], x[label] + w[label], y[label] + h[label]))
     absorbed = np.zeros_like(ink)
     absorbed_any = False
     border = None
@@ -315,6 +324,8 @@ def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=
         roi = np.s_[max(0, y - 2):y + h + 2, max(0, x - 2):x + w + 2]
         component = labels[roi] == label
         if not (seed[roi][component] > 0).any():
+            continue
+        if any(left <= x and top <= y and x + w <= right and y + h <= bottom for left, top, right, bottom in drawings):
             continue
         in_dots = area < _PAPER_DOT_AREA and dot_field is not None and dot_field[roi][component].any()
         long = bool(font_size) and max(w, h) >= _ABSORB_LONG_EM * font_size

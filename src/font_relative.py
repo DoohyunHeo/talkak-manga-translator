@@ -49,7 +49,7 @@ import numpy as np
 from PIL import Image
 
 from src import config
-from src.bubble_shape import caption_boxes
+from src.bubble_shape import CAPTION_SQUARE, CAPTION_SURE, CAPTION_TILTED, caption_boxes
 from src.font_attributes import is_hollow_lettering, is_hollow_lettering_wide, outlined_fill_view
 from src.font_strokes import OWN_WEIGHT_STYLES
 from src.glyph_metrics import estimate_text_angle
@@ -128,7 +128,11 @@ _NEAR_MINCHO_GLYPH = 1.2
 # 굵거나 꾸민 글씨로 섞이고 말끝에 이 부호가 붙는다
 _CAPTION_VOICE = re.compile(r"[!?！？…]\s*$")
 _CAPTION_SHORT_CHARS = 3   # 해설 상자에 홀로 손글씨로 판정된 글을 다른 상자에 맞출 글자 수 상한
-_CAPTION_RULE = 3          # 네모 상자를 가리는 규칙의 번호 — 규칙을 고치면 올려, 저장해 둔 옛 판정을 다시 재게 한다
+# 책의 다른 쪽에 있는 해설 상자를 근거로 삼으려면 조건을 다 채운 상자가 책에 이만큼은 있어야 한다. 놀람·물음으로 끝나는 상자는
+# 속말일 수 있어 근거가 되지 못한다
+_CAPTION_BOOK_BOXES = 2
+_CAPTION_EXCLAIM = re.compile(r"[!?！？]\s*$")
+_CAPTION_RULE = 5          # 네모 상자를 가리는 규칙의 번호 — 규칙을 고치면 올려, 저장해 둔 옛 판정을 다시 재게 한다
 _COMMON_BANDWIDTH = 0.04   # 가장 흔한 굵기를 찾을 때 로그 굵기마다 씌우는 가우스 띠 폭
 # 보통 대사의 굵기로 볼 수 있는 범위 — 책마다 가장 흔한 굵기는 0.10~0.15에 모인다. 외침이 대부분인 짧은 화처럼 굵은 글씨
 # 무리가 가장 흔한 책은 가장 흔한 굵기가 위쪽 끝을 넘는다 — 그때는 이 범위 안에서 가장 흔한 굵기를 보통 대사 굵기로 본다
@@ -1601,7 +1605,7 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
                 "없음" if bold_rule is None
                 else f"가장 흔한 굵기 {bold_rule.common:.4f}, 기준 글자 크기 {bold_rule.size:.0f}")
     if not narration_as_standard:
-        _caption_boxes_in_narration(target_pages, input_dir, captions)
+        _caption_boxes_in_narration(target_pages, input_dir, captions, _book_has_captions(book_pages, captions))
     judged = [(element, _exact(element.font_size)) for page in target_pages for element in page.text_elements()]
     _match_visible_size(target_pages, elements)
     matched = [_exact(element.font_size) for element, _ in judged]
@@ -1643,11 +1647,22 @@ def _match_line_pieces(pages):
                         setattr(text, name, getattr(lead, name))
 
 
-def _caption_boxes_in_narration(pages, input_dir, captions=None):
+def _book_has_captions(book_pages, captions):
+    """책에 조건을 다 채운 네모 해설 상자가 _CAPTION_BOOK_BOXES곳 이상 있는가."""
+    keys = {_key(page.source_page, bubble.text_element) for page in book_pages for bubble in page.speech_bubbles}
+    sure = sum(1 for key, item in (captions or {}).items()
+               if key in keys and isinstance(item, list) and len(item) == 3 and item[1] == CAPTION_SURE)
+    return sure >= _CAPTION_BOOK_BOXES
+
+
+def _caption_boxes_in_narration(pages, input_dir, captions=None, in_book=False):
     """꼬리 없는 네모 해설 상자에 든 보통체 대사를 해설 글꼴로 쓴다. 조건을 다 채운 상자를 해설 글꼴로 쓰는 쪽에서는 이어 붙었거나
     테두리가 거친 상자의 보통체와, 홀로 손글씨로 판정된 짧은 상자도 맞춘다. 속말 상자가 있는 쪽(굵거나 꾸민 글씨의 네모 상자가
     _CAPTION_VOICE로 끝난다)은 모양 모델이 명조로 본 상자가 없으면 그대로 둔다 — 이어지는 속말이 명조와 굵은 고딕으로 갈린다.
-    바꾼 수를 돌려준다."""
+    책에 해설 상자가 있으면(in_book) 조건을 다 채운 상자가 없는 쪽도 세로글이 든 각진 상자(CAPTION_SQUARE)를 근거로 맞춘다 — 이어지는
+    쪽끼리 해설 글꼴이 갈리지 않게 한다. 이때는 굵거나 꾸민 글씨의 상자가 보통체 상자보다 적어야 한다 — 굵은 상자가 많은 쪽은
+    보통체만 바꾸면 한 쪽 안에서 갈린다. 기운 상자(CAPTION_TILTED)의 보통체는 근거로 세지 않고, 해설 글꼴로 맞추는 쪽에서만 함께
+    맞춘다. 바꾼 수를 돌려준다."""
     changed = 0
     for page in pages:
         candidates = [b for b in page.speech_bubbles
@@ -1660,12 +1675,11 @@ def _caption_boxes_in_narration(pages, input_dir, captions=None):
         tried = False
         # 시작 뒤 원고가 바뀌었을 수 있다. 유효한 캡션이 있는 쪽만 압축 데이터 지문으로 재확인한다.
         checked, digest = False, None
-        voices = [b for b in page.speech_bubbles
+        styled = [b for b in page.speech_bubbles
                   if b.text_element.font_style not in ("standard", "narration", "handwriting")
-                  and (b.text_element.translated_text or "").strip()
-                  and _CAPTION_VOICE.search(b.text_element.original_text or "")]
-        voice_ids, voiced = {id(b) for b in voices}, False
-        for bubble in candidates + voices:
+                  and (b.text_element.translated_text or "").strip()]
+        styled_ids, voiced, heavy, tilted = {id(b) for b in styled}, 0, 0, []
+        for bubble in candidates + styled:
             item = (captions or {}).get(_key(page.source_page, bubble.text_element))
             cached = (isinstance(item, list) and len(item) == 3 and item[0] == _caption_key(bubble)
                       and type(item[1]) is int and item[2])
@@ -1687,16 +1701,23 @@ def _caption_boxes_in_narration(pages, input_dir, captions=None):
                 if boxed is None:
                     continue
                 level = boxed[id(bubble.text_element)]
-            if id(bubble) in voice_ids:
-                voiced |= level == 2
+            if level == CAPTION_TILTED:
+                tilted.append(bubble.text_element)
+            elif id(bubble) in styled_ids:
+                heavy += bool(level)
+                if _CAPTION_VOICE.search(bubble.text_element.original_text or ""):
+                    voiced = max(voiced, 2 if level == CAPTION_SURE else int(bool(level)))
             elif level:
                 levels.setdefault(bubble.text_element.font_style == "handwriting", []).append((level, bubble.text_element))
         plain, odd = levels.get(False, []), levels.get(True, [])
-        if not any(level == 2 for level, _ in plain):
+        sure = any(level == CAPTION_SURE for level, _ in plain)
+        if not sure and not (in_book and heavy < len(plain) and any(
+                level == CAPTION_SQUARE and not _CAPTION_EXCLAIM.search(element.original_text or "")
+                for level, element in plain)):
             continue
-        if voiced and not any(element.font_style == "narration" for _, element in plain):
+        if voiced >= (2 if sure else 1) and not any(element.font_style == "narration" for _, element in plain):
             continue
-        for _, element in plain:
+        for element in [e for _, e in plain] + tilted:
             if element.font_style == "standard":
                 element.font_style = "narration"
                 changed += 1

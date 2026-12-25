@@ -1239,8 +1239,46 @@ def _join_freeform_lines(element, plan, geometry, occupied, img_size, page_gray,
             best = rank, trial
     if best:
         return replace(plan, line_join=(plan, best[1])), geometry
+    whole = _whole_words_beside(element, plan, geometry, occupied, img_size, page_gray, neighbors, bubbles)
+    return (whole or plan), geometry
 
-    return plan, geometry
+
+_BESIDE_MAX_EM = 2.0  # 갈린 낱말을 붙이려고 지금 덩어리보다 더 넓힐 수 있는 폭 (글자 크기의 배)
+
+
+def _whole_words_beside(element, plan, geometry, occupied, img_size, page_gray, neighbors, bubbles):
+    """정한 폭에 막혀 갈린 낱말을, 글자 크기를 그대로 두고 옆으로 더 넓혀 붙인 계획 — 그럴 자리가 없으면 None.
+
+    낱말 가운데의 줄 경계만 없애고, 지금 덩어리보다 글자 크기의 _BESIDE_MAX_EM배 넘게 넓어지면 쓰지 않는다. 칸 테두리와
+    다른 글·말풍선에 닿지 않고, 새로 덮는 곳이 원래 바탕과 같거나 지금 자리보다 그림을 더 덮지 않을 때만 쓴다."""
+    source = element.translated_text or ""
+    if page_gray is None or plan.angle or not count_midword_breaks(source, plan.text):
+        return None
+    rows, offset = [], 0
+    for line in plan.text.split("\n"):
+        offset += offset < len(source) and source[offset] == " "
+        if rows and offset and source[offset - 1] != " ":
+            rows[-1] += line
+        else:
+            rows.append(line)
+        offset += len(line)
+    text = "\n".join(rows)
+    if not is_layout_equivalent(source, text) or count_midword_breaks(source, text):
+        return None
+    size = plan.font_size
+    trial = place_freeform_plan(element, geometry, text, size, False, plan.font_path, plan.style, occupied, img_size)
+    box, now, rect = element.text_box, _block_rect(plan), _block_rect(trial)
+    if (rect[2] - rect[0]) - (now[2] - now[0]) > _BESIDE_MAX_EM * size:
+        return None
+    left, right = box[0] - rect[0], rect[2] - box[2]
+    clear = _horizontal_clearance(page_gray, box, int(max(left, right, 0)) + _CLEAR_MARGIN_PX + 1,
+                                  dark_background=_on_dark_background(page_gray, box))
+    if left > clear[0] - _CLEAR_MARGIN_PX or right > clear[1] - _CLEAR_MARGIN_PX:
+        return None
+    if (_block_clash(box, rect, occupied, neighbors, bubbles, img_size, _CLEAR_MARGIN_PX, size)
+            or _art_share(page_gray, rect, box, size) > max(_ART_CLEAN, _art_share(page_gray, now, box, size))):
+        return None
+    return trial
 
 
 def is_column_box(box):

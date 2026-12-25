@@ -361,16 +361,33 @@ _RULED_BAND = 4
 _RULED_DARK = 0.5
 # 쪽 끝에 잘린 상자는 잘린 변에 테두리 선이 없다 — 쪽의 끝도 테두리 선으로 보고, 쪽 둘레에 이 폭의 어두운 띠를 두른 그림에서 잰다
 _PAGE_RIM = 12
+# 조건을 다 채우지 못한 네모 상자에는 간판·이름표·표와 모서리가 둥근 대화창이 섞인다 — 원문이 세로글이고 모서리가 각진 상자만
+# 해설 상자로 볼 근거로 삼는다 (CAPTION_SQUARE). 글 상자의 가로가 세로의 _ACROSS_ASPECT배를 넘으면 가로글이다. 모서리는 네 변의
+# 가운데 토막을 곧은 선으로 이어 만나는 자리에서 안쪽 흰 바탕까지의 거리로 재고, 네 곳 모두 _ROUND_GAP px 이상 떨어져 있으면
+# 둥근 상자다 — 옆 상자와 이어 붙은 상자도 이어지지 않은 쪽의 모서리는 각지다. 1px보다 잘게 재려고 _CORNER_ZOOM배로 키운다
+_ACROSS_ASPECT = 1.3
+_ROUND_GAP = 1.0
+_CORNER_ZOOM = 4
+_CORNER_PAD = 8
+# 손으로 그어 네 변이 조금 기울거나 휜 네모 상자 — 흰 영역의 볼록 껍질이 꼭짓점 넷이고, 기울인 최소 사각형을 _TILTED_FILL 이상
+# 채우며, 테두리의 _TILTED_STRAIGHT 이상이 가로·세로에서 _TILTED_LEAN(기울기) 안쪽이고, _OUTLINE_LINE 이상에 어두운 선이 붙은 것.
+# 말풍선 상자가 글보다 짧게 잡힌 것도 있어 글 상자까지 합친 자리에서 _TILTED_PAD 바깥까지 본다
+_TILTED_FILL = 0.9
+_TILTED_STRAIGHT = 0.98
+_TILTED_LEAN = 0.12
+_TILTED_PAD = 40
+CAPTION_ROUGH, CAPTION_SURE, CAPTION_SQUARE, CAPTION_TILTED = 1, 2, 3, 4
 
 
 def caption_boxes(gray, bubble_boxes, text_boxes):
-    """쪽의 말풍선마다 네모 해설 상자인가 (gray: 원본 흑백 쪽) — [2: 조건을 다 채운 상자(is_caption_box), 1: 이어 붙었거나 테두리가
-    조금 거친 상자, 바탕이 희지 않거나 글자로 가득 찬 상자, 0: 아님]. 1은 2가 있는 쪽에서만 찾는다 — 한 쪽의 해설 상자가 서로
-    다른 글꼴로 갈리지 않게 맞추는 데 쓴다."""
+    """쪽의 말풍선마다 네모 해설 상자인가 (gray: 원본 흑백 쪽) — [CAPTION_SURE: 조건을 다 채운 상자(is_caption_box), CAPTION_SQUARE ·
+    CAPTION_ROUGH: 이어 붙었거나 테두리가 조금 거친 상자, 바탕이 희지 않거나 글자로 가득 찬 상자, 0: 아님]. CAPTION_SQUARE는 그 가운데
+    세로글이 든 각진 상자로, 책의 다른 쪽에 해설 상자가 있으면 이 쪽의 근거로도 쓴다. CAPTION_TILTED: 세로글이 든 기운 네모 상자로,
+    근거로는 쓰지 않고 다른 상자를 따라가기만 한다. 해설 상자가 서로 다른 글꼴로 갈리지 않게 맞추는 데 쓴다."""
     gray = cv2.copyMakeBorder(gray, _PAGE_RIM, _PAGE_RIM, _PAGE_RIM, _PAGE_RIM, cv2.BORDER_CONSTANT, value=0)
     bubble_boxes, text_boxes = ([[v + _PAGE_RIM for v in box[:4]] for box in boxes] for boxes in (bubble_boxes, text_boxes))
-    found = [2 if is_caption_box(gray, box, text) else 0 for box, text in zip(bubble_boxes, text_boxes)]
-    if not any(found) or all(found):
+    found = [CAPTION_SURE if is_caption_box(gray, box, text) else 0 for box, text in zip(bubble_boxes, text_boxes)]
+    if all(found):
         return found
     h, w = gray.shape
     near = np.zeros((h, w), dtype=np.uint8)
@@ -397,9 +414,88 @@ def caption_boxes(gray, bubble_boxes, text_boxes):
                 continue
             if _is_outlined(gray, labels, label, [bubble_boxes[i] for i in members], [text_boxes[i] for i in members]):
                 for i in left.intersection(members):
-                    found[i] = 1
+                    found[i] = CAPTION_ROUGH
             left.difference_update(members)
-    return [caption or int(_is_ruled_box(gray, box, text)) for caption, box, text in zip(found, bubble_boxes, text_boxes)]
+    for i, (box, text) in enumerate(zip(bubble_boxes, text_boxes)):
+        if found[i] == CAPTION_SURE:
+            continue
+        across = text[2] - text[0] > _ACROSS_ASPECT * (text[3] - text[1])
+        if found[i] or _is_ruled_box(gray, box, text):
+            found[i] = CAPTION_ROUGH if across or _is_rounded(gray, box, text) else CAPTION_SQUARE
+        elif not across and _is_tilted_box(gray, box, text):
+            found[i] = CAPTION_TILTED
+    return found
+
+
+def _is_tilted_box(gray, bubble_box, text_box):
+    """네 변이 조금 기울거나 휜 네모 상자인가 — 흰 영역의 테두리만 본다."""
+    h, w = gray.shape
+    joined = [pick(a, b) for pick, a, b in zip((min, min, max, max), bubble_box, text_box)]
+    x1, y1, x2, y2 = _padded(joined, _TILTED_PAD, w, h)
+    tx1, ty1, tx2, ty2 = _padded(text_box, 0, w, h)
+    crop = gray[y1:y2, x1:x2]
+    labels = cv2.connectedComponents((crop >= INNER_WHITE).astype(np.uint8), connectivity=4)[1]
+    inside = labels[ty1 - y1:ty2 - y1, tx1 - x1:tx2 - x1]
+    inside = inside[inside > 0]
+    if not inside.size:
+        return False
+    region = (labels == np.bincount(inside).argmax()).astype(np.uint8)
+    if region[0].any() or region[-1].any() or region[:, 0].any() or region[:, -1].any():
+        return False
+    contour = max(cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)[0], key=cv2.contourArea)
+    rect_w, rect_h = cv2.minAreaRect(contour)[1]
+    if cv2.contourArea(contour) < _TILTED_FILL * max(1.0, rect_w * rect_h):
+        return False
+    hull = cv2.convexHull(contour)
+    if len(cv2.approxPolyDP(hull, 0.03 * cv2.arcLength(contour, True), True)) != 4:
+        return False
+    points = cv2.approxPolyDP(contour, 3, True)[:, 0].astype(np.float64)
+    steps = np.abs(np.roll(points, -1, axis=0) - points)
+    lengths = np.hypot(steps[:, 0], steps[:, 1])
+    if lengths[steps.min(axis=1) <= _TILTED_LEAN * lengths + 2.5].sum() < _TILTED_STRAIGHT * max(1.0, lengths.sum()):
+        return False
+    lined = cv2.dilate((crop < _CAPTION_LINE).astype(np.uint8), np.ones((7, 7), np.uint8))
+    rim = contour[:, 0]
+    return float(lined[rim[:, 1], rim[:, 0]].mean()) >= _OUTLINE_LINE
+
+
+def _straight(at, edge):
+    """변의 자리마다 잰 끝(edge)에 곧은 선을 맞춘다 — 다른 선이 끼어 튀는 자리는 빼고 다시 맞춘다."""
+    line = np.polyfit(at, edge, 1)
+    off = np.abs(np.polyval(line, at) - edge)
+    near = off <= max(2.0, 2.0 * float(np.median(off)))
+    return np.polyfit(at[near], edge[near], 1) if near.sum() > 5 else line
+
+
+def _is_rounded(gray, bubble_box, text_box):
+    """네모 상자의 네 모서리가 모두 둥글거나 깎였는가 — 잴 수 없으면 둥근 것으로 본다."""
+    x1, y1, x2, y2 = _padded(bubble_box, _CORNER_PAD, gray.shape[1], gray.shape[0])
+    crop = cv2.resize(gray[y1:y2, x1:x2], None, fx=_CORNER_ZOOM, fy=_CORNER_ZOOM, interpolation=cv2.INTER_CUBIC)
+    labels = cv2.connectedComponents((crop >= INNER_WHITE).astype(np.uint8), connectivity=4)[1]
+    tx1, ty1, tx2, ty2 = (max(0, int((v - o) * _CORNER_ZOOM)) for v, o in zip(text_box, (x1, y1, x1, y1)))
+    inside = labels[ty1:ty2, tx1:tx2]
+    inside = inside[inside > 0]
+    if not inside.size:
+        return True
+    paper = labels == np.bincount(inside).argmax()
+    h, w = paper.shape
+    rows, columns = np.arange(h // 4, 3 * h // 4), np.arange(w // 4, 3 * w // 4)
+    rows, columns = rows[paper[rows].any(axis=1)], columns[paper[:, columns].any(axis=0)]
+    if len(rows) < 8 or len(columns) < 8:
+        return True
+    left, right = _straight(rows, paper[rows].argmax(axis=1)), _straight(rows, w - 1 - paper[rows][:, ::-1].argmax(axis=1))
+    top = _straight(columns, paper[:, columns].argmax(axis=0))
+    bottom = _straight(columns, h - 1 - paper[:, columns][::-1].argmax(axis=0))
+    reach = int(np.ceil(_ROUND_GAP * _CORNER_ZOOM))
+    for side, step_x in ((left, 1), (right, -1)):
+        for edge, step_y in ((top, 1), (bottom, -1)):
+            y = (edge[0] * side[1] + edge[1]) / (1.0 - edge[0] * side[0])
+            x = side[0] * y + side[1]
+            for k in range(reach):
+                px, py = int(round(x + step_x * k)), int(round(y + step_y * k))
+                if 0 <= px < w and 0 <= py < h and paper[py, px]:
+                    return False
+    return True
 
 
 def _is_ruled_box(gray, bubble_box, text_box):
