@@ -461,6 +461,10 @@ _SHEET_SIZE = 14, 0.3    # 종이를 두른 상자의 상한 (글 상자 넓이�
 _SHEET_FLOOR = 0.9       # 종이 안에 넣으려고 줄이는 한도 ÷ 지금 크기
 _SHEET_HOLD = 0.85       # 원고 글자가 이 비율 이상 안에 있어야 그 글이 놓인 종이로 본다
 _SHEET_LEFT = 0.01       # 옮긴 글이 원고 글보다 더 나가 있어도 되는 몫
+_SCENE_SIDES = 2         # 칸 선에 이만큼의 변이 닿은 바탕은 종이가 아니라 칸의 빈 배경으로 본다
+_SCENE_NEAR = 0.008      # 칸 선에 닿은 것으로 볼 거리 ÷ 쪽의 긴 변
+_SCENE_TOUCH = 0.1       # 칸의 빈 배경에 얹은 글이 옆 그림에 살짝 닿은 것으로 볼 몫의 한도
+_SCENE_REACH = 1.0       # 살짝 닿은 글을 옮기는 한도 ÷ 지금 글자 크기
 
 
 def _source_strokes(erased, home, bubble):
@@ -499,6 +503,16 @@ def _bubble_shapes(bubble, gray):
             return window, inside, lined
         lined = wider
     return window, inside, inside
+
+
+def _is_scene(sheet, element, panels, bubbles):
+    """닫힌 바탕(sheet)이 종이가 아니라 칸의 빈 배경인가 — 말풍선이 아니면서 칸 선에 두 변 이상 닿아 있다."""
+    if not panels or any(2 * sheet[max(0, int(v)):max(0, round(t)), max(0, int(u)):max(0, round(s))].sum() > sheet.sum()
+                         for u, v, s, t in (bubble.bubble_box[:4] for bubble in bubbles)):
+        return False
+    left, top, width, height = cv2.boundingRect(sheet)
+    sides = zip((left, top, left + width, top + height), panels[panel_of(element.text_box, panels)].box)
+    return sum(abs(a - b) <= _SCENE_NEAR * max(sheet.shape) for a, b in sides) >= _SCENE_SIDES
 
 
 def _own_sheet(element, original, ground, gray):
@@ -679,11 +693,15 @@ def _back_inside(ground, gray, report, i, old, others, first=False):
     floor = max(config.MIN_READABLE_TEXT_SIZE, round(ratio * (element.judged_size or element.font_size)))
     reach = max(2, round(_SPILL_REACH * plan.font_size))
     moored = (area[ys, xs] > beyond[ys, xs] if first else area[ys, xs]).mean() < _SPILL_SHARE
+    slight = False
     if moored:
         # 원고 글보다 더 종이에서 벗어났으면 종이 안으로 옮긴다 — 세로글을 가로로 눕히며 늘어난 폭의 절반까지는 옮겨도 된다
         own = None if first else _own_sheet(element, page.image_rgb, ground, gray)
-        if own is None or np.mean(own[0][ys, xs] == 0) < max(_SPILL_SHARE, own[1]):
+        stray = 0.0 if own is None else np.mean(own[0][ys, xs] == 0)
+        if own is None or stray < max(_SPILL_SHARE, own[1]):
             return None
+        slight = (stray < _SCENE_TOUCH and not area[ys, xs].any()
+                  and _is_scene(own[0], element, panels, page.speech_bubbles))
         area |= 1 - own[0]
         floor = min(plan.font_size, max(config.MIN_READABLE_TEXT_SIZE, int(np.ceil(_SHEET_FLOOR * plan.font_size))))
         reach = max(reach, round((old.ink_bbox[2] - old.ink_bbox[0]) / 2))
@@ -691,6 +709,11 @@ def _back_inside(ground, gray, report, i, old, others, first=False):
     drawing = gray > _SPILL_GROUND[1] if light else gray < 100
     gap = 2 * max(2, round(_SPILL_GAP * element.font_size)) + 1
     new = _pull_in(old, cv2.dilate(area, np.ones((gap, gap), np.uint8)), drawing, others, floor, reach)
+    if slight and new is not None:
+        # 칸의 빈 배경에 얹은 글은 옆 그림에 살짝 닿아도 된다 — 원고 자리에서 글자 하나보다 멀어지면서까지 피하지 않는다
+        (x, y, r, b), (u, v, s, t) = old.ink_bbox, new.ink_bbox
+        if np.hypot(u + s - x - r, v + t - y - b) > 2 * _SCENE_REACH * plan.font_size:
+            return None
     if moored and new is not None:
         # 옮겨도 원고 글보다 더 나가 있거나, 원고 글이 있던 자리와 가로·세로 모두 절반 넘게 겹치지 않으면 옮기지 않는다
         ys, xs = np.nonzero(alpha_mask(new))
