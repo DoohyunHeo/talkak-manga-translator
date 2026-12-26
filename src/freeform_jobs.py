@@ -41,8 +41,8 @@ def _title_rim(style, font_size, dialogue_px):
 # 차가 _BARE_CONTRAST에 못 미치는 화소가 _BARE_CLASH_SHARE 넘으면 테두리를 그대로 둔다. 같은 칸에서 한 글씨로 쓴 무리(같은
 # 글꼴·글자색, 원문 크기가 비슷한 글끼리 이어진 것)는 함께 정한다 — 모두 읽히는 바탕이고 테두리 없이 쓴 것으로 재진 글이 절반을 넘고 원문
 # 테두리나 외곽선이 재진 글이 없을 때만 무리 전체를 테두리 없이 (재기는 조각마다 흔들려 같은 글씨가 테두리 있는 글과 없는
-# 글로 갈린다). 지운 바탕과 견줘 흰 글자로 확인된 글(look["white"])은 원문도 그 바탕에서 테두리 없이 읽혔으므로 밝기 차
-# 조건을 _BARE_WHITE_CONTRAST · _BARE_WHITE_CLASH_SHARE로 낮춘다
+# 글로 갈린다). 지운 바탕과 견줘 흰 글자로 확인된 글(look["white"], look["flat_white"])은 원문도 그 바탕에서 테두리 없이 읽혔으므로
+# 밝기 차 조건을 _BARE_WHITE_CONTRAST · _BARE_WHITE_CLASH_SHARE로 낮춘다
 _BARE_BLUR_RATIO = 0.25
 _BARE_BLUR_MAX = 8   # 흐리는 폭의 상한 px — 큰 글자에서도 지운 자리에 남은 얼룩이 흰 바탕과 섞여 사라지지 않게
 _BARE_CONTRAST = 35.0
@@ -60,7 +60,8 @@ def _bare_ground(img_pil, element, style):
         return False
     reach = 2 * min(_BARE_BLUR_MAX, max(1, int(round(_BARE_BLUR_RATIO * float(element.font_size or 0))))) + 1
     ground = cv2.blur(np.asarray(img_pil.crop((x1, y1, x2, y2)).convert("L")), (reach, reach)) / 2.55
-    white = (element.look or {}).get("white")
+    look = element.look or {}
+    white = look.get("white") or look.get("flat_white")
     contrast, share = (_BARE_WHITE_CONTRAST, _BARE_WHITE_CLASH_SHARE) if white else (_BARE_CONTRAST, _BARE_CLASH_SHARE)
     return float((np.abs(ground - color_lightness(style.color)) < contrast).mean()) <= share
 
@@ -81,7 +82,8 @@ def _as_judged(element):
 
 def settle_bare_rims(img_pil, page_data):
     """테두리 없이 그릴 말풍선 밖 글에 표시한다 (look["rimless"]). 흰 글자로 확인된 글이 든 무리의 흰 글은 모두 그 원문
-    획 폭(look["white"]의 stroke_em, 여럿이면 가운데 값)을 함께 쓴다 — 한 글씨의 굵기가 글마다 갈리지 않게. 무리는 번역
+    획 폭(look["white"]의 stroke_em, 여럿이면 가운데 값)을 함께 쓴다 — 한 글씨의 굵기가 글마다 갈리지 않게. 고른 바탕의 흰 글
+    (look["flat_white"]가 획 폭)은 테두리 없이 그릴 때만 그 획 폭을 쓴다. 무리는 번역
     고치기에서 글씨체를 바꾼 글도 바꾸기 전 글씨체로 묶는다 — 한 글을 고쳐도 그 글의 테두리와 이웃 글의 굵기는 그대로다."""
     texts = page_data.freeform_texts
     for text in texts:
@@ -115,11 +117,13 @@ def settle_bare_rims(img_pil, page_data):
                                                    and same_size_px(texts[i], texts[j])))
     grouped = {i for group in groups for i in group}
     for group in groups + [[i] for i in bare - grouped]:
-        if (2 * len(bare.intersection(group)) > len(group) and not rimmed.intersection(group)
-                and all(_bare_ground(img_pil, texts[i], styles[i]) for i in group)):
-            for i in group:
-                texts[i].look = {**(texts[i].look or {}), "rimless": True}
-        strokes = [texts[i].look["white"]["stroke_em"] for i in group if (texts[i].look or {}).get("white")]
+        rimless = (2 * len(bare.intersection(group)) > len(group) and not rimmed.intersection(group)
+                   and all(_bare_ground(img_pil, texts[i], styles[i]) for i in group))
+        for i in group if rimless else ():
+            texts[i].look = {**(texts[i].look or {}), "rimless": True}
+        looks = [texts[i].look or {} for i in group]
+        strokes = [look["white"]["stroke_em"] for look in looks if look.get("white")]
+        strokes += [look["flat_white"] for look in looks if rimless and look.get("flat_white")]
         for i in group if strokes else ():
             if min(styles[i].color[:3]) >= _WHITE_FILL:
                 look = texts[i].look or {}

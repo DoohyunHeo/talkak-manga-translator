@@ -556,6 +556,49 @@ def read_white_text(orig_rgb, erased_rgb, glyph_mask, font_size):
             "surround": tuple(int(v) for v in np.median(orig_rgb[ring], axis=0)) if ring.any() else None}
 
 
+# 고른 바탕에 쓴 흰 글 — 글자 자리의 지운 그림이 밝기(L) _FLAT_SPREAD 안으로 고르고 먹칠도 흰 종이도 아니면(_FLAT_LIGHTNESS), 원문에서
+# 바탕과 다른 것은 글자뿐이다. 테두리를 두른 글자는 흰 띠 안에 다른 색 획이 갇히거나 어두운 획이 덩어리로 남지만, 흰 글자는 둘레의
+# 얇은 번짐만 남는다. 흰 띠에 갇힌 어두운 화소, 흰 띠에 갇힌 다른 색 덩어리, 띠 밖의 어두운 덩어리가 저마다 흰 획의
+# _FLAT_OTHER_SHARE배 이하일 때만 흰 글자로 본다
+_FLAT_SPREAD = 12.0
+_FLAT_LIGHTNESS = (30.0, 75.0)
+_FLAT_WHITE = 75.0
+_FLAT_STEP = 10.0                # 바탕과 밝기가 이만큼 다르면 바탕이 아니다
+_FLAT_MIN_WHITE = 0.35           # 흰 획의 넓이 ÷ 글자 크기²
+_FLAT_OTHER_SHARE = 0.15
+
+
+def read_flat_white(orig_rgb, erased_rgb, glyph_mask, font_size):
+    """고른 회색·색 바탕에 테두리 없이 쓴 흰 글이면 획 폭 ÷ 글자 크기, 아니면 None."""
+    if not glyph_mask.any() or not font_size:
+        return None
+    region = cv2.dilate(glyph_mask.astype(np.uint8), _ellipse(5)) > 0
+    back = _lab_planes(cv2.blur(erased_rgb, (5, 5)))[0]
+    low, middle, high = np.percentile(back[region], (5, 50, 95))
+    if high - low > _FLAT_SPREAD or not _FLAT_LIGHTNESS[0] <= middle <= _FLAT_LIGHTNESS[1]:
+        return None
+    L, a, b = _lab_planes(orig_rgb)
+    white = region & (L >= _FLAT_WHITE) & (np.hypot(a, b) < _TINT_RIM_FILL_CHROMA) & (L - back >= _WHITE_LIFT)
+    count, parts, stats, _ = cv2.connectedComponentsWithStats(white.astype(np.uint8), connectivity=8)
+    white = np.isin(parts, [i for i in range(1, count) if stats[i, 2:4].max() >= _RINGED_MIN_SIDE * font_size])
+    area = int(white.sum())
+    if area < _FLAT_MIN_WHITE * font_size ** 2:
+        return None
+    _, spaces = cv2.connectedComponents((~white).astype(np.uint8), connectivity=4)
+    held = ~white & ~np.isin(spaces, np.unique(np.concatenate([spaces[0], spaces[-1], spaces[:, 0], spaces[:, -1]])))
+    around = cv2.dilate(region.astype(np.uint8), _ellipse(5)) > 0
+    dark = ~white & around & (back - L >= _FLAT_STEP)
+
+    def solid(mask):
+        return int(cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)).sum())
+
+    other = max(int((dark & held).sum()), solid(held & (np.abs(L - back) >= _FLAT_STEP)), solid(dark & ~held))
+    if other > _FLAT_OTHER_SHARE * area:
+        return None
+    edge = area - int(cv2.erode(white.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))).sum())
+    return round(2.0 * area / max(1, edge) / float(font_size), 4)   # read_white_text의 stroke_em과 같은 셈
+
+
 # 톤·그림 위에 어두운 외곽선이나 번진 그림자를 두른 흰 글 — 흰 획의 바깥 띠가 지운 그림보다 어두운 몫이 _RINGED_MIN_DARK 이상이고
 # 흰 획에 갇힌 어두운 곳이 _RINGED_MAX_HELD배 이하일 때만 본다. 흰 테두리를 두른 검은 글자는 띠의 바깥이 바탕과 같거나 검은 획이 갇힌다
 _RINGED_LIGHT = 200              # 흰 획의 최소 밝기

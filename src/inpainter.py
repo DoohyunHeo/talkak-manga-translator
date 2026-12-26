@@ -16,7 +16,7 @@ from src.data_models import PageData
 from src.freeform_frame import find_frame
 from src.font_attributes import (
     distinct_tints, is_grayscale as _is_grayscale,
-    measure_text_look, measure_text_tint, measure_tint_rim, read_rim, read_ringed_white, read_white_text,
+    measure_text_look, measure_text_tint, measure_tint_rim, read_flat_white, read_rim, read_ringed_white, read_white_text,
     rim_window_px, text_rows,
 )
 
@@ -2752,14 +2752,18 @@ def _rim_crops(original, erased, box, glyph, font_size):
 
 def _measure_bubble_rims(all_page_data, inpainted_pages, bubble_jobs):
     """흰 종이·먹칠이 아닌 바탕의 말풍선 글마다 검은 글자에 두른 흰 테두리의 폭을 지운 그림을 바탕 삼아 재서
-    look["rim_px"]·["rim_polarity"]에 붙인다. 테두리 없이 쓴 것이 확인된 글자 극성은 look["bare"]에 붙인다."""
+    look["rim_px"]·["rim_polarity"]에 붙인다. 테두리 없이 쓴 것이 확인된 글자 극성은 look["bare"]에 붙인다. 고른 바탕에 쓴 흰 글은
+    글자색을 흰색으로 정한다 (_settle_flat_white)."""
     for page_idx, entries, glyphs in bubble_jobs:
         original, erased = all_page_data[page_idx].image_rgb, inpainted_pages[page_idx]
         for (element, box), glyph in zip(entries, glyphs):
             look = element.look
-            if glyph is None or not look or look.get("basis") == "plain" or look.get("polarity") == "light":
+            if glyph is None or not look or look.get("basis") == "plain":
                 continue
-            rim, bare = read_rim(*_rim_crops(original, erased, box, glyph, _source_size(element)), _source_size(element))
+            crops = _rim_crops(original, erased, box, glyph, _source_size(element))
+            if _settle_flat_white(look, *crops, _source_size(element)) or look.get("polarity") == "light":
+                continue
+            rim, bare = read_rim(*crops, _source_size(element))
             if rim is not None and rim[1] == "dark":
                 look["rim_px"], look["rim_polarity"] = rim
             if bare:
@@ -2789,6 +2793,20 @@ def _measure_row_looks(original, erased, element, box, glyph):
         element.look["row_looks"] = looks
 
 
+def _settle_flat_white(look, source, ground, mask, size):
+    """글자색을 모르거나 짐작만 한 글이 고른 바탕에 쓴 흰 글이면 글자색을 흰색으로 정한다. 정했는지를 돌려준다."""
+    if (look.get("basis") not in (None, "ink") or look.get("polarity") == "dark"
+            or look.get("tint") or look.get("rim_tint")):
+        return False
+    stroke_em = read_flat_white(source, ground, mask, size)
+    if not stroke_em:
+        return False
+    look.update(polarity="light", basis="erased", bare=("light",), flat_white=stroke_em)
+    for key in ("rim_px", "rim_polarity"):
+        look.pop(key, None)
+    return True
+
+
 def _measure_plain_rim(look, source, ground, mask, size):
     """무채색 테두리, 테두리 없는 흰 글자, 어두운 띠를 두른 흰 글자를 글상자와 각 줄에서 같은 기준으로 잰다."""
     rim, bare = read_rim(source, ground, mask, size)
@@ -2806,6 +2824,8 @@ def _measure_plain_rim(look, source, ground, mask, size):
         white = read_ringed_white(source, ground, mask, size)
         if white:
             look.update(polarity="light", basis="erased", white=white)
+            return
+    _settle_flat_white(look, source, ground, mask, size)
 
 
 def _uniform_letter_color(source, ground, own):
