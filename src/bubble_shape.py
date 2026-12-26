@@ -76,9 +76,11 @@ def bubble_interior(gray, bubble_box, text_box, bridged=False):
     if inside.size == 0:
         return None
     region = labels == int(np.bincount(inside).argmax())  # 글자 자리에 가장 많이 걸친 흰 덩어리
-    _, rest = cv2.connectedComponents((~region).astype(np.uint8), connectivity=8)
-    edge = set(np.unique(np.concatenate([rest[0], rest[-1], rest[:, 0], rest[:, -1]]))) - {0}
-    region |= (rest > 0) & ~np.isin(rest, list(edge))  # 가장자리에 닿지 않는 조각은 구멍 — 메운다
+    count, rest = cv2.connectedComponents((~region).astype(np.uint8), connectivity=8)
+    hole = np.ones(count, bool)  # 가장자리에 닿지 않는 조각은 구멍 — 메운다
+    hole[0] = False
+    hole[np.concatenate([rest[0], rest[-1], rest[:, 0], rest[:, -1]])] = False
+    region |= hole[rest]
     if bridged and _shows_through(gray, bubble_box, region):
         # 속이 비치는 말풍선 — 테두리에서 안쪽 깊이 뻗은 가는 그림 선도 메운다 (글 줄이 그 선에서 끊긴 것으로 재지 않게).
         # 테두리를 따라 얕게 팬 홈은 그대로 둔다

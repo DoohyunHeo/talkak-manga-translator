@@ -446,6 +446,7 @@ def settle_outside_pop(ground, image, report, drawn, screen_groups, geometries):
 
 _SPILL_SHARE = 0.05      # 글자 화소 가운데 넘친 몫이 이 이상일 때만 다시 맞춘다 (원고의 획이 말풍선에 닿았는지도 이 몫으로 본다)
 _LINE_MAX = 8            # 말풍선을 두른 선으로 볼 굵기의 상한 (px)
+_SHAPE_MARGIN = 2 * _LINE_MAX  # 말풍선 모양과 두른 선을 담으려고 말풍선 상자 밖으로 더 보는 폭 (px)
 _ERASED_CHANGE = 40      # 원고와 지운 그림의 채널 차이가 이보다 크면 지워진 획
 _SPILL_FLOOR = 0.6       # 넘친 글을 줄이는 한도 ÷ 원문 글자 크기
 _SPILL_FLOOR_GROUND = 0.85  # 칸이나 말풍선은 넘지 않고 어두운 바탕 옆의 흰 곳에만 걸친 글의 한도
@@ -462,38 +463,42 @@ _SHEET_HOLD = 0.85       # 원고 글자가 이 비율 이상 안에 있어야 �
 _SHEET_LEFT = 0.01       # 옮긴 글이 원고 글보다 더 나가 있어도 되는 몫
 
 
-def _source_strokes(original, ground, home, bubble):
-    """원고의 글 상자(home) 안에서 지워진 획 — 말풍선 bubble의 대사가 지워진 자리는 뺀다. 지워진 획이 없으면 상자 전체."""
+def _source_strokes(erased, home, bubble):
+    """원고의 글 상자(home) 안에서 지워진 획(erased) — 말풍선 bubble의 대사가 지워진 자리는 뺀다. 지워진 획이 없으면 상자 전체."""
     top, left = home[0].start, home[1].start
-    strokes = np.zeros(ground[home].shape[:2], bool)
-    if original is not None and original.shape == ground.shape:
-        strokes = cv2.absdiff(original[home], ground[home]).max(axis=2) > _ERASED_CHANGE
-        u, v, s, t = (max(0, round(n)) for n in np.subtract(bubble.text_element.text_box[:4], (left, top, left, top)))
-        strokes[v:t, u:s] = False
+    u, v, s, t = (max(0, round(n)) for n in np.subtract(bubble.text_element.text_box[:4], (left, top, left, top)))
+    strokes = erased.copy()
+    strokes[v:t, u:s] = False
     return strokes if strokes.any() else ~strokes
 
 
 def _bubble_shapes(bubble, gray):
-    """쪽 크기의 (말풍선 안쪽, 안쪽에 두른 선을 더한 것). 흰 안쪽을 잴 수 없으면 둘 다 말풍선 상자에 꼭 맞는 타원이고, 끊긴 테두리로
-    흰 바탕이 새면 그 타원 안의 흰 안쪽이다. 선은 안쪽에서 한 화소씩 넓혀 어두운 동안만 더하고, 끝이 보이지 않는 검은 배경이면 더하지 않는다."""
+    """(쪽에서 말풍선 둘레를 잘라 낸 자리, 그 안에서 말풍선 안쪽, 안쪽에 두른 선을 더한 것). 흰 안쪽을 잴 수 없으면 둘 다 말풍선
+    상자에 꼭 맞는 타원이고, 끊긴 테두리로 흰 바탕이 새면 그 타원 안의 흰 안쪽이다. 선은 안쪽에서 한 화소씩 넓혀 어두운 동안만
+    더하고, 끝이 보이지 않는 검은 배경이면 더하지 않는다."""
     u, v, s, t = bubble.bubble_box[:4]
-    center = round((u + s) / 2), round((v + t) / 2)
-    oval = cv2.ellipse(np.zeros(gray.shape, np.uint8), center, (max(1, round((s - u) / 2)), max(1, round((t - v) / 2))), 0, 0, 360, 1, -1)
+    x, y = max(0, int(u) - _SHAPE_MARGIN), max(0, int(v) - _SHAPE_MARGIN)
+    window = np.s_[y:int(t) + _SHAPE_MARGIN, x:int(s) + _SHAPE_MARGIN]
+    gray_near = gray[window]
+    if not gray_near.size:  # 쪽 밖의 말풍선
+        return window, gray_near, gray_near
+    center = round((u + s) / 2) - x, round((v + t) / 2) - y
+    oval = cv2.ellipse(np.zeros(gray_near.shape, np.uint8), center, (max(1, round((s - u) / 2)), max(1, round((t - v) / 2))), 0, 0, 360, 1, -1)
     room = _bubble_interior(gray, bubble.bubble_box, bubble.text_element.text_box)
     if room is None:
-        return oval, oval
-    shape, left, top = (room[0] > 0).astype(np.uint8), room[1], room[2]
+        return window, oval, oval
+    shape, left, top = (room[0] > 0).astype(np.uint8), room[1] - x, room[2] - y
     inside = np.zeros_like(oval)
     inside[top:top + shape.shape[0], left:left + shape.shape[1]] = shape
     if shape[0].any() or shape[-1].any() or shape[:, 0].any() or shape[:, -1].any():
-        return inside & oval, inside & oval
+        return window, inside & oval, inside & oval
     lined = inside
     for _ in range(_LINE_MAX):
         wider = cv2.dilate(lined, np.ones((3, 3), np.uint8))
-        if np.median(gray[wider > lined]) >= 128:
-            return inside, lined
+        if np.median(gray_near[wider > lined]) >= 128:
+            return window, inside, lined
         lined = wider
-    return inside, inside
+    return window, inside, inside
 
 
 def _own_sheet(element, original, ground, gray):
@@ -508,9 +513,9 @@ def _own_sheet(element, original, ground, gray):
     strokes = cv2.absdiff(original[home], ground[home]).max(axis=2) > _ERASED_CHANGE
     if not strokes.any():
         return None
-    source = cv2.blur(cv2.cvtColor(original, cv2.COLOR_RGB2GRAY), (2, 2)).astype(np.int16)
-    paper = np.abs(source - int(np.median(gray[home]))) <= _SHEET_TONE
-    _, labels, stats, _ = cv2.connectedComponentsWithStats(paper.astype(np.uint8), connectivity=4)
+    source, tone = cv2.blur(cv2.cvtColor(original, cv2.COLOR_RGB2GRAY), (2, 2)), int(np.median(gray[home]))
+    paper = cv2.inRange(source, max(0, tone - _SHEET_TONE), min(255, tone + _SHEET_TONE))
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(paper, connectivity=4)
     counts = np.bincount(labels[home].ravel(), minlength=len(stats))
     counts[0] = 0
     at = int(counts.argmax())
@@ -519,7 +524,8 @@ def _own_sheet(element, original, ground, gray):
     if (counts[at] < _SHEET_FILL * strokes.size or min(u, v) <= 1 or u + w >= width - 1 or v + h >= height - 1
             or w * h > min(times * strokes.size, share * height * width)):
         return None
-    outlines, _ = cv2.findContours((labels == at).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    outlines, _ = cv2.findContours((labels[v:v + h, u:u + w] == at).astype(np.uint8), cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_NONE, offset=(int(u), int(v)))
     outline = max(outlines, key=cv2.contourArea)
     sheet = cv2.drawContours(np.zeros_like(gray), [outline], -1, 1, -1)
     held = sheet[home][strokes].mean()
@@ -547,19 +553,26 @@ def _off_limits(element, panels, bubbles, original, ground, gray, kept=()):
             area[v:t, u:s] = 0
     home = np.s_[top:bottom, left:right]
     area[home] = 0
+    erased = np.zeros((bottom - top, right - left), bool)
+    if original is not None and original.shape == ground.shape:
+        erased = cv2.absdiff(original[home], ground[home]).max(axis=2) > _ERASED_CHANGE
     for bubble in bubbles:
-        inside, lined = _bubble_shapes(bubble, gray)
-        strokes = _source_strokes(original, ground, home, bubble)
-        if inside[home][strokes].mean() < _SPILL_SHARE:
-            area |= lined
+        window, shape, lined = _bubble_shapes(bubble, gray)
+        inside = np.zeros_like(area)
+        inside[window] = shape
+        if inside[home][_source_strokes(erased, home, bubble)].mean() < _SPILL_SHARE:
+            area[window] |= lined
     whole = area.copy()
     for u, v, s, t in (box[:4] for box in kept):
         if not (u <= (x + r) / 2 <= s and v <= (y + b) / 2 <= t):
             whole[max(0, int(v)):max(0, round(t)), max(0, int(u)):max(0, round(s))] = 1
     dark, white = _SPILL_GROUND
     if np.mean(gray[home] < dark) >= 0.9:
-        _, blobs = cv2.connectedComponents((gray > white).astype(np.uint8))
-        whole[(blobs > 0) & ~np.isin(blobs, blobs[home])] = 1
+        count, blobs = cv2.connectedComponents((gray > white).astype(np.uint8))
+        apart = np.ones(count, np.uint8)
+        apart[0] = 0
+        apart[blobs[home]] = 0
+        whole |= apart[blobs]
     whole[home] = area[home]
     return area, whole
 

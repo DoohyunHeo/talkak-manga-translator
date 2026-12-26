@@ -633,19 +633,19 @@ def _fit_even_rows(old, plan, ctx, protected, gray, lift=False):
     reach = tall = round(plan.font_size * .32)
     if lift and old.ink_bbox:
         tall += max(0, (old.ink_bbox[3] - old.ink_bbox[1]) - (trial.ink_bbox[3] - trial.ink_bbox[1])) // 2
-    shifts = sorted(((x, y) for x in range(-reach, reach+1) for y in range(-tall, tall+1)),
-                    key=lambda p: p[0]**2 + p[1]**2)
     dark_ink = None
     # 자리마다 그림을 옮겨 검수하지 않고, 놓을 수 없는 자리의 지도를 한 번 만들어 글자 모양과 겹치는지만 본다.
     x1, y1, x2, y2 = trial.layer.getchannel("A").getbbox()
     ink = mask[y1:y2, x1:x2]
     left, top = trial.paste_x + x1 - reach, trial.paste_y + y1 - tall
     blocked = typeset_qa.blocked_map(ctx, (left, top, left + x2 - x1 + 2 * reach, top + y2 - y1 + 2 * tall), plan.font_size)
-    for shift in shifts:
-        x, y = shift[0] + reach, shift[1] + tall
+    overlap = cv2.matchTemplate(blocked.astype(np.uint8), ink.astype(np.uint8), cv2.TM_CCORR)
+    rows, cols = np.nonzero(overlap < .5)
+    for at in np.lexsort((rows, cols, (cols - reach) ** 2 + (rows - tall) ** 2)):  # 가까운 자리부터
+        x, y = int(cols[at]), int(rows[at])
         if (blocked[y:y + y2 - y1, x:x + x2 - x1] & ink).any():
             continue
-        placed = typeset_qa.moved(trial, shift)
+        placed = typeset_qa.moved(trial, (x - reach, y - tall))
         if touches(placed, ctx.occupied) or _protected_ink_changes(old, placed, protected):
             continue
         if dark_ink is None:  # 정수만큼 옮겨도 렌더링한 레이어 자체는 바뀌지 않는다.

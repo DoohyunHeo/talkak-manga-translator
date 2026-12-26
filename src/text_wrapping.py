@@ -1349,7 +1349,11 @@ def adds_abbreviation_break(source, before, after):
 
 def wrap_tokens(words):
     """기존 어절 토큰의 렌더용 보기에서만 약어 쌍을 하나로 묶는다."""
-    words = tuple(words)
+    return list(_wrap_token_tuple(tuple(words)))
+
+
+@lru_cache(maxsize=4096)
+def _wrap_token_tuple(words):
     tokens = []
     i = 0
     while i < len(words):
@@ -1361,7 +1365,7 @@ def wrap_tokens(words):
         if word:
             tokens.extend(_break_word_tokens(word, _inner_breaks(word)))
         i += 1
-    return tokens
+    return tuple(tokens)
 
 
 def join_tokens(tokens):

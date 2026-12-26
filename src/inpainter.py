@@ -444,19 +444,14 @@ def _absorb_freeform_ink(crop, mask, font_size=None):
     for candidates, large_area in ((dark, np.inf), (255 - dark, light_area)):
         _, labels, stats, _ = cv2.connectedComponentsWithStats(candidates, connectivity=8)
         x, y, bw, bh, area = stats.T
-        valid = ((area >= _GLYPH_ABSORB_MIN_AREA) & (area <= _GLYPH_ABSORB_MAX_AREA_RATIO * h * w)
-                 & (x > 0) & (y > 0) & (x + bw < w) & (y + bh < h))
-        for label in np.flatnonzero(valid[1:]) + 1:
-            x, y, bw, bh, area = stats[label]
-            # 성분은 통계 사각 밖에 없다. 전체 크롭 대신 같은 성분의 사각만 읽고 쓴다.
-            roi = np.s_[y:y + bh, x:x + bw]
-            component = labels[roi] == label
-            if not (seed[roi][component] > 0).any() or (mask[roi][component] > 0).all():
-                continue
-            if area >= large_area and (mask[roi][component] > 0).mean() < _GLYPH_ABSORB_LIGHT_OVERLAP:
-                continue
-            added[roi][component] = 255
-            if candidates is dark and font_size and max(bw, bh) >= _RIM_LENGTH * font_size:
+        near, held = (np.bincount(labels[region > 0], minlength=len(stats)) for region in (seed, mask))
+        chosen = ((area >= _GLYPH_ABSORB_MIN_AREA) & (area <= _GLYPH_ABSORB_MAX_AREA_RATIO * h * w)
+                  & (x > 0) & (y > 0) & (x + bw < w) & (y + bh < h) & (near > 0) & (held < area)
+                  & ((area < large_area) | (held / np.maximum(area, 1) >= _GLYPH_ABSORB_LIGHT_OVERLAP)))
+        chosen[0] = False
+        added[chosen[labels]] = 255
+        if candidates is dark and font_size:
+            for label in np.flatnonzero(chosen & (np.maximum(bw, bh) >= _RIM_LENGTH * font_size)):
                 rim = _stroke_rim(labels == label, gray, mask > 0, font_size)
                 if rim is not None:
                     added[rim] = 255
@@ -745,13 +740,15 @@ def _without_rims(image_rgb, paper, font_size):
     rims = cv2.dilate(ink.astype(np.uint8), kernel) > 0
     count, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
     height, width = ink.shape
-    toned = np.zeros_like(ink)
+    toned, ground = np.zeros_like(ink), ~rims & ~paper.light
     for label in range(1, count):
         x, y, w, h, area = stats[label]
         if area < _RIM_MIN_INK * font_size ** 2:
             continue
         pad = 2 * reach + 1
         roi = np.s_[max(0, y - pad):min(height, y + h + pad), max(0, x - pad):min(width, x + w + pad)]
+        if np.count_nonzero(ground[roi]) < (1 - _RIM_PAPER) * font_size:  # 곁에 톤이라고 할 만한 화소가 없다
+            continue
         letter = (labels[roi] == label).astype(np.uint8)
         near = cv2.dilate(letter, wide) > 0
         beyond = near & ~rims[roi]
@@ -1667,14 +1664,15 @@ def _side_rooms(paper, wide, lost, font_size):
     within[0] = 0
     rooms = np.zeros(labels.shape, bool)
     main = int(within.argmax())
-    dark = ~paper.light
-    pieces = cv2.connectedComponents(dark.astype(np.uint8), connectivity=8)[1]
+    dark, pieces = ~paper.light, None
     for label in np.flatnonzero((within > 0) & (stats[:, cv2.CC_STAT_AREA] >= font_size ** 2)):
         if label == main:
             continue
         room = _filled_outline(cv2.dilate((labels == label).astype(np.uint8), size))
         if np.count_nonzero(room & lost) < _PAPER_DOT_AREA or (room & (labels == main)).any():
             continue
+        if pieces is None:
+            pieces = cv2.connectedComponents(dark.astype(np.uint8), connectivity=8)[1]
         ink = room & dark & ~np.isin(pieces, np.unique(pieces[~room]))
         wall = (cv2.dilate(room.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0) & ~room & dark
         if all(np.count_nonzero(part & wide) < _ROOM_MAX_SEEN * max(1, np.count_nonzero(part)) for part in (ink, wall)):
@@ -1714,19 +1712,20 @@ def _keep_drawings(paper, crop_box, glyph, mask, fill, other_boxes, font_size):
     keep = _side_rooms(paper, wide, lost, font_size)
     seen = (near >= 0.5 * inside) | (far >= 0.5 * total)
     seen[0] = False
-    letters, kept = (cv2.distanceTransform((~area).astype(np.uint8), cv2.DIST_L2, 5)
-                     for area in (seen[labels], dark & ~gone))
     short, long = np.sort(stats[:, [cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT]], axis=1).T
     drawn = ((near < _DRAWN_MAX_SEEN * inside) & (far < _DRAWN_MAX_SEEN * total)
              & (total >= max(_PAPER_DOT_AREA, _DRAWN_SPECK * font_size ** 2))
              & ((long < font_size) | (short > _DRAWN_RULE * font_size)))
     drawn[0] = False
-    drawn[np.unique(labels[lost & (letters < _DRAWN_AWAY * font_size)])] = False
-    beside = np.unique(labels[lost & (kept <= _DRAWN_BESIDE * font_size)])
-    drawn &= np.isin(np.arange(count), beside)
-    line = dark & gone & paper.hull & drawn[labels]  # 글자 상자 밖으로 이어진 부분까지 한 조각을 통째로 남긴다
-    if line.any():
-        keep |= cv2.dilate(line.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    if drawn.any():
+        letters, kept = (cv2.distanceTransform((~area).astype(np.uint8), cv2.DIST_L2, 5)
+                         for area in (seen[labels], dark & ~gone))
+        drawn[np.unique(labels[lost & (letters < _DRAWN_AWAY * font_size)])] = False
+        beside = np.unique(labels[lost & (kept <= _DRAWN_BESIDE * font_size)])
+        drawn &= np.isin(np.arange(count), beside)
+        line = dark & gone & paper.hull & drawn[labels]  # 글자 상자 밖으로 이어진 부분까지 한 조각을 통째로 남긴다
+        if line.any():
+            keep |= cv2.dilate(line.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
     if keep.any():
         _spare(keep, paper.crop_box, mask, fill, other_boxes)
 
@@ -2993,7 +2992,7 @@ def _art_lines(image_rgb, mask, fills, entries):
     for (element, box), glyph in entries:
         if glyph is None or glyph.mean() < _MIN_GLYPH_RATIO:
             continue
-        dashes = _dash_stroke(image_rgb, mask, element)
+        dashes = None
         x, y, r, b = box
         left, top = max(0, x - 24), max(0, y - 24)
         roi = np.s_[top:b + 24, left:r + 24]
@@ -3063,6 +3062,8 @@ def _art_lines(image_rgb, mask, fills, entries):
             if sizes.max() < .90 * area:
                 continue
             # 글에 적힌 줄표는 그림 선이 아니다
+            if dashes is None:
+                dashes = _dash_stroke(image_rgb, mask, element)
             yy, xx = np.where(part)
             yy, xx = yy + top + v, xx + left + u
             if any(((yy >= t) & (yy < d) & (xx >= a) & (xx < c)).any()
@@ -3203,11 +3204,14 @@ def _spare_cut_lines(image_rgb, mask, fills, entries):
     _, labels, stats, _ = cv2.connectedComponentsWithStats((dark & active).astype(np.uint8), connectivity=8)
     height, width = gray.shape
     pad = 2 * _CUT_LOOK_PX
+    joined = np.zeros(len(stats), bool)  # 지우지 않는 먹과 맞닿은 조각
+    joined[labels[cv2.dilate(rest.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0]] = True
+    joined[0] = False
     lines = {}
-    for label in range(1, len(stats)):
-        x, y, w, h, area = map(int, stats[label])
-        if (area < _PAPER_DOT_AREA or max(w, h) < _CUT_MIN_SPAN
-                or not any(x < r and l < x + w and y < b and t < y + h for l, t, r, b in boxes)):
+    for label in np.flatnonzero(joined & (stats[:, cv2.CC_STAT_AREA] >= _PAPER_DOT_AREA)
+                                & (stats[:, 2:4].max(axis=1) >= _CUT_MIN_SPAN)):
+        x, y, w, h = map(int, stats[label, :4])
+        if not any(x < r and l < x + w and y < b and t < y + h for l, t, r, b in boxes):
             continue
         window = np.s_[max(0, y - pad):min(height, y + h + pad), max(0, x - pad):min(width, x + w + pad)]
         line = _cut_line(labels[window] == label, rest[window])
@@ -3215,9 +3219,8 @@ def _spare_cut_lines(image_rgb, mask, fills, entries):
             lines[label] = window, line
     if not lines:
         return
-    joined = np.unique(labels[cv2.dilate(rest.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0])
-    others = np.isin(labels, np.setdiff1d(joined, [0, *lines]))
-    beside = cv2.distanceTransform((~others).astype(np.uint8), cv2.DIST_L2, 5) <= _CUT_BESIDE_PX
+    joined[list(lines)] = False
+    beside = cv2.distanceTransform((~joined[labels]).astype(np.uint8), cv2.DIST_L2, 5) <= _CUT_BESIDE_PX
     for window, line in lines.values():
         if beside[window][line].mean() > .5:
             continue
@@ -3638,35 +3641,43 @@ _DASH_CONTRAST = 50           # 양옆이 이만큼 더 밝다
 def _dash_chains(dark, widest, gap):
     """위에서 아래로 이어지는 고른 굵기의 획들 [(첫 줄, 줄마다 (왼쪽, 오른쪽))] — widest보다 넓은 줄에서 끊고, 가로지르는 그림 선에
     끊긴 획은 gap줄 안에서 곧게 이어지면 하나로 잇는다."""
-    chains, live = [], []
-    for row, line in enumerate(dark):
-        edges = np.flatnonzero(np.diff(np.r_[0, line.astype(np.int8), 0])).reshape(-1, 2)
-        grown = []
-        for a, b in edges:
-            if b - a > widest:
-                continue
-            chain = max((c for c in live if c[1][-1][0] <= b and a <= c[1][-1][1]
-                         and .5 <= (b - a) / np.median([r - q for q, r in c[1][-9:]]) <= 1.8),
-                        key=lambda c: len(c[1]), default=None)
-            if chain is None:
-                chain = (row, [])
-                chains.append(chain)
-            else:
-                live = [c for c in live if c is not chain]
-            chain[1].append((int(a), int(b)))
-            grown.append(chain)
-        live = grown
-    joined = []
+    turns = np.diff(np.pad(dark.astype(np.int8), ((0, 0), (1, 1))), axis=1)
+    (rows, lefts), (_, rights) = np.nonzero(turns > 0), np.nonzero(turns < 0)
+    narrow = rights - lefts <= widest
+    chains, live, grown, last = [], [], [], -1
+    for row, a, b in zip(*(v[narrow].tolist() for v in (rows, lefts, rights))):
+        if row != last:
+            live, grown, last = grown if row == last + 1 else [], [], row
+        chain = None
+        for one in live:  # 바로 윗줄에서 맞닿고 굵기가 비슷한 획 가운데 가장 긴 것
+            left, right = one[1][-1]
+            if left > b:
+                break
+            if a <= right and (chain is None or len(one[1]) > len(chain[1])):
+                widths = sorted(r - q for q, r in one[1][-9:])
+                usual = (widths[len(widths) // 2] + widths[(len(widths) - 1) // 2]) / 2
+                if .5 <= (b - a) / usual <= 1.8:
+                    chain = one
+        if chain is None:
+            chain = (row, [])
+            chains.append(chain)
+        else:
+            live = [c for c in live if c is not chain]
+        chain[1].append((a, b))
+        grown.append(chain)
+    joined, near = [], []  # near: 아래에서 시작하는 획이 이어질 수 있는 것
     for row, runs in chains:
-        a, b = np.array(runs).T
-        for start, before in joined:
-            skipped = row - start - len(before)
-            if not 0 <= skipped <= gap or len(before) < gap or len(runs) < gap // 2:
+        near = [c for c in near if row - c[0] - len(c[1]) <= gap]
+        above = [c for c in near if row >= c[0] + len(c[1])] if len(runs) >= gap // 2 else []
+        if above:
+            (left, right), usual = runs[0], np.median(np.diff(runs))
+        for start, before in above:
+            skipped, tail = row - start - len(before), np.array(before[-4 * gap:])
+            width = np.median(tail[:, 1] - tail[:, 0])
+            if not .5 <= usual / width <= 1.8:
                 continue
-            tail = np.array(before[-4 * gap:])
             lean, base = np.polyfit(np.arange(len(tail)), tail.mean(axis=1), 1)
-            width, middle = np.median(tail[:, 1] - tail[:, 0]), base + lean * (len(tail) + skipped)
-            if abs(middle - (a[0] + b[0]) / 2) <= max(1.5, .5 * width) and .5 <= np.median(b - a) / width <= 1.8:
+            if abs(base + lean * (len(tail) + skipped) - (left + right) / 2) <= max(1.5, .5 * width):
                 path = [int(round(base + lean * (len(tail) + i) - width / 2)) for i in range(skipped)]
                 path = [(left, left + max(1, int(round(width)))) for left in path]
                 if all(dark[row - skipped + i, max(0, p):q].mean() >= .5 for i, (p, q) in enumerate(path)):
@@ -3674,6 +3685,8 @@ def _dash_chains(dark, widest, gap):
                     break
         else:
             joined.append((row, runs))
+            if len(runs) >= gap:
+                near.append(joined[-1])
     return joined
 
 
@@ -3705,9 +3718,12 @@ def _dash_stroke(image, mask, element):
         low, high = (x - left, r - left) if upright else (y - top, b - top)
         best = None
         for start, runs in _dash_chains(dark, _DASH_STROKE[1] * em, max(4, int(_DASH_GAP * em))):
-            n, (a, z) = len(runs), np.array(runs).T
-            width, rows, middle = float(np.median(z - a)), np.arange(len(runs)), (a + z) / 2
-            if not max(2, _DASH_STROKE[0] * em) <= width or not max(_DASH_SHORTEST * em, 4 * width) <= n <= far:
+            n = len(runs)
+            if not _DASH_SHORTEST * em <= n <= far:
+                continue
+            a, z = np.array(runs).T
+            width, rows, middle = float(np.median(z - a)), np.arange(n), (a + z) / 2
+            if not max(2, _DASH_STROKE[0] * em) <= width <= n / 4:
                 continue
             apart = middle[0] - low if upright != leading else high - middle[0]
             lean, base = np.polyfit(rows, middle, 1)

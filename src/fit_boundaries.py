@@ -48,6 +48,7 @@ _KO_PARTICLE_TAIL = re.compile(r"(이|가|은|는|을|를|의|도|만|야|아|�
 _PHRASE_END = re.compile(r"[^0-9A-Za-z가-힣]$")
 
 
+@lru_cache(maxsize=4096)
 def count_phrase_joins(wrapped_text):
     """문장 부호로 끝난 어절 조각 뒤에서 줄을 바꾸지 않고 같은 줄에 뒷말을 이은 곳의 수 (띄어쓰기 없이 이은 곳도)."""
     return sum(1 for line in (wrapped_text or "").split("\n")
@@ -67,6 +68,7 @@ def count_sentence_joins(wrapped_text):
                if left[-1] in _SENTENCE_END_MARKS and not abbreviation_pair(left, right))
 
 
+@lru_cache(maxsize=4096)
 def line_cuts(wrapped_text):
     """줄이 바뀐 자리들 — 공백을 뺀 누적 글자 수."""
     lines = [line for line in (wrapped_text or "").split("\n") if line.strip()]

@@ -109,7 +109,9 @@ def _letter_columns(labels, stats, letters, own, glyph, size):
     """맨 윗줄 첫 글자들에서 세로 글줄을 잡아 내려간다 → [(왼쪽, 오른쪽, 위, 아래, 줄마다 먹)]."""
     inner, (top, left) = labels[own], (own[0].start, own[1].start)
     ids = np.flatnonzero(letters & (np.maximum(stats[:, 2], stats[:, 3]) >= 0.12 * size))
-    ink = np.isin(inner, ids) & glyph
+    chosen = np.zeros(len(stats), bool)
+    chosen[ids] = True
+    ink = chosen[inner] & glyph
     rows = np.flatnonzero(ink.any(axis=1))
     if not len(rows):
         return []
@@ -126,14 +128,17 @@ def _letter_columns(labels, stats, letters, own, glyph, size):
             continue
         low, high = (start + stop) / 2 - 0.62 * size, (start + stop) / 2 + 0.62 * size
         members = ids[(stats[ids, 0] - left >= low) & (stats[ids, 0] + stats[ids, 2] - left <= high)]
-        column = np.isin(inner, members) & glyph
+        chosen[:] = False
+        chosen[members] = True
+        nearby = slice(max(0, int(low)), int(high) + 1)
+        column = chosen[inner[:, nearby]] & glyph[:, nearby]
         profile = column.sum(axis=1)
         rows = np.flatnonzero(profile)
         if not len(rows):
             continue
         breaks = np.flatnonzero(np.diff(rows) > size)  # 한 칸 넘게 비면 글줄이 끝난 것이다
         end = int(rows[breaks[0]] if len(breaks) else rows[-1]) + 1
-        across = np.flatnonzero(column[rows[0]:end].any(axis=0))
+        across = np.flatnonzero(column[rows[0]:end].any(axis=0)) + nearby.start
         columns.append((int(across[0]), int(across[-1]) + 1, int(rows[0]), end, profile[rows[0]:end]))
     return columns
 
@@ -141,20 +146,22 @@ def _letter_columns(labels, stats, letters, own, glyph, size):
 def _columns_cells(columns, size):
     """칸 경계에 먹이 가장 적게 걸리는 글자 간격을 골라 칸 수를 센다 → (경계에 걸린 먹의 비율, 간격, 글줄마다 칸 수)."""
     mean_ink = sum(profile.sum() for *_, profile in columns) / sum(len(profile) for *_, profile in columns)
-    tried = []
-    for step in np.arange(0.84 * size, 1.35 * size, 0.25):
-        cut_ink, edges, cells = 0, 0, []
-        for *_, profile in columns:
-            count = max(1, int(np.ceil((len(profile) - 0.2 * step) / step)))
-            cells.append(count)
-            if count > 1:
-                cuts = np.round((np.arange(1, count)[None] + np.arange(-0.12, 0.13, 0.04)[:, None]) * step).astype(int)
-                cut_ink += np.append(profile, 0)[np.minimum(cuts, len(profile))].sum(axis=1).min()
-                edges += count - 1
-        tried.append((cut_ink / edges / mean_ink if edges else 0.0, step, cells))
-    least = min(cut for cut, _, _ in tried)
+    steps = np.arange(0.84 * size, 1.35 * size, 0.25)
+    cut_ink, cells = np.zeros(len(steps), int), []
+    for *_, profile in columns:
+        count = np.maximum(1, np.ceil((len(profile) - 0.2 * steps) / steps).astype(int))
+        cells.append(count)
+        nth = np.arange(1, count.max())
+        # (간격, 경계를 조금씩 옮긴 자리, 경계) — 글줄 밖과 칸 수를 넘는 경계는 먹이 없는 맨 끝을 본다
+        cuts = np.round((nth + np.arange(-0.12, 0.13, 0.04)[:, None]) * steps[:, None, None]).astype(int)
+        cuts = np.where(nth < count[:, None, None], np.minimum(cuts, len(profile)), len(profile))
+        cut_ink += np.append(profile, 0)[cuts].sum(axis=2).min(axis=1)
+    edges = sum(cells) - len(cells)
+    cut = np.divide(cut_ink, edges, out=np.zeros(len(steps)), where=edges > 0) / mean_ink
     usual = max(right - left for left, right, *_ in columns) / 0.94  # 가장 넓은 글자는 한 칸을 거의 채운다
-    return min((one for one in tried if one[0] <= least + 0.06), key=lambda one: abs(one[1] - usual))
+    fair = np.flatnonzero(cut <= cut.min() + 0.06)
+    best = fair[np.argmin(np.abs(steps[fair] - usual))]
+    return cut[best], steps[best], [int(count[best]) for count in cells]
 
 
 def _cells_filled(columns, step, cells, text, sideways):
