@@ -1740,13 +1740,14 @@ _SPOKE_LEAN = 0.8         # 선의 방향과 타원 테두리에 수직인 방�
 _SPOKE_LONG = 0.5         # 선 하나의 길이는 말풍선 반지름의 이 배 이하
 _SPOKE_SHARE = 0.5        # 글자로 보지 않은 작은 조각 가운데 선이 이만큼은 되어야 한다 — 톤의 점은 방향이 제각각이다
 _SPOKE_INNER = 10         # 둘레 띠의 안쪽 끝 = 선들이 시작하는 반지름의 이 백분위
+_SPOKE_BEYOND = 0.9       # 조각의 이만큼이 둘레 띠에 들면 테두리다 — 붙은 선 덩어리는 끝점 하나가 띠 안쪽으로 나오기 쉽다
 
 
 def _keep_spokes(paper, bubble_box, crop_box, glyph, mask, fill, other_boxes):
     """짧은 선을 방사형으로 두른 말풍선(효과선 테두리)에서 그 선들을 지울 곳과 칠할 곳에서 뺀다.
 
     말풍선 상자에 꼭 맞는 타원을 놓고, 그 타원에 수직으로 선 가늘고 짧은 먹 조각이 둘레를 거의 다 돌아가며 있으면 테두리로 본다.
-    선들이 시작하는 반지름 밖에 통째로 든 조각 가운데 글자로 보지 않은 것을 남긴다."""
+    선들이 시작하는 반지름 밖에 거의 다 든 조각 가운데 글자로 보지 않은 것을 남긴다."""
     if paper is None or paper.text is None or glyph is None or crop_box is None:
         return
     x, y, right, bottom = paper.crop_box
@@ -1776,7 +1777,8 @@ def _keep_spokes(paper, bubble_box, crop_box, glyph, mask, fill, other_boxes):
     out_x, out_y = mid_x / half_w ** 2, mid_y / half_h ** 2
     lean = np.abs(np.cos(turn) * out_x + np.sin(turn) * out_y) / np.maximum(np.hypot(out_x, out_y), 1e-9)
     start = np.full(count, np.inf)
-    np.minimum.at(start, ids, np.hypot(across / half_w, down / half_h))
+    radius = np.hypot(across / half_w, down / half_h)
+    np.minimum.at(start, ids, radius)
     near, far = (np.bincount(labels[dark & area], minlength=count) / total for area in (paper.text, wide))
     small = (total >= 4) & (np.sqrt(12 * major) <= _SPOKE_LONG * min(half_w, half_h))
     unread = (near < _DRAWN_MAX_SEEN) & (far < _DRAWN_MAX_SEEN)
@@ -1787,7 +1789,8 @@ def _keep_spokes(paper, bubble_box, crop_box, glyph, mask, fill, other_boxes):
     if (spoke.sum() < _SPOKE_MIN or len(np.unique(sectors[spoke])) < _SPOKE_MIN_SECTORS
             or spoke.sum() < _SPOKE_SHARE * (spoke | small & unread).sum()):
         return
-    ring = (start >= np.percentile(start[spoke], _SPOKE_INNER)) & (spoke | unread)
+    beyond = tally(radius >= np.percentile(start[spoke], _SPOKE_INNER)) / total
+    ring = (beyond >= _SPOKE_BEYOND) & (spoke | unread)
     ring[0] = False
     line = dark & gone & ring[labels]
     if line.any():
@@ -4240,6 +4243,12 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
     return all_coords_to_erase, own_regions, full_page_mask, fills, freeform_entries, freeform_glyphs, (bubble_entries, bubble_glyphs), grayscale
 
 
+def _covered_pixels(region):
+    """상자가 조금이라도 걸친 화소까지 담은 정수 상자 — 오른쪽과 아래 끝을 버리면 마지막 한 줄이 지워지지 않는다."""
+    x1, y1, x2, y2 = region
+    return int(x1), int(y1), int(np.ceil(x2)), int(np.ceil(y2))
+
+
 def _context_patches(image_rgb, full_page_mask, coords_to_erase, own_regions):
     """지울 박스마다 (주변을 넓힌 그림 패치, 패치 마스크, 패치의 쪽 좌표, 소유 영역). 쪽 밖·빈 박스와 지울 화소가 없는 박스는 뺀다."""
     img_h, img_w = image_rgb.shape[:2]
@@ -4261,7 +4270,7 @@ def _context_patches(image_rgb, full_page_mask, coords_to_erase, own_regions):
         if ctx_x2 <= ctx_x1 or ctx_y2 <= ctx_y1:
             logger.debug(f"Skipping empty inpaint context: {coords} -> {(ctx_x1, ctx_y1, ctx_x2, ctx_y2)}")
             continue
-        ox1, oy1, ox2, oy2 = (int(value) for value in own_region)
+        ox1, oy1, ox2, oy2 = _covered_pixels(own_region)
         if not full_page_mask[max(ctx_y1, oy1):min(ctx_y2, oy2), max(ctx_x1, ox1):min(ctx_x2, ox2)].any():
             continue  # 지우기 모델에 맡길 화소가 없다 (흰 바탕 칠하기로 끝난 말풍선)
 
@@ -4282,11 +4291,11 @@ def _paste_patch(page_rgb, inpainted_patch, patch_mask, coords, own_region, *, g
         inpainted_patch = cv2.resize(inpainted_patch, (w, h), interpolation=cv2.INTER_LANCZOS4)
 
     region = page_rgb[ctx_y1:ctx_y2, ctx_x1:ctx_x2]
-    ox1, oy1, ox2, oy2 = own_region
-    sy1 = max(0, int(oy1) - ctx_y1)
-    sy2 = min(h, int(oy2) - ctx_y1)
-    sx1 = max(0, int(ox1) - ctx_x1)
-    sx2 = min(w, int(ox2) - ctx_x1)
+    ox1, oy1, ox2, oy2 = _covered_pixels(own_region)
+    sy1 = max(0, oy1 - ctx_y1)
+    sy2 = min(h, oy2 - ctx_y1)
+    sx1 = max(0, ox1 - ctx_x1)
+    sx2 = min(w, ox2 - ctx_x1)
     if sy2 <= sy1 or sx2 <= sx1:
         return
     roi = np.s_[sy1:sy2, sx1:sx2]
@@ -4307,7 +4316,7 @@ def _prepare_patch_canvas(patch_np, mask_np, target_size):
     - target_size 이하 패치: 리샘플링 없이 그대로 배치 (원본 화질 유지)
     - 초과 패치: 비율 유지 축소 후 배치. 마스크는 조금이라도 걸친 화소를 모두 지울 곳으로 둔다 — 가장 가까운 화소만
       보고 줄이면 가는 마스크가 끊겨 그 밑의 글자가 모델에 보인다
-    이미지 패딩은 가장자리 복제(인페인팅 컨텍스트로 자연스러움), 마스크 패딩은 0.
+    패딩은 이미지와 마스크 모두 가장자리 복제 — 끝줄에 걸친 글자는 이미지에서 획이 길게 늘어나므로 그 자리도 지울 곳이다.
     """
     h, w = patch_np.shape[:2]
     scale = min(1.0, target_size / max(h, w))
@@ -4324,8 +4333,7 @@ def _prepare_patch_canvas(patch_np, mask_np, target_size):
         img_small, 0, target_size - new_h, 0, target_size - new_w, cv2.BORDER_REPLICATE
     )
     mask_canvas = cv2.copyMakeBorder(
-        mask_small, 0, target_size - new_h, 0, target_size - new_w,
-        cv2.BORDER_CONSTANT, value=0,
+        mask_small, 0, target_size - new_h, 0, target_size - new_w, cv2.BORDER_REPLICATE
     )
     return img_canvas, mask_canvas, (w, h, new_w, new_h, scale)
 

@@ -44,6 +44,7 @@ def _title_rim(style, font_size, dialogue_px):
 # 글로 갈린다). 지운 바탕과 견줘 흰 글자로 확인된 글(look["white"])은 원문도 그 바탕에서 테두리 없이 읽혔으므로 밝기 차
 # 조건을 _BARE_WHITE_CONTRAST · _BARE_WHITE_CLASH_SHARE로 낮춘다
 _BARE_BLUR_RATIO = 0.25
+_BARE_BLUR_MAX = 8   # 흐리는 폭의 상한 px — 큰 글자에서도 지운 자리에 남은 얼룩이 흰 바탕과 섞여 사라지지 않게
 _BARE_CONTRAST = 35.0
 _BARE_CLASH_SHARE = 0.1
 _BARE_WHITE_CONTRAST = 15.0
@@ -57,7 +58,7 @@ def _bare_ground(img_pil, element, style):
     x2, y2 = min(img_pil.width, x2), min(img_pil.height, y2)
     if x2 <= x1 or y2 <= y1:
         return False
-    reach = 2 * max(1, int(round(_BARE_BLUR_RATIO * float(element.font_size or 0)))) + 1
+    reach = 2 * min(_BARE_BLUR_MAX, max(1, int(round(_BARE_BLUR_RATIO * float(element.font_size or 0))))) + 1
     ground = cv2.blur(np.asarray(img_pil.crop((x1, y1, x2, y2)).convert("L")), (reach, reach)) / 2.55
     white = (element.look or {}).get("white")
     contrast, share = (_BARE_WHITE_CONTRAST, _BARE_WHITE_CLASH_SHARE) if white else (_BARE_CONTRAST, _BARE_CLASH_SHARE)

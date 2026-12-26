@@ -453,6 +453,13 @@ _SPILL_EASY = 0.7        # 진한 그림을 덜 덮으려고 더 줄여 보는 �
 _SPILL_REACH = 1.0       # 넘친 글을 옮기는 한도 ÷ 지금 글자 크기
 _SPILL_GAP = 0.06        # 다시 놓을 때 넘으면 안 되는 곳과 둘 틈 ÷ 원문 글자 크기
 _SPILL_GROUND = 60, 225  # 바탕 전체가 앞 값보다 어두우면, 뒤 값보다 밝은 곳은 그 바탕의 밖이다
+_SHEET_TONE = 32         # 종이 바탕으로 볼 밝기 차이의 한도
+_SHEET_FILL = 0.4        # 글 상자에서 종이 바탕이 차지해야 하는 비율
+_SHEET_SOLID = 0.85      # 종이로 볼 모양의 넓이 ÷ 볼록하게 두른 넓이
+_SHEET_SIZE = 14, 0.3    # 종이를 두른 상자의 상한 (글 상자 넓이의 배, 쪽 넓이의 비율)
+_SHEET_FLOOR = 0.9       # 종이 안에 넣으려고 줄이는 한도 ÷ 지금 크기
+_SHEET_HOLD = 0.85       # 원고 글자가 이 비율 이상 안에 있어야 그 글이 놓인 종이로 본다
+_SHEET_LEFT = 0.01       # 옮긴 글이 원고 글보다 더 나가 있어도 되는 몫
 
 
 def _source_strokes(original, ground, home, bubble):
@@ -487,6 +494,38 @@ def _bubble_shapes(bubble, gray):
             return inside, lined
         lined = wider
     return inside, inside
+
+
+def _own_sheet(element, original, ground, gray):
+    """(원고 글이 놓여 있던 닫힌 바탕(종이·팻말·말풍선)의 안쪽, 원고 글자가 그 밖으로 나가 있던 비율) —
+    테두리가 트였거나 너무 넓거나 울퉁불퉁하면 None."""
+    height, width = gray.shape
+    x, y, r, b = element.text_box[:4]
+    left, top, right, bottom = max(0, int(x)), max(0, int(y)), min(width, round(r)), min(height, round(b))
+    if min(right - left, bottom - top) < 8 or original is None or original.shape != ground.shape:
+        return None
+    home = np.s_[top:bottom, left:right]
+    strokes = cv2.absdiff(original[home], ground[home]).max(axis=2) > _ERASED_CHANGE
+    if not strokes.any():
+        return None
+    source = cv2.blur(cv2.cvtColor(original, cv2.COLOR_RGB2GRAY), (2, 2)).astype(np.int16)
+    paper = np.abs(source - int(np.median(gray[home]))) <= _SHEET_TONE
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(paper.astype(np.uint8), connectivity=4)
+    counts = np.bincount(labels[home].ravel(), minlength=len(stats))
+    counts[0] = 0
+    at = int(counts.argmax())
+    u, v, w, h = stats[at][:4]
+    times, share = _SHEET_SIZE
+    if (counts[at] < _SHEET_FILL * strokes.size or min(u, v) <= 1 or u + w >= width - 1 or v + h >= height - 1
+            or w * h > min(times * strokes.size, share * height * width)):
+        return None
+    outlines, _ = cv2.findContours((labels == at).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    outline = max(outlines, key=cv2.contourArea)
+    sheet = cv2.drawContours(np.zeros_like(gray), [outline], -1, 1, -1)
+    held = sheet[home][strokes].mean()
+    if sheet.sum() < _SHEET_SOLID * cv2.contourArea(cv2.convexHull(outline)) or held < _SHEET_HOLD:
+        return None
+    return sheet, 1 - held
 
 
 def _off_limits(element, panels, bubbles, original, ground, gray, kept=()):
@@ -525,13 +564,13 @@ def _off_limits(element, panels, bubbles, original, ground, gray, kept=()):
     return area, whole
 
 
-def _pull_in(old, area, drawing, occupied, floor):
+def _pull_in(old, area, drawing, occupied, floor, reach):
     """넘친 글을 가까이 옮기거나 줄여 area를 비운 배치, 한도까지 줄여도 다 비울 수 없으면 가장 적게 넘치는 배치."""
-    clear = _clear_spot(old, area, drawing, occupied, floor)
-    return _least_spilled(old, area, drawing, occupied, floor) if clear is None else clear
+    clear = _clear_spot(old, area, drawing, occupied, floor, reach)
+    return _least_spilled(old, area, drawing, occupied, floor, reach) if clear is None else clear
 
 
-def _least_spilled(old, area, drawing, occupied, floor):
+def _least_spilled(old, area, drawing, occupied, floor, reach):
     """다른 글에 닿지 않으면서 area를 가장 적게 밟는 배치 — 밟는 몫이 1% 단위로 같으면 큰 글자를 고른다. 그래도 _SPILL_SHARE
     넘게 밟으면 줄여도 나아지지 않으므로 None."""
     height, width = area.shape
@@ -543,7 +582,6 @@ def _least_spilled(old, area, drawing, occupied, floor):
             seen = (y >= 0) & (x >= 0) & (y < height) & (x < width)
             taken[y[seen], x[seen]] = 1
     x, y, r, b = old.ink_bbox
-    reach = max(2, round(_SPILL_REACH * old.plan.font_size))
     share, best = _SPILL_SHARE, None
     for size in range(old.plan.font_size, floor - 1, -1):
         layer = old if size == old.plan.font_size else qa.render_plan(replace(old.plan, font_size=size, line_join=None))
@@ -567,11 +605,10 @@ def _least_spilled(old, area, drawing, occupied, floor):
     return best
 
 
-def _clear_spot(old, area, drawing, occupied, floor):
+def _clear_spot(old, area, drawing, occupied, floor, reach):
     """넘친 글을 가까이 옮기거나 줄여 area를 비운 배치 — 줄바꿈은 그대로 둔다. 진한 그림을 가장 덜 덮는 크기를 고른다."""
     plan, best = old.plan, None
     height, width = area.shape
-    reach = max(2, round(_SPILL_REACH * plan.font_size))
     x, y, r, b = old.ink_bbox
     middle = (x + r) / 2, (y + b) / 2
     for size in range(plan.font_size, floor - 1, -1):
@@ -625,14 +662,32 @@ def _back_inside(ground, gray, report, i, old, others, first=False):
     beyond, area = limits
     ys, xs = np.nonzero(alpha_mask(old))
     ys, xs = np.clip(ys + old.paste_y, 0, area.shape[0] - 1), np.clip(xs + old.paste_x, 0, area.shape[1] - 1)
-    if (area[ys, xs] > beyond[ys, xs] if first else area[ys, xs]).mean() < _SPILL_SHARE:
-        return None
-    light = max(plan.style.color[:3]) > 128
-    drawing = gray > _SPILL_GROUND[1] if light else gray < 100
     ratio = _SPILL_FLOOR if beyond[ys, xs].mean() >= _SPILL_SHARE else _SPILL_FLOOR_GROUND
     floor = max(config.MIN_READABLE_TEXT_SIZE, round(ratio * (element.judged_size or element.font_size)))
+    reach = max(2, round(_SPILL_REACH * plan.font_size))
+    moored = (area[ys, xs] > beyond[ys, xs] if first else area[ys, xs]).mean() < _SPILL_SHARE
+    if moored:
+        # 원고 글보다 더 종이에서 벗어났으면 종이 안으로 옮긴다 — 세로글을 가로로 눕히며 늘어난 폭의 절반까지는 옮겨도 된다
+        own = None if first else _own_sheet(element, page.image_rgb, ground, gray)
+        if own is None or np.mean(own[0][ys, xs] == 0) < max(_SPILL_SHARE, own[1]):
+            return None
+        area |= 1 - own[0]
+        floor = min(plan.font_size, max(config.MIN_READABLE_TEXT_SIZE, int(np.ceil(_SHEET_FLOOR * plan.font_size))))
+        reach = max(reach, round((old.ink_bbox[2] - old.ink_bbox[0]) / 2))
+    light = max(plan.style.color[:3]) > 128
+    drawing = gray > _SPILL_GROUND[1] if light else gray < 100
     gap = 2 * max(2, round(_SPILL_GAP * element.font_size)) + 1
-    return _pull_in(old, cv2.dilate(area, np.ones((gap, gap), np.uint8)), drawing, others, floor)
+    new = _pull_in(old, cv2.dilate(area, np.ones((gap, gap), np.uint8)), drawing, others, floor, reach)
+    if moored and new is not None:
+        # 옮겨도 원고 글보다 더 나가 있거나, 원고 글이 있던 자리와 가로·세로 모두 절반 넘게 겹치지 않으면 옮기지 않는다
+        ys, xs = np.nonzero(alpha_mask(new))
+        ys, xs = np.clip(ys + new.paste_y, 0, area.shape[0] - 1), np.clip(xs + new.paste_x, 0, area.shape[1] - 1)
+        x, y, r, b = element.text_box[:4]
+        u, v, s, t = new.ink_bbox
+        if (np.mean(own[0][ys, xs] == 0) > own[1] + _SHEET_LEFT or 2 * (min(r, s) - max(x, u)) < min(r - x, s - u)
+                or 2 * (min(b, t) - max(y, v)) < min(b - y, t - v)):
+            return None
+    return new
 
 
 def _record(row, new, others, img_size):
