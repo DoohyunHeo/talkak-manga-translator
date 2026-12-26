@@ -39,13 +39,18 @@ def _prepare_crops(text_items, batch_images_rgb):
 
 
 def _line_item(item, batch_images_rgb):
-    """크기·굵기를 잴 항목 — 한 줄에서 갈라 낸 조각(line_box)은 그 줄 전체의 그림으로 잰다."""
+    """크기·굵기를 잴 항목 — 한 줄에서 갈라 낸 조각(line_box)은 그 줄 전체의 그림으로, 말줄임표 줄까지 넓힌 글은 넓히기 전
+    상자(measure_box)의 그림으로 잰다."""
     if "parent_crop" in item:
         return {**item, "crop": item["parent_crop"]}
-    if item.get("line_box") is None:
+    area = item["line_box"] if item.get("line_box") is not None else item.get("measure_box")
+    if area is None:
         return item
-    x1, y1, x2, y2 = (int(v) for v in item["line_box"][:4])
-    return {**item, "crop": Image.fromarray(batch_images_rgb[item["page_idx"]][max(0, y1):y2, max(0, x1):x2])}
+    x1, y1, x2, y2 = (int(v) for v in area[:4])
+    measured = {**item, "crop": Image.fromarray(batch_images_rgb[item["page_idx"]][max(0, y1):y2, max(0, x1):x2])}
+    if item.get("line_box") is None:
+        measured["ratio_height"] = item["crop"].height
+    return measured
 
 
 def _exact_label_reading(text):
@@ -66,7 +71,7 @@ def _read_label_pieces(kept, images, read, unsure_below):
                 panels.add(i)
         if parts:
             groups[i] = (len(pieces), parts, item.pop("exact_label_parts", False))
-            pieces.extend({**item, "box": box} for _, box in parts)
+            pieces.extend({**item, "box": box, "measure_box": None} for _, box in parts)
     if not pieces:
         return kept
 

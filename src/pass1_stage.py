@@ -614,6 +614,7 @@ class Pass1Stage:
         merged_text_items = detection.merge_text_boxes(all_text_items)
         merged_text_items = list_rows.split_listed_boxes(merged_text_items, all_text_items, batch_images_rgb)
         merged_text_items = apart_texts.split_apart_texts(merged_text_items, batch_images_rgb, all_bubbles_by_page)
+        merged_text_items = detection.reach_ellipses(merged_text_items, batch_images_rgb, all_bubbles_by_page)
         merged_box_count = len(merged_text_items)
         detection_elapsed = time.perf_counter() - detection_started_at
         self.clock.add("글자 찾기", detection_elapsed)

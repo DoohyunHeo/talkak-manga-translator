@@ -594,3 +594,65 @@ def restore_original(page, result, source):
     mask = _protection_mask(page, result.shape)
     if mask is not None:
         result[mask] = source[mask]
+
+
+# 남긴 글의 획은 원고와 지운 그림의 밝기 차이가 이보다 클 때 지워졌다고 보고, 새 글자와 짧은 변의 이 비율만큼 떨어져야 되돌린다
+_KEPT_LOST = 40
+_KEPT_LOST_MIN = 12
+_KEPT_CLEARANCE = 0.04
+
+
+def _kept_strokes(dark, corner, box, texts):
+    """남긴 글 상자(box) 안에 통째로 들어 있고, 지우는 글 상자(texts) 어디에도 통째로 들지 않는 먹 조각."""
+    count, labels = cv2.connectedComponents(dark.astype(np.uint8), connectivity=8)
+    left, top = corner
+
+    def within(area):
+        outside = np.ones(labels.shape, bool)
+        x1, y1, x2, y2 = area
+        outside[max(0, y1 - top):max(0, y2 - top), max(0, x1 - left):max(0, x2 - left)] = False
+        return np.bincount(labels[outside], minlength=count) == 0
+
+    own = within(box)
+    own[0] = False
+    for text in texts:
+        if not own.any():
+            break
+        own &= ~within(text)
+    return own[labels]
+
+
+def restore_kept_strokes(page, result, erased):
+    """번역하지 않고 남긴 글이 옆 글을 지우며 함께 깎였으면, 그 획을 원고의 화소로 되돌린다. 새로 그린 글자가 깎인 획에
+    닿거나 바짝 붙는 상자는 그대로 둔다."""
+    source = page.image_rgb
+    if not page.untouched_boxes or source is None or source.shape != result.shape:
+        return
+    height, width = result.shape[:2]
+    texts = [tuple(int(round(v)) for v in e.text_box[:4]) for e in page.text_elements() if e.text_box]
+    kept = []
+    for box in page.untouched_boxes:
+        x1, y1, x2, y2 = (int(round(v)) for v in box[:4])
+        x1, y1, x2, y2 = max(0, x1), max(0, y1), min(width, x2), min(height, y2)
+        if x1 >= x2 or y1 >= y2:
+            continue
+        gap = max(2, round(_KEPT_CLEARANCE * min(x2 - x1, y2 - y1)))
+        pad = gap + 2
+        area = np.s_[max(0, y1 - pad):y2 + pad, max(0, x1 - pad):x2 + pad]
+        corner = area[1].start, area[0].start
+        gray = cv2.cvtColor(source[area], cv2.COLOR_RGB2GRAY)
+        lost = cv2.absdiff(source[area], erased[area]).max(axis=2) > _KEPT_LOST
+        if int((lost & (gray < 128)).sum()) < _KEPT_LOST_MIN:
+            continue
+        strokes = _kept_strokes(gray < 128, corner, (x1, y1, x2, y2), texts)
+        if int((lost & strokes).sum()) < _KEPT_LOST_MIN:
+            continue
+        rim = cv2.dilate(strokes.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        back = strokes | (rim & (gray >= 128))
+        back &= cv2.dilate((lost & back).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        drawn = np.any(result[area] != erased[area], axis=2).astype(np.uint8)
+        near = cv2.dilate(drawn, np.ones((2 * gap + 1, 2 * gap + 1), np.uint8)) > 0
+        if not np.any(back & near):
+            kept.append((area, back))
+    for area, back in kept:
+        result[area][back] = source[area][back]

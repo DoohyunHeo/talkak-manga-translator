@@ -1,4 +1,5 @@
 import logging
+import re
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from itertools import combinations
@@ -1847,6 +1848,38 @@ _LINE_STROKE = 0.25        # 획의 굵기 하한 (읽은 글자 획의 배) —
 _LINE_INK = 100            # 이보다 밝은 획은 글자의 먹이 아니라 톤이나 회색 그림이다
 _LINE_LETTER = 1.2         # 글자 한 자의 크기 상한
 _LINE_BAR = (0.25, 1.5, 5) # 줄표의 굵기 상한, 길이의 하한과 상한
+# 말줄임표의 점: 지름의 하한과 상한, 점 사이의 하한과 상한, 옆으로 어긋나는 상한, 점 사이가 고르지 않은 상한
+_ELLIPSIS_DOT = (0.05, 0.26, 0.2, 0.62, 0.1, 0.13)
+_ELLIPSIS_SIDE = (0.15, 0.3)   # 점줄 양옆의 이 폭에 있는 다른 먹이 점들 넓이의 이 배를 넘으면 톤이나 그림의 점이다
+_ELLIPSIS = re.compile(r"[…‥⋯]|[・·.．。]{2}")
+
+
+def _ellipsis_dots(gray, labels, stats, usable, read, upright, em):
+    """글줄을 따라 같은 크기의 둥근 점이 고른 간격으로 셋 이상 늘어선 말줄임표의 조각 번호들. 모델이 글자로 본 점(read)이 하나도
+    없거나 바로 옆에 다른 먹이 있는 점줄은 톤의 점이나 그림으로 보고 뺀다."""
+    least, most, near, far, aside, uneven = (v * em for v in _ELLIPSIS_DOT)
+    u, v, w, h, area = stats.T
+    big, small = np.maximum(w, h), np.minimum(w, h)
+    round_dot = (small >= max(2, least)) & (big <= most) & (big <= 1.6 * small + 1) & (area >= .6 * w * h)
+    along, across = (v + h / 2, u + w / 2) if upright else (u + w / 2, v + h / 2)
+    dots, found = sorted(np.flatnonzero(usable & round_dot), key=lambda i: along[i]), []
+    while dots:
+        run = [dots.pop(0)]
+        for i in dots:
+            last, step = run[-1], along[i] - along[run[-1]]
+            if (near <= step <= far and abs(across[i] - across[last]) <= aside + .5 and abs(big[i] - big[last]) <= aside + 1
+                    and (len(run) < 2 or abs(step - along[last] + along[run[-2]]) <= uneven + .5)):
+                run.append(i)
+        if len(run) < 3:
+            continue
+        dots = [i for i in dots if i not in run]
+        side = int(_ELLIPSIS_SIDE[0] * em) + 1
+        a, b = (side, 0) if upright else (0, side)
+        around = np.s_[max(0, v[run].min() - b):(v + h)[run].max() + b, max(0, u[run].min() - a):(u + w)[run].max() + a]
+        own = np.isin(labels[around], run)
+        if read[run].any() and ((gray[around] <= _LINE_INK) & ~own).sum() <= _ELLIPSIS_SIDE[1] * own.sum():
+            found.extend(run)
+    return found
 
 
 def _attached_dash(labels, label, light, span, em, upright):
@@ -1870,6 +1903,13 @@ def _attached_dash(labels, label, light, span, em, upright):
     dash = labels == label
     (dash if upright else dash.T)[span[0] + _GLYPH_DILATE_PX:max(0, span[1] - _GLYPH_DILATE_PX)] = False
     return dash
+
+
+def _labels_under(labels, boxes, left, top):
+    """boxes(쪽 좌표)에 걸친 조각의 번호들 — labels의 왼쪽 위가 (left, top)이다."""
+    found = [np.unique(labels[max(0, int(t) - top):max(0, int(d) - top), max(0, int(a) - left):max(0, int(c) - left)])
+             for a, t, c, d in boxes]
+    return np.concatenate(found) if found else np.zeros(0, int)
 
 
 def _strokes_on_line(image, element, box, glyph, others, over_art=False):
@@ -1916,13 +1956,20 @@ def _strokes_on_line(image, element, box, glyph, others, over_art=False):
         cut &= (low >= near - 1) & (high <= far + 1)
     missed = (letter & (held | cut) | bar) & (~read | (inside < area)) & whole & (area >= _PAPER_DOT_AREA)
     missed[0] = read[0] = False
+    dots = []
+    if over_art and _ELLIPSIS.search(element.original_text or ""):
+        # 점 하나만 놓쳐도 그 자리에서 줄이 끊기므로 말줄임표의 점은 통째로 잇고, 뒤따르는 부호의 작은 점까지 이어 간다
+        free = held & whole
+        free[_labels_under(labels, others, left, top)] = free[0] = False
+        dots = _ellipsis_dots(gray, labels, stats, free, read, upright, em)
+        if dots:
+            missed |= free & ~read & letter & (np.minimum(w, h) >= max(2, _ELLIPSIS_DOT[0] * em))
     # 글자 한 자의 폭 안에서 상자 밖으로 길게 나간 덩어리 — 줄표가 붙은 글자
     dashed = read & whole & ~missed & (wide <= _LINE_LETTER * em) & (long >= _LINE_BAR[1] * em)
     if not read.any() or not (missed | dashed).any():
         return None
-    for a, t, c, d in others:
-        over = np.unique(labels[max(0, int(t) - top):max(0, int(d) - top), max(0, int(a) - left):max(0, int(c) - left)])
-        missed[over] = dashed[over] = False
+    over = _labels_under(labels, others, left, top)
+    missed[over] = dashed[over] = False
     ink = labels > 0
     half = cv2.distanceTransform(np.pad(ink, 1).astype(np.uint8), cv2.DIST_L2, 5)[1:-1, 1:-1]
     letters = read[labels] & ink
@@ -1935,12 +1982,14 @@ def _strokes_on_line(image, element, box, glyph, others, over_art=False):
         own = labels[around] == label
         piece = own.astype(np.uint8)
         rim = (cv2.dilate(piece, np.ones((7, 7), np.uint8)) > 0) & (cv2.dilate(piece, np.ones((3, 3), np.uint8)) == 0)
-        if (light[around][rim].mean() >= _LINE_RIM[int(not held[label])] and half[around][own].max() >= _LINE_STROKE * stroke
+        strict = not held[label] or area[label] < _PAPER_DOT_AREA
+        if (light[around][rim].mean() >= _LINE_RIM[int(strict)] and half[around][own].max() >= _LINE_STROKE * stroke
                 and np.median(gray[around][own]) <= _LINE_INK):
             waiting.append(label)
     found = [label for label in waiting if read[label] and letter[label]]   # 상자가 자른 글자
-    waiting = [label for label in waiting if label not in found]
-    linked = list(np.flatnonzero(read & (np.maximum(w, h) >= _LINE_SEED * em)))
+    found.extend(label for label in dots if not read[label])
+    waiting = [label for label in waiting if label not in found and label not in dots]
+    linked = [*np.flatnonzero(read & (np.maximum(w, h) >= _LINE_SEED * em)), *dots]
     while linked and waiting:
         at = linked.pop()
         for label in [label for label in waiting if label != at]:

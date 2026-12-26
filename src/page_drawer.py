@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from src import config, typeset_qa
-from src.apart_texts import restore_original
+from src.apart_texts import restore_kept_strokes, restore_original
 from src.final_ink import refine, restore_shouts, strengthen_folded, strengthen_tone_columns
 from src.source_rim import mark_source_rims
 from src.reading_order import panel_frame
@@ -761,6 +761,7 @@ def render_page_text(inpainted_image, page_data: PageData, skip_steps=(), trace=
             typeset_qa.composite(img_pil, rendered)
     report.log()
     result = np.array(img_pil)
+    restore_kept_strokes(page_data, result, inpainted_image)
     # 수동 이동을 포함한 최종 합성에서도 번호판 안에는 글을 찍지 않는다.
     restore_original(page_data, result, inpainted_image)
     for box in page_data.panel_boxes:

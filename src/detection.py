@@ -2,6 +2,7 @@
 import logging
 from collections import defaultdict, deque
 
+import cv2
 import numpy as np
 import torch
 import torchvision.transforms.functional as TF
@@ -174,3 +175,98 @@ def merge_text_boxes(text_items):
 
     logger.info(f"Box merge reduced the set to {len(final_items)} objects.")
     return final_items
+
+
+# 말줄임표만 있는 세로줄: 점 사이는 글자 크기의 이 배, 점 사이의 하한과 상한은 지름의 배, 글 상자에서 떨어진 거리의 상한은 글자 크기의 배
+_ELLIPSIS_STEP = 0.33
+_ELLIPSIS_SPACING = (1.15, 4.5)
+_ELLIPSIS_REACH = 0.9
+_ELLIPSIS_INK = 128
+_ELLIPSIS_PAPER = (215, 0.985)   # 점 둘레의 화소가 이 비율 이상 이 밝기를 넘어야 흰 종이 위의 점이다
+_ELLIPSIS_MARGIN = 12
+_ELLIPSIS_OWN = 0.7            # 글 상자가 점줄에서 글자 크기의 이 배 안에 들면 그 줄만 든 상자다
+
+
+def _ellipsis_columns(gray):
+    """흰 종이 위에 같은 크기의 둥근 점이 세로로 곧고 고르게 셋 이상 늘어선 자리들 [(왼쪽, 위, 오른쪽, 아래, 점 사이)]."""
+    count, labels, stats, centers = cv2.connectedComponentsWithStats((gray < _ELLIPSIS_INK).astype(np.uint8), connectivity=8)
+    u, v, w, h, area = stats.T
+    x, y = centers.T
+    big, small = np.maximum(w, h).astype(int), np.minimum(w, h)
+    dots = (small >= 2) & (big <= 1.5 * small + 1) & (area >= 0.6 * w * h)
+    dots[0] = False
+    dots, columns = sorted(np.flatnonzero(dots), key=lambda i: y[i]), []
+    while dots:
+        run = [dots.pop(0)]
+        for i in dots:
+            last = run[-1]
+            size, step = max(big[i], big[last]), y[i] - y[last]
+            if (abs(x[i] - x[last]) <= 0.35 * size + 0.5 and abs(big[i] - big[last]) <= 0.35 * size + 1
+                    and _ELLIPSIS_SPACING[0] * size <= step <= _ELLIPSIS_SPACING[1] * size
+                    and (len(run) < 2 or abs(step - y[last] + y[run[-2]]) <= 0.15 * step + 0.6)):
+                run.append(i)
+        if len(run) < 3:
+            continue
+        dots = [i for i in dots if i not in run]
+        step = (y[run[-1]] - y[run[0]]) / (len(run) - 1)
+        left, top, right, bottom = u[run].min(), v[run].min(), (u + w)[run].max(), (v + h)[run].max()
+        side, end = max(2, int(round(0.6 * step))), int(0.6 * step)
+        if left < side or top < end or right + side > gray.shape[1] or bottom + end > gray.shape[0]:
+            continue
+        around = np.s_[top - end:bottom + end, left - side:right + side]
+        own = cv2.dilate(np.isin(labels[around], run).astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+        if (gray[around][~own] >= _ELLIPSIS_PAPER[0]).mean() >= _ELLIPSIS_PAPER[1]:
+            columns.append((left, top, right, bottom, step))
+    return columns
+
+
+def _holds_only(item, column):
+    """그 말줄임표 줄(왼쪽, 위, 오른쪽, 아래, 글자 크기)만 든 글 상자인가."""
+    a, t, c, d, em = column
+    x1, y1, x2, y2 = (float(v) for v in item["box"][:4])
+    room = _ELLIPSIS_OWN * em
+    return (item.get("line_box") is None and a - room <= x1 <= a and c <= x2 <= c + room
+            and t - room <= y1 <= t + 1 and d - 1 <= y2 <= d + room)
+
+
+def reach_ellipses(text_items, batch_images_rgb, bubbles_by_page):
+    """말줄임표만 있는 옆줄이 말풍선 글 상자에서 빠졌으면 상자를 그 줄까지 넓힌다 — 빠진 줄은 번역에 들지 못하고 지우다 만 점으로
+    남는다. 그 줄만 따로 찾은 상자는 부호뿐이라 읽은 뒤에 버려지므로, 넓힌 상자에 합치고 목록에서 뺀다. 점이 많이 섞이면 글자
+    크기가 잘못 재지므로 크기를 잴 상자(measure_box)로는 넓히기 전 상자를 남긴다."""
+    boxes, joined = defaultdict(list), set()
+    for item in text_items:
+        boxes[item["page_idx"]].append(item)
+    for item in text_items:
+        x1, y1, x2, y2 = (float(v) for v in item["box"][:4])
+        if item["class_name"] != "text" or item.get("line_box") is not None:
+            continue
+        holders = [b for b in bubbles_by_page[item["page_idx"]]
+                   if b[0] <= (x1 + x2) / 2 <= b[2] and b[1] <= (y1 + y2) / 2 <= b[3]]
+        if not holders:
+            continue
+        bubble = min(holders, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+        image = batch_images_rgb[item["page_idx"]]
+        left, top = (max(0, int(v) - _ELLIPSIS_MARGIN) for v in bubble[:2])
+        gray = cv2.cvtColor(image[top:int(bubble[3]) + _ELLIPSIS_MARGIN, left:int(bubble[2]) + _ELLIPSIS_MARGIN], cv2.COLOR_RGB2GRAY)
+        columns = [(a + left, t + top, c + left, d + top, step / _ELLIPSIS_STEP) for a, t, c, d, step in _ellipsis_columns(gray)]
+        if any(_holds_only(item, column) for column in columns):
+            continue
+        grown = [x1, y1, x2, y2]
+        for column in columns:
+            a, t, c, d, em = column
+            middle, gap = (a + c) / 2, max(a - x2, x1 - c)
+            over = [o for o in boxes[item["page_idx"]] if o is not item
+                    and o["box"][0] < c and a < o["box"][2] and o["box"][1] < d and t < o["box"][3]]
+            if (x1 <= middle <= x2 or not -0.2 * em <= gap <= _ELLIPSIS_REACH * em or min(d, y2) <= max(t, y1)
+                    or not (bubble[0] <= middle <= bubble[2] and bubble[1] <= t and d <= bubble[3])
+                    or not all(_holds_only(o, column) for o in over)):
+                continue
+            joined.update(map(id, over))
+            pad = 0.3 * em
+            grown = [min(grown[0], a - pad), min(grown[1], t - 2), max(grown[2], c + pad), max(grown[3], d + 2)]
+        if grown != [x1, y1, x2, y2]:
+            height, width = image.shape[:2]
+            item["measure_box"] = item["box"].copy()
+            item["box"] = np.array([max(0, grown[0]), max(0, grown[1]), min(width, grown[2]), min(height, grown[3])],
+                                   dtype=np.asarray(item["box"]).dtype)
+    return [item for item in text_items if id(item) not in joined]
