@@ -42,6 +42,13 @@ from src.speech_groups import (
 # 가까이로 떨어진다. 굵기 점수가 보통인 글(세로획만 굵게 재진 글)은 올리지 않는다. 중간 굵기로 판정된 긴 조각은 그대로
 # 둔다 — 조금 굵게 쓴 차분한 말까지 외침처럼 굵어진다. 긴 조각을 먼저 올리고 짧은 조각을 본다 (함께 오른 긴 짝은 더 가는
 # 짝이 아니다). 이렇게 올린 조각의 이어지는 말 짝은 따라 올리지 않는다 — 제 굵기가 하한에 못 미치는 조각까지 굵어진다
+#
+# 위 단계들은 올릴 조각의 굵기와 기준이 되는 굵은 대사를 견주므로, 원문 굵기가 거의 같은 이웃 가운데 문턱을 넘은 한쪽만
+# 굵어지기도 한다. 그래서 다 올린 뒤에 이웃끼리 다시 견준다 (_settle_close_weights). 붙은 무리의 두 조각은 굵기가 _CLOSE_JOINED_RATIO배
+# 안이면 한 글씨로 본다 — 보통으로 남은 쪽이 긴 조각이면 규칙이 올린 쪽을 제 굵기 칸으로 되돌리고, 굵은 쪽이 제 굵기로
+# 굵거나 남은 쪽이 짧은 조각이면 두 굵기의 평균이 _SPEECH_WEAK_BOLD 이상일 때 남은 쪽을 올린다. 같은 칸의 긴 대사끼리는
+# 굵기가 _PAGE_BOLD_RATIO배 안이고 평균이 그 기준 이상일 때 올리기만 한다 — 다른 사람의 말일 수 있어, 굵게 쓴 외침을 곁의
+# 차분한 말에 맞춰 내리지 않는다
 _ATTACHED_STROKE_RATIO = 1.2
 _SPEECH_WEAK_BOLD = 1.12
 _SPEECH_BOLD_RATIO = 1.25
@@ -55,6 +62,7 @@ _PAGE_TOP_BOLDNESS = 1.35
 # 굵은 쪽의 굵기가 _PAGE_BOLD_RATIO배 안일 때만(중간 굵기를 굵게로 올리는 넓은 기준 _PAGE_TOP_RATIO는 이 구간에서 쓰지
 # 않는다), 맞닿은 말풍선은 올릴 쪽의 굵기가 _SPEECH_WEAK_BOLD 이상일 때만 넓힌다
 _WEIGHT_SIZE_RATIO = 1.3
+_CLOSE_JOINED_RATIO = 1.15
 
 
 def _weight_size_match(heavier, lighter, close):
@@ -82,6 +90,7 @@ _SPEECH_STYLE_STEPS = (
     ("speech_weights_after_chains",
      lambda page_data, page_gray, group_of, strong: _unify_speech_weights(page_data, group_of)),
     ("panel_pieces", lambda page_data, page_gray, group_of, strong: _raise_panel_pieces(page_data, page_gray, group_of)),
+    ("close_weights", lambda page_data, page_gray, group_of, strong: _settle_close_weights(page_data, page_gray, group_of)),
     ("repeated_sounds", lambda page_data, page_gray, group_of, strong: _unify_repeated_sounds(page_data)),
     ("panel_dialogue", lambda page_data, page_gray, group_of, strong:
      _match_panel_dialogue(page_data, page_gray, group_of)),
@@ -477,6 +486,57 @@ def _unify_speech_shapes(page_data, group_of):
         for element in members:
             if element.font_style != style:
                 element.font_style, element.font_style_reason = style, "speech_shape"
+
+
+def _settle_close_weights(page_data, page_gray, group_of):
+    """원문 굵기가 거의 같은데 한쪽만 굵어진 이웃 대사를 한 굵기 칸으로 맞춘다 — 붙은 무리의 두 조각(_CLOSE_JOINED_RATIO배
+    안)과 같은 칸의 긴 두 대사(_PAGE_BOLD_RATIO배 안), 원문 글자 크기가 비슷한 것만.
+
+    붙은 무리에서 앞 단계가 올린 조각 곁에 긴 조각이 보통으로 남았으면 올린 쪽을 제 굵기 칸으로 되돌린다 — 제 굵기로 굵은
+    조각이 그 무리에 없을 때만. 그 밖에는 두 굵기의 기하 평균이 _SPEECH_WEAK_BOLD 이상일 때 보통으로 남은 쪽을 굵은 쪽의
+    칸으로 올리되, 올리면 더 가는 이어지는 말 짝과 새로 갈리는 대사는 그대로 둔다. group_of: {말풍선 번호: 붙은 무리 번호}."""
+    bubbles = page_data.speech_bubbles
+    texts = [bubble.text_element for bubble in bubbles]
+    rank = WEIGHT_STYLES.index
+    judged = [i for i, element in enumerate(texts) if element.font_style in WEIGHT_STYLES and not element.style_choice
+              and element.translated_text and getattr(element, "boldness", None)]
+    plain = [i for i in judged if texts[i].font_style == WEIGHT_STYLES[0]]
+    bold = [i for i in judged if i not in plain and texts[i].font_style_reason in MEASURED_BOLD]
+    own = {i: texts[i].speech_style if texts[i].speech_style in WEIGHT_STYLES else texts[i].font_style for i in bold}
+    long_piece = {i for i in judged if getattr(texts[i], "stroke_weight", None)}
+    back, near = {}, []
+    for i in bold:
+        for j in plain:
+            weights = sorted((texts[i].boldness, texts[j].boldness))
+            joined = group_of.get(i, -1) == group_of.get(j, -2)
+            if (weights[1] > (_CLOSE_JOINED_RATIO if joined else _PAGE_BOLD_RATIO) * weights[0]
+                    or not same_size_px(texts[i], texts[j], source=speech_px)):
+                continue
+            if joined and j in long_piece and rank(own[i]) < rank(texts[i].font_style):
+                if not any(rank(own[k]) for k in bold if group_of.get(k, -1) == group_of[i]):
+                    back[i] = own[i]
+            elif math.sqrt(weights[0] * weights[1]) >= _SPEECH_WEAK_BOLD and (joined or {i, j} <= long_piece):
+                near.append((i, j, joined))
+    for i, style in back.items():
+        texts[i].font_style, texts[i].font_style_reason = style, CHAIN_REASONS[style]
+    near = [pair for pair in near if pair[0] not in back]
+    if not near:
+        return
+    where = bubble_panels(page_data, page_gray, {i for pair in near for i in pair[:2]})
+    lifted = {}
+    for i, j, joined in near:
+        if joined or where and where[i] == where[j]:
+            lifted[j] = max(lifted.get(j, WEIGHT_STYLES[0]), texts[i].font_style, key=rank)
+    for j, style in lifted.items():
+        texts[j].font_style = style
+    split = True
+    while split:  # 되돌린 조각의 짝도 새로 갈리면 되돌린다
+        split = [j for j in lifted if _lighter_partner(bubbles, group_of, j, texts[j].font_style)]
+        for j in split:
+            texts[j].font_style = WEIGHT_STYLES[0]
+            del lifted[j]
+    for j, style in lifted.items():
+        texts[j].font_style_reason = CHAIN_REASONS[style]
 
 
 def _same_weight_lettering(heavier, lighter, joined):
