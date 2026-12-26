@@ -1,5 +1,6 @@
 """말풍선 밖 글의 식자 준비 — 글자 모양과 테두리를 정하고, 이웃 글과 긴 세로 캡션을 살핀다."""
 import math
+import re
 from dataclasses import replace
 import cv2
 import numpy as np
@@ -7,7 +8,7 @@ from src import config
 from src.data_models import AUTO_WEIGHT
 from src.glyph_metrics import slanted_row_count
 from src.text_layout import (
-    FREEFORM_MAX_WIDTH_RATIO, place_freeform_plan, reads_across, rewrap_horizontal_at_size,
+    FREEFORM_MAX_WIDTH_RATIO, place_freeform_plan, plan_freeform_text, reads_across, rewrap_horizontal_at_size,
     apply_text_look, color_lightness, resolve_freeform_style,
 )
 from src.text_renderer import measure_text
@@ -479,3 +480,47 @@ def freeform_neighbors(page_data, index):
     bubbles(말풍선 상자)."""
     return {"neighbors": [text.text_box for i, text in enumerate(page_data.freeform_texts) if i != index],
             "bubbles": [bubble.bubble_box for bubble in page_data.speech_bubbles]}
+
+
+# 원문 글자를 줄 사이 틈 없이 놓아도 상자에 들어가지 않는 크기는 잘못 잰 크기다. 필기는 글자가 겹쳐 쓰이므로 이 배를 넘을 때만 고친다
+_CROWDED_RATIO = 1.2
+_CROWDED_MIN_CELLS = 5
+_CELL_PER_SIZE = 0.953  # 판정 크기 1에 해당하는 원문 글자 칸 (size_model.EM_PER_FONT_SIZE)
+_NO_CELL = re.compile("[^\\w]|[_ー%s]" % "".join(map(chr, (
+    0x3041, 0x3043, 0x3045, 0x3047, 0x3049, 0x3063, 0x3083, 0x3085, 0x3087,
+    0x30A1, 0x30A3, 0x30A5, 0x30A7, 0x30A9, 0x30C3, 0x30E3, 0x30E5, 0x30E7))))
+_CROWDED_FIELDS = ("font_size", "font_char_ratio", "visible_size", "source_glyph_px", "judged_size", "unpressed_size",
+                   "drawn_cap")
+
+
+def _fullest_size(box, text):
+    """원문 글자를 줄 사이 틈 없이 놓을 때 상자에 들어가는 가장 큰 크기 — 글자가 적으면 None. 부호와 작은 가나는 세지 않고
+    영문자와 숫자는 반 칸으로 센다."""
+    cells = sum(0.5 if ch.isascii() else 1.0 for ch in _NO_CELL.sub("", text or ""))
+    short, long = sorted((float(box[2] - box[0]), float(box[3] - box[1])))
+    if cells < _CROWDED_MIN_CELLS or short <= 0:
+        return None
+    return max(min(short / lines, long * lines / cells) for lines in range(1, int(cells) + 1)) / _CELL_PER_SIZE
+
+
+def limit_crowded_sizes(img_pil, page_data, dialogue_px, page_gray):
+    """원문 글자 수로는 상자에 들어갈 수 없는 크기로 재진 말풍선 밖 글을, 그 크기 탓에 원문보다 크게 그려질 때만 들어가는 크기로
+    줄인다. 식자 사본의 크기 값을 같은 배율로 고친다."""
+    img_size = (img_pil.width, img_pil.height)
+    for index, element in enumerate(page_data.freeform_texts):
+        judged = element.judged_size or element.font_size
+        if not judged or not element.translated_text or element.line_box or element.size_choice:
+            continue
+        fullest = _fullest_size(element.text_box, element.original_text)
+        if fullest is None or judged <= _CROWDED_RATIO * fullest:
+            continue
+        prepared, font_path, style = freeform_setup(img_pil, element, dialogue_px)
+        plan, _ = plan_freeform_text(prepared, [], img_size, font_path, style, page_gray=page_gray, frame_gray=page_gray,
+                                     **freeform_neighbors(page_data, index))
+        if plan.font_size <= fullest:
+            continue
+        for name in _CROWDED_FIELDS:
+            value = getattr(element, name)
+            if value:
+                value *= fullest / judged
+                setattr(element, name, max(1, round(value)) if name in ("font_size", "drawn_cap") else value)

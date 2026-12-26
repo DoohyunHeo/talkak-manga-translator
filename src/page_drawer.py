@@ -34,13 +34,14 @@ from src.freeform_groups import (
 )
 from src.bubble_jobs import TextJob, rewrap_allowed, page_dialogue_px, plan_speech_bubbles
 from src.freeform_jobs import (
-    follow_rim, freeform_neighbors, freeform_setup, keep_source_rows, mark_rim_carriers, settle_bare_rims,
+    follow_rim, freeform_neighbors, freeform_setup, keep_source_rows, limit_crowded_sizes, mark_rim_carriers,
+    settle_bare_rims,
 )
 from src.drawn_cap import cap_bubbles, cap_freeform
 from src.body_size import calibrated_freeform, match_bodies, restore_small_captions
 from src.outside_pop import keep_off_originals, pull_in_spilled, settle_outside_pop
 from src.bubble_rows import place_bubble_rows
-from src.bubble_position import avoid_ink, balance_source_center, ease_contacts, settle_asides
+from src.bubble_position import avoid_ink, balance_source_center, ease_contacts, part_side_texts, settle_asides
 from src.freeform_layers import source_layers
 from src.opening_emphasis import emphasize_openings
 from src.speech_lead import place_speech_leads
@@ -1266,6 +1267,7 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     # 그 크기로 다시 놓는다
     match_piece_colors(page_data)
     row_groups = split_staggered_texts(img_pil, page_data, skip=screen_rows)
+    limit_crowded_sizes(img_pil, page_data, dialogue_px, page_gray)
     line_flow = line_piece_flow(img_pil, page_data, {})
     screen_sizes = screen_group_sizes(img_pil, page_data, screen_groups, bubble_jobs, page_gray=page_gray,
                                       line_flow=line_flow)
@@ -1363,6 +1365,8 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
                                     ground_gray=ground_gray)
         img_pil, drawn = settle_asides(inpainted_image, page_gray, img_pil, report, drawn, bubble_jobs,
                                        shaped | locked_b, screen_rows | framed | locked_f)
+        img_pil, drawn = part_side_texts(inpainted_image, page_gray, img_pil, report, drawn, bubble_jobs,
+                                         screen_bubbles | locked_b)
         img_pil, drawn = pull_in_spilled(inpainted_image, page_gray, img_pil, report, drawn,
                                          screen_rows | framed | locked_f)
         img_pil = _contain_final_layers(inpainted_image, img_pil, report, drawn, bubble_jobs, geometries,

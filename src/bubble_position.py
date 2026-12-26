@@ -1,6 +1,7 @@
 """말풍선에서 선에 닿은 대사를 원문 본획 쪽으로 옮겨 본다."""
 from collections import Counter
 from dataclasses import replace
+from itertools import permutations
 
 import cv2
 import numpy as np
@@ -467,6 +468,95 @@ def settle_asides(ground, gray, image, report, drawn, jobs, fixed, fixed_free):
             layers[n] = (*layers[n][:2], layer)
             rows[layers[n][:2]].plan_after = layer.plan
         rows[kind, index].strategy = "aside_home"
+        changed = True
+    return (_replay(ground, layers), layers) if changed else (image, drawn)
+
+
+_SIDE_TIGHT = 0.45     # 나란한 두 대사의 줄이 이보다 가까우면 한 줄로 읽힌다 ÷ 작은 쪽 글자 크기
+_SIDE_GAP = 0.8        # 그때 벌려 둘 틈 ÷ 작은 쪽 글자 크기
+_SIDE_REACH = 0.7      # 한 대사를 바깥쪽으로 옮기는 한도 ÷ 그 대사의 글자 크기
+_SIDE_GAIN = 0.15      # 이만큼도 못 벌리면 그대로 둔다 ÷ 작은 쪽 글자 크기
+_SIDE_SLACK = 0.2      # 같은 높이의 줄로 볼 위아래 차이 ÷ 작은 쪽 글자 크기
+
+
+def _side_gap(left, right, slack):
+    """왼쪽 글의 오른 끝과 오른쪽 글의 왼 끝이 같은 높이에서 가장 가까운 (틈, 줄 위, 줄 아래) — 같은 높이의 줄이 없으면 None."""
+    top, bottom = max(left.ink_bbox[1], right.ink_bbox[1]), min(left.ink_bbox[3], right.ink_bbox[3])
+    if bottom <= top:
+        return None
+    a, b = (layer.ink_mask[top - layer.ink_bbox[1]:bottom - layer.ink_bbox[1]] for layer in (left, right))
+    ends = np.where(a.any(1), left.ink_bbox[2] - a[:, ::-1].argmax(1), -np.inf).astype(np.float32)
+    starts = np.where(b.any(1), right.ink_bbox[0] + b.argmax(1), np.inf)
+    gaps = starts - cv2.dilate(ends[:, None], np.ones((2 * slack + 1, 1), np.uint8))[:, 0]
+    row = int(np.argmin(gaps))
+    if not np.isfinite(gaps[row]):
+        return None
+    return float(gaps[row]), top + max(0, row - slack), min(bottom, top + row + slack + 1)
+
+
+def _side_room(layer, ctx, step, tight):
+    """글을 step(-1 왼쪽, 1 오른쪽)으로 옮길 수 있는 거리 — 안전 영역을 지키고 그쪽 이웃과 tight보다 가까워지지 않는 데까지."""
+    room = 0
+    for n in range(1, round(_SIDE_REACH * layer.plan.font_size) + 1):
+        moved = layer.shifted(step * n, 0)
+        x, y, r, b = moved.ink_bbox
+        near = any(max(y, o.ink_bbox[1]) < min(b, o.ink_bbox[3])
+                   and 0 <= (x - o.ink_bbox[2] if step < 0 else o.ink_bbox[0] - r) < tight for o in ctx.occupied)
+        if near or touches(moved, ctx.occupied) or not qa.evaluate(moved, ctx).ok:
+            break
+        room = n
+    return room
+
+
+def part_side_texts(ground, gray, image, report, drawn, jobs, fixed):
+    """한 말풍선 속에 나란히 놓인 두 대사가 띄어쓰기만큼 붙어 한 줄로 읽히면, 바깥쪽에 남은 자리만큼 서로 벌린다. 글씨 모양과
+    크기, 줄바꿈, 높이는 그대로 두고, 사이에 말풍선 테두리나 칸 선이 있으면 옮기지 않는다."""
+    rows = {row.index: row for row in report.elements if row.kind == "bubble"}
+    by_index = {job.index: job for job in jobs}
+    layers, changed = drawn.copy(), False
+    spots = [at for at, (kind, i, layer) in enumerate(drawn) if kind == "bubble" and i in by_index and i in rows
+             and layer.ink_bbox and not layer.plan.vertical and not layer.plan.angle]
+
+    def middle(layer):
+        return (layer.ink_bbox[0] + layer.ink_bbox[2]) // 2
+
+    def room(at, partner, step, tight):
+        job, layer = by_index[drawn[at][1]], layers[at][2]
+        if (job.index in fixed or job.fixed_size or job.element.user_edited or job.element.offset_choice
+                or job.interior is None or not rows[job.index].final.ok):
+            return 0
+        safe = job.safe_rect
+        if job.element.room is None:
+            safe = job_finalize.with_text_margin(safe, layer.plan.font_size, job.margin_ratio)
+        others = tuple(other for n, (_, _, other) in enumerate(layers) if n not in (at, partner) and other.ink_bbox)
+        ctx = qa.QAContext(image.size, safe, occupied=others, interior=job.interior,
+                           interior_margin_ratio=OUTLINE_MARGIN_RATIO)
+        return _side_room(layer, ctx, step, tight)
+
+    for a, b in permutations(spots, 2):
+        left, right = layers[a][2], layers[b][2]
+        em = min(left.plan.font_size, right.plan.font_size)
+        if middle(left) >= middle(right) or right.ink_bbox[0] - left.ink_bbox[2] >= _SIDE_TIGHT * em:
+            continue
+        near = _side_gap(left, right, max(1, round(_SIDE_SLACK * em)))
+        if near is None or not 0 <= near[0] < _SIDE_TIGHT * em:
+            continue
+        gap, top, bottom = near
+        if (gray[top:bottom, middle(left):middle(right)] < _DARK_LINE).any():
+            continue
+        first, second = room(a, b, -1, _SIDE_GAP * em), room(b, a, 1, _SIDE_GAP * em)
+        need = round(_SIDE_GAP * em - gap)
+        if min(need, first + second) < _SIDE_GAIN * em:
+            continue
+        # 남은 자리에 비례해 나눠 옮기고, 한쪽이 모자라면 다른 쪽이 더 옮긴다.
+        share = min(first, round(need * first / (first + second)))
+        second = min(second, need - share)
+        first = min(first, need - second)
+        if not changed and not np.array_equal(np.asarray(_replay(ground, drawn)), np.asarray(image)):
+            return image, drawn
+        for at, dx in ((a, -first), (b, second)):
+            layers[at] = (*layers[at][:2], layers[at][2].shifted(dx, 0))
+            rows[layers[at][1]].plan_after = layers[at][2].plan
         changed = True
     return (_replay(ground, layers), layers) if changed else (image, drawn)
 
