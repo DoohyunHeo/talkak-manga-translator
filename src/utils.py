@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 import os
 import re
@@ -8,7 +9,7 @@ import unicodedata
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from src.page_source import page_image_names, read_page
 
@@ -24,6 +25,14 @@ def replace_file(src: str, dst: str, attempts: int = 20, wait_sec: float = 0.05)
             if attempt == attempts - 1:
                 raise
             time.sleep(wait_sec)
+
+
+def load_torchscript(path: str, device):
+    """TorchScript로 굳힌 모델을 읽는다. torch는 경로를 받으면 한글이 든 폴더(한글 Windows 계정의 사용자 폴더 등)의
+    파일을 열지 못하므로, 파일은 여기서 열고 내용만 넘긴다."""
+    import torch
+    with open(path, "rb") as f:
+        return torch.jit.load(f, map_location=device).eval()
 
 
 def read_json_patiently(path: str, attempts: int = 20, wait_sec: float = 0.05):
@@ -83,6 +92,23 @@ def list_page_images(folder):
     return [os.path.join(folder, name) for name in sorted(names, key=natural_key)]
 
 
+def _on_white_paper(image_bgr, data):
+    """투명한 곳이 있는 그림(PNG·WebP)을 흰 종이에 놓은 모습으로 바꾼다 — 투명도를 버리고 읽으면 투명한 곳에 숨은 색(흔히
+    검정)이 드러나 흰 종이가 까맣게 된다. 투명한 곳이 없으면 받은 그림을 그대로 돌려준다."""
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if image.mode not in ("RGBA", "LA", "PA") and "transparency" not in image.info:
+                return image_bgr
+            layer = ImageOps.exif_transpose(image).convert("RGBA")
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return image_bgr
+    if layer.getextrema()[3][0] == 255:
+        return image_bgr
+    paper = Image.new("RGBA", layer.size, "white")
+    paper.alpha_composite(layer)
+    return cv2.cvtColor(np.asarray(paper.convert("RGB")), cv2.COLOR_RGB2BGR)
+
+
 def read_image_bgr(path, *, expected_sha1=None):
     """cv2.imread와 같지만 한글·일본어 등이 든 경로와 압축 파일에 든 쪽도 읽는다 (실패하면 None)."""
     try:
@@ -93,9 +119,10 @@ def read_image_bgr(path, *, expected_sha1=None):
     if expected_sha1 and hashlib.sha1(data).hexdigest() != expected_sha1:
         return None
     try:
-        return cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+        image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
     except cv2.error:  # 크기가 터무니없이 크게 적힌 그림
         return None
+    return None if image is None else _on_white_paper(image, data)
 
 
 def write_image_bgr(path, image_bgr, params=()) -> bool:

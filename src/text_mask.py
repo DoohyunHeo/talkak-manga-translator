@@ -15,6 +15,8 @@ import numpy as np
 import torch
 from huggingface_hub import hf_hub_download
 
+from src.utils import load_torchscript
+
 TEXT_MASK_MODEL = ("TareHimself/comic-text-mask", "ebd37f1a9ae9298519678fb96a796573fb602977")
 
 
@@ -52,7 +54,7 @@ class TextMaskModel:
         self.size = int(meta["imgsz"])
         self.threshold = float(meta["threshold"])
         self.device = device
-        self.model = torch.jit.load(_download("model.pt"), map_location=device).eval()
+        self.model = load_torchscript(_download("model.pt"), device)
 
     def _submit_tiles(self, images):
         """조각 묶음을 차례로 넣고 마지막 묶음의 완료를 기다릴 함수를 돌려준다."""

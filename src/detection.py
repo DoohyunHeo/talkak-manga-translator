@@ -9,7 +9,7 @@ from tqdm import tqdm
 
 from src import config
 from src.reading_order import is_spread
-from src.utils import calculate_iou, merge_boxes
+from src.utils import calculate_iou, load_torchscript, merge_boxes
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +32,7 @@ class RFDETRDetector:
 
     def __init__(self, path, device):
         self.device = device
-        self.model = torch.jit.load(path, map_location=device).eval()
+        self.model = load_torchscript(path, device)
 
     def predict(self, image_rgb, threshold):
         """[(분류, xyxy, 점수)] — 점수가 threshold를 넘는 것만, 점수 높은 순.

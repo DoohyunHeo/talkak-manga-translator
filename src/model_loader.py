@@ -1,8 +1,11 @@
 import logging
+from types import SimpleNamespace
 
-from simple_lama_inpainting import SimpleLama
+from simple_lama_inpainting.models.model import LAMA_MODEL_URL
+from simple_lama_inpainting.utils.util import download_model
 
 from src import config, translation_cli, translator
+from src.utils import load_torchscript
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +90,7 @@ def _load_with_vl_release(loader, *args):
 def load_inpainting_model():
     """원문 글자를 지울 모델을 불러온다.
 
-    만화/애니메이션 파인튜닝 LaMa를 쓰고, 읽지 못하면 범용 big-lama (SimpleLama)로 대신한다.
+    만화/애니메이션 파인튜닝 LaMa를 쓰고, 읽지 못하면 범용 big-lama로 대신한다.
     말풍선 밖 글자를 글자 모양대로 지울 마스크 모델도 함께 읽는다 (실패하면 박스로 지운다).
     """
     from src.ocr_ensemble import VlMangaOcr
@@ -102,9 +105,14 @@ def load_inpainting_model():
     except Exception as e:
         logger.warning(f"만화 특화 인페인팅 모델 로드 실패, 범용 모델로 대체합니다 -> {e}")
 
-    lama_model = SimpleLama(device=config.DEVICE)
+    lama_model = _load_generic_lama(config.DEVICE)
     logger.info("Generic LaMa model loaded.")
     return {"inpainting": lama_model, **models}
+
+
+def _load_generic_lama(device):
+    """범용 big-lama — 파일은 라이브러리가 받아 두고, 읽는 것은 우리가 한다 (라이브러리는 한글이 든 폴더의 파일을 못 연다)."""
+    return SimpleNamespace(model=load_torchscript(download_model(LAMA_MODEL_URL), device), device=device)
 
 
 def _load_text_mask_model():
