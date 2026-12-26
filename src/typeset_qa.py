@@ -39,7 +39,6 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from src import config
 from src.fit_boundaries import PLACING, worsens_breaks
 from src.text_layout import TextRenderPlan
 from src.text_renderer import (

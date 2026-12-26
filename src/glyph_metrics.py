@@ -14,17 +14,7 @@ import re
 import cv2
 import numpy as np
 
-from src.glyph_bands import (
-    coarse_bands as _coarse_bands,
-    SPLIT_CROSSING_SHARE as _SPLIT_CROSSING_SHARE,
-    split_cuts_through_glyphs as _split_cuts_through_glyphs,
-    refined_bands as refined_bands,
-    SIDE_PART_WIDTH as _SIDE_PART_WIDTH,
-    SIDE_PART_PEAK as _SIDE_PART_PEAK,
-    SIDE_GROUP_SPREAD as _SIDE_GROUP_SPREAD,
-    split_side_parts as _split_side_parts,
-    band_score as band_score,
-)
+from src.glyph_bands import band_score as band_score, refined_bands as refined_bands
 
 
 def ink_mask(gray):

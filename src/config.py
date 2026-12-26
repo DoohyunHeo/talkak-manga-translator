@@ -1,5 +1,6 @@
 import copy
 import json
+import logging
 import os
 import re
 import shutil
@@ -13,6 +14,9 @@ from typing import Dict, List, Optional, Tuple
 
 from src import system_fonts
 from src.font_family import BoldFont, bold_partner, chosen_bold, chosen_middle, standard_bold
+from src.utils import read_json_to_rewrite
+
+logger = logging.getLogger(__name__)
 
 # CUDA를 처음 사용하기 전에 커널 디스크 캐시의 기본 한도를 4GB로 정한다.
 # 환경 변수에 이미 정한 값은 유지하며, 아래 DEVICE 판정보다 먼저 설정한다.
@@ -515,12 +519,15 @@ def _backup_full_config(path: str):
 
 
 def _load_config() -> PipelineConfig:
-    """config.json이 있으면 사용자 설정을 읽고, 없으면 기본값으로 만든다. 기본 번역 지침은 늘 prompt.txt."""
+    """config.json이 있으면 사용자 설정을 읽고, 없으면 기본값으로 만든다. 깨진 파일은 옆에 옮겨 두고 기본값으로 시작한다. 기본 번역
+    지침은 늘 prompt.txt."""
     cfg = PipelineConfig(DEVICE=_DeviceDefault.DEFERRED)
     if os.path.exists(CONFIG_PATH):
-        with open(CONFIG_PATH, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        cfg.update_from_dict(data)
+        data = read_json_to_rewrite(CONFIG_PATH)
+        if isinstance(data, dict):
+            cfg.update_from_dict(data)
+        else:
+            logger.warning("설정 파일(config.json)이 깨져 기본 설정으로 시작합니다.")
     else:
         cfg.save()
     if os.path.exists(PROMPT_PATH):

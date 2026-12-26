@@ -6,7 +6,7 @@ import { useApp } from '../App'
 import { ConfirmDialog } from '../ConfirmDialog'
 import { AiRow, CheckButton, ConnectionError, ManualConnect, useAiConnection } from '../AiConnect'
 import { useDocumentTitle } from '../hooks'
-import { AlertIcon, CheckIcon, FolderIcon } from '../icons'
+import { AlertIcon, FolderIcon } from '../icons'
 
 // 생각 깊이 이름 — 권장 표시는 서버가 알려 주는 기본값(translation_effort_default)에 붙인다
 const EFFORT_LABELS: Record<string, string> = {

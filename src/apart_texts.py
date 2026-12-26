@@ -72,14 +72,9 @@ def _is_glyph(ink, column, line):
             and _ink_height(ink, *column) >= MARK_MAX_HEIGHT_RATIO * line)
 
 
-def apart_spans(gray):
-    """가로 한 줄에 떨어져 놓인 두 글의 잉크 가로 구간 [(시작, 끝), (시작, 끝)] — 가를 데가 없으면 빈 목록."""
-    return _apart(gray)[0]
-
-
 def _apart(gray):
-    """(apart_spans의 구간 목록, 줄 높이, 줄의 글자 가운데 높이, 조각마다의 _piece_shapes) — 줄 높이는 잉크가 짙은
-    가로줄들의 높이."""
+    """(가로 한 줄에 떨어져 놓인 두 글의 잉크 가로 구간 [(시작, 끝), (시작, 끝)] — 가를 데가 없으면 빈 목록, 줄 높이, 줄의 글자
+    가운데 높이, 조각마다의 _piece_shapes) — 줄 높이는 잉크가 짙은 가로줄들의 높이."""
     measured = _measure_line(gray)
     if not measured:
         return [], 0, 0, []

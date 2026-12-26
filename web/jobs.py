@@ -9,6 +9,7 @@ import logging
 import os
 import threading
 import time
+import traceback
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -34,6 +35,7 @@ RUN_MODES = ("resume", "fresh", "retypeset", "rebreak")
 # 기록에서 읽으므로(library.pages_to_redraw), 기다리는 동안 더 고친 쪽도 함께 쓴다
 EDITED = "edited"
 QUEUE_PATH = os.path.join(library.ROOT, "queue.json")
+_CODE_DIRS = {os.path.normcase(os.path.normpath(os.path.join(library.ROOT, folder))) for folder in ("", "src", "web")}
 _SKIPPED_LIMIT = 50
 # 대기열을 멈춘 까닭 — 화면에 그대로 보인다
 _PAUSED_BY_USER = "대기열을 멈췄습니다."
@@ -109,6 +111,13 @@ class Job:
             "activity": self.activity, "translation": self.translation, "download": self.download,
             "version": self.version,
         }
+
+
+def _error_place(error: Exception) -> str:
+    """오류의 종류와 난 곳(프로그램 코드의 파일 이름과 줄) — 오류 내용에는 대사나 폴더 경로가 섞일 수 있어 넣지 않는다."""
+    frames = traceback.extract_tb(error.__traceback__)
+    own = [frame for frame in frames if os.path.normcase(os.path.dirname(frame.filename)) in _CODE_DIRS]
+    return " ".join([type(error).__name__, *(f"{os.path.basename(frame.filename)}:{frame.lineno}" for frame in own[-1:])])
 
 
 def _mode_to_finish(job: Job) -> str:
@@ -542,11 +551,13 @@ class JobManager:
 
     def _failure(self, job: Job, error: Exception):
         """예상하지 못한 오류를 끝난 상태 (상태, 안내, 오류 종류, 기록에 남길 줄)로."""
-        logger.error("작업 실행 중 오류가 발생했습니다.")
+        place = _error_place(error)
+        logger.error("작업 실행 중 오류가 발생했습니다: %s", place)
         again = "메뉴의 ‘줄바꿈 다듬기’로" if job.mode == "rebreak" else "‘이어서 번역’으로"
         message = (f"작업이 예상치 못하게 멈췄습니다. 진행한 곳까지는 저장되어 있으니 {again} "
                    "다시 시도하세요. 또 멈추면 ‘자세한 기록’의 마지막 줄을 확인하세요.")
-        return "error", message, "error", "작업 중 내부 오류가 발생했습니다. 다시 시도해도 반복되면 멈춘 작업 단계와 함께 이 메시지를 알려주세요."
+        return "error", message, "error", (f"작업 중 내부 오류가 발생했습니다({place}). 다시 시도해도 반복되면 멈춘 작업 단계와 함께 "
+                                           "이 메시지를 알려주세요.")
 
     def _job_outcome(self, job: Job, book: dict):
         """오류 없이 돌아온 작업의 끝난 상태 — 번역을 못 받은 쪽은 식자하지 않으므로 책 전체로(쪽만 다시 쓸 때는 이번에 그

@@ -17,8 +17,6 @@ from src import config
 from src.text_filters import numeric_label
 from src.numeric_rows import label_pieces, reversed_number
 from src.apart_texts import MARKS_ONLY as _MARKS_ONLY
-# 기존 탐지·병합 호출 경로와의 호환을 위해 재노출한다.
-from src.detection import detect_objects, merge_text_boxes  # noqa: F401
 from src.font_analysis import measure_font_properties
 from src.furigana import read_furigana
 from src.data_models import TextElement

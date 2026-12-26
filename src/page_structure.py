@@ -24,7 +24,7 @@ from src.list_rows import holds_list
 from src.text_filters import exclusion_reason
 from src.utils import is_box_inside, nfkc_without_whitespace as _nfkc_without_whitespace
 from src.page_block_geometry import (
-    MERGE_MAX_GAP_FONT_RATIO, area as _area, assign_bubble as _assign_bubble, box_gap as _box_gap,
+    area as _area, assign_bubble as _assign_bubble, box_gap as _box_gap,
     proximity_groups as _proximity_groups, reading_order as _reading_order, overlap_of_smaller as _overlap_of_smaller,
 )
 

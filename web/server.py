@@ -5,8 +5,10 @@
 """
 import asyncio
 import contextlib
+import errno
 import hashlib
 import json
+import logging
 import mimetypes
 import os
 import subprocess
@@ -20,7 +22,7 @@ import cv2
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, MutableHeaders
 
 from src import config, translation_cli
 from src.font_family import MIDDLE_SHARE
@@ -30,10 +32,15 @@ from web import ai_connect, editor, export, folder_dialog, library, old_library,
 from web.jobs import EDITED, RUN_MODES, jobs
 from web.state import app_state
 
+logger = logging.getLogger(__name__)
+
 DIST_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
 THUMB_DIR = os.path.join(tempfile.gettempdir(), "talkak_thumbs")
 THUMB_LIMIT = 200 * 1024 * 1024  # THUMB_DIR에 남겨 둘 크기의 상한(바이트)
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+# 파일의 종류를 Windows 레지스트리에서 읽는데, 다른 프로그램이 그 값을 바꾼 컴퓨터에서는 브라우저가 화면 코드를 실행하지 않는다
+mimetypes.add_type("text/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
 
 # 화면의 설정 이름 → config 필드. 저장되는 설정(config.USER_SETTINGS)은 빠짐없이 여기 있어야 한다
 SETTING_FIELDS = {
@@ -126,8 +133,8 @@ app = FastAPI(title="TALKAK", docs_url=None, redoc_url=None, openapi_url=None, l
 
 
 class _OnlyThisComputer:
-    """이 컴퓨터에서 연 화면의 요청만 받는다. 답을 보내다가 난 오류는 그대로 올려 보내 연결이 끊기게 한다 — 받다 만 파일이 다 받은
-    것으로 보이지 않게."""
+    """이 컴퓨터에서 연 화면의 요청만 받고, 다른 사이트가 화면을 틀 안에 넣지 못하게 한다. 답을 보내다가 난 오류는 그대로 올려
+    보내 연결이 끊기게 한다 — 받다 만 파일이 다 받은 것으로 보이지 않게."""
 
     def __init__(self, app):
         self.app = app
@@ -140,8 +147,16 @@ class _OnlyThisComputer:
         origin = headers.get("origin")
         if host not in _LOCAL_HOSTS or (origin and urlparse(origin).hostname not in _LOCAL_HOSTS):
             return await PlainTextResponse("딸깍을 실행한 컴퓨터에서만 열 수 있습니다.", status_code=403)(scope, receive, send)
+        if "\\" in scope["path"]:  # 다른 사이트의 그림 주소로도 올 수 있다 — 네트워크 경로(\\서버\공유)를 열어 보지 않게
+            return await PlainTextResponse("없는 주소입니다.", status_code=404)(scope, receive, send)
+
+        async def send_unframed(message):
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["X-Frame-Options"] = "DENY"
+            await send(message)
+
         with config.for_screen():
-            await self.app(scope, receive, send)
+            await self.app(scope, receive, send_unframed)
 
 
 app.add_middleware(_OnlyThisComputer)
@@ -650,8 +665,9 @@ def _add_books(paths: list, folder_id) -> dict:
     result = library.add_books(found, folder)
     if result["added"] or result["resumed"]:
         app_state.preload_models()
+    failed = [{**each, "title": each["title"].encode("utf-8", "replace").decode("utf-8")} for each in failed + result["failed"]]
     return {**{kind: [library.summary(book) for book in books] for kind, books in result.items() if kind != "failed"},
-            "failed": failed + result["failed"]}
+            "failed": failed}
 
 
 @app.post("/api/books")
@@ -755,7 +771,7 @@ def link_source(book_id: str, body: dict = Body(...)):
         _error(400, "그 경로에서 아무것도 찾지 못했습니다. 경로를 다시 확인하세요.")
     picked = library.normalize(picked)
     with _arranging([book_id]):
-        library.refuse_on_shelf(picked)
+        library.refuse_unusable(picked)
         try:
             folders = [] if sources.is_result_dir(picked) else sources.page_folders(picked)
             if not folders:
@@ -878,7 +894,8 @@ def _open_in_file_manager(folder: str, select: str = ""):
     if select and sys.platform == "win32":
         subprocess.Popen(f'explorer /select,"{select}"')  # noqa: S603 — 파일 이름에는 따옴표를 쓸 수 없다
     elif sys.platform == "win32":
-        os.startfile(folder)  # noqa: S606 — 이 컴퓨터의 탐색기로 연다
+        # 끝에 \를 붙여야 늘 폴더가 열린다 — 없으면 Windows가 폴더 옆에 있는 같은 이름의 실행 파일(.exe 등)을 실행한다
+        os.startfile(os.path.join(folder, ""))  # noqa: S606 — 이 컴퓨터의 탐색기로 연다
     else:
         subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", folder])
 
@@ -1256,8 +1273,18 @@ async def _http_error(request: Request, exc: HTTPException):
 
 
 @app.exception_handler(library.LibraryError)
-async def _library_error(request: Request, exc: library.LibraryError):
+@app.exception_handler(editor.BookUnreadable)
+@app.exception_handler(ArchiveError)
+async def _library_error(request: Request, exc: Exception):
     return JSONResponse({"message": str(exc)}, status_code=409)
+
+
+@app.exception_handler(OSError)
+async def _file_error(request: Request, exc: OSError):
+    logger.warning("파일을 읽거나 쓰지 못했습니다 (%s %s, %s)", type(exc).__name__, exc.errno,
+                   getattr(request.scope.get("route"), "path", ""))
+    return JSONResponse({"message": "저장 공간이 부족합니다. 공간을 비운 뒤 다시 시도하세요." if exc.errno == errno.ENOSPC else
+                         "파일을 읽거나 쓰지 못했습니다. 다른 프로그램에서 열어 두었다면 닫고 다시 시도하세요."}, status_code=500)
 
 
 if os.path.isdir(DIST_DIR):

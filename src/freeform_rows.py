@@ -19,8 +19,7 @@ from PIL import Image
 
 from src import config, phrase_rules, typeset_qa as qa
 from src.typeset_qa import replay_ordered_layers as _replay_ordered_layers
-from src.apart_texts import MARKS_ONLY, TextSlot, separate_slots
-from src.glyph_metrics import ink_mask
+from src.apart_texts import MARKS_ONLY, separate_slots
 from src.bubble_jobs import page_dialogue_px
 from src.freeform_jobs import follow_rim, freeform_setup
 from src.text_filters import numeric_label
@@ -31,7 +30,7 @@ from src.text_layout import (
 from src.break_marks import tight_boundaries
 from src.font_attributes import RULE_LENGTHS as _RULE_LENGTHS, color_row_looks, measure_text_look
 from src.item_lines import shared_edge as _shared_edge
-from src.numeric_parts_geometry import numeric_parts, source_parts as _source_parts, token_pattern as _TOKEN
+from src.numeric_parts_geometry import source_parts as _source_parts, token_pattern as _TOKEN
 
 # 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
 source_parts = _source_parts

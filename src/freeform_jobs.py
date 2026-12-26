@@ -171,7 +171,7 @@ def _scaled_rim(style):
     return replace(style, stroke_width=style.stroke_width * scale)
 
 
-# 원문 테두리 두께 따라 하기 — 지운 그림을 바탕 삼아 잰 원문 테두리 폭(look["rim_px"], font_attributes.measure_rim)을
+# 원문 테두리 두께 따라 하기 — 지운 그림을 바탕 삼아 잰 원문 테두리 폭(look["rim_px"], font_attributes.read_rim)을
 # 글자 크기처럼 한국어 크기 비율로 옮긴다. 자동으로 잰 폭은 실제보다 1px 남짓 두껍게 나와 1px 빼고,
 # 스티커처럼 보이지 않게 한국어 글자 크기의 0.12배·8px로 막는다(apply_text_look의 외곽선 상한과 같다). 기본 테두리(_rim_floor)보다
 # 얇게는 그리지 않고, 잰 테두리 색이 그릴 글자의 테두리 색과 같을 때만 따른다. 배치 크기가 정해지는 곳마다 다시 계산한다

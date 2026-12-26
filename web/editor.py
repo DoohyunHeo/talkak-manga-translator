@@ -19,7 +19,7 @@ import os
 import threading
 from typing import Dict, List, Optional, Union
 
-from PIL import ExifTags, Image
+from PIL import ExifTags, Image, UnidentifiedImageError
 
 from src import config, edited_pages, font_relative, system_fonts
 from src.data_models import AUTO_WEIGHT, TranslationStatus
@@ -43,6 +43,10 @@ def _dictionary_to_edit() -> Dict[str, str]:
 
 class DictionaryUnreadable(Exception):
     """사전 파일이 있는데 읽지 못했다 — 화면에 보일 까닭을 담는다."""
+
+
+class BookUnreadable(Exception):
+    """대사집이나 쪽 그림이 깨져 읽지 못했다 — 화면에 보일 까닭을 담는다."""
 
 
 class Conflict(Exception):
@@ -94,6 +98,14 @@ def _store_family_weight(element, family: str, weight: str, auto: str) -> bool:
 
 def _json_path(output_dir: str) -> str:
     return os.path.join(output_dir, "translation_data.json")
+
+
+def _load_pages(path: str):
+    try:
+        return load_page_data_json(path, strict=True)
+    except ValueError:
+        raise BookUnreadable("저장된 번역을 읽을 수 없습니다. ‘처음부터 다시 번역’을 누르면 지금 파일을 백업해 두고 "
+                             "새로 시작합니다.") from None
 
 
 def version(output_dir: str) -> str:
@@ -195,12 +207,15 @@ def page_lines(book: dict, name: str) -> dict:
     회전 각도 범위(angle_range)를 함께 준다.
     """
     path = _json_path(book["output_dir"])
-    pages = load_page_data_json(path) if os.path.exists(path) else []
+    pages = _load_pages(path) if os.path.exists(path) else []
     page = next((p for p in pages if p.source_page == name), None)
-    with Image.open(io.BytesIO(read_page(os.path.join(book["input_dir"], name)))) as image:
-        size = list(image.size)
-        if image.getexif().get(ExifTags.Base.Orientation) in (5, 6, 7, 8):  # 눕혀 찍은 그림 — 번역과 화면은 돌려서 읽는다
-            size.reverse()
+    try:
+        with Image.open(io.BytesIO(read_page(os.path.join(book["input_dir"], name)))) as image:
+            size = list(image.size)
+            if image.getexif().get(ExifTags.Base.Orientation) in (5, 6, 7, 8):  # 눕혀 찍은 그림 — 번역과 화면은 돌려서 읽는다
+                size.reverse()
+    except (UnidentifiedImageError, Image.DecompressionBombError):
+        raise BookUnreadable("원본 그림 파일이 깨져 이 쪽을 열 수 없습니다.") from None
     lines = []
     if page is not None:
         reference = dialogue_size(page.speech_bubbles)
@@ -315,7 +330,7 @@ def request_redraw(book: dict, name: str):
     if name in edited_pages.read(book["output_dir"]):
         return
     path = _json_path(book["output_dir"])
-    if not os.path.exists(path) or all(page.source_page != name for page in load_page_data_json(path)):
+    if not os.path.exists(path) or all(page.source_page != name for page in _load_pages(path)):
         raise KeyError("이 쪽은 아직 번역하지 않았습니다.")
     edited_pages.mark(book["output_dir"], [name])
 
@@ -332,7 +347,7 @@ def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], e
         raise KeyError("이 책의 번역 내용을 찾을 수 없습니다")
     if str(expected_version or "") != version(book["output_dir"]):
         raise Conflict()
-    pages = load_page_data_json(path)
+    pages = _load_pages(path)
     page = next((p for p in pages if p.source_page == name), None)
     if page is None:
         raise KeyError("번역 내용에 없는 쪽입니다")
@@ -395,7 +410,7 @@ def guess_book_rendering(book: dict, source: str, target: str = "") -> dict:
     path = _json_path(book["output_dir"])
     if not os.path.exists(path):
         return {"old": "", "lines": 0, "current": current}
-    pairs = _translated_pairs(load_page_data_json(path))
+    pairs = _translated_pairs(_load_pages(path))
     target = " ".join(str(target or "").split())
     lines = sum(1 for original, _ in pairs if term_appears(original, source))
     old = guess_rendering(pairs, source, target) if lines else None
@@ -417,7 +432,7 @@ def add_dictionary_entry(source: str, target: str, book: Optional[dict] = None, 
         with edited_pages.editing():
             if expected_version is not None and str(expected_version) != version(book["output_dir"]):
                 raise Conflict()
-            pages = load_page_data_json(_json_path(book["output_dir"]))
+            pages = _load_pages(_json_path(book["output_dir"]))
             changed = {id(element) for element in rename(pages, source, old, target)}
             touched = [page for page in pages if any(id(element) in changed for element in page.text_elements())]
             if changed:

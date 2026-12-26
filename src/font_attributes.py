@@ -465,11 +465,6 @@ def _rim_bare(cover, drift):
             and all(d < _RIM_BARE_DRIFT for d in drift[1:_RIM_DRIFT_RINGS]))
 
 
-def measure_rim(orig_rgb, erased_rgb, glyph_mask, font_size):
-    """원문 테두리 (글자 밖으로 보이는 폭 px, 글자 극성 "dark"/"light") — 잴 수 없으면 None."""
-    return read_rim(orig_rgb, erased_rgb, glyph_mask, font_size)[0]
-
-
 def read_rim(orig_rgb, erased_rgb, glyph_mask, font_size):
     """(원문 테두리 (글자 밖으로 보이는 폭 px, 글자 극성 "dark"/"light") 또는 None, 테두리 없이 쓴 것이 확인된 글자 극성들).
 

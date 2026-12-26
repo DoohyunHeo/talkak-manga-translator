@@ -12,7 +12,7 @@ import threading
 from typing import Callable, List, Optional
 
 from src import config
-from web import editor, library, sources
+from web import editor, library
 from web.library import LibraryError
 from web.state import app_state
 

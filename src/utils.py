@@ -31,7 +31,7 @@ def read_json_patiently(path: str, attempts: int = 20, wait_sec: float = 0.05):
     내용이 깨졌으면 ValueError를 그대로 낸다."""
     for attempt in range(attempts):
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8-sig") as f:  # 메모장 등으로 고쳐 저장하면 맨 앞에 BOM이 붙기도 한다
                 return json.load(f)
         except FileNotFoundError:
             return None
@@ -92,7 +92,10 @@ def read_image_bgr(path, *, expected_sha1=None):
     # 비교하는 바이트와 실제 디코딩하는 바이트는 같아야 한다. 파일을 두 번 열지 않는다.
     if expected_sha1 and hashlib.sha1(data).hexdigest() != expected_sha1:
         return None
-    return cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+    try:
+        return cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+    except cv2.error:  # 크기가 터무니없이 크게 적힌 그림
+        return None
 
 
 def write_image_bgr(path, image_bgr, params=()) -> bool:

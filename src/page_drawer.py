@@ -1369,11 +1369,6 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     return img_pil, report, drawn
 
 
-def draw_text_on_image(inpainted_image, page_data: PageData):
-    """번역 글자를 그리고 보고서를 제외한 이미지 배열만 돌려준다."""
-    image, _report = render_page_text(inpainted_image, page_data)
-    return image
-
 def _contain_final_layers(ground, image, report, drawn, jobs, geometries, *, ground_gray=None):
     """화면 끝의 옅은 알파까지 살리고 기존 안전 영역과 이웃을 다시 검사한다."""
     import cv2

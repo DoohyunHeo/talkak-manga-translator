@@ -131,13 +131,3 @@ def band_score(profile, cross_len):
         return -1.0
     uniformity = 1.0 - min(1.0, float(np.std(majors)) / max(np.mean(majors), 1e-6))
     return len(majors) * (0.5 + 0.5 * uniformity)
-
-
-# 기존 모듈과의 호환 이름은 그 모듈에서 재노출한다.
-coarse_bands = _coarse_bands
-SPLIT_CROSSING_SHARE = _SPLIT_CROSSING_SHARE
-split_cuts_through_glyphs = _split_cuts_through_glyphs
-SIDE_PART_WIDTH = _SIDE_PART_WIDTH
-SIDE_PART_PEAK = _SIDE_PART_PEAK
-SIDE_GROUP_SPREAD = _SIDE_GROUP_SPREAD
-split_side_parts = _split_side_parts

@@ -454,14 +454,19 @@ def _link_lost(paths: List[str]) -> Set[str]:
     return linked
 
 
-def refuse_on_shelf(path: str):
-    """책장 안에 있는 폴더는 원고로 쓰지 않는다 — 책장의 폴더를 빼거나 이름을 바꿀 때 원고까지 함께 움직인다."""
+def refuse_unusable(path: str):
+    """책장 안에 있는 폴더는 원고로 쓰지 않는다 — 책장의 폴더를 빼거나 이름을 바꿀 때 원고까지 함께 움직인다. 경로나 그림 이름에
+    기록 파일에 적을 수 없는 글자(반쪽만 남은 이모지 등)가 있는 원고도 받지 않는다."""
     if (_key(path) + os.sep).startswith(_key(SHELF_DIR) + os.sep):
         raise LibraryError("책장 폴더 안에 있는 만화는 원본으로 쓸 수 없습니다. 책장 밖으로 옮긴 뒤 다시 시도하세요.")
+    try:
+        "".join([path, *_pages_at(path)]).encode("utf-8")
+    except UnicodeEncodeError:
+        raise LibraryError("폴더나 그림 파일의 이름에 깨진 글자가 있습니다. 이름을 바꾼 뒤 다시 시도하세요.") from None
 
 
 def _add(source: sources.Source, path: str, folder: Optional[dict]) -> Tuple[str, dict]:
-    refuse_on_shelf(path)
+    refuse_unusable(path)
     name = folder["title"] if folder else cut_name(source.folder) if source.folder else ""
     if not name:  # 폴더를 정하지 않은 책이라도 원고가 놓인 폴더와 이름이 같은 책장 폴더가 있으면 거기에 — 그 작품의 다른 권이다
         beside = os.path.basename(sources.container(path))
@@ -480,7 +485,11 @@ def make_book(folder: str, title: str, record: dict) -> dict:
     parent = _folder_dir(folder)
     dest = _vacant(parent, title, _longest_inside(record["input_dir"]))
     _make_dir(dest)
-    _write_record(dest, record)
+    try:
+        _write_record(dest, record)
+    except OSError:
+        shutil.rmtree(dest, ignore_errors=True)
+        raise
     return _shelf_book(dest, os.path.basename(parent) if folder else "", record)
 
 
@@ -552,7 +561,7 @@ def remove_book(book: dict):
 def link_source(book: dict, input_dir: str) -> List[dict]:
     """원고의 위치를 다시 정한다. 원고가 같은 폴더에 나란히 있던 다른 책도 원고를 잃었고 새 자리에 이름이 같은 폴더나 압축
     파일이 있으면 함께 연결한다 — 작품 폴더를 통째로 옮긴 것이다. 연결한 책들을 준다 (첫째가 book)."""
-    refuse_on_shelf(input_dir)
+    refuse_unusable(input_dir)
     beside = []
     if book["input_dir"]:
         books = [other for other in list_books() if other["input_dir"] and other["id"] != book["id"]]
@@ -767,7 +776,7 @@ def summaries() -> List[dict]:
     """책장 목록 — 최근에 연 책부터, 책마다 쪽 목록을 뺀 상태."""
     if not _states:
         _states.update(_read_states())
-    before = {path: known[0] for path, known in _states.items()}
+    before = {path: known[0] for path, known in list(_states.items())}  # 도는 사이에 다른 요청이 더하기도 한다
     states = [summary(book) for book in list_books()]
     now = {state["output_dir"]: _states[state["output_dir"]] for state in states if state["output_dir"] in _states}
     if any(before.get(path) != known[0] for path, known in now.items()):

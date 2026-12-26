@@ -48,13 +48,6 @@ export const CheckIcon = ({ size = 18 }: Props) => (
     <path d="M5 12l5 5L20 7" />
   </svg>
 )
-export const SettingsIcon = ({ size = 18 }: Props) => (
-  <svg {...base(size)}>
-    <path d="M4 7h10M18 7h2M4 17h4M12 17h8" />
-    <circle cx="16" cy="7" r="2" />
-    <circle cx="10" cy="17" r="2" />
-  </svg>
-)
 export const MoreIcon = ({ size = 18 }: Props) => (
   <svg {...base(size)}>
     <circle cx="5" cy="12" r="1.2" />
@@ -97,12 +90,6 @@ export const CopyIcon = ({ size = 16 }: Props) => (
   <svg {...base(size)}>
     <rect x="9" y="9" width="11" height="11" rx="2" />
     <path d="M5 15V5a2 2 0 0 1 2-2h8" />
-  </svg>
-)
-export const ShelfIcon = ({ size = 18 }: Props) => (
-  <svg {...base(size)}>
-    <rect x="4" y="4" width="6" height="16" rx="1" />
-    <path d="M14 5.2l4-1.1 3 15.5-4 1.1z" />
   </svg>
 )
 export const EditIcon = ({ size = 18 }: Props) => (
