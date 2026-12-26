@@ -56,6 +56,11 @@ class Panel(NamedTuple):
     box: Box  # 칸 안 컷의 먹 범위
 
 
+def is_spread(width, height) -> bool:
+    """두 쪽을 한 장에 담은 펼침면인가."""
+    return width > height * _SPREAD_ASPECT
+
+
 def _gray_masks(gray, erase_boxes):
     paper = float(np.percentile(gray[::4, ::4], 95))
     if paper < _MIN_PAPER_LEVEL:
@@ -242,7 +247,7 @@ def _panels_from_masks(masks):
                 max(2, round(size * _BORDER_SEARCH_RATIO)))
 
     limits = {"x": axis_limits(w), "y": axis_limits(h)}
-    if w > h * _SPREAD_ASPECT:
+    if is_spread(w, h):
         # 두 쪽을 한 장에 담은 펼침면 — 가운데를 그림이 가로질러도 오른쪽 면부터 읽는다
         right, left = (w // 2, 0, w, h), (0, 0, w // 2, h)
         return _panels(masks, right, right, limits) + _panels(masks, left, left, limits)

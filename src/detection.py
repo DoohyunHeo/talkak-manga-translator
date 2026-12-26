@@ -8,6 +8,7 @@ import torchvision.transforms.functional as TF
 from tqdm import tqdm
 
 from src import config
+from src.reading_order import is_spread
 from src.utils import calculate_iou, merge_boxes
 
 logger = logging.getLogger(__name__)
@@ -18,6 +19,8 @@ _RESOLUTION = 960          # 학습 해상도 — 쪽을 이 크기 정사각으
 _MEANS = (0.485, 0.456, 0.406)
 _STDS = (0.229, 0.224, 0.225)
 _NUM_SELECT = 300          # 점수 높은 (질의, 분류) 짝을 이만큼 고른 뒤 기준 점수로 거른다
+# 펼침면의 한 면에서 찾은 상자가 가운데 금에 이만큼(면 폭 대비) 가까이 닿으면 금에서 잘린 것으로 본다
+_CUT_MARGIN = 0.01
 
 
 class RFDETRDetector:
@@ -31,9 +34,26 @@ class RFDETRDetector:
         self.device = device
         self.model = torch.jit.load(path, map_location=device).eval()
 
-    @torch.inference_mode()
     def predict(self, image_rgb, threshold):
-        """[(분류, xyxy, 점수)] — 점수가 threshold를 넘는 것만, 점수 높은 순."""
+        """[(분류, xyxy, 점수)] — 점수가 threshold를 넘는 것만, 점수 높은 순.
+
+        두 쪽을 담은 펼침면은 한 면씩 찾는다 — 통째로 정사각에 맞추면 글자가 옆으로 절반이 되도록 눌려 놓치는 글이 는다.
+        """
+        h, w = image_rgb.shape[:2]
+        if not is_spread(w, h):
+            return self._predict_page(image_rgb, threshold)
+        middle = w // 2
+        found = []
+        for left, right in ((middle, w), (0, middle)):
+            found += [(name, box + np.array([left, 0, left, 0], dtype=box.dtype), score)
+                      for name, box, score in self._predict_page(image_rgb[:, left:right], threshold)]
+        margin = middle * _CUT_MARGIN
+        if any(min(abs(box[0] - middle), abs(box[2] - middle)) <= margin for _, box, _ in found):
+            found = _join_across(found, self._predict_page(image_rgb, threshold), middle, margin)
+        return sorted(found, key=lambda item: -item[2])
+
+    @torch.inference_mode()
+    def _predict_page(self, image_rgb, threshold):
         h, w = image_rgb.shape[:2]
         chw = torch.from_numpy(np.ascontiguousarray(image_rgb).transpose(2, 0, 1)).to(self.device)
         x = chw.to(dtype=torch.float32, memory_format=torch.contiguous_format)
@@ -62,6 +82,27 @@ class RFDETRDetector:
         keep = (scores > threshold).cpu().numpy()
         return [(_CLASSES.get(int(c)), box, float(s))
                 for box, c, s in zip(xyxy.cpu().numpy()[keep], label.cpu().numpy()[keep], scores.cpu().numpy()[keep])]
+
+
+def _join_across(found, whole, middle, margin):
+    """두 면의 가운데 금에서 잘린 상자들을, 같은 자리를 펼침면에서 통째로 찾은 상자로 바꾼다 — 통째로 찾은 것이 없으면 둔다."""
+    for name, box, score in whole:
+        if not box[0] < middle - margin < middle + margin < box[2]:
+            continue
+        pieces = [i for i, (other, part, _) in enumerate(found)
+                  if other == name and min(abs(part[0] - middle), abs(part[2] - middle)) <= margin
+                  and _covered(part, box) >= 0.5]
+        if pieces:
+            found = [item for i, item in enumerate(found) if i not in pieces] + [(name, box, score)]
+    return found
+
+
+def _covered(part, box):
+    """part 넓이 가운데 box에 든 비율."""
+    w = min(part[2], box[2]) - max(part[0], box[0])
+    h = min(part[3], box[3]) - max(part[1], box[1])
+    area = (part[2] - part[0]) * (part[3] - part[1])
+    return max(0.0, w) * max(0.0, h) / area if area > 0 else 0.0
 
 
 def detect_objects(detection_model, batch_images_rgb):
