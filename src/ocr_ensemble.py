@@ -276,6 +276,8 @@ class VlMangaOcr:
     """PaddleOCR-VL 1.8 만화판으로 넓이순으로 묶어 읽은 뒤 원래 순서를 복원한다."""
 
     BATCH = 64
+    # 둘레까지 넓혀 자른 그림은 한 장이 커서 장수만으로 묶으면 그래픽카드 메모리가 모자란다 — 묶음의 (장수 × 가장 큰 그림의 화소) 한도
+    WIDE_PIXELS = 3_000_000
     MAX_NEW_TOKENS = 256
     _idle = weakref.WeakSet()
     _idle_lock = threading.Lock()
@@ -348,8 +350,9 @@ class VlMangaOcr:
             elif self._resident:
                 self._offload()
 
-    def read(self, images):
-        """조각마다 (판독, 선택한 토큰의 평균 로그 확률)."""
+    def read(self, images, max_new_tokens=None, pixels=None):
+        """조각마다 (판독, 선택한 토큰의 평균 로그 확률). max_new_tokens를 주면 판독의 첫머리 그만큼만 만들고, pixels를 주면 한 묶음의
+        (장수 × 가장 큰 그림의 화소)를 그 안으로 줄인다."""
         if not images:
             return []
         if not self._keep_weights:
@@ -363,7 +366,7 @@ class VlMangaOcr:
                 if self._keep_weights:
                     # 다음 탐지와 판독에도 충분한 여유가 있을 때만 유지한다.
                     self._resident = self._has_room(between_books=False)
-            return self._read_ordered(images)
+            return self._read_ordered(images, max_new_tokens or self.MAX_NEW_TOKENS, pixels)
         except BaseException:
             self._resident = False
             raise
@@ -372,18 +375,30 @@ class VlMangaOcr:
                 self._offload()
 
     @torch.inference_mode()
-    def _read_ordered(self, images):
+    def _read_ordered(self, images, max_new_tokens, pixels):
         order = sorted(range(len(images)), key=lambda i: images[i].width * images[i].height)
         readings = [None] * len(images)
-        batch_size = _inference_batch_limit(self.BATCH) if order else self.BATCH
-        for start in range(0, len(order), batch_size):
-            indices = order[start:start + batch_size]
+        for indices in self._groups(images, order, pixels):
             batch = [images[i] for i in indices]
-            for i, result in zip(indices, self._read_batch(batch), strict=True):
+            for i, result in zip(indices, self._read_batch(batch, max_new_tokens), strict=True):
                 readings[i] = result
         return readings
 
-    def _read_batch(self, images):
+    def _groups(self, images, order, pixels):
+        """넓이순 번호를 한 번에 읽을 묶음으로 나눈다. 넓이는 판독기가 그림을 줄이거나 키운 뒤의 값으로 센다."""
+        batch_size = _inference_batch_limit(self.BATCH) if order else self.BATCH
+        if pixels is None:
+            return [order[start:start + batch_size] for start in range(0, len(order), batch_size)]
+        pixels, groups = _inference_batch_limit(pixels), []
+        for i in order:
+            area = min(max(images[i].width * images[i].height, self.size["shortest_edge"]), self.size["longest_edge"])
+            if groups and len(groups[-1]) < batch_size and (len(groups[-1]) + 1) * area <= pixels:
+                groups[-1].append(i)
+            else:
+                groups.append([i])
+        return groups
+
+    def _read_batch(self, images, max_new_tokens):
         inputs = self.processor(text=[self.prompt] * len(images), images=images, padding=True,
                                 padding_side="left", return_tensors="pt", images_kwargs={"size": self.size})
         if (self._prepare_metadata and "position_ids" not in inputs
@@ -394,7 +409,7 @@ class VlMangaOcr:
             core.rope_deltas = core.rope_deltas.to(self.device)
         inputs = inputs.to(self.device)
         confidence = _GreedyConfidence()
-        generated = self.model.generate(**inputs, max_new_tokens=self.MAX_NEW_TOKENS, do_sample=False,
+        generated = self.model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False,
                                         num_beams=1, use_cache=True, logits_processor=[confidence])
         tokens = generated[:, inputs["input_ids"].shape[1]:]
         means = confidence.means(tokens, self.model.generation_config.eos_token_id)
@@ -405,7 +420,7 @@ class VlMangaOcr:
 
 
 class CascadeOcr:
-    """원문 판독, 세 판독의 엇갈림 여부, 다시 읽은 값의 확신을 함께 돌려준다."""
+    """원문 판독, 세 판독이 모두 엇갈렸는지, 다시 읽은 값의 확신, 세 판독이 모두 같은지를 함께 돌려준다."""
 
     def __init__(self, device, batch_size):
         self.hayai = HayaiOcr(device)
@@ -415,6 +430,13 @@ class CascadeOcr:
     def __call__(self, images):
         return self.read(images)[0]
 
+    def sees_no_text(self, views):
+        """조각마다 넓이를 달리해 자른 그림들(views)을 다시 읽혀, 하나라도 글자가 없다고 답한 조각인지 돌려준다."""
+        # 글자가 있는지만 알면 되므로 판독의 첫머리만 만든다
+        answers = iter(self.vl.read([view.convert("RGB") for group in views for view in group], max_new_tokens=4,
+                                    pixels=self.vl.WIDE_PIXELS))
+        return [any([not (text or "").strip() for text, _ in itertools.islice(answers, len(group))]) for group in views]
+
     def read(self, images):
         from src.page_structure import short_reading
 
@@ -422,6 +444,7 @@ class CascadeOcr:
         results = list(self.hayai(images))
         split = [False] * len(images)
         confidence = [None] * len(images)
+        agreed = [False] * len(images)
         disputed = []
         if len(results) != len(images):
             raise ValueError("주 판독 결과 수가 그림 수와 다릅니다.")
@@ -434,8 +457,9 @@ class CascadeOcr:
             reread = self.vl.read([images[i] for i in disputed])
             for i, (text, sure) in zip(disputed, reread, strict=True):
                 split[i] = readings_split(checks[i], results[i], text)
+                agreed[i] = agreement_key(checks[i]) == agreement_key(results[i]) == agreement_key(text)
                 if text and not is_runaway(_SPACE.sub("", text)):
                     reading = keep_agreed(results[i], checks[i], text)
                     results[i], confidence[i] = preserve_latin_word_spaces(reading), sure
         logger.info("겹쳐 읽기: %d조각 중 %d조각을 한 번 더 읽었습니다.", len(images), len(disputed))
-        return results, split, confidence
+        return results, split, confidence, agreed

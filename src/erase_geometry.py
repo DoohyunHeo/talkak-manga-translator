@@ -303,3 +303,97 @@ def art_beside_text(gray, box, glyph, font_size, text, painted=False):
     if painted:
         art = _joined_to_edge(art)
     return (art, rows) if np.count_nonzero(art) >= ART_MIN_INK else None
+
+
+# 글자 모양 모델은 버튼·표지·안내 종이처럼 글을 담은 작은 판을 통째로 글자로 볼 때가 있다. 판은 색이 고르고, 윤곽이 매끈하게
+# 닫혀 있고, 글자에서 떨어진 여백이 있다. 글자를 두른 테두리는 획을 따라 구불거리고 여백이 없다
+_PLATE_MIN_FONT = 8     # 이보다 작은 글자(px)는 획과 여백을 가릴 수 없다
+_PLATE_THICK = 0.45     # 글자 크기의 이 배보다 두꺼운 모양은 획이 아니다
+_PLATE_TONE = 32        # 판 색과 이만큼까지 다른 화소를 판의 바탕으로 본다
+_PLATE_MIN_SIDE = 1.2   # 판의 짧은 변 하한(글자 크기의 배)
+_PLATE_INK = 0.04, 0.5  # 판에서 글자가 차지하는 몫
+_PLATE_SEEN = 0.3       # 판 가운데 글자 모양이 덮은 몫의 하한 — 못 미치면 판을 글자로 본 것이 아니다
+# (윤곽이 매끈한 정도, 여백)의 하한 — 여백이 넉넉하면 글자가 가장자리를 파낸 판도 받는다. 매끈한 정도는 볼록하게 두른 둘레를 윤곽의
+# 길이로 나눈 값이고, 여백은 바탕 가운데 글자에서 글자 크기의 0.3배 넘게 떨어진 곳의 몫이다
+_PLATE_SHAPES = (0.85, 0.05), (0.75, 0.2)
+_PLATE_OVERHANG = 0.5   # 글 상자가 판 밖으로 나가도 되는 길이(글자 크기의 배)
+
+
+def plate_under_text(image_rgb, box, glyph, font_size):
+    """글자 모양(상자 크기 bool)이 덮은, 글을 담은 판 → ((x, y), 바탕 bool, 속 글자 bool, 모르는 자리 bool, 판 색).
+
+    판이 아니면 None."""
+    x1, y1, x2, y2 = box
+    size = float(font_size or min(x2 - x1, y2 - y1))
+    if size < _PLATE_MIN_FONT or np.count_nonzero(glyph) < size * size:
+        return None
+
+    def disk(width):
+        width = max(3, int(width) | 1)
+        return cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (width, width))
+
+    img_h, img_w = image_rgb.shape[:2]
+    pad = int(1.5 * size) + 4
+    left, top, right, bottom = max(0, x1 - pad), max(0, y1 - pad), min(img_w, x2 + pad), min(img_h, y2 + pad)
+    seen = np.zeros((bottom - top, right - left), np.uint8)
+    seen[y1 - top:y2 - top, x1 - left:x2 - left] = glyph
+    solid = cv2.morphologyEx(seen, cv2.MORPH_OPEN, disk(_PLATE_THICK * size)) > 0
+    if np.count_nonzero(solid) < size * size:
+        return None
+    crop = image_rgb[top:bottom, left:right].astype(np.int16)
+    colors = crop[solid]
+    color = np.median(colors, axis=0)
+    for _ in range(2):  # 속 글자가 섞인 가운뎃값을 판 색으로 다시 맞춘다
+        near = np.abs(colors - color).max(axis=1) <= _PLATE_TONE
+        if near.mean() < 0.3:
+            return None
+        color = np.median(colors[near], axis=0)
+    same = (np.abs(crop - color).max(axis=2) <= _PLATE_TONE).astype(np.uint8)
+    count, labels = cv2.connectedComponents(same, connectivity=4)
+    held = np.bincount(labels[solid & (same > 0)], minlength=count)
+    if not held.any():
+        return None
+    contours, _ = cv2.findContours((labels == held.argmax()).astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    filled = cv2.drawContours(np.zeros_like(same), contours, -1, 1, -1)
+    # 판에 붙은 같은 색의 선은 잘라 낸다
+    count, labels = cv2.connectedComponents(cv2.morphologyEx(filled, cv2.MORPH_OPEN, disk(0.5 * size)))
+    held = np.bincount(labels[solid & (labels > 0)], minlength=count)
+    if not held.any():
+        return None
+    plate = cv2.dilate((labels == held.argmax()).astype(np.uint8), disk(0.25 * size)) & filled
+    contours, _ = cv2.findContours(plate, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    contour = max(contours, key=cv2.contourArea)
+    x, y, width, height = cv2.boundingRect(contour)
+    if min(width, height) < _PLATE_MIN_SIDE * size:
+        return None
+    if (x == 0 and left > 0) or (y == 0 and top > 0) or (x + width == right - left and right < img_w) \
+            or (y + height == bottom - top and bottom < img_h):
+        return None  # 글 상자 둘레까지 이어진 바탕은 판이 아니다
+    if max(x - x1 + left, y - y1 + top, x2 - left - x - width, y2 - top - y - height) > _PLATE_OVERHANG * size:
+        return None
+    area = np.count_nonzero(plate)
+    if np.count_nonzero(plate & seen) < _PLATE_SEEN * area:
+        return None
+    soft = (cv2.GaussianBlur(plate.astype(np.float32), (0, 0), 1.0) > 0.5).astype(np.uint8)  # 화소 계단은 구불거림으로 세지 않는다
+    contours, _ = cv2.findContours(soft, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    contour = max(contours, key=cv2.contourArea)
+    smooth = cv2.arcLength(cv2.convexHull(contour), True) / max(1.0, cv2.arcLength(contour, True))
+    ground = (plate > 0) & (same > 0)
+    away = cv2.distanceTransform(((plate == 0) | ground).astype(np.uint8), cv2.DIST_L2, 3)
+    room = (away[ground] > 0.3 * size).mean()
+    if not any(smooth >= low and room >= wide for low, wide in _PLATE_SHAPES):
+        return None
+    # 가장자리에 닿은 글자가 파낸 자리도 판이다
+    margin, body = int(2 * size) + 1, plate > 0
+    plate = cv2.copyMakeBorder(plate, margin, margin, margin, margin, cv2.BORDER_CONSTANT, value=0)
+    plate = cv2.morphologyEx(plate, cv2.MORPH_CLOSE, disk(2 * size))[margin:-margin, margin:-margin] > 0
+    ground = plate & (same > 0)
+    letters = plate & ~ground
+    share = np.count_nonzero(letters) / np.count_nonzero(plate)
+    if not _PLATE_INK[0] <= share <= _PLATE_INK[1]:
+        return None
+    unsure = letters & ~body & (seen == 0)  # 메운 자리인데 글자 모양이 안 덮은 곳 — 글자인지 맞닿은 그림인지 모른다
+    letters &= ~unsure
+    letters = plate & (cv2.dilate(letters.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0)  # 획 둘레의 번진 화소까지
+    ground &= ~letters
+    return (left, top), ground, letters, unsure & ~letters, color

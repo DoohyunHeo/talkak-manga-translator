@@ -416,6 +416,33 @@ def measure_text_look(crop_rgb, glyph_mask, font_size, freeform=False):
     return look
 
 
+# 글자 모양 마스크가 획보다 넓게 나온 글은 글자 영역에 바탕이 많이 섞여 글자색이 흐려진다. 글자색을 모르거나 많은 색으로 짐작만 한
+# 말풍선 밖 글자는 마스크 가장자리를 글자 크기의 _SNUG_RATIO배만큼 깎아 한 번 더 재고, 근거가 더 확실해졌을 때만 그 값을 쓴다
+_SNUG_RATIO = 0.02
+_SNUG_MIN_SHARE = 0.25   # 깎아서 이 몫도 남지 않는 가는 글자는 깎지 않는다
+_BASIS_RANK = {None: 0, "ink": 1}
+
+
+def _snug_mask(glyph_mask, font_size):
+    """가장자리를 깎은 글자 마스크. 깎을 폭이 1px이 안 되거나 남는 것이 적으면 None."""
+    px = int(round(_SNUG_RATIO * float(font_size or 0)))
+    if glyph_mask is None or px < 1:
+        return None
+    snug = cv2.erode(glyph_mask.astype(np.uint8), _ellipse(2 * px + 1)) > 0
+    return snug if snug.sum() >= _SNUG_MIN_SHARE * glyph_mask.sum() else None
+
+
+def measure_firm_look(crop_rgb, glyph_mask, font_size, freeform=False):
+    """measure_text_look와 같되, 글자색이 확실하지 않은 말풍선 밖 글자는 가장자리를 깎은 마스크로 한 번 더 잰다. 깎은 마스크의
+    값이면 "snug": True를 붙인다."""
+    look = measure_text_look(crop_rgb, glyph_mask, font_size, freeform=freeform)
+    snug = _snug_mask(glyph_mask, font_size) if freeform and look["basis"] in _BASIS_RANK else None
+    if snug is None:
+        return look
+    again = measure_text_look(crop_rgb, snug, font_size, freeform=True)
+    return {**again, "snug": True} if _BASIS_RANK.get(again["basis"], 2) > _BASIS_RANK[look["basis"]] else look
+
+
 # ── 원문 테두리 두께 — 지운 그림을 글자 뒤 바탕으로 삼아 잰다 ─────────────────────────
 # 원문의 흰 테두리 두께도 글자 크기처럼 따라 한다. 글자 마스크만 보는 외곽선 검사(_outline_test)는 실제 외곽선 글줄을
 # 잡지 못한다. 지운 그림은 글자 뒤 바탕이라, 채움 둘레에서 원문이 그 바탕보다 뚜렷이 밝은(검은 글자)·어두운(흰 글자)
@@ -431,6 +458,7 @@ _RIM_BARE_COVER = 0.2         # 채움 바로 옆 띠들의 덮임이 모두 이
 _RIM_BARE_DRIFT = 0.1         # 원문이 지운 바탕보다 거꾸로(검은 글자는 어둡게) 벗어난 몫도 이 아래여야 — 지운 바탕을 믿을 수 있다
 _RIM_DRIFT_RINGS = 6          # 벗어난 몫은 채움 옆 둘째 띠부터 이 띠까지 본다 (첫 띠는 글자 가장자리의 중간 밝기로 흔들린다)
 _RIM_BARE_RINGS = 4           # 테두리가 없다고 보려면 채움 옆 이만큼의 띠가 재어져야 한다
+_RIM_PAPER = 245              # 글자 자리의 지운 바탕 밝기가 가운데 값으로 이 이상이면 흰 종이
 
 
 def rim_window_px(font_size):
@@ -457,20 +485,24 @@ def _rim_width(cover, max_px):
     return width, float(np.mean(cover[start:end + 1]))
 
 
-def _rim_bare(cover, drift):
+def _rim_bare(cover, drift, sharpened=False):
     """채움 옆 띠들이 모두 재어졌고 원문이 지운 바탕과 같은가 — 테두리 없이 쓴 글. drift는 띠마다 원문이 테두리와 반대쪽으로
-    지운 바탕에서 벗어난 몫 (지우기가 글자 둘레의 그림 선을 되살리지 못하면 크다 — 그 바탕으로는 테두리가 없다고 못 본다)."""
+    지운 바탕에서 벗어난 몫 (지우기가 글자 둘레의 그림 선을 되살리지 못하면 크다 — 그 바탕으로는 테두리가 없다고 못 본다).
+    sharpened면 둘째 띠만은 _RIM_COVER 아래까지 받아들인다 — 선명하게 다듬은 그림은 검은 획 바로 곁 한 줄이 바탕보다 밝게 번진다."""
     near = cover[:_RIM_BARE_RINGS]
-    return (len(near) == _RIM_BARE_RINGS and all(c is not None and c < _RIM_BARE_COVER for c in near)
+    limits = [_RIM_COVER if sharpened and k == 1 else _RIM_BARE_COVER for k in range(_RIM_BARE_RINGS)]
+    return (len(near) == _RIM_BARE_RINGS and all(c is not None and c < limit for c, limit in zip(near, limits))
             and all(d < _RIM_BARE_DRIFT for d in drift[1:_RIM_DRIFT_RINGS]))
 
 
-def read_rim(orig_rgb, erased_rgb, glyph_mask, font_size):
+def read_rim(orig_rgb, erased_rgb, glyph_mask, font_size, dark_letter=False):
     """(원문 테두리 (글자 밖으로 보이는 폭 px, 글자 극성 "dark"/"light") 또는 None, 테두리 없이 쓴 것이 확인된 글자 극성들).
 
     세 조각은 같은 자리·크기(원문, 지운 그림, 글자 마스크). 채움(검은 글자: 원문 128 이하이고 지운 바탕보다 어두움) 둘레를
     1px 거리 띠로 나눠, 지운 자리 안에서 띠마다 '원문 평균 밝기가 지운 바탕 평균보다 밝아진 몫 ÷ 더 밝아질 수 있던 몫'을
     덮임으로 본다(흰 글자는 거울). 평균이라 원문과 지운 그림의 톤 점 위치가 달라도 흔들리지 않는다.
+    dark_letter(이미 검은 글자로 재진 글)면 검은 채움 곁에 번진 한 줄은 테두리로 보지 않는다. 글자 자리가 대부분 흰 종이면 번진
+    줄을 테두리와 가를 수 없으므로 그대로 센다.
     """
     if orig_rgb is None or erased_rgb is None or glyph_mask is None or not glyph_mask.any():
         return None, ()
@@ -482,6 +514,7 @@ def read_rim(orig_rgb, erased_rgb, glyph_mask, font_size):
     max_px = max(3, int(round(_RIM_SEARCH_RATIO * size)))
     region = cv2.dilate(glyph_mask.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
     changed = orig != erased_gray  # 지운 자리 — 그 밖은 원문 그대로라 뒤 바탕을 모른다
+    sharpened = dark_letter and float(np.median(erased_gray[region])) < _RIM_PAPER
     min_area = max(12, int((_MIN_FILL_COMPONENT_RATIO * size) ** 2))
     found, bare = {}, []
     for polarity in ("dark", "light"):
@@ -509,7 +542,7 @@ def read_rim(orig_rgb, erased_rgb, glyph_mask, font_size):
         width = _rim_width(cover, max_px)
         if width is not None:
             found[polarity] = width
-        elif _rim_bare(cover, drift):
+        elif _rim_bare(cover, drift, sharpened=sharpened and polarity == "dark"):
             bare.append(polarity)
     bare = tuple(bare)
     if len(found) == 2:

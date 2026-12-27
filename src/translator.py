@@ -10,7 +10,7 @@
   그 대사만 다시 요청한다 (대사를 지우지 않는다)
 - 한 화를 다 번역하면 프로그램이 찾을 수 있는 틀림 의심(한두 글자 다르게 읽힌 이름, 칸에 잘린 말, 대명사 오독,
   되묻는 말이 된 외침, 번역문에 남은 일본 글자, 사전 표기를 따르지 않은 이름, 다른 대사의 후리가나가 읽기를 알려 준
-  이름을 그 소리로 옮기지 않은 대사)이 있는 대사만 한 번 더 묻는다
+  이름을 그 소리로 옮기지 않은 대사, 번역 묶음마다 다르게 옮긴 용어·호칭)이 있는 대사만 한 번 더 묻는다
   (의심 대사 확인) — 걸린 대사가 없으면 묻지 않고, 실패하면 받은 번역을 그대로 쓴다
 - 받은 번역문은 원문 부호에 맞춘다 — 원문에 없는 감싼 따옴표·쌍점, 원문 끝 뜻 없는 로마자 조각,
   한자 후리가나를 옮긴 괄호 병기를 빼고, 第가 빠진 회차 제목은 '제○화'로 적는다. 끝 마침표·쉼표는
@@ -28,17 +28,20 @@ import time
 import unicodedata
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from src import config, look_cues
 from src.break_marks import mark_breaks, split_break_marks
 from src.data_models import PageData, TextElement, TranslationStatus
 from src.glossary import PRONOUN_TARGETS as _PRONOUN_TARGETS
-from src.glossary import dictionary_lines, dictionary_terms, sounds_like, split_spellings, term_appears
+from src.glossary import (
+    dictionary_lines, dictionary_terms, normalize_source, sounds_like, split_spellings, term_appears,
+)
 from src.kana_hangul import KANA
 from src.phrase_rules import attach_auxiliaries
 from src.progress import EventLevel, PipelinePhase, ProgressEvent
 from src.reading_order import reading_order
+from src.term_splits import TermLine, TermSplit, keeps_rest, split_terms
 from src.text_filters import (
     dialogue_size, exclusion_reason, faint_mark, lone_dash, numeric_label, spoken_words, split_sfx_parts,
     torn_lettering,
@@ -170,6 +173,10 @@ id는 '쪽.번호'이고, free가 true면 말풍선 밖 글자, ruby는 원문 �
   것이 맞는 말(보통 낱말, 한자어 용어)이거나, 그 한자를 그렇게 읽을 수 없는 엉뚱한 읽기(글자 인식 오독)면 고치지 않습니다.
 - 책에서 두 표기로 갈린 이름(why에 두 표기가 적힘)은 같은 사람·땅·물건이면 why에 적힌 책의 표기로 맞추고 바로 뒤 조사도
   맞춥니다. 다른 대상을 가리키거나 문장 뜻에 맞춰 달리 옮긴 말이면 고치지 않습니다.
+- 책을 나눠 번역하느라 갈린 용어·호칭(why에 '다른 대사에서는 … 옮겼는데'와 그 말을 쓴 가까운 대사가 적힘)은 같은 직함·장소·
+  조직·물건·기술·되풀이되는 말이거나 같은 사람이 같은 상대를 부르는 말이면 why에 적힌 말로 맞춥니다. 그 말과 뒤의 조사만
+  바꾸고 나머지 문장은 그대로 둡니다. 말하는 사람이나 가리키는 상대가 다르거나, 흔한 낱말을 말하는 사람의 말투(사투리·거친
+  말)나 문장에 맞춰 달리 옮긴 것이거나, why가 원문의 말이 아니라 옆말을 짚은 것이면 고치지 않습니다.
 - 원문이 !로 끝나는 단정·외침을 되묻는 말('~했다고?!')로 옮겼으면 원문대로 단정으로 고치고, 물음표를 새로 붙이지 않습니다.
   원문이 !로 끝나도 뜻이 물음(~のか!)이면 그대로 둡니다.
 - 말풍선 안의 긴 글인데 번역하지 않은 항목(ko가 빈 값)은 인물이 하는 말·생각이면 옮깁니다. 같은 말을 여러 번 되풀이한
@@ -521,13 +528,16 @@ def _request_with_retry(session: TranslationSession, prompt_builder: Callable[[]
 
 class KeyedItems(dict):
     """'쪽.번호' → 대사. free에는 말풍선 밖 글자의 번호를, look에는 번호마다 그림 단서(src/look_cues.py)를 둔다 —
-    둘 다 번역 요청에 함께 싣는다."""
+    둘 다 번역 요청에 함께 싣는다. batches에는 한 요청으로 함께 번역한 번호들을, splits에는
+    묶음마다 갈린 말 때문에만 다시 묻는 번호의 갈린 말을 둔다 (check_notes가 채우고 apply_review가 본다)."""
 
     def __init__(self, *args, free=(), look=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.free = set(free)
         self.look = dict(look or {})
         self.groups = []
+        self.batches = []
+        self.splits: Dict[str, TermSplit] = {}
 
     def join_parts(self, changed=None, *, fail_incomplete=True):
         """조각이 모두 끝난 글만 합치고, 빠진 답이 있으면 원래 글을 재시도 대상으로 둔다."""
@@ -553,8 +563,10 @@ class KeyedItems(dict):
 
     def subset(self, keys) -> "KeyedItems":
         keys = set(keys)
-        return KeyedItems(((k, v) for k, v in self.items() if k in keys), free=self.free & keys,
-                          look={k: v for k, v in self.look.items() if k in keys})
+        chosen = KeyedItems(((k, v) for k, v in self.items() if k in keys), free=self.free & keys,
+                            look={k: v for k, v in self.look.items() if k in keys})
+        chosen.splits = {k: v for k, v in self.splits.items() if k in keys}
+        return chosen
 
 
 def request_text(text: str) -> str:
@@ -890,12 +902,16 @@ def _one_kana_off(a: str, b: str) -> bool:
 # 말풍선 안의 긴 글인데 번역 모델이 '번역 불가'로 돌려준 줄은 한 번 더 묻는다 — 한자가 든 긴 글은 효과음이나 그림 조각보다
 # 인물의 말일 때가 많다(같은 말을 여러 번 되풀이한 대사를 깨진 판독으로 보고 건너뛴다). 한자가 없으면 히라가나가 들고 같은
 # 소리의 되풀이가 아닌 것만 말로 본다(가타카나나 되풀이로만 된 글은 효과음). 짧은 글(옷·모자·간판의 한자)은 책의 다른
-# 말풍선에서 옮긴 말일 때만 묻고, 탐지 점수가 낮은 글(그림을 말풍선으로 잡은 것)은 묻지 않는다
+# 말풍선에서 옮긴 말일 때만 묻고, 탐지 점수가 낮은 글(그림을 말풍선으로 잡은 것)은 묻지 않는다. 한 글자뿐인 글은 곧 이어지는
+# 대사의 첫소리와 같을 때만(더듬은 말) 묻는다 — 나머지 한 글자는 효과음이나 그림과 갈리지 않는다
 _SKIPPED_SPEECH_MIN_LETTERS = 8
 _SKIPPED_SPEECH_MIN_SCORE = 0.7
 _SKIPPED_SPEECH_KINDS = 0.5   # 한자 없는 글은 서로 다른 글자가 글자 수의 이 배를 넘어야 되풀이가 아닌 말로 본다
 _HIRAGANA = re.compile("[%s-%s]" % (chr(0x3041), chr(0x3096)))
+_HANGUL = re.compile("[가-힣]")
 _SKIPPED_REPEAT_NOTE = "책의 다른 말풍선에서는 옮긴 말인데 번역하지 않음 — 인물이 하는 말이면 옮기기"
+_SKIPPED_STUTTER_NOTE = ("말풍선에 한 글자만 있는데 번역하지 않음 — 뒤 대사 '%s'의 첫소리를 더듬은 말로 보임. 맞으면 그 번역의 첫 글자를 "
+                         "따라 '%s⋯'로 옮기고, 효과음이면 그대로 두기")
 _SKIPPED_SPEECH_NOTE = "말풍선 안의 긴 글인데 번역하지 않음 — 인물이 하는 말이면 옮기기(같은 말을 되풀이한 대사는 되풀이를 살려서)"
 
 
@@ -904,14 +920,39 @@ def _spoken_text(element: TextElement) -> str:
     return "".join(ch for ch in request_text(element.original_text) if ch.isalnum())
 
 
+def _first_sound(element: TextElement) -> str:
+    """대사의 첫 글자 — 후리가나가 붙은 한자로 시작하면 그 읽기의 첫 글자."""
+    spoken = _spoken_text(element)
+    for pair in map(_RUBY_PAIR.match, element.furigana or ()):
+        if pair and spoken.startswith(pair[1]):
+            return pair[2][:1]
+    return spoken[:1]
+
+
+def _stutter_note(key: str, letter: str, keyed_items: KeyedItems) -> Optional[str]:
+    """한 글자(letter)뿐인 글이 같은 쪽에서 곧 이어지는 대사의 첫소리와 같으면 다시 물을 까닭, 아니면 None."""
+    place = _key_order(key)
+    later = sorted((order, other) for order, other in ((_key_order(other), other) for other in keyed_items)
+                   if order[0] == place[0] and order > place)
+    for _, other in later[:_CHECK_CONTEXT]:
+        element = keyed_items[other]
+        first = _HANGUL.search(element.translated_text or "")
+        if first and _first_sound(element) == letter:
+            return _SKIPPED_STUTTER_NOTE % (request_text(element.original_text), first.group())
+    return None
+
+
 def _skipped_speech(key: str, element: TextElement, keyed_items: KeyedItems, answered=frozenset()) -> Optional[str]:
-    """번역 모델이 건너뛴 말풍선 안의 글 가운데 다시 물을 것의 까닭 — 긴 글이거나 책의 다른 말풍선에서 옮긴 같은 말(answered)일
-    때만, 아니면 None."""
+    """번역 모델이 건너뛴 말풍선 안의 글 가운데 다시 물을 것의 까닭 — 긴 글이거나, 책의 다른 말풍선에서 옮긴 같은 말(answered)이거나,
+    뒤 대사의 첫소리를 더듬은 한 글자일 때만, 아니면 None."""
     if element.translation_status != TranslationStatus.EXCLUDED or key in keyed_items.free:
         return None
     if (element.detection_score or 0.0) < _SKIPPED_SPEECH_MIN_SCORE:
         return None
     text, spoken = request_text(element.original_text), _spoken_text(element)
+    letter = spoken.replace("ー", "")
+    if len(letter) == 1 and _HIRAGANA.fullmatch(letter):
+        return _stutter_note(key, letter, keyed_items)
     long = _letters(text) >= _SKIPPED_SPEECH_MIN_LETTERS
     if not _HANJA.search(text):
         said = _HIRAGANA.search(text) and len(set(spoken)) > _SKIPPED_SPEECH_KINDS * len(spoken)
@@ -952,8 +993,10 @@ def _book_readings(keyed_items: KeyedItems) -> Dict[str, str]:
     return readings
 
 
-def _split_name_notes(done: Dict[str, TextElement], own_readings: Dict[str, str], dictionary=None) -> Dict[str, str]:
-    """소리대로 옮긴 이름이 책에서 두 표기로 갈렸을 때, 책의 표기와 다르게 적은 대사의 까닭 — 사전에 있는 말은 뺀다."""
+def _split_name_notes(done: Dict[str, TextElement], own_readings: Dict[str, str],
+                      dictionary=None) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """소리대로 옮긴 이름이 책에서 두 표기로 갈렸을 때, 책의 표기와 다르게 적은 대사의 까닭과 {원문의 말: 책의 표기} —
+    사전에 있는 말은 뺀다."""
     readings = {}
     for element in done.values():
         for pair in element.furigana or ():
@@ -963,13 +1006,41 @@ def _split_name_notes(done: Dict[str, TextElement], own_readings: Dict[str, str]
     readings = {base: counter.most_common(1)[0][0] for base, counter in readings.items()}
     order = sorted(done, key=_key_order)
     lines = [(key, request_text(done[key].original_text), done[key].translated_text) for key in order]
-    notes = {}
+    notes, spellings = {}, {}
     for split in split_spellings(lines, readings, own_readings, lambda word: dictionary_reading(word, word)):
         if dictionary_terms(dictionary, [split.source]):
             continue
+        spellings[split.source] = split.spelling
         for key, other in split.others.items():
             notes.setdefault(key, f"'{split.source}'를 이 책의 다른 대사에서는 '{split.spelling}'({split.count}번)로 적었는데 "
                                   f"여기서는 '{other}' — 같은 이름이면 '{split.spelling}'로")
+    return notes, spellings
+
+
+def _split_term_notes(done: Dict[str, TextElement], batches: Sequence[Iterable[str]], spellings: Dict[str, str],
+                      dictionary=None) -> Dict[str, Tuple[str, TermSplit]]:
+    """번역 묶음마다 다르게 옮긴 용어·호칭 — 책의 표기를 쓰지 않은 대사의 (까닭, 갈린 말). 사전에 있는 말과, 갈린 이름으로 이미 찾은
+    말(spellings)인데 책의 표기를 다르게 고른 것은 뺀다."""
+    batch_of = {key: number for number, keys in enumerate(batches) for key in keys}
+    lines = []
+    for key in sorted(done, key=_key_order):
+        element = done[key]
+        if key in batch_of:
+            readings = dict(match.groups() for match in map(_RUBY_PAIR.match, element.furigana or ()) if match)
+            lines.append(TermLine(key, batch_of[key], normalize_source(request_text(element.original_text)),
+                                  " ".join(element.translated_text.split()), readings))
+    notes = {}
+    for split in split_terms(lines):
+        if dictionary_terms(dictionary, [split.source]) or any(
+                (source in split.source or split.source in source) and spelling != split.spelling
+                for source, spelling in spellings.items()):
+            continue
+        for key in split.keys:
+            written = f"'{split.other}'" if split.other in done[key].translated_text else "다른 말"
+            near = done[min(split.using, key=lambda other: abs(_key_order(other)[0] - _key_order(key)[0]))]
+            notes.setdefault(key, (f"'{split.source}'를 이 책의 다른 대사에서는 '{split.spelling}'({split.count}번)로 옮겼는데 "
+                                   f"여기서는 {written} — 같은 것을 가리키면 '{split.spelling}'로. 가까운 대사: "
+                                   f"{request_text(near.original_text)} → {near.translated_text}", split))
     return notes
 
 
@@ -980,7 +1051,7 @@ def check_notes(keyed_items: KeyedItems, dictionary=None) -> Dict[str, List[str]
     칸에 잘린 말의 첫 글자(ご·あり·すみ), 대명사 오독(フシ), 원문은 느낌표뿐인데 되묻는 말이 된 번역, 번역문에 남은
     일본 글자·한자, 원문에 사전 원문이 나오는데 사전 표기를 쓰지 않은 번역, 책의 다른 대사에서 후리가나로 읽혀 그 소리대로
     옮긴 이름(_book_readings)이 후리가나 없이 나왔는데 그 소리로 옮기지 않은 번역, 소리대로 옮긴 이름이 책에서 두 표기로
-    갈린 것(_split_name_notes). 번역한 대사와, 번역 모델이 건너뛴
+    갈린 것(_split_name_notes), 번역 묶음마다 다르게 옮긴 용어·호칭(_split_term_notes). 번역한 대사와, 번역 모델이 건너뛴
     말풍선 안의 긴 글과 다른 말풍선에서 옮긴 같은 말(_skipped_speech)을 본다.
     """
     notes: Dict[str, List[str]] = {}
@@ -1033,8 +1104,14 @@ def check_notes(keyed_items: KeyedItems, dictionary=None) -> Dict[str, List[str]
                 notes.setdefault(key, []).append(
                     f"'{base}'는 이 책의 다른 대사에서 후리가나 '{reading}'로 읽혀 그 소리대로 옮긴 이름 — 여기서 다른 소리로 "
                     "옮겼으면 그 읽기대로")
-    for key, note in _split_name_notes(done, own_readings, dictionary).items():
+    split_names, spellings = _split_name_notes(done, own_readings, dictionary)
+    split_words = _split_term_notes(done, keyed_items.batches, spellings, dictionary)
+    for key, note in split_names.items():
         notes.setdefault(key, []).append(note)
+    keyed_items.splits = {key: split for key, (_, split) in split_words.items() if key not in notes}
+    for key, (note, _) in split_words.items():
+        if key not in split_names:  # 한 대사에는 갈린 까닭 하나만
+            notes.setdefault(key, []).append(note)
     flagged ={key: reasons for key, reasons in notes.items() if key in done}
     answered = {_spoken_text(element) for key, element in done.items() if key not in keyed_items.free}
     for key, element in keyed_items.items():
@@ -1133,6 +1210,7 @@ def apply_review(structured: dict, keyed_items: KeyedItems, dictionary=None, may
     보낸 대사(번역함·번역 안 함)만 고친다. 원래 번역보다 훨씬 길어진 답은 말풍선에 안 들어가므로 받지 않고,
     문장이 늘었거나 원문만큼 길던 번역이 크게 불어난 고침은 원문에 없는 말을 더한 것으로 보아 받지 않는다.
     원문에 없는 물음표를 붙이거나, 원문에 있는 사전 표기를 빼거나, 대명사를 소리대로 적은 고침도 받지 않는다.
+    묶음마다 갈린 말 때문에만 다시 물은 대사는 그 말만 책의 표기로 바꾼 고침만 받는다 (term_splits.keeps_rest).
     may_exclude가 False면 번역한 대사를 '번역 안 함'으로 돌리는 답은 받지 않는다. label은 받지 않은 고침을 적을 때
     붙이는 단계 이름.
     """
@@ -1173,6 +1251,10 @@ def apply_review(structured: dict, keyed_items: KeyedItems, dictionary=None, may
                        if target in before and target not in text]
             if dropped:
                 logger.info(f"번역 검토: 사전 표기 {len(dropped)}개를 뺀 고침은 받지 않습니다")
+                continue
+            split = keyed_items.splits.get(key)
+            if split and before and not keeps_rest(before, text, split):
+                logger.info("번역 검토: 갈린 말을 맞추면서 다른 곳까지 바꾼 고침은 받지 않습니다")
                 continue
             if _PRONOUN_SOUND.search(text) and not _PRONOUN_SOUND.search(before or ""):
                 logger.info("번역 검토: 대명사를 소리대로 옮긴 고침은 받지 않습니다")
@@ -1546,8 +1628,7 @@ class TranslationPool:
         flagged = check_notes(keyed_items, self.dictionary)
         if not flagged:
             return []
-        keys = sorted(flagged, key=_key_order)
-        subset = KeyedItems(((key, keyed_items[key]) for key in keys), free=keyed_items.free & set(keys))
+        subset = keyed_items.subset(flagged)
         session = self._factory()
         session.key = "의심 대사 확인"
         prompt = _check_prompt(session, keyed_items, flagged, self.dictionary)

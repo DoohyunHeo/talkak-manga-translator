@@ -14,7 +14,7 @@ import numpy as np
 from PIL import Image
 
 from src import config
-from src.text_filters import numeric_label
+from src.text_filters import exclusion_reason, numeric_label
 from src.numeric_rows import label_pieces, reversed_number
 from src.apart_texts import MARKS_ONLY as _MARKS_ONLY
 from src.font_analysis import measure_font_properties
@@ -75,7 +75,7 @@ def _read_label_pieces(kept, images, read, unsure_below):
     if not pieces:
         return kept
 
-    texts, flags, levels = read(_prepare_crops(pieces, images))
+    texts, flags, levels, _ = read(_prepare_crops(pieces, images))
     if not len(texts) == len(flags) == len(levels) == len(pieces):
         raise ValueError("번호 조각과 재판독 수가 다릅니다.")
     result = []
@@ -145,16 +145,17 @@ def extract_text_properties(models, batch_images_rgb, text_items, stats=None, cl
     started = time.perf_counter()
     read = getattr(models["ocr"], "read", None)
     if read is not None:
-        all_ocr_results, split, confidence = read(crops_for_ocr)
+        all_ocr_results, split, confidence, agreed = read(crops_for_ocr)
     else:
         all_ocr_results = models["ocr"](crops_for_ocr)
         split, confidence = [False] * len(crops_for_ocr), [None] * len(crops_for_ocr)
+        agreed = [True] * len(crops_for_ocr)
     unsure_below = config.UNSURE_READING_LEVELS[config.ARTWORK_FILTER]
     lone_kana = config.LONE_KANA_LEVELS[config.ARTWORK_FILTER]
     ocr_elapsed = time.perf_counter() - started
     # 뒤의 두 모델에는 남길 조각만, 본문 판독과 같은 순서로 보낸다.
     # 모델 오류 시 종전처럼 통계를 건드리지 않도록 성공한 뒤에 합친다.
-    kept = []
+    kept, doubted = [], []
     dropped = Counter()
     for i, item in enumerate(text_items):
         ocr_text = all_ocr_results[i]
@@ -188,7 +189,17 @@ def extract_text_properties(models, batch_images_rgb, text_items, stats=None, cl
             logger.info(f"탐지 점수 {item['score']:.2f}에 가나 한 글자로 흐리게 읽힌 상자를 그림으로 보고 뺍니다")
             dropped["artwork"] += 1
             continue
+        if not agreed[i]:
+            doubted.append(len(kept))
         kept.append((item, ocr_text, split[i], confidence[i]))
+
+    started = time.perf_counter()
+    drawn = _drawn_shapes(models["ocr"], kept, doubted, batch_images_rgb)
+    ocr_elapsed += time.perf_counter() - started
+    if drawn:
+        logger.info(f"둘레까지 보면 글자가 없다고 읽힌 상자 {len(drawn)}개를 그림으로 보고 뺍니다")
+        dropped["artwork"] += len(drawn)
+        kept = [entry for i, entry in enumerate(kept) if i not in drawn]
 
     if read is not None:
         kept = _read_label_pieces(kept, batch_images_rgb, read, unsure_below)
@@ -235,6 +246,7 @@ def extract_text_properties(models, batch_images_rgb, text_items, stats=None, cl
             "element": element,
             "page_idx": item["page_idx"],
             "class_name": item["class_name"],
+            "measure_box": item.get("measure_box"),
             "panel_boxes": item.get("panel_boxes", []),
             "label_boxes": item.get("label_boxes", []),
         })
@@ -258,6 +270,31 @@ def _unsure_reading(confidence, split, score, below):
     if confidence is None:
         return False
     return confidence < below[0] or (split and score < _UNSURE_SPLIT_MAX_SCORE and confidence < below[1])
+
+
+# 얼굴·귀·주름·떨림 표시의 짧은 선은 좁게 자른 조각만 보면 가나로 읽히지만, 둘레까지 보여 주면 판독기가 글자가 없다고 답한다.
+# 조각의 긴 변의 이 배만큼씩 사방을 넓혀 본다
+_WIDER_VIEWS = (0.0, 0.25, 0.5, 1.0)
+
+
+def _drawn_shapes(ocr, kept, doubted, batch_images_rgb):
+    """남긴 조각 가운데 가나로만 읽혔으나 둘레까지 넓혀 보면 글자가 없는 것의 번호 모음. 세 판독이 모두 같은 조각(doubted에
+    없는 것), 탐지기가 글자라고 확신한 조각, 효과음으로 읽힌 조각은 묻지 않는다."""
+    sees_no_text = getattr(ocr, "sees_no_text", None)
+    if sees_no_text is None or not config.ARTWORK_FILTER_LEVELS[config.ARTWORK_FILTER]:
+        return set()
+    asked, views = [], []
+    for i in doubted:
+        item, text, _, _ = kept[i]
+        letters = [ch for ch in unicodedata.normalize("NFKC", text) if ch.isalnum()]
+        if (item.get("score", 1.0) >= _UNSURE_SPLIT_MAX_SCORE or not letters or not all("ぁ" <= ch <= "ー" for ch in letters)
+                or exclusion_reason(text, item.get("class_name") != "free_text")):
+            continue
+        image, (x1, y1, x2, y2) = batch_images_rgb[item["page_idx"]], (int(v) for v in item["box"][:4])
+        reach = [int(share * max(x2 - x1, y2 - y1)) for share in _WIDER_VIEWS]
+        asked.append(i)
+        views.append([Image.fromarray(image[max(0, y1 - r):y2 + r, max(0, x1 - r):x2 + r]) for r in reach])
+    return {i for i, blank in zip(asked, sees_no_text(views), strict=True) if blank} if asked else set()
 
 
 def _lone_kana(text):

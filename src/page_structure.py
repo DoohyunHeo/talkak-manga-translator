@@ -365,9 +365,12 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
         free_texts = drop_duplicate_free_texts(page_texts, free_texts)
         _add(stats, "duplicates", before - len(page_texts) - len(free_texts))
 
+        # 말줄임표 줄까지 넓힌 글은 넓히기 전 상자로 말풍선을 고른다 — 넓히면 중심이 옮겨 가 곁에 겹친 다른 말풍선에 들 수 있다
+        seats = {id(item["element"]): item["measure_box"] for item in processed_text_elements
+                 if item.get("measure_box") is not None}
         by_bubble = {}
         for element in page_texts:
-            index = _assign_bubble(element.text_box, page_bubbles)
+            index = _assign_bubble(seats.get(id(element), element.text_box), page_bubbles)
             if index is None:
                 free_texts.append(element)  # 말풍선 밖에 놓인 대사도 버리지 않는다
                 _add(stats, "kept_as_freeform")

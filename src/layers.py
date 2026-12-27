@@ -42,7 +42,7 @@ LAYERS = [
     ("쪽 식자", ["freeform_rows", "body_size", "bubble_position", "bubble_rows", "drawn_cap", "final_ink",
         "speech_lead", "opening_emphasis", "outside_pop", "stroke_restore", "page_drawer", "typeset_pool"]),
     ("읽기·구조화", ["furigana", "extractor"]),
-    ("번역", ["translation_cli", "glossary", "look_cues", "translator", "break_request"]),
+    ("번역", ["translation_cli", "glossary", "term_splits", "look_cues", "translator", "break_request"]),
     ("지우기", ["erase_geometry", "inpainter"]),
     ("번역·식자 조정", ["fit_translation"]),
     ("모델·번역기 올리기", ["model_loader"]),

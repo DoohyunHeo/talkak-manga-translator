@@ -3,13 +3,14 @@
 - 글 속 한자 말을 사전이 읽는 소리 (dictionary_reading)
 - 두 읽기가 같은 소리인지 볼 때 쓰는 느슨한 소리 (loose_sound)
 - 후리가나가 사전과 다르게 읽는 이름·지어낸 말의 읽기인지 (is_own_reading)
+- 글 속 명사와 이어진 명사 (noun_phrases)
 
 사전을 못 쓰면 사전 읽기는 None이고, 이름·지어낸 말의 읽기는 없는 것으로 본다.
 """
 import logging
 import re
 import threading
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,12 @@ _TO_HIRAGANA = {code: code - 0x60 for code in range(0x30A1, 0x30F7)}
 _TO_LOOSE = str.maketrans("ぁぃぅぇぉっゃゅょゎがぎぐげござじずぜぞだぢづでどばびぶべぼぱぴぷぺぽゔ",
                           "あいうえおつやゆよわかきくけこさしすせそたちつてとはひふへほはひふへほう")
 _PROPER_NOUN = "固有名詞"
+_NOUN_KINDS = ("普通名詞", _PROPER_NOUN)
+_LOOSE_NOUNS = ("副詞可能", "サ変可能", "サ変形状詞可能", "助数詞可能")
+_KANJI_OR_KATAKANA = re.compile(f"[{KANJI}ァ-ヺ]")
+_HIRAGANA_RUN = re.compile("[ぁ-ゖー]+")
+_MAX_PHRASE_WORDS = 6
+_MAX_PHRASE_LETTERS = 10
 
 _tagger_lock = threading.Lock()
 _tagger_state = {"tagger": None, "failed": False}
@@ -40,8 +47,8 @@ def loose_sound(reading: str) -> str:
     return hiragana(reading).translate(_TO_LOOSE).replace("ー", "")
 
 
-def _words(text: str) -> Optional[List[Tuple[str, Optional[str], str]]]:
-    """글을 사전 낱말로 나눈 (적힌 꼴, 읽기, 품사 둘째 갈래) 목록 — 사전을 못 쓰면 None."""
+def _tag(text: str, pick):
+    """글을 사전 낱말로 나눠 낱말마다 pick(낱말)을 모은 목록 — 사전을 못 쓰면 None."""
     with _tagger_lock:
         if _tagger_state["tagger"] is None and not _tagger_state["failed"]:
             try:
@@ -53,8 +60,55 @@ def _words(text: str) -> Optional[List[Tuple[str, Optional[str], str]]]:
         tagger = _tagger_state["tagger"]
         if tagger is None:
             return None
-        return [(word.surface, getattr(word.feature, "kana", None) or getattr(word.feature, "pron", None),
-                 str(getattr(word.feature, "pos2", "") or "")) for word in tagger(text)]
+        return [pick(word) for word in tagger(text)]
+
+
+def _words(text: str) -> Optional[List[Tuple[str, Optional[str], str]]]:
+    """글을 사전 낱말로 나눈 (적힌 꼴, 읽기, 품사 둘째 갈래) 목록 — 사전을 못 쓰면 None."""
+    return _tag(text, lambda word: (
+        word.surface, getattr(word.feature, "kana", None) or getattr(word.feature, "pron", None),
+        str(getattr(word.feature, "pos2", "") or "")))
+
+
+def noun_phrases(text: str) -> Dict[str, int]:
+    """글 속 명사와 이어진 명사(명사 の 명사도)마다 이어진 낱말 수 — 한자나 가타카나가 든 것만. 사전을 못 쓰면 빈 것.
+
+    때·수를 나타내는 말과 '하다'를 붙이는 말은 홀로는 넣지 않는다 — 문장에 맞춰 달리 옮기는 말이다. 이름에 호칭이 붙은
+    꼴은 이름만, 한자 한 글자는 앞뒤에 한자가 이어지지 않을 때만 넣는다.
+    """
+    words = _tag(text, lambda word: (word.surface, word.feature.pos1, str(word.feature.pos2 or ""),
+                                     str(getattr(word.feature, "pos3", "") or ""))) or []
+    noun = [kind == "名詞" and second in _NOUN_KINDS or kind in ("接尾辞", "接頭辞", "記号") for _, kind, second, _ in words]
+    found = {}
+    for start, (_, first_kind, _, _) in enumerate(words):
+        if not noun[start] or first_kind == "接尾辞":
+            continue
+        phrase, count, joined = "", 0, False
+        for at in range(start, min(len(words), start + _MAX_PHRASE_WORDS)):
+            surface, kind, second, third = words[at]
+            if surface == "の" and at > start and not joined and at + 1 < len(words) and noun[at + 1]:
+                phrase, joined = phrase + surface, True
+                continue
+            if not noun[at]:
+                break
+            phrase, count = phrase + surface, count + (kind != "接頭辞")
+            if kind == "接頭辞" or len(phrase) > _MAX_PHRASE_LETTERS or not _KANJI_OR_KATAKANA.search(phrase):
+                continue
+            if at == start and third in _LOOSE_NOUNS:
+                continue
+            if at > start and kind == "接尾辞" and words[at - 1][2] == _PROPER_NOUN and first_kind != "接頭辞":
+                continue
+            if len(phrase) == 1 and (kind != "名詞" or not _HAS_KANJI.match(phrase) or at and _HAS_KANJI.match(words[at - 1][0][-1])
+                                     or at + 1 < len(words) and _HAS_KANJI.match(words[at + 1][0][0])):
+                continue
+            found[phrase] = count
+    return found
+
+
+def hiragana_runs(text: str) -> Set[str]:
+    """글 속 히라가나 이름일 수 있는 조각 — 이어진 히라가나의 네 글자부터 여섯 글자까지 모든 조각."""
+    return {run[start:start + size] for run in _HIRAGANA_RUN.findall(text) for size in range(4, 7)
+            for start in range(len(run) - size + 1)}
 
 
 def _word_readings(text: str) -> Optional[List[Tuple[int, int, str]]]:

@@ -293,6 +293,11 @@ def _complete_name_ending(rest: str, short: bool) -> bool:
             and (_SHORT_NAME_TAIL if short else _NAME_TAIL).fullmatch(match[0]) is not None)
 
 
+def is_name_ending(rest: str) -> bool:
+    """이름이나 용어 뒤에 붙은 한글이 끝까지 호칭·조사·어미로 풀리는지."""
+    return _NAME_TAIL.fullmatch(rest) is not None
+
+
 def _rendering_spots(text: str, old: str, new: str) -> List[int]:
     """번역문에서 old 표기가 낱말(이름)로 쓰인 자리들."""
     spots = []
@@ -422,6 +427,12 @@ def _hangul_targets(readings: Sequence[str]) -> List[str]:
     return targets
 
 
+def _voiced_readings(reading: str) -> List[str]:
+    """읽기와, 그 가나 하나에 탁점을 붙인 읽기들 — 작은 후리가나는 탁점이 떨어져 읽히기 쉬워, 탁점만 다른 표기는 똑같이 맞는 것으로 본다."""
+    voiced = (unicodedata.normalize("NFC", ch + chr(0x3099)) for ch in reading)
+    return [reading] + [reading[:at] + ch + reading[at + 1:] for at, ch in enumerate(voiced) if len(ch) == 1]
+
+
 def _spelled_as(translation: str, targets: Sequence[str]) -> Optional[str]:
     """번역문의 어절 앞부분 가운데 targets와 소리가 가장 닮은 표기 — 뒤가 조사·호칭·어미로 풀릴 때만, 없으면 None."""
     best = (0.0, 0, None)
@@ -455,6 +466,17 @@ def _likeness(a: str, b: str) -> float:
 
 def _nearest_sound(form: str, targets: Sequence[str]) -> float:
     return max((_likeness(form, target) for target in targets), default=0.0)
+
+
+def sound_likeness(form: str, kana: str) -> float:
+    """번역 표기가 가나 말을 소리대로 적은 한글과 닮은 정도 (0~1)."""
+    return _nearest_sound(form, _hangul_targets([kana]))
+
+
+def reads_as(form: str, reading: str) -> bool:
+    """번역 표기가 히라가나 읽기의 첫머리를 소리 그대로 적은 것인지."""
+    return bool(_HIRAGANA.search(reading)) and any(target.startswith(_READING_MARKS.sub("", form))
+                                                   for target in _hangul_targets([reading]))
 
 
 def _same_but_ending(a: str, b: str, targets: Sequence[str]) -> bool:
@@ -517,14 +539,26 @@ def _split_by_likeness(source: str, lines: Sequence[Tuple[str, str, str]], targe
     return SplitSpelling(source, spelling, count, others) if others and count >= _LIKE_MIN_COUNT else None
 
 
+def _wrong_inside(inside: Dict[str, str], spelling: str, others: Dict[str, str]) -> Dict[str, str]:
+    """이름이 더 긴 낱말에 든 대사들(inside) 가운데 책의 표기 대신 다른 표기로 적은 것 — {대사 열쇠: 표기}."""
+    found = {}
+    for key, text in inside.items():
+        wrong = [form for form in others.values() if form in text]
+        if wrong and spelling not in text:
+            found[key] = max(wrong, key=len)
+    return found
+
+
 def split_spellings(lines: Sequence[Tuple[str, str, str]], readings: Dict[str, str], trusted: Dict[str, str],
                     reading_of) -> List[SplitSpelling]:
     """소리대로 옮긴 이름이 한 책에서 두 표기로 갈린 것 (요시다 / 요시타, 소리 / 한자음).
 
     lines는 (대사 열쇠, 원문, 번역문)을 읽는 순서로. 읽기는 가타카나면 그대로, 한자면 책의 후리가나(readings)와
     사전(reading_of)에서 얻는다. 책의 표기는 많이 쓴 것(같으면 먼저 쓴 것)이되, 책의 읽기가 확실한 말(trusted)은 그 소리와
-    가장 닮은 것이고, 두 번 이상 나와야 한다. 소리로 옮기지 않은 대사는 둘 이상이 같은 딴 말을 쓸 때만 넣는다 — 이름을 뺀
-    번역은 흠이 아니고, 딴 말이 더 많으면 뜻으로 옮기는 말이다. 여기서 못 찾은 말은 번역된 표기끼리 견준다(_split_by_likeness).
+    가장 닮은 것이고(탁점만 다른 표기끼리는 많이 쓴 것), 두 번 이상 나와야 한다. 소리로 옮기지 않은 대사는 둘 이상이 같은 딴 말을
+    쓸 때만 넣는다 — 이름을 뺀 번역은 흠이 아니고, 딴 말이 더 많으면 뜻으로 옮기는 말이다. 여기서 못 찾은 말은 번역된 표기끼리
+    견준다(_split_by_likeness). 성에 이름까지 이어진 말(요시다 → 吉田一郎)처럼 한자 이름이 더 긴 낱말에 든 대사도 본다 — 가타카나는
+    더 길면 다른 말이다.
     """
     where: Dict[str, List[int]] = {}
     for at, (_, original, _) in enumerate(lines):
@@ -534,6 +568,13 @@ def split_spellings(lines: Sequence[Tuple[str, str, str]], readings: Dict[str, s
     def targets_of(source):
         katakana = bool(_KATAKANA_CHAR.match(source[0]))
         return _hangul_targets([source] if katakana else [r for r in (readings.get(source), reading_of(source)) if r])
+
+    def inside_of(source, places):
+        if _KATAKANA_CHAR.match(source[0]):
+            return {}
+        own = set(places)
+        return {key: _hangul_comparison(text) for at, (key, original, text) in enumerate(lines)
+                if at not in own and source in original}
 
     found = []
     stems = [{word[:size] for word in _HANGUL_WORD.findall(text) for size in range(2, len(word) + 1)}
@@ -551,17 +592,21 @@ def split_spellings(lines: Sequence[Tuple[str, str, str]], readings: Dict[str, s
         counts = Counter(form for form in spelled.values() if form)
         if not counts:
             continue
-        own_sounds = [_sound(target) for target in _hangul_targets([trusted[source]])] if source in trusted else []
+        own_sounds = [_sound(target) for target in _hangul_targets(_voiced_readings(trusted[source]))] if source in trusted else []
+
+        inside = inside_of(source, places)
+        uses = {form: count + sum(form in text for text in inside.values()) for form, count in counts.items()}
 
         def rank(form):
             near = max((difflib.SequenceMatcher(None, _sound(form), sound).ratio() for sound in own_sounds), default=0.0)
-            return round(near, 2), counts[form]  # 같으면 먼저 쓴 표기 (Counter는 넣은 순서를 지킨다)
+            return round(near, 2), uses[form]  # 같으면 먼저 쓴 표기 (Counter는 넣은 순서를 지킨다)
 
         spelling = max(counts, key=rank)
-        if counts[spelling] < 2:
+        if uses[spelling] < 2:
             continue
         others = {lines[at][0]: form for at, form in spelled.items()
                   if form and form != spelling and not _stretched(form, spelling)}
+        others.update(_wrong_inside(inside, spelling, others))
         plain = [at for at, form in spelled.items() if not form]
         shared = Counter(stem for at in plain for stem in stems[at])
         shared = {stem: n for stem, n in shared.items()
@@ -570,13 +615,14 @@ def split_spellings(lines: Sequence[Tuple[str, str, str]], readings: Dict[str, s
             stem = max(shared, key=lambda item: (shared[item], len(item)))
             others.update({lines[at][0]: stem for at in plain if stem in stems[at]})
         if others:
-            found.append(SplitSpelling(source, spelling, counts[spelling], others))
+            found.append(SplitSpelling(source, spelling, uses[spelling], others))
     known = {split.source for split in found}
     for source, places in where.items():
         if source not in known and len(places) >= _LIKE_MIN_COUNT * 2:
             split = _split_by_likeness(source, [lines[at] for at in places], targets_of(source))
             if split:
-                found.append(split)
+                inside = _wrong_inside(inside_of(source, places), split.spelling, split.others)
+                found.append(split._replace(others={**split.others, **inside}))
     return found
 
 

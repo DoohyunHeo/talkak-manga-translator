@@ -149,7 +149,8 @@ def _solid_style(old, element, original, ground):
     dark = max(style.stroke_color) < 128
     if dark == (max(style.color) < 128):
         return None
-    if look.get("polarity") and (look["polarity"] == "dark") != dark:
+    # 가장자리를 깎아 다시 잰 글자색은 속 빈 글씨의 테를 획으로 볼 수 있다 — 아래의 단면 대조로 정한다
+    if look.get("polarity") and not look.get("snug") and (look["polarity"] == "dark") != dark:
         return None
     if not dark:
         gray, paper = 255 - gray, 255 - paper

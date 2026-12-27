@@ -17,7 +17,7 @@ from src.data_models import PageData
 from src.freeform_frame import find_frame
 from src.font_attributes import (
     distinct_tints, is_grayscale as _is_grayscale,
-    measure_text_look, measure_text_tint, measure_tint_rim, read_flat_white, read_rim, read_ringed_white, read_white_text,
+    measure_firm_look, measure_text_tint, measure_tint_rim, read_flat_white, read_rim, read_ringed_white, read_white_text,
     rim_window_px, text_rows,
 )
 
@@ -29,6 +29,7 @@ from src.erase_geometry import (
     bubble_crop_box as _from_bubble_crop_box,
     box_overhang as _from_box_overhang,
     expand_box_within as _from_expand_box_within,
+    plate_under_text,
     stray_art,
 )
 
@@ -234,6 +235,25 @@ def _dark_letter_size(element):
     return None if (element.look or {}).get("polarity") == "light" else _source_size(element)
 
 
+def _line_specks(gray, threshold, ink, picked, erased):
+    """주운 조각(picked) 가운데 지우지 않는 먹에서 옅게 끊겨 나온 부스러기(bool). 없으면 None.
+
+    가는 말풍선 선은 흐린 곳에서 몇 화소짜리로 끊긴다. 먹과 종이의 가운데 밝기까지 먹으로 보면 그런 부스러기는 저보다 큰 남는
+    먹과 다시 이어진다. 따로 떨어진 점이나 글자 조각은 이어지지 않는다."""
+    count, labels, stats, _ = cv2.connectedComponentsWithStats((picked & (ink > 0)).astype(np.uint8), connectivity=8)
+    small = stats[:, cv2.CC_STAT_AREA] < _PAPER_DOT_AREA
+    small[0] = False
+    if not small.any():
+        return None
+    level = (threshold + float(np.median(gray[ink == 0]))) / 2
+    parts, faint = cv2.connectedComponents((gray <= level).astype(np.uint8), connectivity=8)
+    left = np.bincount(faint[(ink > 0) & ~picked & ~erased], minlength=parts)
+    left[0] = 0
+    for label in np.flatnonzero(small):
+        small[label] = left[faint[labels == label]].max() > stats[label, cv2.CC_STAT_AREA]
+    return small[labels] if small.any() else None
+
+
 def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=None, font_size=None, drawn=None):
     """말풍선 안에서 탐지 박스 곁에 붙은 미탐지 글자 조각을 마스크로 흡수합니다.
 
@@ -367,6 +387,11 @@ def _absorb_residual_ink(image_rgb, full_page_mask, text_box, bubble_box, glyph=
 
     if not absorbed_any:
         return
+    specks = _line_specks(gray, threshold, ink, (absorbed | drawing) > 0, mask_crop > 0)
+    if specks is not None:
+        absorbed[specks] = drawing[specks] = 0
+        if not (absorbed.any() or drawing.any()):
+            return
 
     # 흡수된 조각 주변 약간의 여유 (안티앨리어싱 가장자리) — 단, 흡수분만 팽창시키고
     # 말풍선 테두리 보호 링(바깥 2px)은 건드리지 않는다.
@@ -1158,13 +1183,13 @@ def _letters_on_outline(paper, font_size):
 
 
 _THICK_MIN_PX = 3    # 굵은 획의 속은 이 반지름의 원이 들어가는 먹이다
-_THICK_RANGE = 1.8   # 놓친 획의 반 굵기 상한 (글자로 본 획의 배)
+_THICK_RANGE = 1.8   # 그런 획의 반 굵기 상한 (글자로 본 획의 배)
 _THICK_REACH = 0.3   # 글자로 본 획에서 글자 크기의 이 배 안에 있어야 한다
 _THICK_WITHIN = 0.9  # 굵은 속이 파인 자리와 글 상자 안에 드는 비율의 하한
 
 
 def _thick_strokes_on_outline(paper, font_size):
-    """글자 모양 모델이 놓친, 흰 바탕의 윤곽을 파고든 굵은 획과 그 둘레(bool). 없으면 None.
+    """흰 바탕의 윤곽을 파고든 굵은 글자 획과 그 둘레(bool). 없으면 None. 글자 모양 모델이 놓친 획도 찾는다.
 
     글자로 본 획만큼 굵고(_THICK_RANGE), 글자로 본 획 곁에 있으며, 굵은 속이 파인 자리와 글 상자 안에서 끝나는 획만 고른다.
     말풍선에 걸친 머리카락이나 옷은 굵은 속이 윤곽 밖으로 이어진다."""
@@ -1181,13 +1206,12 @@ def _thick_strokes_on_outline(paper, font_size):
     inner = cv2.dilate(_notches_filled(paper.hull, pad), np.ones((3, 3), np.uint8))[pad + 1:-pad - 1, pad + 1:-pad - 1] > 0
     count, labels = cv2.connectedComponents(core, connectivity=8)
     total = np.maximum(1, np.bincount(labels.ravel(), minlength=count))
-    within, own, hull, read = (np.bincount(labels[area], minlength=count) / total
-                               for area in (inner, paper.own, paper.hull, seen))
+    within, own, hull = (np.bincount(labels[area], minlength=count) / total for area in (inner, paper.own, paper.hull))
     reach = cv2.distanceTransform((~seen).astype(np.uint8), cv2.DIST_L2, 5)
     depth = cv2.distanceTransform(core, cv2.DIST_L2, 5)
     found = [label for label in range(1, count)
              if within[label] >= _THICK_WITHIN and own[label] >= _THICK_WITHIN and hull[label] < _THICK_WITHIN
-             and read[label] < 0.5 and depth[labels == label].max() <= _THICK_RANGE * half
+             and depth[labels == label].max() <= _THICK_RANGE * half
              and reach[labels == label].min() <= _THICK_REACH * font_size]
     if not found:
         return None
@@ -2392,6 +2416,39 @@ def _restore_tone_plate(source, result, active, glyph):
         result[inner & active] = _paper_median(source, sample)
 
 
+_PLATE_LOST_GAP = 40      # 판의 바탕이 이만큼 넘게 달라지면 사라진 화소로 본다
+_PLATE_LOST_SHARE = 0.05  # 바탕에서 사라진 화소가 이 몫을 넘으면 판을 되돌린다
+
+
+def _restore_lost_plate(page, result, mask, element, box, glyph, others):
+    """글을 담은 판이 글자와 함께 사라졌으면 원고대로 되돌리고 속의 글자만 판 색으로 메운다.
+
+    others는 같은 쪽 다른 글의 (상자, 글자 모양) — 그 글자가 지워진 자리는 되돌리지 않는다.
+    """
+    found = plate_under_text(page.image_rgb, box, glyph, _source_size(element))
+    if found is None:
+        return
+    (left, top), ground, letters, unsure, color = found
+    roi = np.s_[top:top + ground.shape[0], left:left + ground.shape[1]]
+    source, erased, active = page.image_rgb[roi], result[roi], mask[roi] > 0
+    inner = cv2.erode(ground.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    changed = np.abs(erased.astype(np.int16) - source).max(axis=2) > _PLATE_LOST_GAP
+    if not inner.any() or changed[inner].mean() < _PLATE_LOST_SHARE:
+        return
+    taken = np.zeros(mask.shape, np.uint8)
+    for (x1, y1, x2, y2), other in others:
+        taken[y1:y2, x1:x2] |= 1 if other is None else other.astype(np.uint8)
+    x1, y1, x2, y2 = box
+    own = np.zeros(mask.shape, np.uint8)
+    own[y1:y2, x1:x2] = glyph
+    spread = np.ones((2 * _GLYPH_DILATE_PX + 1,) * 2, np.uint8)  # 지울 때 넓힌 폭
+    beside = (cv2.dilate(own[roi], spread) > 0) & (cv2.dilate(taken[roi], spread) == 0)
+    rim = cv2.dilate((ground | letters).astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+    back = active & ~letters & ~unsure & (rim | beside)
+    erased[back] = source[back]
+    erased[active & letters] = color.astype(np.uint8)
+
+
 def _clear_plate_bleed(page, result, active):
     # 기울어진 흰 판의 지우기 마스크 안에서 새로 번진 먹만 걷어 낸다.
     gray = None
@@ -2751,7 +2808,7 @@ def _measure_looks(image_rgb, entries, glyphs, freeform=False):
     freeform=True는 말풍선 밖 글자 — 흰 종이 위 검은 외곽선 흰 글자 검사를 더 한다 (말풍선 속 글자는 이 검사 없이 잰다).
     """
     for index, ((element, (x1, y1, x2, y2)), glyph) in enumerate(zip(entries, glyphs)):
-        element.look = (measure_text_look(image_rgb[y1:y2, x1:x2], glyph, _source_size(element), freeform=freeform)
+        element.look = (measure_firm_look(image_rgb[y1:y2, x1:x2], glyph, _source_size(element), freeform=freeform)
                         if glyph is not None else None)
         rows = text_rows(_without_others(glyph, entries, index)) if freeform and element.look is not None else ()
         if rows:
@@ -2828,7 +2885,7 @@ def _measure_row_looks(original, erased, element, box, glyph):
         x1, y1, x2, y2 = row
         own = glyph[y1 - top:y2 - top, x1 - left:x2 - left]
         source, ground, mask = _rim_crops(original, erased, row, own, size)
-        look = measure_text_look(source, mask, size, freeform=True)
+        look = measure_firm_look(source, mask, size, freeform=True)
         tint = measure_text_tint(source, mask, size)
         if tint:
             look["tint"] = tint
@@ -2858,7 +2915,8 @@ def _settle_flat_white(look, source, ground, mask, size):
 
 def _measure_plain_rim(look, source, ground, mask, size):
     """무채색 테두리, 테두리 없는 흰 글자, 어두운 띠를 두른 흰 글자를 글상자와 각 줄에서 같은 기준으로 잰다."""
-    rim, bare = read_rim(source, ground, mask, size)
+    # 깎은 마스크로 짐작한 글자색에는 번진 줄을 봐주지 않는다 — 느슨한 기준 둘이 겹치지 않게
+    rim, bare = read_rim(source, ground, mask, size, look.get("polarity") == "dark" and not look.get("snug"))
     if rim is not None:
         look["rim_px"], look["rim_polarity"] = rim
     if bare:
@@ -2922,7 +2980,9 @@ def _letter_role(source, ground, own, look):
     if (look.get("rim_px", 0) and h > 2*w and dark.sum() > .25*n and light.sum() > .11*n
             and np.percentile(back[own], 10) > 80 and np.median(back[own]) > 180):
         return "strong_face", None
-    if (w < 3*h or np.mean(back[own] > 225) < .96 or look.get("basis")
+    # 가장자리를 깎아 다시 잰 "halo"는 속 빈 글씨의 검은 윤곽을 획으로 본 것일 수 있다 — 근거로 치지 않고 아래의 모양으로 가른다
+    known = look.get("basis") and not (look.get("snug") and look["basis"] == "halo")
+    if (w < 3*h or np.mean(back[own] > 225) < .96 or known
             or not .08*n < dark.sum() < .28*n):
         return
     # 얇은 검은 윤곽 안의 흰 면은 보통 글자의 작은 빈 공간과 면적과 개수로 구별한다.
@@ -3529,6 +3589,9 @@ def inpaint_pages_in_batch(models, all_page_data: List[PageData], *, on_ready=No
                         _restore_plate(source, result, active, glyph, element.original_text or "")
                         _restore_banner_mark(source, result, active)
                         _restore_tone_plate(source, result, active, glyph)
+                        others = [(place, shape) for job_page, job_entries, job_glyphs in (*rims, *bubble_rims) if job_page == idx
+                                  for (other, place), shape in zip(job_entries, job_glyphs) if other is not element]
+                        _restore_lost_plate(page, inpainted_pages[idx], page_masks[idx], element, box, glyph, others)
                     elif idx in gray_pages and active.mean() > .95:
                         _restore_slanted_rule(source, result, active, glyph)
         if progress is not None:

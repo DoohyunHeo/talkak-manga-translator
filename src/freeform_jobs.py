@@ -13,7 +13,7 @@ from src.text_layout import (
 )
 from src.text_renderer import measure_text
 from src.fit_boundaries import worsens_breaks
-from src.font_strokes import glyph_stroke_px, with_stroke_floor
+from src.font_strokes import glyph_stroke_px, hollow_font, with_stroke_floor
 from src.speech_groups import WEIGHT_STYLES, linked_groups, same_size_px, size_clusters, source_px
 from src.freeform_groups import freeform_panels
 from src.bubble_jobs import (
@@ -43,7 +43,7 @@ def _title_rim(style, font_size, dialogue_px):
 # 글꼴·글자색, 원문 크기가 비슷한 글끼리 이어진 것)는 함께 정한다 — 모두 읽히는 바탕이고 테두리 없이 쓴 것으로 재진 글이 절반을 넘고 원문
 # 테두리나 외곽선이 재진 글이 없을 때만 무리 전체를 테두리 없이 (재기는 조각마다 흔들려 같은 글씨가 테두리 있는 글과 없는
 # 글로 갈린다). 지운 바탕과 견줘 흰 글자로 확인된 글(look["white"], look["flat_white"])은 원문도 그 바탕에서 테두리 없이 읽혔으므로
-# 밝기 차 조건을 _BARE_WHITE_CONTRAST · _BARE_WHITE_CLASH_SHARE로 낮춘다
+# 밝기 차 조건을 _BARE_WHITE_CONTRAST · _BARE_WHITE_CLASH_SHARE로 낮춘다. 속 빈 글꼴은 테두리가 글자 속까지 채우므로 테두리를 빼지 않는다
 _BARE_BLUR_RATIO = 0.25
 _BARE_BLUR_MAX = 8   # 흐리는 폭의 상한 px — 큰 글자에서도 지운 자리에 남은 얼룩이 흰 바탕과 섞여 사라지지 않게
 _BARE_CONTRAST = 35.0
@@ -103,7 +103,7 @@ def settle_bare_rims(img_pil, page_data):
         dark = sum(style.color[:3]) < 3 * 128
         face[i], styles[i] = (font_path, dark), style
         look = text.look or {}
-        if (look.get("outline") or look.get("rim_tint") or (dark and look.get("white_band"))
+        if (hollow_font(font_path)[0] or look.get("outline") or look.get("rim_tint") or (dark and look.get("white_band"))
                 or (look.get("rim_px") and look.get("rim_polarity") == ("dark" if dark else "light"))):
             rimmed.add(i)
         elif ("dark" if dark else "light") in (look.get("bare") or ()):

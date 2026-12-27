@@ -755,8 +755,10 @@ def balance_final_ink(ground, image, report, drawn, whole_words=None):
         current = initial
         source = element.translated_text or ""
         can_wrap = not plan.vertical and not plan.angle and "\n" in plan.text and "\n" not in source
+        _, whole, now = _row_cuts(source, plan.text)
+        split_word = can_wrap and bubble is not None and bool(now - whole)
         # 검사를 통과하지 못한 글은 갈린 낱말을 붙이면서 검사도 통과하는 배치로만 바꾼다
-        if not row.final.ok and not (can_wrap and bubble is not None and count_inside_breaks(source, plan.text)):
+        if not row.final.ok and not split_word:
             continue
         wraps = balanced_tail_wraps(source, plan.text) if bubble and can_wrap else ()
         punct = bool(_FINAL_ELLIPSIS.search(plan.text))
@@ -801,8 +803,7 @@ def balance_final_ink(ground, image, report, drawn, whole_words=None):
                     current, final = trial, measured
                     applied.append("balanced_tail")
                     break
-        _, whole, now = _row_cuts(source, plan.text)
-        if can_wrap and not applied and bubble is not None and now - whole:
+        if split_word and not applied:
             paper = 255 - gray if min(plan.style.color[:3]) > 200 else gray
             room = bubble_shape.bubble_interior(paper, rect, element.text_box)
             across = np.ptp(np.flatnonzero(room[0].max(axis=0) > 0)) if room is not None else 0

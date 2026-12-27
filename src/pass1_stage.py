@@ -246,6 +246,7 @@ class Pass1Stage:
         self._sent.update(keyed_items)
         self._sent.free |= keyed_items.free
         self._sent.groups.extend(keyed_items.groups)
+        self._sent.batches.append(tuple(keyed_items))
         progress = pool.progress()
         self.callback(ProgressEvent(
             PipelinePhase.TRANSLATION, progress["requests_done"], progress["requests_total"],
