@@ -531,7 +531,7 @@ def _wider_rows(old, source, ctx, gray, protected):
 
 _PHRASE_MAX_CUTS = 12     # 이보다 줄을 바꿀 수 있는 자리가 많은 긴 글은 보지 않는다
 _PHRASE_MIN_BOND = 0.35   # 갈린 자리의 세기가 이보다 약하면 그대로 둔다 — 꾸밈절과 뒷말, 주어·목적어와 서술어 사이
-_PHRASE_MIN_GAIN = 5.0    # 읽기 벌점이 이만큼은 줄어야 줄을 다시 나눈다
+_PHRASE_MIN_GAIN = 5.0    # 줄 수가 달라지거나 글이 넓어지려면 읽기 벌점이 이만큼은 줄어야 한다
 _PHRASE_MARGIN = 0.3      # 다시 나눈 글과 말풍선 테두리 사이에 둘 거리 ÷ 글자 크기
 _PHRASE_TRIALS = 6        # 그려 볼 배치 수
 
@@ -549,7 +549,7 @@ def _joined_phrases(plan, source):
     """같은 크기에서 붙여 읽는 말을 덜 가르는 배치와 그 폭을 나은 것부터 낸다.
 
     줄은 띄어쓴 곳과 이미 끊겨 있던 곳에서만 바꾸고 줄 수는 하나까지만 다르게 한다. 새로 끊는 곳은 느슨한 자리여야
-    한다."""
+    한다. 줄 수가 같고 더 넓어지지 않는 배치는 조금만 나아도 낸다."""
     from itertools import combinations
 
     ends = np.cumsum([len(word) for word in source.split()]).tolist()[:-1]
@@ -558,7 +558,11 @@ def _joined_phrases(plan, source):
     bonds = tight_boundaries(source)
     if len(cuts) > _PHRASE_MAX_CUTS or max((bonds.get(at, 0.) for at in now), default=0.) < _PHRASE_MIN_BOND:
         return []
-    before, ranked = _reading_cost(source, plan.text), []
+
+    def measured(text):
+        return [measure_line(row, plan.font_path, plan.font_size, plan.style) for row in text.splitlines()]
+
+    before, widest, ranked = _reading_cost(source, plan.text), max(measured(plan.text)), []
     for count in range(len(now) - 1, len(now) + 2):
         for chosen in map(set, combinations(cuts, count)):
             if (max((bonds.get(at, 0.) for at in now - chosen), default=0.) < _PHRASE_MIN_BOND
@@ -566,9 +570,12 @@ def _joined_phrases(plan, source):
                 continue
             text = "".join(("\n" if at in chosen else " " if at in ends else "") + char for at, char in enumerate(compact))
             cost = _reading_cost(source, text)
-            if cost > before - _PHRASE_MIN_GAIN:
+            gain = round(before - cost, 6)
+            if gain <= 0:
                 continue
-            widths = [measure_line(row, plan.font_path, plan.font_size, plan.style) for row in text.splitlines()]
+            widths = measured(text)
+            if gain < _PHRASE_MIN_GAIN and (count != len(now) or max(widths) > widest):
+                continue
             trial = replace(plan, text=text, line_join=None)
             if typeset_qa.is_safe_alternative(plan, trial, source, REFLOW):
                 ranked.append((cost + 2 * np.std(widths) / plan.font_size, text, trial, max(widths)))
