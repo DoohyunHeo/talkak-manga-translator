@@ -171,8 +171,8 @@ def _in_folder(book: dict, pages) -> list:
 
 
 def _known_looks(book: dict, pages, page) -> Dict[str, tuple]:
-    """그 쪽 대사의 {대사 번호: (자동일 때 그리는 글씨체 칸, 대사로 쓸 때의 칸(모르면 빈 값), 지난번에 그린 크기(모르면 None))} —
-    지난번 식자의 기록에서, 없으면 책의 글씨체 판정 기록에서, 그것도 없으면 대사집의 값. 식자의 기록은 원문 글 상자로 찾는다
+    """그 쪽 대사의 {대사 번호: (자동일 때 그리는 글씨체 칸, 대사로 쓸 때의 칸(모르면 빈 값), 지난번에 그린 크기, 지난번에 돌려
+    그린 각도(둘 다 모르면 None))} — 지난번 식자의 기록에서, 없으면 책의 글씨체 판정 기록에서, 그것도 없으면 대사집의 값. 식자의 기록은 원문 글 상자로 찾는다
     (대사집을 읽을 때 겹친 글이 빠지면 번호가 기록할 때와 다를 수 있다)."""
     rows = _drawn(book["output_dir"], STYLES_FILE, page.source_page)
     drawn = {(key[:1], str(row.get("box"))): row for key, row in rows.items()
@@ -184,14 +184,15 @@ def _known_looks(book: dict, pages, page) -> Dict[str, tuple]:
         if row is None:
             missing.append((key, element))
             row = {"style": element.font_style, "size": sizes.get(key)}
-        speech, size = str(row.get("speech")), row.get("size")
-        looks[key] = (row["style"], speech if speech in WEIGHT_LABELS else "", size if isinstance(size, int) else None)
+        speech = str(row.get("speech"))
+        size, angle = (value if isinstance(value, int) else None for value in (row.get("size"), row.get("angle")))
+        looks[key] = (row["style"], speech if speech in WEIGHT_LABELS else "", size, angle)
     if any(element.translation_status == TranslationStatus.TRANSLATED for _, element in missing):
         judged = font_relative.recorded_styles(_in_folder(book, pages), page, book["output_dir"], book["input_dir"])
         for key, element in missing:
             if id(element) in judged:
                 style, speech = judged[id(element)]
-                looks[key] = (style, speech or "", looks[key][2])
+                looks[key] = (style, speech or "", *looks[key][2:])
     return looks
 
 
@@ -201,7 +202,8 @@ def page_lines(book: dict, name: str) -> dict:
     font = 고른 글꼴 파일 이름(빈 값 = 자동 — 글씨체 칸의 글꼴, 쪽의 style_fonts), size = 정한 크기(없으면
     null = 자동), size_drawn = 지난번 식자가 그린 크기(아직 안 그렸으면 null), size_source = 원문에서 잰 크기,
     style = 고른 글씨체(빈 값 = 자동), style_auto = 자동일 때 그리는 글씨체, weight = 고른 굵기(빈 값 = 자동), weight_auto =
-    대사로 쓸 때의 자동 굵기(모르면 빈 값), slant = 기울여 쓰기(true·false, null = 자동), angle = 정한 회전 각도(null = 자동), angle_auto = 원문에서 잰 기울기(책 단위 판정 기록, 없으면 대사집의 값),
+    대사로 쓸 때의 자동 굵기(모르면 빈 값), slant = 기울여 쓰기(true·false, null = 자동), angle = 정한 회전 각도(null = 자동),
+    angle_auto = 지난번 식자가 돌려 그린 각도(아직 안 그렸으면 원문에서 잰 기울기 — 책 단위 판정 기록, 없으면 대사집의 값),
     score = 글자 탐지 점수(없으면 null).
     쪽에는 고를 수 있는 글씨체 칸(styles)·칸마다 쓰는 글꼴 파일(style_fonts)·고를 수 있는 글꼴 파일(fonts)·크기 범위(size_range)·
     회전 각도 범위(angle_range)를 함께 준다.
@@ -224,7 +226,7 @@ def page_lines(book: dict, name: str) -> dict:
         for key, kind, box, element in _places(page):
             translated = element.translation_status == TranslationStatus.TRANSLATED
             tilt = font_relative.tilt_of(tilts, name, element)
-            auto, speech, size_drawn = looks[key]
+            auto, speech, size_drawn, angle_drawn = looks[key]
             lines.append({
                 "id": key,
                 "kind": kind,
@@ -245,7 +247,7 @@ def page_lines(book: dict, name: str) -> dict:
                 "slant": element.slant_choice,
                 "angle": element.angle_choice,
                 "offset": element.offset_choice,
-                "angle_auto": element.angle if tilt is None else tilt,
+                "angle_auto": next((v for v in (angle_drawn, tilt) if v is not None), element.angle),
                 "score": element.detection_score,
             })
     return {"page": name, "size": size, "version": version(book["output_dir"]),

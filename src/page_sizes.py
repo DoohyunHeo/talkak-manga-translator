@@ -590,16 +590,20 @@ def tilt_bubble_plans(jobs):
     """원문 글이 기울어 있던 말풍선은 계획을 그 각도로 돌려 그린다 — 세로로 쓰는 계획과 세로 예비 일감(upright)도.
 
     각도는 번역 고치기에서 정한 값(작아도 그대로), 없으면 원문에서 잰 기울기. 잰 기울기가 살짝 기운 짧은 세로 줄의 것이면(_leaning_column)
-    가로 계획은 똑바로 둔다. 돌린 글은 글 덩어리 가운데를 축으로 그리므로 (compose_rotated_text_layer) 벽 쪽으로 정렬한
+    가로 계획은 똑바로 둔다. 잰 기울기가 없어도 말풍선을 따라 비스듬히 내려쓴 세로 줄(TextJob.lean)이면 세로 계획만 돌린다.
+    돌린 글은 글 덩어리 가운데를 축으로 그리므로 (compose_rotated_text_layer) 벽 쪽으로 정렬한
     계획의 기준점을 덩어리 가운데로 옮긴다. 테두리를 넘는지는 식자 검수가 돌린 그림으로 본다. 이름을 가르는 예비 계획
     (name_cut_plan·halved_name_plan)도 같은 각도로 돌려 내게 한다 — 검수가 예비 계획을 고른 말풍선만 똑바로 서지 않게.
     """
     for job in jobs:
         element = job.element
-        angle = element.angle_choice if element.angle_choice is not None else element.angle
-        if not angle or (element.angle_choice is None and abs(angle) <= config.MIN_ROTATION_ANGLE):
+        chosen = element.angle_choice is not None
+        angle = element.angle_choice if chosen else element.angle
+        flat_across = not chosen and _leaning_column(element, angle)
+        if not chosen and abs(angle) <= config.MIN_ROTATION_ANGLE:
+            angle, flat_across = job.lean, True
+        if not angle:
             continue
-        flat_across = element.angle_choice is None and _leaning_column(element, angle)
         if flat_across and not job.plan.vertical and getattr(job, "upright", None) is None:
             continue
 

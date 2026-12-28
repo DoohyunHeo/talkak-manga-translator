@@ -93,7 +93,7 @@ export type Line = {
   translation_auto: string | null // 번역문을 고치기 전의 자동 번역문 (고친 적이 없으면 null)
   slant: boolean | null // 기울여 쓰기 (null = 자동)
   angle: number | null // 정한 회전 각도 ° (가로로 쓰는 글에만 먹는다)
-  angle_auto: number // 원문에서 잰 기울기 °
+  angle_auto: number // 자동으로 돌리는 각도 ° (아직 안 그렸으면 원문에서 잰 기울기)
   offset: [number, number] | null // 글을 옮긴 만큼 (쪽 화소, 가로·세로 — null = 식자가 정한 자리)
   score: number | null // 글자 탐지 점수 (예전에 번역한 책은 없음)
 }

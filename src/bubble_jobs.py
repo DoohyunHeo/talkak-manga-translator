@@ -8,6 +8,7 @@ import re
 from dataclasses import replace
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Tuple
+import cv2
 import numpy as np
 from src import bubble_shape, config, system_fonts, typeset_qa
 from src.fit_boundaries import KEEP_WORDS, PLACING, worsens_breaks
@@ -29,7 +30,7 @@ from src.speech_groups import attached_boxes, bubble_panels, panel_sides, same_s
 from src.speech_weights import unify_speech_styles
 from src.bubble_geometry import (
     TARGET_MIN_WIDTH, TONED_PAPER_LUMA, box_around_text, bubble_anchor, bubble_target_rect, flat_ends, outward_rect,
-    own_room, paper_interior, paper_width, taller_room,
+    overruns, own_room, paper_interior, paper_width, taller_room,
 )
 
 logger = logging.getLogger(__name__)
@@ -88,6 +89,8 @@ class TextJob:
     # 말풍선만: 위아래로 넓힌 상자(bubble_geometry.taller_room)로 맞춘 일감 — 검수를 거친 결과가 이 일감보다 나쁘지 않으면 대신
     # 쓴다 (job_finalize.prefer_taller)
     taller: Optional["TextJob"] = field(default=None, compare=False)
+    # 말풍선만: 말풍선을 따라 비스듬히 내려쓴 원문 세로 한 줄의 각도 ° (bubble_shape.column_lean) — 세로 계획만 돌린다
+    lean: float = 0.0
     roomy: bool = False  # 말풍선만: 가로를 온전히 쓰려고 말풍선의 넓은 높이로 옮긴 글 (_move_to_spot)
     # 말풍선만: 말풍선 안쪽 모양으로 키운 글의 키우기 전 크기 — 검수를 거친 결과가 키우기 전 크기로 검수한 결과보다 크지 않거나
     # 줄바꿈이 나빠지면 키우기 전 크기로 되돌린다 (job_finalize.finalize_bubble)
@@ -514,7 +517,8 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
     boxes, interiors, raw_interior, inner_width = _page_speech_geometry(page_data, page_gray)
     slanted_bubbles = _slanted_bubbles(page_data, interiors, page_gray)
     bubble_rims = _bubble_rims(page_data, page_gray)
-    page_height = page_data.image_rgb.shape[0] if page_data.image_rgb is not None else math.inf
+    source_gray = cv2.cvtColor(page_data.image_rgb, cv2.COLOR_RGB2GRAY) if page_data.image_rgb is not None else None
+    page_height = len(source_gray) if source_gray is not None else math.inf
 
     def planned(index, bubble, box, interior, gray):
         """box를 말풍선 상자로, interior를 그 안쪽 흰 영역으로 삼아 맞춘 일감. gray가 None이면 안쪽 흰 폭에 맞추지 않는다."""
@@ -558,14 +562,21 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
         original = element
         element, plan, grown = _horizontal_bubble_plan(original, anchor, target_width, target_height,
                                                                font_path, across, dialogue_px, ref_size, interior)
-        upright = (_final_bubble_plan(original, anchor, target_width, target_height, font_path, style, dialogue_px,
+        # 말풍선 상자보다 길게 내려쓴 원문 세로 한 줄은 번역의 세로 단도 그 자리에 놓는다
+        column, column_at, column_interior = bubble, anchor, interior
+        (x1, y1, x2, y2), (left, top, right, bottom) = original.text_box[:4], bubble.bubble_box[:4]
+        if overruns(bubble) and y2 - y1 > bubble_shape.COLUMN_ASPECT * (x2 - x1):
+            column_at, column_interior = (int((x1 + x2) / 2), int((y1 + y2) / 2)), None
+            column = replace(bubble, bubble_box=outward_rect(min(x1, left), min(y1, top), max(x2, right), max(y2, bottom)))
+        upright = (_final_bubble_plan(original, column_at, target_width, target_height, font_path, style, dialogue_px,
                                       vertical=True, ref_size=ref_size)
                    if config.ENABLE_VERTICAL_TEXT else None)
         if upright is not None:
-            # 원문 상자가 말풍선보다 길면 세로 단도 그만큼 길어진다 — 기준점에 놓았을 때 쪽 밖으로 나가는 단은 쓰지 않는다
-            half = text_extent(upright[1])[1] / 2
-            if anchor[1] < half or anchor[1] + half > page_height:
-                upright = None
+            # 원문 상자가 말풍선보다 길면 세로 단도 그만큼 길어진다 — 기준점에 놓았을 때 쪽 밖으로 나가는 단은 쪽 안에 들게 줄인다
+            half, room = text_extent(upright[1])[1] / 2, max(0, min(column_at[1], page_height - column_at[1]))
+            if half > room:
+                size = max(1, int(upright[1].font_size * room / half))
+                upright = upright[0], replace(upright[1], font_size=size), upright[2]
         first_width, margin_ratio = target_width, _TEXT_MARGIN_RATIO
         if halves_name(original, plan) and original.room is None and wide_width > target_width + 1:
             # 이름을 반으로 가른 가로 — 넓은 줄 폭(_WIDE_RETRY_RATIO의 그 폭)에서는 이름을 통째로 두고도 쓸 만큼 크게
@@ -581,6 +592,7 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
         if fixed and upright is not None and stands_upright(original, plan.text, plan.font_size,
                                                             upright[1].font_size, entry_size):
             element, plan, grown = upright
+            bubble, center, interior = column, column_at if center else None, column_interior
             target_width, margin_ratio = first_width, _TEXT_MARGIN_RATIO  # 세로 계획은 처음 줄 폭으로 맞춘 것이다
         elif original.room is None and wide_width > target_width + 1 and plan.font_size < _WIDE_RETRY_RATIO * entry_size:
             wide = _final_bubble_plan(original, anchor, wide_width, target_height, font_path, across, dialogue_px,
@@ -603,16 +615,18 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
             name_cut_plan = functools.partial(spare_plan, "cut")
             if has_halvable_names(original.translated_text) and not halves_name(original, plan):
                 halved_name_plan = functools.partial(spare_plan, "halves")
+        detected = page_data.speech_bubbles[index].bubble_box
+        lean = bubble_shape.column_lean(source_gray, detected, original.text_box) if upright is not None else 0.0
         spare = None
         if upright is not None and not plan.vertical and not fixed:
             # 가로로 정한 글의 한 단 세로 예비 일감 — 처음 줄 폭으로 맞춘 세로 계획 그대로 (finalize_bubble이 쓴다)
             spare = TextJob(
                 kind="bubble", index=index, element=upright[0], font_path=font_path, style=style, plan=upright[1],
-                target_width=first_width, target_height=target_height, emphasis=upright[2], interior=interior,
-                bubble_box=bubble.bubble_box, ref_size=ref_size, entry_size=entry_size,
-                safe_rect=_bubble_safe_rect(bubble.bubble_box, first_width, target_height),
-                target_rect=bubble_target_rect(bubble.bubble_box, first_width, target_height, center),
-                margin_ratio=_TEXT_MARGIN_RATIO,
+                target_width=first_width, target_height=target_height, emphasis=upright[2], interior=column_interior,
+                bubble_box=column.bubble_box, ref_size=ref_size, entry_size=entry_size,
+                safe_rect=_bubble_safe_rect(column.bubble_box, first_width, target_height),
+                target_rect=bubble_target_rect(column.bubble_box, first_width, target_height, column_at if center else None),
+                margin_ratio=_TEXT_MARGIN_RATIO, lean=lean,
             )
         return TextJob(
             kind="bubble", index=index, element=element, font_path=font_path, style=style if plan.vertical else across,
@@ -622,7 +636,7 @@ def plan_speech_bubbles(page_data, page_gray=None, skip_steps=(), trace=None, jo
             bubble_box=bubble.bubble_box, ref_size=ref_size, entry_size=entry_size,
             safe_rect=_bubble_safe_rect(bubble.bubble_box, target_width, target_height),
             target_rect=bubble_target_rect(bubble.bubble_box, target_width, target_height, center),
-            fixed_size=fixed, margin_ratio=margin_ratio,
+            fixed_size=fixed, margin_ratio=margin_ratio, lean=lean,
             name_cut_plan=name_cut_plan, halved_name_plan=halved_name_plan, upright=spare,
             seam_wrapped=_split_at_seams(element, plan),
         )

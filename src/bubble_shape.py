@@ -1,4 +1,6 @@
 """쪽 흑백 그림에서 말풍선 모양을 잰다 — 안쪽 흰 영역의 폭과 거리 지도, 매끈한·뾰족한 모양, 꼬리 없는 네모 해설 상자."""
+import math
+
 import cv2
 import numpy as np
 
@@ -98,6 +100,41 @@ def bubble_interior(gray, bubble_box, text_box, bridged=False):
     if region.sum() < _INTERIOR_MIN_SHARE * (bubble_box[2] - bubble_box[0]) * (bubble_box[3] - bubble_box[1]):
         return None
     return cv2.distanceTransform(region.astype(np.uint8), cv2.DIST_L2, 3), x1, y1
+
+
+# 말풍선을 따라 비스듬히 내려쓴 원문 세로 한 줄 — 글줄과 말풍선 안쪽이 같은 쪽으로 _LEAN_MIN도 넘게 누웠을 때만.
+# 글자는 바로 쓰고 줄만 비스듬한 글이 많아 획의 방향은 보지 않는다
+_LEAN_MIN = 8.0
+COLUMN_ASPECT = 1.9   # 글줄의 긴 축 ÷ 짧은 축이 이보다 작으면 여러 줄이거나 한 글자다
+_LEAN_BUBBLE = 1.25   # 말풍선 안쪽의 긴 축 ÷ 짧은 축 — 둥근 말풍선은 누운 쪽이 없다
+_LEAN_MAX = 25        # 글자가 적으면 획 모양이 글줄의 각도를 흔들므로 이만큼까지만 돌린다
+
+
+def _long_axis(mask):
+    """(긴 축이 세로에서 벗어난 각도 °(양수 = 반시계로 돌린 쪽), 긴 축 ÷ 짧은 축)."""
+    values, vectors = np.linalg.eigh(np.cov(np.stack(np.nonzero(mask))))
+    down, right = vectors[:, 1]
+    angle = math.degrees(math.atan2(math.copysign(right, right * down), abs(down)))
+    return angle, math.sqrt(values[1] / max(values[0], 1e-6))
+
+
+def column_lean(gray, bubble_box, text_box):
+    """말풍선을 따라 비스듬히 내려쓴 세로 한 줄의 각도 ° (렌더러 규약: 양수 = 반시계), 아니면 0. gray는 글을 지우지 않은 흑백 쪽."""
+    shape = bubble_interior(gray, bubble_box, text_box)
+    if shape is None:
+        return 0
+    inside, x, y = shape[0] > 0, shape[1], shape[2]
+    x1, y1, x2, y2 = (max(0, int(v) - at) for v, at in zip(text_box[:4], (x, y, x, y)))
+    height, width = inside.shape
+    ink = np.zeros_like(inside)
+    ink[y1:y2, x1:x2] = (inside & (gray[y:y + height, x:x + width] < 128))[y1:y2, x1:x2]
+    if min(np.count_nonzero(ink.any(axis=0)), np.count_nonzero(ink.any(axis=1))) < 8:
+        return 0
+    (line, column), (bubble, long) = _long_axis(ink), _long_axis(inside)
+    if (column < COLUMN_ASPECT or long < _LEAN_BUBBLE or line * bubble < 0
+            or not all(_LEAN_MIN <= abs(angle) < 45 for angle in (line, bubble))):
+        return 0
+    return round(max(-_LEAN_MAX, min(_LEAN_MAX, min(line, bubble, key=abs))), 1)
 
 
 def shows_through(gray, bubble_box, text_box):

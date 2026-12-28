@@ -103,6 +103,12 @@ def box_around_text(page_gray, bubble):
     return [x1, y1, x2, y2]
 
 
+def overruns(bubble):
+    """원문 글 상자가 말풍선 상자의 위아래로 크게 나가 있는가 (상자 높이의 _STRETCH_MIN배 넘게)."""
+    box, text = bubble.bubble_box, bubble.text_element.text_box
+    return max(0.0, box[1] - text[1]) + max(0.0, text[3] - box[3]) > _STRETCH_MIN * (box[3] - box[1])
+
+
 def taller_room(page_gray, bubble, others, raw_interior, inner_width):
     """탐지 상자가 말풍선의 위나 아래 일부만 잡았을 때 대신 써 볼 (글 상자의 위아래 끝까지 넓힌 상자, 그 안쪽 거리 지도 —
     bubble_shape.bubble_interior의 꼴). 넓힐 까닭이 없거나 안쪽을 잴 수 없으면 None.
@@ -111,9 +117,7 @@ def taller_room(page_gray, bubble, others, raw_interior, inner_width):
     쪽의 다른 글 상자들) 가운데 넓힌 상자 안에 놓인 글의 자리는 안쪽에서 뺀다 — 넓힌 가운데에 놓은 글이 그 글과 겹치지 않게.
     page_gray는 글을 지운 흑백 쪽."""
     box, text = bubble.bubble_box, bubble.text_element.text_box
-    if page_gray is None or bubble.text_element.ruled_box is not None:
-        return None
-    if max(0.0, box[1] - text[1]) + max(0.0, text[3] - box[3]) <= _STRETCH_MIN * (box[3] - box[1]):
+    if page_gray is None or bubble.text_element.ruled_box is not None or not overruns(bubble):
         return None
     height, width = page_gray.shape
     left, right = max(0, int(max(box[0], text[0]))), min(width, int(np.ceil(min(box[2], text[2]))))

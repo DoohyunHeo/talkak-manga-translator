@@ -386,7 +386,7 @@ def _shout_layouts(plan, text, width):
     from src.text_wrapping import is_layout_equivalent, wrap_text_seams
 
     yield plan
-    if "\n" in text:
+    if "\n" in text or plan.angle:
         return
     across = replace(plan, vertical=False)
     choices = [wrap_text_seams(text, plan.font_path, plan.font_size, plan.style, width)]
@@ -509,7 +509,8 @@ def restore_shouts(ground, paper, image, report, drawn, jobs, groups, locked):
                 or source.user_edited or element.user_edited or source.line_box is not None
                 or counts[page.line_keys[id(element)]] != 1 or not old.ink_bbox
                 or not rewrap_allowed(source) or source.translated_text != j.element.translated_text
-                or p.angle or p.opening or p.style.item_colors or p.anchor != "mm" or p.align != "center"
+                or (p.angle and not p.vertical) or p.opening or p.style.item_colors
+                or p.anchor != "mm" or p.align != "center"
                 or not any("가" <= ch <= "힣" for ch in p.text)):
             continue
         goal = _shout_goal(source, p, page.book_dialogue_px)
