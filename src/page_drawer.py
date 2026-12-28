@@ -28,7 +28,7 @@ from src.text_layout import (
     rewrap_horizontal_at_size,
 )
 from src.speech_groups import WEIGHT_STYLES, joined_bubble_groups, linked_groups, same_size_source, speech_px
-from src.font_strokes import OWN_WEIGHT_STYLES
+from src.font_strokes import OWN_WEIGHT_STYLES, hollow_font
 from src.freeform_groups import (
     freeform_panels, reclassify_outside_lettering, settle_outside_voices, unify_panel_lettering,
 )
@@ -790,8 +790,12 @@ def _role_style(plan, role, color):
         return replace(style, color=(255, 255, 255), stroke_color=(112, 112, 112),
                        stroke_width=min(2., .045*size), embolden=True, embolden_amount=1.15)
     if role == "outlined_face":
-        return replace(style, color=(255, 255, 255), stroke_color=(0, 0, 0),
-                       stroke_width=.12*size, embolden=True, embolden_amount=1.25)
+        # 원문이 검은 윤곽 바깥에 두른 띠가 있으면(color) 같은 색을 한 겹 더 두른다. 획은 가는 글꼴만 모자란 만큼 두껍게 한다
+        # 이미 굵은 글꼴을 더 두껍게 하면 획 사이가 메워져 검은 윤곽이 들어갈 틈이 없다
+        rim, band = .12*size, .2*size if color else 0.
+        amount = min(1.25, max(0., 32*(.085-style.stroke_per_em)))
+        return replace(style, color=(255, 255, 255), stroke_color=(0, 0, 0), stroke_width=rim+band,
+                       outer_color=color, inner_share=rim/(rim+band), embolden=amount > 0, embolden_amount=amount or 1.)
     if role == "strong_face" and size >= 36:
         return replace(style, embolden=True, embolden_amount=1.4, stroke_width=max(style.stroke_width, .14*size))
 
@@ -801,7 +805,8 @@ def _role_dark(layer, gray):
 
 
 def _role_trial(old, trial, gray, ctx, protected, reach):
-    """복잡한 바탕에서는 본획이 그림에 묻히지 않는 가까운 자리를 찾는다."""
+    """복잡한 바탕에서는 본획이 그림에 묻히지 않는 가까운 자리를 찾는다. 검은 윤곽의 흰 글자는 어두운 그림에 닿는 것이
+    윤곽뿐이라 묻히는지 보지 않는다."""
     from src.alpha_contact import touches
 
     if trial.ink_bbox is None:
@@ -809,6 +814,7 @@ def _role_trial(old, trial, gray, ctx, protected, reach):
     import cv2
 
     before = _role_dark(old, gray)
+    outlined = min(trial.plan.style.color) >= 200 and trial.plan.style.stroke_color == (0, 0, 0)
     mask = np.asarray(trial.layer.getchannel("A")) > 0
     ys, xs = np.nonzero(mask)
     offsets = [(0, 0)]
@@ -824,13 +830,20 @@ def _role_trial(old, trial, gray, ctx, protected, reach):
         costs = cv2.matchTemplate((gray[t:b, l:r] < 100).astype(np.uint8), ink.astype(np.uint8), cv2.TM_CCORR)
         v, u = np.nonzero(costs <= before[0] + .5)
         offsets = sorted(zip((u+l-x).tolist(), (v+t-y).tolist()), key=lambda p: p[0]**2 + p[1]**2)
+    else:
+        # 두꺼워진 테두리가 쪽 끝을 넘으면 넘은 만큼만 안으로 옮긴 자리도 본다
+        x, y, r, b = xs.min(), ys.min(), xs.max()+1, ys.max()+1
+        dx, dy = trial.paste_x, trial.paste_y
+        inward = (max(0, -x-dx) - max(0, r+dx-gray.shape[1]), max(0, -y-dy) - max(0, b+dy-gray.shape[0]))
+        if any(inward):
+            offsets.append(tuple(map(int, inward)))
     for offset in offsets:
         placed = typeset_qa.moved(trial, offset)
         full = replace(placed, ink_mask=mask, ink_offset=(0, 0), fit_mask=None)
         if (not typeset_qa.evaluate(full, ctx).ok or touches(placed, ctx.occupied)
                 or protected[ys + placed.paste_y, xs + placed.paste_x].any()):
             continue
-        if all(a <= b for a, b in zip(_role_dark(placed, gray), before)):
+        if outlined or all(a <= b for a, b in zip(_role_dark(placed, gray), before)):
             return placed
 
 
@@ -856,6 +869,8 @@ def _recover_roles(ground, image, report, drawn, *, ground_gray=None):
                 or style.item_colors or style.hollow_body or style.outer_color is not None):
             continue
         role, color = measured
+        if role == "outlined_face" and hollow_font(plan.font_path)[0]:
+            continue
         new = _role_style(plan, role, color)
         if not new or new == style:
             continue
@@ -869,7 +884,7 @@ def _recover_roles(ground, image, report, drawn, *, ground_gray=None):
         others = tuple(t for i, (_, _, t) in enumerate(drawn) if i != at)
         reach = round(plan.font_size * .27) if role == "strong_face" else 0
         x, y, r, b = old.ink_bbox
-        margin = reach + 4
+        margin = reach + 4 + round(new.stroke_width * (1 - new.inner_share) / 2)
         rect = (x-margin, y-margin, r+margin, b+margin)
         if reach:
             # 집중선 너머로 옮길 때 긴 가로·세로 칸선을 넘지 않는다.
@@ -885,6 +900,8 @@ def _recover_roles(ground, image, report, drawn, *, ground_gray=None):
             variants.extend(replace(new, embolden_amount=a) for a in (1., .7, .5, .35, .25))
         if role == "light_face":
             variants.append(replace(new, stroke_width=0.))
+        if role == "outlined_face" and color:
+            variants.append(_role_style(plan, role, None))
         for variant in variants:
             trial = typeset_qa.render_plan(replace(plan, style=variant))
             row.renders += 1

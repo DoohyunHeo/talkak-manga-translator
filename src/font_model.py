@@ -10,6 +10,7 @@ import torch.nn as nn
 import timm
 
 from src import config
+from src.utils import Letterbox
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +186,9 @@ def load_font_checkpoint(model_path, role):
         style_mapping,
         backbone_name=backbone,
     )
+    # 입력 칸 크기와 작은 조각을 키우는 한도는 모델마다 다르다. 적혀 있지 않은 옛 모델은 224칸에 키우지 않고 넣는다
+    side = int(checkpoint.get("input_size", 224))
+    font_model.letterbox = Letterbox((side, side), max_scale=float(checkpoint.get("input_max_scale", 1.0)))
     font_model.load_state_dict(checkpoint["model_state_dict"], strict=False)
     font_model.to(config.DEVICE)
     font_model.eval()

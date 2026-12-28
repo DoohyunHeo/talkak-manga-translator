@@ -1,6 +1,6 @@
 """직접 만든 모델 파일을 GitHub 릴리즈에서 받아 제자리(data/models)에 둔다 — 처음 실행하는 사람이 손으로 받지 않게.
 
-Hugging Face에서 받는 모델(읽기·지우기·글자 모양)은 각 모듈이 알아서 받고, 여기는 이 저장소의
+Hugging Face에서 받는 모델(읽기·지우기)은 각 모듈이 알아서 받고, 여기는 이 저장소의
 릴리즈에 올리는 파일만 맡는다. 받는 곳은 모델 전용 릴리즈 태그(RELEASE_TAG) 하나에 고정한다 — 프로그램을 새로
 릴리즈해도 모델을 다시 올리지 않고, 모델이 바뀌면 그 릴리즈의 파일을 새 이름의 파일로 바꿔 올리고 여기 이름·크기·해시를
 고친다 (이름이 같으면 먼저 받은 사람의 옛 파일이 그대로 남는다).
@@ -48,12 +48,14 @@ class ModelFile:
 MODEL_FILES: List[ModelFile] = [
     ModelFile("MODEL_PATH", "MangaTextDetector-RFDETR.pt", 137876924,
               "faaf4f2b7cab91a1869504f006e982ff6232aac2481c61ded9c3428b5d757965", "글자 찾기 모델"),
-    ModelFile("FONT_STYLE6_MODEL_PATH", "font_style8_analyzer.pth", 116108523,
-              "dd4a6330fe244c00583a6f212f32ce203a4fd62057b4f7efef10e462fe7fb74a", "글씨 모양 모델"),
+    ModelFile("FONT_STYLE6_MODEL_PATH", "font_style8_analyzer_v2.pth", 56499411,
+              "3b58c2a9e305cf9cef090e21eb8ce7cc382c261d3c1f35dfc09edd7d6e000926", "글씨 모양 모델"),
     ModelFile("FONT_SIZE_MODEL_PATH", "font_size_weight.pth", 55698927,
               "dec7436e36d066085fa9c88aaad526177b98f56936675026bb6bce27096f2c34", "글자 크기·굵기 모델"),
     ModelFile("FONT_WEIGHT_MODEL_PATH", "font_weight.pth", 55697987,
               "724aae23b6e101294dcd31d433e888b9bd9b9e3c681e54a2b8537b7557886373", "대사 굵기 모델"),
+    ModelFile("TEXT_MASK_MODEL_PATH", "comic_text_mask_manga_v2.pt", 57604192,
+              "7e94a50681ee73c9b94cddd062a75ded6ada78deeac09051b5a186c8bfefd8e4", "글자 모양 모델"),
 ]
 
 

@@ -627,6 +627,29 @@ def _embolden_width(style: TextStyle, font_size: float) -> float:
     return painted
 
 
+@functools.lru_cache(maxsize=4096)
+def _loses_strokes_when_bold(font_path: str, glyph: int) -> bool:
+    """덧칠과 채우기를 한 번에 하면 제 획이 지워지는 글자인지. 윤곽선의 방향이 뒤섞인 글자는 덧칠한 테두리와 채운 속이
+    서로 지워 획 가운데가 빈다."""
+    path = skia.Font(_load_typeface(font_path), 100).getPath(glyph)
+    if path is None or path.isEmpty():
+        return False
+    width = 100.0 * config.BOLD_EMBOLDEN_MAX / 32
+    box = path.getBounds().makeOutset(width, width)
+
+    def coverage(paint_style):
+        surface = skia.Surface(math.ceil(box.width()), math.ceil(box.height()))
+        canvas = surface.getCanvas()
+        canvas.clear(skia.ColorBLACK)
+        canvas.translate(-box.left(), -box.top())
+        canvas.drawPath(path, skia.Paint(Color=skia.ColorWHITE, AntiAlias=True, Style=paint_style, StrokeWidth=width,
+                                         StrokeJoin=skia.Paint.kRound_Join))
+        return surface.toarray()[:, :, 0]
+
+    plain, bold = coverage(skia.Paint.kFill_Style), coverage(skia.Paint.kStrokeAndFill_Style)
+    return bool(np.any((plain == 255) & (bold < 128)))
+
+
 _NATIVE_ELLIPSIS = re.compile(r"(?<![.\d])\.{3,}(?![.\d])|(?<!・)・{3}(?!・)|[⋯…‥]")
 _CENTER_NATIVE_ELLIPSIS = contextvars.ContextVar("center_native_ellipsis", default=False)
 
@@ -728,23 +751,37 @@ def _paint_line_runs(canvas: skia.Canvas, runs, x_offset: float, baseline_y: flo
     else:
         paint = skia.Paint(Color=skia.Color(*style.color), AntiAlias=True)
 
+    def draw_glyphs(font, placed, y, paint):
+        if placed:
+            builder = skia.TextBlobBuilder()
+            builder.allocRunPosH(font, [glyph for glyph, _ in placed], [x for _, x in placed], y)
+            canvas.drawTextBlob(builder.make(), 0, 0, paint)
+
     for run_i, (font_path, glyphs, x_positions) in enumerate(runs):
         if not glyphs:
             continue
         font = _make_font_cached(font_path, font_size, style_key)
         points = markers.get(run_i) if markers else None
-        if not points:
-            builder = skia.TextBlobBuilder()
-            builder.allocRunPosH(font, list(glyphs), [x + x_offset for x in x_positions], baseline_y)
-            canvas.drawTextBlob(builder.make(), 0, 0, paint)
-            continue
+        broken = frozenset(g for g in set(glyphs) if _loses_strokes_when_bold(font_path, g)) if (
+            kind == "fill" and (bolder > 0 or font.isEmbolden())) else frozenset()
 
         def draw_span(first, last, dy=0):
-            if first < last:
-                builder = skia.TextBlobBuilder()
-                builder.allocRunPosH(font, list(glyphs[first:last]),
-                                     [x + x_offset for x in x_positions[first:last]], baseline_y + dy)
-                canvas.drawTextBlob(builder.make(), 0, 0, paint)
+            placed = [(g, x + x_offset) for g, x in zip(glyphs[first:last], x_positions[first:last], strict=True)]
+            draw_glyphs(font, [p for p in placed if p[0] not in broken], baseline_y + dy, paint)
+            if broken:
+                # 획이 지워지는 글자는 덧칠과 채우기를 따로 그린다
+                plain = _make_font_cached(font_path, font_size, _style_cache_key(replace(style, embolden=False)))
+                width = bolder + (_synthetic_width(plain.getSize(), 1.0) if font.isEmbolden() else 0.0)
+                split = [p for p in placed if p[0] in broken]
+                color = skia.Color(*style.color)
+                draw_glyphs(plain, split, baseline_y + dy, skia.Paint(
+                    Color=color, AntiAlias=True, Style=skia.Paint.kStroke_Style, StrokeWidth=width,
+                    StrokeJoin=skia.Paint.kRound_Join))
+                draw_glyphs(plain, split, baseline_y + dy, skia.Paint(Color=color, AntiAlias=True))
+
+        if not points:
+            draw_span(0, len(glyphs))
+            continue
 
         at = 0
         for first, last, (centers, middle, radius) in points:

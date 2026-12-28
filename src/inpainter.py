@@ -2982,18 +2982,27 @@ def _letter_role(source, ground, own, look):
         return "strong_face", None
     # 가장자리를 깎아 다시 잰 "halo"는 속 빈 글씨의 검은 윤곽을 획으로 본 것일 수 있다 — 근거로 치지 않고 아래의 모양으로 가른다
     known = look.get("basis") and not (look.get("snug") and look["basis"] == "halo")
-    if (w < 3*h or np.mean(back[own] > 225) < .96 or known
-            or not .08*n < dark.sum() < .28*n):
-        return
+    plain = w >= 3*h and np.mean(back[own] > 225) >= .96 and not known and .08*n < dark.sum() < .28*n
     # 얇은 검은 윤곽 안의 흰 면은 보통 글자의 작은 빈 공간과 면적과 개수로 구별한다.
     _, labels, stats, _ = cv2.connectedComponentsWithStats((gray >= 145).astype(np.uint8), connectivity=4)
     x, y, width, height, area = stats.T
     closed = (x > 0) & (y > 0) & (x+width < w) & (y+height < h) & (area >= 5)
+    closed[0] = False  # 0번은 흰 면이 아니라 검은 화소 전체다
     fill = closed[labels] & own
     near = cv2.dilate(fill.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
     line = (gray < 145) & own
-    if closed.sum() >= 8 and .48*line.sum() < fill.sum() < 1.6*line.sum() and near[line].mean() > .6:
-        return "outlined_face", None
+    if closed.sum() < 8 or not .48*line.sum() < fill.sum() < 1.6*line.sum() or near[line].mean() <= .6:
+        return
+    # 그림 위나 다르게 읽힌 글은 흰 면을 두른 것까지 본다. 속 빈 글자는 지워진 검은 선이 흰 면을 두르고, 흰 띠를 두른 검은 글자는
+    # 띠 바깥이 그대로 남은 바탕이다
+    inked = line & (back - gray > 60)
+    ring = near & ~fill & (gray < 145)
+    if plain or (look.get("polarity") != "light" and .15*n < inked.sum() < .33*n and inked[ring].mean() > .7):
+        # 검은 윤곽 바깥에 흰 띠를 한 겹 더 둘렀는지는 희지 않은 바탕 위에서만 드러난다
+        gap = cv2.distanceTransform((~(inked | fill)).astype(np.uint8), cv2.DIST_L2, 5)
+        band = (gap > 2) & (gap < 4) & (back < 215)
+        halo = np.count_nonzero(band) >= 30 and np.mean(gray[band] > 225) > .5
+        return "outlined_face", (255, 255, 255) if halo else None
 
 
 
@@ -3009,7 +3018,15 @@ def _measure_rims(all_page_data, inpainted_pages, rim_jobs, gray_pages=()):
         for index, ((element, box), glyph) in enumerate(zip(entries, glyphs)):
             look = element.look
             plain = not look or look.get("basis") == "plain"
-            if glyph is None or (plain and page_idx in gray_pages):
+            if glyph is None:
+                continue
+            if plain and look:
+                # 흰 종이의 검은 글자로 읽힌 글도 검은 윤곽 속이 흰 글자인지는 모양으로 다시 본다
+                x, y, r, b = box
+                role = _letter_role(original[y:b, x:r], erased[y:b, x:r], _without_others(glyph, entries, index) > 0, look)
+                if role and role[0] == "outlined_face":
+                    look["letter_role"] = role
+            if plain and page_idx in gray_pages:
                 continue
             source, ground, mask = _rim_crops(original, erased, box, glyph, _source_size(element))
             if page_idx not in gray_pages:

@@ -152,18 +152,22 @@ def write_image_bgr(path, image_bgr, params=()) -> bool:
 
 
 class Letterbox:
-    """글씨체 모델 입력 크기에 맞게 줄이고(키우지는 않는다) 남는 곳을 회색으로 채워 가운데에 놓는다."""
-    def __init__(self, new_shape=(256, 256), color=(128, 128, 128)):
+    """글씨체 모델 입력 크기에 맞게 줄이고 남는 곳을 회색으로 채워 가운데에 놓는다.
+    작은 조각은 max_scale배까지만 키운다 (1이면 키우지 않는다)."""
+    def __init__(self, new_shape=(256, 256), color=(128, 128, 128), max_scale=1.0):
         self.new_shape = new_shape
         self.color = color
+        self.max_scale = max_scale
 
     def __call__(self, img):
         shape = img.size
         r = min(self.new_shape[0] / shape[0], self.new_shape[1] / shape[1])
-        r = min(r, 1.0)
+        r = min(r, self.max_scale)
         new_unpad = (int(round(shape[0] * r)), int(round(shape[1] * r)))
         dw, dh = (self.new_shape[0] - new_unpad[0]) // 2, (self.new_shape[1] - new_unpad[1]) // 2
-        if shape != new_unpad:
+        if r > 1.0:
+            img = Image.fromarray(cv2.resize(np.asarray(img), new_unpad, interpolation=cv2.INTER_CUBIC))
+        elif shape != new_unpad:
             img = img.resize(new_unpad, Image.Resampling.LANCZOS)
         new_image = Image.new("RGB", self.new_shape, self.color)
         new_image.paste(img, (dw, dh))

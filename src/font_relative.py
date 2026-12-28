@@ -55,7 +55,7 @@ from src.font_strokes import OWN_WEIGHT_STYLES
 from src.glyph_metrics import estimate_text_angle
 from src.progress import PipelinePhase, ProgressEvent
 from src.speech_groups import source_px
-from src.utils import Letterbox, read_image_bgr, replace_file
+from src.utils import read_image_bgr, replace_file
 
 logger = logging.getLogger(__name__)
 
@@ -69,21 +69,20 @@ _SIZE_PER_GLYPH = 1.18       # 1단계 글자 크기를 잉크 폭 측정의 보
 # 팝 → pop, 각진 글씨 → angry, 호러 글씨 → scared. 중간 굵기 대사(semibold)와 굵은 대사(shouting)는 굵기 판정이 따로 정한다
 _SHAPE_TO_FONT_KEY = {"standard": "standard", "mincho": "narration", "handwriting": "handwriting",
                       "pop": "pop", "angular": "angry", "horror": "scared"}
-# 모양 모델은 정답 분류의 목표 확률을 0.917로 낮춰(레이블 스무딩) 배웠다 — 확신하는 조각의 1위 확률이 좁은 띠에 몰리고
-# 그 위로는 거의 나오지 않는다 (지금 모델은 보통체 조각의 가운데 값이 0.91, 열에 여덟이 0.90~0.92). 문턱을 그 띠 안에 두면
-# 확신한 조각끼리 갈리고, 띠 위에 두면 아무것도 넘지 못한다. 띠의 자리는 모델마다 다르다 — 모델 파일을 바꾸면 아래 문턱도
-# 그 모델의 띠에 맞춰 다시 잡는다.
-# 가는명조 확률이 이 값 미만이면 보통체로 바꾼다 — 띠의 가운데보다 0.04 아래.
+# 확신하는 조각의 1위 확률이 몰리는 자리는 모델마다 다르고(지금 모델은 보통체 조각의 가운데 값이 0.99), 분류마다도 다르다 —
+# 모델 파일을 바꾸면 아래 문턱도 그 모델의 확률에 맞춰 다시 잡는다.
+# 가는명조 확률이 이 값 미만이면 보통체로 바꾼다.
 MINCHO_MIN_PROB = 0.87
 # 손글씨 확률이 이 값 미만이면 보통체로 바꾸고 굵기 판정도 적용한다 (어두운 바탕의 흰 글자를 뒤집어 넣은 조각도 같다).
-HANDWRITING_MIN_PROB = 0.7
-# 팝·각진 글씨·호러 확률이 해당 문턱 미만이면 굵은 보통체로 바꾼다.
+# 손글씨나 붓글씨가 1위면 둘의 확률을 더해 견준다 (_drawn_share).
+HANDWRITING_MIN_PROB = 0.6
+# 팝·각진 글씨·호러 확률이 해당 문턱 미만이면 굵은 보통체로 바꾼다. 획이 보통 굵기인 말풍선 대사는 보통체로 둔다 (_choose).
 SHAPE_MIN_PROB = {"pop": 0.8, "angular": 0.8, "horror": 0.8}
 # 모양 모델이 따로 가르는 굵은 장식 글씨 두 가지 → 글꼴 설정 키: 둥근 글씨 → round, 붓글씨 → brush. 이 분류의 확률은 조각
 # 기록의 x에 따로 두고 보통체 확률에 더해 여섯 분류로 판정한다 (굵게 쓸지는 굵기 판정이 정한다). 그 분류의 확률이
-# _EXTRA_MIN_PROB 이상일 때만 그 글꼴로 쓴다 (_extra_shape). 이 분류가 없는 모델 파일이면 여섯 칸으로만 판정한다
+# _EXTRA_MIN_PROB의 값 이상일 때만 그 글꼴로 쓴다 (_extra_shape). 이 분류가 없는 모델 파일이면 여섯 칸으로만 판정한다
 _EXTRA_SHAPE_TO_FONT_KEY = {"round": "round", "brush": "brush"}
-_EXTRA_MIN_PROB = 0.8
+_EXTRA_MIN_PROB = {"round": 0.8, "brush": 0.6}
 # 둥근 글씨는 굵은 고딕과 줄 하나만 봐서는 잘 갈리지 않고, 짧은 줄일수록 더 그렇다 — 쪽 단위로 정한다. 그 쪽의 둥근 후보
 # (번역할 글 가운데 둥근 글씨 확률이 _EXTRA_MIN_PROB 이상) 가운데 부호를 뺀 글자가 _ROUND_SEED_CHARS 이상인 줄이 둘 이상이거나,
 # 하나뿐이면 그 줄의 점수(_round_score)가 _ROUND_SEED_SCORE 이상일 때 그 쪽의 후보를 모두 둥근 글꼴로 쓰고, 아니면 하나도
@@ -209,7 +208,6 @@ _SHORT_CHARS = 3           # 이 글자 수 이하는 굵기를 믿지 않는다
 _MIN_GLYPH_PX = 12         # 글자 폭이 이보다 작으면 보이는 크기 맞추기(_match_visible_size)를 하지 않는다
 _DOTS_ONLY = re.compile(r"[\s・…‥⋯、。.．･]+")  # 점만 있는 조각 — 굵기를 판정하지 않는다
 _PUNCT = re.compile(r"[\s・…、。！？!?\-ー―~〜「」『』()（）.,]")
-_LETTERBOX = Letterbox((224, 224))
 
 
 _NORMALIZER_LOCK = RLock()
@@ -738,7 +736,7 @@ def _measure_book(book_pages, input_dir, size_model=None, *, only=None, captions
         return {}, []
     names = [resolve_style_name(model, i) for i in range(len(model.style_mapping))]
     device = next(model.parameters()).device
-    # 책 전체의 224×224 실수 텐서를 쌓아 두지 않고 같은 순서·묶음 크기로 판정한다.
+    # 책 전체의 입력 텐서를 쌓아 두지 않고 같은 순서·묶음 크기로 판정한다.
     batch_size = max(1, int(config.FONT_MODEL_BATCH_SIZE))
     keys, tensors, records = [], [], {}
     # 기존 변환으로 채널별 256단계 정규화 표를 만든다. 크기 조정과 여백 채우기는 그대로 둔다.
@@ -867,7 +865,7 @@ def _measure_book(book_pages, input_dir, size_model=None, *, only=None, captions
             unmeasured[key] = crop_pil
         # 학습 때처럼 원래 조각 그대로 (후리가나 열을 떼지 않는다) — 검은·회색 바탕 흰 글자만 뒤집는다
         model_input, records[key]["inv"] = to_dark_on_light(crop_pil)
-        square = _LETTERBOX(model_input.convert("RGB"))
+        square = model.letterbox(model_input.convert("RGB"))
         if lut is None:
             tensors.append(normalize(square))
         else:
@@ -1243,7 +1241,7 @@ def _round_lines(pages, elements):
         for element in page.text_elements():
             key = _key(page.source_page, element)
             r = elements.get(key)
-            if (r and r.get("w") and (r.get("x") or {}).get("round", 0.0) >= _EXTRA_MIN_PROB
+            if (r and r.get("w") and (r.get("x") or {}).get("round", 0.0) >= _EXTRA_MIN_PROB["round"]
                     and element.translation_status == TranslationStatus.TRANSLATED):
                 candidates.append((key, r, _char_count(element)))
         seeds = [r for _, r, chars in candidates if chars >= _ROUND_SEED_CHARS]
@@ -1252,15 +1250,23 @@ def _round_lines(pages, elements):
     return chosen
 
 
-def _extra_shape(r, round_ok):
+def _drawn_share(r, names):
+    """손으로 쓴 글씨일 확률 — 손글씨와 붓글씨의 합. 굵은 손글씨는 모델이 두 분류에 나눠 답해, 하나씩 보면 확신한 글씨도
+    문턱에 못 미친다."""
+    hand = r["p"][names.index("handwriting")] if "handwriting" in names else 0.0
+    return hand + (r.get("x") or {}).get("brush", 0.0)
+
+
+def _extra_shape(r, names, round_ok):
     """그 조각을 쓸 굵은 장식 글씨 칸(round·brush) — 그 분류의 확률이 _EXTRA_MIN_PROB 이상이고 쓰기로 한 칸일 때만, 아니면
-    None. 둥근 글씨는 쪽 단위 기준을 넘은 줄(round_ok)만 쓴다."""
+    None. 둥근 글씨는 쪽 단위 기준을 넘은 줄(round_ok)만 쓰고, 붓글씨가 1위면 손글씨의 확률을 더해 견준다."""
     extra = r.get("x")
     if not extra:
         return None
     shape = max(extra, key=extra.get)
     key = _EXTRA_SHAPE_TO_FONT_KEY[shape]
-    if extra[shape] < _EXTRA_MIN_PROB or key in config.PLAIN_STYLES or (shape == "round" and not round_ok):
+    prob = _drawn_share(r, names) if _top_shape(r, names)[0] == "brush" else extra[shape]
+    if prob < _EXTRA_MIN_PROB[shape] or key in config.PLAIN_STYLES or (shape == "round" and not round_ok):
         return None
     return key
 
@@ -1430,20 +1436,23 @@ def _choose(r, names, bold_rule, narration_as_standard, chars=0, in_bubble=False
     if in_bubble and r.get("hollow"):
         # 속 빈 글씨는 팝 글꼴로 — 외곽선만 획으로 재져 굵기가 가늘게 나오므로, 팝 글꼴을 쓰지 않기로 했으면 굵은 대사로 쓴다
         return ("shouting", "style_off") if "pop" in config.PLAIN_STYLES else ("pop", "hollow_lettering")
-    extra = _extra_shape(r, round_ok)
+    extra = _extra_shape(r, names, round_ok)
     if extra is not None:
         return extra, "shape_model"
     probs = r["p"]
     shape = names[int(np.argmax(probs))]
     reason = "shape_model"
-    if shape == "handwriting" and probs[names.index("handwriting")] < HANDWRITING_MIN_PROB:
+    if _top_shape(r, names)[0] == "handwriting" and _drawn_share(r, names) >= HANDWRITING_MIN_PROB:
+        shape = "handwriting"
+    elif shape == "handwriting":
         shape, reason = "standard", "handwriting_threshold"
     if _SHAPE_TO_FONT_KEY.get(shape) in config.PLAIN_STYLES:
         shape, reason = "standard", "style_off"  # 쓰지 않기로 한 글씨체 — 평범한 대사처럼 굵기 판정에 맡긴다
     if shape in SHAPE_MIN_PROB and probs[names.index(shape)] < SHAPE_MIN_PROB[shape]:
         # 장식 글씨로 볼 만큼 확신하진 않아도 굵은 제목·외침 글씨인 것은 맞다 — 가는 보통체로 떨어지지 않게 굵은 보통체로.
-        # 떨리는 호러 글씨는 굵지 않게도 쓴다 — 말풍선 대사의 재진 굵기가 보통이면 보통체로 두고 굵기 판정에 맡긴다
-        if not (shape == "horror" and in_bubble and bold_rule is not None and _judgeable(r) and _JOINT_MIDDLE > bold_rule.boldness(
+        # 말풍선 대사의 재진 굵기가 보통이면 보통체로 두고 굵기 판정에 맡긴다 — 호러·각진 글씨는 가늘게도 쓴다. 팝은 속 빈
+        # 글씨가 많아 외곽선만 획으로 재지므로 재진 굵기를 믿지 않는다
+        if not (shape != "pop" and in_bubble and bold_rule is not None and _judgeable(r) and _JOINT_MIDDLE > bold_rule.boldness(
                 _speech_weight(r), r.get("size"), chars, r.get("v"), kanji)):
             return "shouting", "shape_threshold_bold"
         shape, reason = "standard", "shape_threshold"
@@ -1512,7 +1521,7 @@ def _folded_decoration(r, names):
     p, extra = r["p"], r.get("x") or {}
     if (len(p) != len(names) or len(names) != 6 or set(names) != set(_SHAPE_TO_FONT_KEY)
             or set(extra) != _EXTRA_SHAPE_TO_FONT_KEY.keys()
-            or max(extra.values()) >= _EXTRA_MIN_PROB or r.get("hollow") or r.get("inv") or r.get("dots")):
+            or any(p >= _EXTRA_MIN_PROB[shape] for shape, p in extra.items()) or r.get("hollow") or r.get("inv") or r.get("dots")):
         return False
     if any(not math.isfinite(v) or v < 0 for v in (*p, *extra.values())):
         return False
@@ -1611,6 +1620,8 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
             order = np.argsort(r["p"])[::-1][:3]
             element.font_style_raw = names[int(order[0])]
             element.font_style_scores = {names[int(i)]: r["p"][int(i)] for i in order}
+            if style == "handwriting" and reason == "shape_model":
+                element.font_style_raw = "handwriting"  # 보통체에 더해 둔 붓글씨의 확률이 더 커도 1위는 손글씨다
             if style in _EXTRA_SHAPE_TO_FONT_KEY.values():
                 # 굵은 장식 글씨로 쓴 조각은 모델이 1위로 본 것도 그 분류다 (보통체에 더하기 전의 확률)
                 shape = max(r["x"], key=r["x"].get)

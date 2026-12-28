@@ -212,11 +212,13 @@ class PipelineConfig:
     # ── 모델 경로 ──
     MODEL_PATH: str = "data/models/MangaTextDetector-RFDETR.pt"
     # 원문 글씨를 생김새로 나누는 모양 6분류 모델 — 식자 직전에 책 단위로 글씨체를 정한다 (src/font_relative.py)
-    FONT_STYLE6_MODEL_PATH: str = "data/models/font_style8_analyzer.pth"
+    FONT_STYLE6_MODEL_PATH: str = "data/models/font_style8_analyzer_v2.pth"
     # 원문 글자 칸 크기·획 굵기 모델 — 1단계 측정과 책 단위 굵기 판정에 필요하며, 없거나 읽지 못하면 오류로 중단한다.
     FONT_SIZE_MODEL_PATH: str = "data/models/font_size_weight.pth"
     # 말풍선 대사의 획 굵기를 글자 내용에 흔들리지 않게 재는 모델 — 책 단위 굵기 판정에 필요하며, 없거나 읽지 못하면 오류로 중단한다.
     FONT_WEIGHT_MODEL_PATH: str = "data/models/font_weight.pth"
+    # 말풍선 안팎 원문 글자 모양을 화소 단위로 가르는 마스크 모델 (src/text_mask.py)
+    TEXT_MASK_MODEL_PATH: str = "data/models/comic_text_mask_manga_v2.pt"
 
     # ── 디바이스 (런타임, JSON 제외) ──
     DEVICE: str = field(default_factory=_default_device)

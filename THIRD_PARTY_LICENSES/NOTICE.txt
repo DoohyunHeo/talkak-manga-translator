@@ -12,7 +12,7 @@ The source code is licensed under GPL-3.0 (LICENSE). The model files below are s
 fine-tuned from Meta's DINOv3 and are provided under the DINOv3 License. If you redistribute them, include a copy of
 that agreement and display "Built with DINOv3". Uses prohibited by the agreement are not allowed.
 
-  font_style8_analyzer.pth    글씨 모양 모델 (lettering style)
+  font_style8_analyzer_v2.pth    글씨 모양 모델 (lettering style)
   font_size_weight.pth        글자 크기·굵기 모델 (letter size and weight)
   font_weight.pth             대사 굵기 모델 (dialogue weight)
 
@@ -32,6 +32,17 @@ The model file below is a modified version of Roboflow's RF-DETR, fine-tuned for
 
   원본 (original)              https://github.com/roboflow/rf-detr
   라이선스 (license)           RF-DETR-LICENSE.txt
+
+
+comic-text-mask (MIT)
+
+아래 모델 파일은 TareHimself의 comic-text-mask를 만화 글자 모양 마스크에 맞게 다시 학습한 것입니다.
+The model file below is fine-tuned from TareHimself's comic-text-mask for manga text segmentation.
+
+  comic_text_mask_manga_v2.pt  글자 모양 모델 (text mask)
+
+  바탕 모델 (base model)       https://huggingface.co/TareHimself/comic-text-mask (ebd37f1a)
+  라이선스 (license)           comic-text-mask-LICENSE.txt
 
 
 Pretendard (SIL Open Font License 1.1)

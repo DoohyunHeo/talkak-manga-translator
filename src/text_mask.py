@@ -1,32 +1,22 @@
-"""글자 모양 마스크 — comic-text-mask (TareHimself, MIT, UNet·ResNet18 57MB).
+"""글자 모양 마스크 — comic-text-mask 만화 재학습판 (TareHimself MIT 기반, UNet·ResNet18 57.6MB).
 
 말풍선 밖 글자는 이 모양대로 지우고, 말풍선 안팎 글자 모두 원문 글자 모양(극성·외곽선) 실측과
 말풍선 안 남은 글자 조각 흡수에 쓴다 (src/inpainter.py).
 
 글자 조각을 384 정사각에 비율을 지켜 넣고(남는 곳은 0) 글자일 확률이 문턱(0.5)을 넘는 픽셀을 글자로 본다.
-정규화는 모델 안에 들어 있어 uint8 RGB를 그대로 넣는다. 검증한 버전으로 고정한다.
+정규화는 모델 안에 들어 있어 uint8 RGB를 그대로 넣는다. 모델 파일은 models-v1 릴리즈에서 받아 data/models에 둔다.
 길쭉한 조각(긴 변 > 짧은 변 2배)은 통째로 줄이면 작은 글자가 뭉개지므로, 짧은 변의 2배 길이 조각으로
 반씩 겹쳐 잘라 따로 보고 합친다.
 """
-import json
-
 import cv2
 import numpy as np
 import torch
-from huggingface_hub import hf_hub_download
 
+from src import config
 from src.utils import load_torchscript
 
-TEXT_MASK_MODEL = ("TareHimself/comic-text-mask", "ebd37f1a9ae9298519678fb96a796573fb602977")
-
-
-def _download(filename):
-    """받아 둔 파일을 먼저 쓰고, 없으면 내려받는다."""
-    repo, revision = TEXT_MASK_MODEL
-    try:
-        return hf_hub_download(repo, filename, revision=revision, local_files_only=True)
-    except Exception:  # noqa: BLE001 — 받아 둔 파일이 없으면 아래에서 내려받는다
-        return hf_hub_download(repo, filename, revision=revision)
+_INPUT_SIZE = 384
+_THRESHOLD = 0.5
 
 
 def _tiles(h, w):
@@ -49,12 +39,10 @@ class TextMaskModel:
     BATCH = 16
 
     def __init__(self, device):
-        with open(_download("tm_meta.json"), encoding="utf-8") as f:
-            meta = json.load(f)
-        self.size = int(meta["imgsz"])
-        self.threshold = float(meta["threshold"])
+        self.size = _INPUT_SIZE
+        self.threshold = _THRESHOLD
         self.device = device
-        self.model = load_torchscript(_download("model.pt"), device)
+        self.model = load_torchscript(config.TEXT_MASK_MODEL_PATH, device)
 
     def _submit_tiles(self, images):
         """조각 묶음을 차례로 넣고 마지막 묶음의 완료를 기다릴 함수를 돌려준다."""

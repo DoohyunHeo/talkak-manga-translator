@@ -80,7 +80,7 @@ Python이나 개발 도구를 미리 설치할 필요는 없습니다.
 
 - **번역이 중간에 멈췄어요**: 책 화면에서 **이어서 번역**을 누르면 멈춘 곳부터 마저 진행하고 실패한 대사만 다시 번역합니다.
 - **원본을 찾지 못했다고 나와요**: 원본을 옮기거나 이름을 바꾸면 나오는 안내입니다. 번역본은 그대로 읽을 수 있습니다. 이어서 번역하거나 고치려면 책 화면의 더 보기(⋯)에서 **원본 위치 다시 지정**으로 지금 위치를 골라 주세요.
-- **모델 다운로드가 끊겼어요**: 번역을 다시 누르면 빠진 파일만 이어서 받습니다. 직접 학습한 모델 4종(약 365MB)이 계속 안 받아지면 [Releases (`models-v1`)](../../releases/tag/models-v1)에서 직접 받아 `data/models` 폴더에 넣으세요.
+- **모델 다운로드가 끊겼어요**: 번역을 다시 누르면 빠진 파일만 이어서 받습니다. 직접 학습한 모델 5종(약 363MB)이 계속 안 받아지면 [Releases (`models-v1`)](../../releases/tag/models-v1)에서 직접 받아 `data/models` 폴더에 넣으세요.
 - **7860 포트가 이미 사용 중이에요**: 빈 포트로 자동 실행되며 실행 창에 주소가 표시됩니다. 포트를 고정하려면 환경 변수 `TALKAK_PORT`를 지정하세요.
 
 <details>
@@ -105,7 +105,7 @@ python -m venv .venv
 ## 라이선스 · 학습 자료 · 기반 기술
 
 - **코드 라이선스**: [GPL-3.0](LICENSE). 이 저장소의 코드에 적용되며, 모델 파일은 코드와 별개로 아래 조건을 따릅니다.
-- **직접 학습 모델 (비영리 전용)**: 글자 탐지 및 크기·굵기 모델 학습에 학술용 데이터셋 [Manga109](http://www.manga109.org/)를 사용했습니다. 모델 파일은 상업적으로 사용할 수 없습니다.
+- **직접 학습 모델 (비영리 전용)**: 글자 탐지·크기·굵기·글씨 모양·글자 마스크 모델 학습에 학술용 데이터셋 [Manga109](http://www.manga109.org/)와 비공개 만화 원고 자료를 사용했습니다. 글자 마스크 모델은 [comic-text-mask](https://huggingface.co/TareHimself/comic-text-mask)(MIT)를 바탕으로 재학습했습니다. 모델 파일은 상업적으로 사용할 수 없습니다.
   - Y. Matsui et al., *"Sketch-based Manga Retrieval using Manga109 Dataset"*, Multimedia Tools and Applications, 2017.
   - K. Aizawa et al., *"Building a Manga Dataset 'Manga109' with Annotations for Multimedia Applications"*, IEEE MultiMedia, 2020.
 - **Built with DINOv3**: 글씨 모양, 글자 크기·굵기, 대사 굵기 모델은 Meta의 [DINOv3](https://github.com/facebookresearch/dinov3)를 바탕으로 학습했으며 [DINOv3 License](https://ai.meta.com/resources/models-and-libraries/dinov3-license)를 따릅니다. 이 모델 파일을 다시 배포할 때도 같은 조건이 적용됩니다. 해당 파일과 조건은 [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES/NOTICE.txt)에 정리했습니다.
@@ -113,5 +113,5 @@ python -m venv .venv
   - 주 판독: [Hayai OCR 2.7 Supernova](https://huggingface.co/JustANormalTinkerer/hayai-ocr-v2.7-supernova/tree/90fc61482c33858ee9ea227cd797f6fdff33345c) (Apache-2.0, [SigLIP2 설정](https://huggingface.co/google/siglip2-base-patch16-naflex/tree/b53b807d3a2d5e2b3911292f2d69e5341cdc064c) 참조)
   - 확인 판독: [Manga OCR Base CPT v2](https://huggingface.co/muscgab/manga-ocr-base-CPT/tree/783a691a35530dd6d09ca6331b5d58ba9e17bc39) (**CC BY-NC-SA 4.0 · 비영리**)
   - 재판독: [PaddleOCR-VL 1.8 만화판](https://huggingface.co/sorryhyun/paddleocr-vl-1.8-manga-ft/tree/f5dd948d65cc616b2f19ceb039a4b7a0c7bfa049/v1.1) (Apache-2.0)
-  - 기타: [RF-DETR](https://github.com/roboflow/rf-detr) · [comic-text-mask](https://huggingface.co/TareHimself/comic-text-mask) · [AnimeMangaInpainting (LaMa)](https://huggingface.co/dreMaz/AnimeMangaInpainting) · [skia-python](https://github.com/kyamagu/skia-python) · [Kiwi](https://github.com/bab2min/Kiwi)
+  - 기타: [RF-DETR](https://github.com/roboflow/rf-detr) · [AnimeMangaInpainting (LaMa)](https://huggingface.co/dreMaz/AnimeMangaInpainting) · [skia-python](https://github.com/kyamagu/skia-python) · [Kiwi](https://github.com/bab2min/Kiwi)
 - **이용 안내**: 입력 이미지의 권리는 사용자에게 있으며, 허락된 작품을 개인적·합법적 범위 안에서 이용해 주세요.
