@@ -650,6 +650,29 @@ def _loses_strokes_when_bold(font_path: str, glyph: int) -> bool:
     return bool(np.any((plain == 255) & (bold < 128)))
 
 
+_DASHES = "—―─–"
+
+
+@functools.lru_cache(maxsize=1024)
+def _bar_thickness(font_path: str, char: str) -> float:
+    """글꼴이 그리는 가로 막대 글자(줄표, ㅡ)의 한가운데 두께 (글자 크기에 견준 비율). 그 글자가 없으면 0."""
+    font = skia.Font(_load_typeface(font_path), 100)
+    glyph = font.unicharToGlyph(ord(char))
+    path = font.getPath(glyph) if glyph else None
+    if path is None or path.isEmpty():
+        return 0.0
+    box = path.computeTightBounds()
+    rows = np.arange(box.top(), box.bottom(), 0.1)
+    return sum(path.contains(box.centerX(), float(y)) for y in rows) / 1000.0
+
+
+@functools.lru_cache(maxsize=1024)
+def _dash_glyphs(font_path: str) -> dict:
+    """글꼴의 줄표 글리프 번호 → 그 두께 (글자 크기에 견준 비율)."""
+    font = skia.Font(_load_typeface(font_path), 100)
+    return {glyph: _bar_thickness(font_path, char) for char in _DASHES if (glyph := font.unicharToGlyph(ord(char)))}
+
+
 _NATIVE_ELLIPSIS = re.compile(r"(?<![.\d])\.{3,}(?![.\d])|(?<!・)・{3}(?!・)|[⋯…‥]")
 _CENTER_NATIVE_ELLIPSIS = contextvars.ContextVar("center_native_ellipsis", default=False)
 
@@ -734,9 +757,14 @@ def _native_marks(line, runs, primary_font, font_size, style_key, style, scale):
 
 
 def _paint_line_runs(canvas: skia.Canvas, runs, x_offset: float, baseline_y: float,
-                     font_size: int, style_key: Tuple, style: TextStyle, kind: str, markers=None):
-    """한 줄의 모든 런을 stroke 또는 fill 단일 패스로 그립니다."""
+                     font_size: int, style_key: Tuple, style: TextStyle, kind: str, markers=None, primary_font=None):
+    """한 줄의 모든 런을 stroke 또는 fill 단일 패스로 그립니다.
+
+    primary_font(대사의 글꼴)를 주면 그 글꼴의 가로획보다 가는 줄표를 가로획 두께로 그린다."""
     bolder = _embolden_width(style, font_size)
+    bar = 0.0
+    if primary_font and not style.hollow_body:
+        bar = _bar_thickness(primary_font, "ㅡ") * _make_font_cached(primary_font, font_size, style_key).getSize()
     if kind == "stroke":
         paint = skia.Paint(
             Color=skia.Color(*style.stroke_color),
@@ -764,9 +792,22 @@ def _paint_line_runs(canvas: skia.Canvas, runs, x_offset: float, baseline_y: flo
         points = markers.get(run_i) if markers else None
         broken = frozenset(g for g in set(glyphs) if _loses_strokes_when_bold(font_path, g)) if (
             kind == "fill" and (bolder > 0 or font.isEmbolden())) else frozenset()
+        thin = {}
+        if bar:
+            dashes = _dash_glyphs(font_path)
+            thin = {g: bar / (dashes[g] * font.getSize()) for g in set(glyphs)
+                    if 0 < dashes.get(g, 0.0) * font.getSize() < bar}
 
         def draw_span(first, last, dy=0):
             placed = [(g, x + x_offset) for g, x in zip(glyphs[first:last], x_positions[first:last], strict=True)]
+            for glyph, x in placed if thin else ():
+                if glyph in thin:  # 길이는 그대로 두고 위아래로만 두껍게
+                    path = font.getPath(glyph)
+                    middle = path.computeTightBounds().centerY()
+                    path.transform(skia.Matrix.Scale(1, thin[glyph]).preTranslate(0, -middle))
+                    path.offset(x, baseline_y + dy + middle)
+                    canvas.drawPath(path, paint)
+            placed = [p for p in placed if p[0] not in thin]
             draw_glyphs(font, [p for p in placed if p[0] not in broken], baseline_y + dy, paint)
             if broken:
                 # 획이 지워지는 글자는 덧칠과 채우기를 따로 그린다
@@ -931,7 +972,7 @@ def _render_text_layer(
             _paint_line_runs(
                 canvas, runs, x_offset, baseline_y,
                 layout["font_size"], layout["style_key"], paint_style, kind,
-                markers[line_index] if markers else None,
+                markers[line_index] if markers else None, font_path,
             )
 
     # 글자 층의 기본 채널 차례는 기기마다 다르다 — 빨강·파랑이 바뀌지 않게 차례를 정해서 받는다
