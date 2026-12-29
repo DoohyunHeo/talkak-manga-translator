@@ -12,6 +12,7 @@ from src.text_layout import (
     apply_text_look, color_lightness, resolve_freeform_style,
 )
 from src.text_renderer import measure_text
+from src.typeset_qa import buried
 from src.fit_boundaries import worsens_breaks
 from src.font_strokes import glyph_stroke_px, hollow_font, with_stroke_floor
 from src.speech_groups import WEIGHT_STYLES, linked_groups, same_size_px, size_clusters, source_px
@@ -60,7 +61,10 @@ def _bare_ground(img_pil, element, style):
     if x2 <= x1 or y2 <= y1:
         return False
     reach = 2 * min(_BARE_BLUR_MAX, max(1, int(round(_BARE_BLUR_RATIO * float(element.font_size or 0))))) + 1
-    ground = cv2.blur(np.asarray(img_pil.crop((x1, y1, x2, y2)).convert("L")), (reach, reach)) / 2.55
+    under = np.asarray(img_pil.crop((x1, y1, x2, y2)).convert("L"))
+    if buried(under.astype(np.float32), style.color):  # 테두리를 빼면 그릴 때 글자색이 뒤집힌다
+        return False
+    ground = cv2.blur(under, (reach, reach)) / 2.55
     look = element.look or {}
     white = look.get("white") or look.get("flat_white")
     contrast, share = (_BARE_WHITE_CONTRAST, _BARE_WHITE_CLASH_SHARE) if white else (_BARE_CONTRAST, _BARE_CLASH_SHARE)

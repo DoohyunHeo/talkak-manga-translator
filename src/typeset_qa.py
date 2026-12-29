@@ -322,6 +322,11 @@ def _luma(color) -> float:
     return 0.299 * r + 0.587 * g + 0.114 * b
 
 
+def buried(values: np.ndarray, color) -> bool:
+    """이 밝기들(글자 밑 바탕) 위에 테두리 없이 그린 글자색이 바탕에 묻히는가."""
+    return float((np.abs(values - _luma(color)) < _BURIED_LUMA_GAP).mean()) > _BURIED_SHARE
+
+
 def legible(img_pil: Image.Image, rendered: RenderedText) -> RenderedText:
     """글자색이 밑 바탕에 묻히는 글을 반대색으로 다시 그린 결과 — 읽히는 글은 그대로 돌려준다.
 
@@ -343,11 +348,10 @@ def legible(img_pil: Image.Image, rendered: RenderedText) -> RenderedText:
     values = under[rendered.ink_mask[top - y1:bottom - y1, left - x1:right - x1]]
     if not values.size:
         return rendered
-    ink = _luma(style.color)
-    if float((np.abs(values - ink) < _BURIED_LUMA_GAP).mean()) <= _BURIED_SHARE:
+    if not buried(values, style.color):
         return rendered
     flipped = (255, 255, 255) if float(np.median(values)) < 128 else (0, 0, 0)
-    if abs(_luma(flipped) - ink) < _BURIED_LUMA_GAP:  # 뒤집어도 같은 쪽 색이면 (얼룩덜룩한 바탕) 그대로 둔다
+    if abs(_luma(flipped) - _luma(style.color)) < _BURIED_LUMA_GAP:  # 뒤집어도 같은 쪽 색이면 (얼룩덜룩한 바탕) 그대로 둔다
         return rendered
     return render_plan(replace(rendered.plan, style=replace(style, color=flipped)))
 

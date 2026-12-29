@@ -442,20 +442,20 @@ def _rim_width(cover, max_px):
 def _rim_bare(cover, drift, sharpened=False):
     """채움 옆 띠들이 모두 재어졌고 원문이 지운 바탕과 같은가 — 테두리 없이 쓴 글. drift는 띠마다 원문이 테두리와 반대쪽으로
     지운 바탕에서 벗어난 몫 (지우기가 글자 둘레의 그림 선을 되살리지 못하면 크다 — 그 바탕으로는 테두리가 없다고 못 본다).
-    sharpened면 둘째 띠만은 _RIM_COVER 아래까지 받아들인다 — 선명하게 다듬은 그림은 검은 획 바로 곁 한 줄이 바탕보다 밝게 번진다."""
+    sharpened면 둘째 띠만은 _RIM_COVER 아래까지 받아들인다 — 선명하게 다듬은 그림은 획 바로 곁 한 줄이 바탕보다 글자색 반대쪽으로 번진다."""
     near = cover[:_RIM_BARE_RINGS]
     limits = [_RIM_COVER if sharpened and k == 1 else _RIM_BARE_COVER for k in range(_RIM_BARE_RINGS)]
     return (len(near) == _RIM_BARE_RINGS and all(c is not None and c < limit for c, limit in zip(near, limits))
             and all(d < _RIM_BARE_DRIFT for d in drift[1:_RIM_DRIFT_RINGS]))
 
 
-def read_rim(orig_rgb, erased_rgb, glyph_mask, font_size, dark_letter=False):
+def read_rim(orig_rgb, erased_rgb, glyph_mask, font_size, letter=None):
     """(원문 테두리 (글자 밖으로 보이는 폭 px, 글자 극성 "dark"/"light") 또는 None, 테두리 없이 쓴 것이 확인된 글자 극성들).
 
     세 조각은 같은 자리·크기(원문, 지운 그림, 글자 마스크). 채움(검은 글자: 원문 128 이하이고 지운 바탕보다 어두움) 둘레를
     1px 거리 띠로 나눠, 지운 자리 안에서 띠마다 '원문 평균 밝기가 지운 바탕 평균보다 밝아진 몫 ÷ 더 밝아질 수 있던 몫'을
     덮임으로 본다(흰 글자는 거울). 평균이라 원문과 지운 그림의 톤 점 위치가 달라도 흔들리지 않는다.
-    dark_letter(이미 검은 글자로 재진 글)면 검은 채움 곁에 번진 한 줄은 테두리로 보지 않는다. 글자 자리가 대부분 흰 종이면 번진
+    letter(이미 정해진 글자 극성)를 주면 그 채움 곁에 번진 한 줄은 테두리로 보지 않는다. 글자 자리가 대부분 흰 종이면 번진
     줄을 테두리와 가를 수 없으므로 그대로 센다.
     """
     if orig_rgb is None or erased_rgb is None or glyph_mask is None or not glyph_mask.any():
@@ -468,7 +468,7 @@ def read_rim(orig_rgb, erased_rgb, glyph_mask, font_size, dark_letter=False):
     max_px = max(3, int(round(_RIM_SEARCH_RATIO * size)))
     region = cv2.dilate(glyph_mask.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))) > 0
     changed = orig != erased_gray  # 지운 자리 — 그 밖은 원문 그대로라 뒤 바탕을 모른다
-    sharpened = dark_letter and float(np.median(erased_gray[region])) < _RIM_PAPER
+    sharpened = letter is not None and float(np.median(erased_gray[region])) < _RIM_PAPER
     min_area = max(12, int((_MIN_FILL_COMPONENT_RATIO * size) ** 2))
     found, bare = {}, []
     for polarity in ("dark", "light"):
@@ -496,7 +496,7 @@ def read_rim(orig_rgb, erased_rgb, glyph_mask, font_size, dark_letter=False):
         width = _rim_width(cover, max_px)
         if width is not None:
             found[polarity] = width
-        elif _rim_bare(cover, drift, sharpened=sharpened and polarity == "dark"):
+        elif _rim_bare(cover, drift, sharpened=sharpened and polarity == letter):
             bare.append(polarity)
     bare = tuple(bare)
     if len(found) == 2:

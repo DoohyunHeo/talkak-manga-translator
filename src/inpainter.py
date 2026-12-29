@@ -2916,7 +2916,7 @@ def _settle_flat_white(look, source, ground, mask, size):
 
 def _measure_plain_rim(look, source, ground, mask, size):
     """무채색 테두리와 흰 글자의 획을 글상자와 각 줄에서 같은 기준으로 잰다."""
-    rim, bare = read_rim(source, ground, mask, size, look.get("polarity") == "dark")
+    rim, bare = read_rim(source, ground, mask, size, look.get("polarity"))
     if rim is not None:
         look["rim_px"], look["rim_polarity"] = rim
     if bare:
