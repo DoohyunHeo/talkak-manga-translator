@@ -660,6 +660,7 @@ _OUTLINE_LETTER_GAP = 0.6     # 선에 닿은 글자가 흰 바탕 윤곽을 파
 _OUTLINE_LINE_GAP = 1.5       # 두른 선의 안쪽 끝은 윤곽을 글자 크기의 이 배까지 메워 잡는다
 _OUTLINE_LETTER_DEPTH = 0.35  # 메운 윤곽 안쪽으로 글자 크기의 이 배 이상 들어온 조각만 글자로 보고 지운다
 _OUTLINE_LETTER_DEPTH_PX = 20  # 큰 글자는 이만큼(px)만 들어와도 글자로 본다 — 테두리 무늬의 깊이는 글자 크기를 따라 커지지 않는다
+_OUTLINE_LETTER_SIZE = 0.5    # 테두리 선과 이어진 먹은 가로와 세로가 모두 글자 크기의 이 배 이상이어야 글자로 본다
 _OUTLINE_NOTCH_PX = 4         # 글자 획이 선에 닿아 흰 바탕 윤곽이 파인 곳을 이 폭까지 메워 본다
 _OUTLINE_MIN_SHARE = 0.25     # 윤곽 바로 밖 화소의 이 비율 이상을 차지하는 먹 덩어리 = 흰 바탕을 두른 선
 _OUTLINE_MIN_EDGE = 20        # 글자 모양에 섞이지 않은 선이 이만큼은 있어야 선의 굵기를 잰다
@@ -1530,8 +1531,18 @@ def _ink_running_out(paper, stray, mask):
     return (cv2.dilate(running.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0) & ~paper.text, lines
 
 
-def _border_overlap(crop, paper, active, labels, total, inside, glyph):
-    """흰 바탕 밖으로 넘어간 마스크 중 글자 상자 밖까지 이어지는 가는 선이 있는 부분을 찾는다."""
+def _letter_sized(area, dark, font_size):
+    """area의 조각 가운데 든 먹의 가로와 세로가 모두 글자 크기의 _OUTLINE_LETTER_SIZE배 이상인 것(bool). 글에 닿은 선이나 그림의 끝은 그보다 작다."""
+    count, pieces = cv2.connectedComponents(area.astype(np.uint8), connectivity=8)
+    large = np.zeros(count, dtype=bool)
+    for piece in range(1, count):
+        width, height = cv2.boundingRect(((pieces == piece) & dark).astype(np.uint8))[2:]
+        large[piece] = min(width, height) >= _OUTLINE_LETTER_SIZE * font_size
+    return large[pieces]
+
+
+def _border_overlap(crop, paper, active, labels, total, inside, glyph, font_size):
+    """흰 바탕 밖으로 넘어간 마스크 중 글자 상자 밖까지 이어지는 가는 선이 있는 부분을 찾는다. 그 선에 닿은 글자는 뺀다."""
     running = (total >= _ABSORB_CHECK_MIN_AREA) & (total - inside >= _RUNNING_OUT_SHARE * total)
     running[0] = False
     dark = ~paper.light
@@ -1566,7 +1577,8 @@ def _border_overlap(crop, paper, active, labels, total, inside, glyph):
     protected = keep[pieces]
     if np.count_nonzero(line & inner & protected) < _PAPER_SPILL_MIN:
         return None
-    return protected
+    letters = _letters_on_outline(paper._replace(hull=hull), font_size)
+    return protected if letters is None else protected & ~_letter_sized(letters & protected, dark, font_size)
 
 
 def _misread_outline(paper):
@@ -1642,7 +1654,7 @@ def _spare(keep, crop_box, mask, fill, other_boxes):
         fill[0][y:bottom, x:right][keep] = False
 
 
-def _keep_crossing_ink(image_rgb, paper, crop_box, glyph, mask, fill, other_boxes, absorbed):
+def _keep_crossing_ink(image_rgb, paper, crop_box, glyph, mask, fill, other_boxes, absorbed, font_size):
     """글 상자 밖으로 이어지는 선을 직접 칠과 모델 마스크 양쪽에서 뺀다."""
     if paper is None or paper.text is None or glyph is None or not _holds_text(paper):
         return
@@ -1665,7 +1677,8 @@ def _keep_crossing_ink(image_rgb, paper, crop_box, glyph, mask, fill, other_boxe
     if extra is not None:
         active |= extra & (region > 0)
     text_mask = paper.text | (wide & own)
-    keep = _border_overlap(image_rgb[y:bottom, x:right], paper, active, labels, total, inside, text_mask)
+    keep = _border_overlap(image_rgb[y:bottom, x:right], paper, active, labels, total, inside, text_mask,
+                           font_size)
     if not _paper_closed(paper.interior):
         away = np.bincount(labels[dark & ~own & (region == 0)], minlength=n)
         text = np.bincount(labels[dark & own & text_mask], minlength=n)
@@ -4367,7 +4380,7 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
                                           others):
                     boxed.append(index)
             _keep_crossing_ink(page_data.image_rgb, paper, bubble_crops[index], crop_masks[index],
-                               full_page_mask, fill, others, absorbed)
+                               full_page_mask, fill, others, absorbed, font_size)
             _keep_spilled_outline(wide_paper, full_page_mask, fill, others)
             _keep_drawings(wide_paper or paper, bubble_crops[index], crop_masks[index], full_page_mask, fill, others,
                            font_size)
