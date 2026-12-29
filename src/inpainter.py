@@ -3274,6 +3274,7 @@ _CUT_WHITE = 230       # 이만큼 밝은 화소가 글 둘레의 반을 넘으�
 _CUT_MIN_SHARE = .85   # 조각에서 선이 이 몫보다 적으면 선에 글자가 붙은 것이다
 _CUT_MAX_WIDER = 2     # 조각이 남는 선보다 이 배 넘게 굵으면 그 선에 닿은 다른 획이다
 _CUT_BESIDE_PX = 6     # 이 거리 안에 나란한 선은 한 묶음이다(두 줄 테두리·줄무늬)
+_CUT_FAINT = 205       # 흐리게 인쇄된 가는 선은 이보다 어두운 화소까지 먹으로 본다
 
 
 def _steps_inside(part, start):
@@ -3331,11 +3332,14 @@ def _line_ends(part, rest):
     return ends
 
 
-def _cut_line(part, rest):
+def _cut_line(part, rest, bridge):
     """먹 조각(part)이 지우지 않는 선(rest)과 곧게 이어지는, 갈라지지 않은 가는 선이면 그 선(bool). 아니면 None.
 
-    선은 곧게 이어지는 자리에서 맞닿은 다른 자리까지, 맞닿은 자리가 하나뿐이면 가장 먼 끝까지 가는 길 가운데 가장 긴 하나다."""
+    선은 곧게 이어지는 자리에서 맞닿은 다른 자리까지, 맞닿은 자리가 하나뿐이면 가장 먼 끝까지 가는 길 가운데 가장 긴 하나다.
+    bridge면 맞닿은 자리가 둘은 있어 남는 선 사이를 잇는 조각만 본다."""
     ends = _line_ends(part, rest)
+    if bridge and len(ends) < 2:
+        return None
     longest, walk, goal = 0, None, None
     for end, angle in ends:
         if angle < _CUT_MIN_ANGLE:
@@ -3363,9 +3367,6 @@ def _spare_cut_lines(image_rgb, mask, fills, entries):
     말풍선 테두리는 글자 모양 모델이 글자로 보기도 하고, 상자째 칠할 때 함께 덮이기도 한다. 그런 선은 지우지 않는 선과 곧게
     이어진다. 지운 뒤에 되살리면 지우기 모델이 옆에 새로 그린 선과 겹치므로 처음부터 지우지 않는다. 나란한 선이 함께 지워지는
     자리는 그대로 지운다. 한 줄만 남기면 지우기 모델이 나머지 줄을 잇지 못한다."""
-    active = mask > 0
-    for fill, _ in fills:
-        active |= fill
     gray = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2GRAY)
     boxes = []
     for (_, (x, y, r, b)), glyph in entries:
@@ -3376,10 +3377,20 @@ def _spare_cut_lines(image_rgb, mask, fills, entries):
             boxes.append((x, y, r, b))
     if not boxes:
         return
-    dark = gray < _PAPER_LIGHT
+    _spare_lines_of(gray < _PAPER_LIGHT, mask, fills, boxes)
+    _spare_lines_of(gray < _CUT_FAINT, mask, fills, boxes, bridge=True)
+
+
+def _spare_lines_of(dark, mask, fills, boxes, bridge=False):
+    """먹(dark) 가운데 글 상자(boxes)에 든 끊기는 선을 지울 곳에서 뺀다 (_spare_cut_lines).
+
+    bridge면 남는 선 사이를 잇는 조각만 남긴다. 흐린 화소까지 먹으로 보면 톤과 글자 둘레도 조각이 된다."""
+    active = mask > 0
+    for fill, _ in fills:
+        active |= fill
     rest = dark & ~active
     _, labels, stats, _ = cv2.connectedComponentsWithStats((dark & active).astype(np.uint8), connectivity=8)
-    height, width = gray.shape
+    height, width = dark.shape
     pad = 2 * _CUT_LOOK_PX
     joined = np.zeros(len(stats), bool)  # 지우지 않는 먹과 맞닿은 조각
     joined[labels[cv2.dilate(rest.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0]] = True
@@ -3391,7 +3402,7 @@ def _spare_cut_lines(image_rgb, mask, fills, entries):
         if not any(x < r and l < x + w and y < b and t < y + h for l, t, r, b in boxes):
             continue
         window = np.s_[max(0, y - pad):min(height, y + h + pad), max(0, x - pad):min(width, x + w + pad)]
-        line = _cut_line(labels[window] == label, rest[window])
+        line = _cut_line(labels[window] == label, rest[window], bridge)
         if line is not None:
             lines[label] = window, line
     if not lines:
