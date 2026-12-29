@@ -176,7 +176,7 @@ def separate_slots(rgb, element):
                 or right - x <= bottom - y or (i and rows[i-1][3] > y)):
             return
         gray = cv2.cvtColor(rgb[y:bottom, x:right], cv2.COLOR_RGB2GRAY)
-        if look.get("basis") == "tone" and look.get("polarity") in ("light", "dark"):
+        if look.get("basis") in ("tone", "model"):  # 바탕이 고르지 않은 곳에 놓인, 글자색을 아는 글
             gray = _tone_ink(gray, look["polarity"])
         measured = _measure_line(gray)
         if not measured:

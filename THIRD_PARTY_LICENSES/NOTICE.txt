@@ -12,7 +12,7 @@ The source code is licensed under GPL-3.0 (LICENSE). The model files below are s
 fine-tuned from Meta's DINOv3 and are provided under the DINOv3 License. If you redistribute them, include a copy of
 that agreement and display "Built with DINOv3". Uses prohibited by the agreement are not allowed.
 
-  font_style8_analyzer_v2.pth    글씨 모양 모델 (lettering style)
+  font_style8_analyzer_v3.pth    글씨 모양·글자색 모델 (lettering style & ink color)
   font_size_weight.pth        글자 크기·굵기 모델 (letter size and weight)
   font_weight.pth             대사 굵기 모델 (dialogue weight)
 

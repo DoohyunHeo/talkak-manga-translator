@@ -7,6 +7,7 @@ from typing import Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import timm
 
 from src import config
@@ -115,12 +116,46 @@ class TimmSpatialBackbone(nn.Module):
 
         raise ValueError(f"Unsupported feature shape from {self.backbone_name}: {tuple(feats.shape)}")
 
-    def forward(self, x):
+    def forward(self, x, stages=False):
+        """마지막 특징 맵. stages=True면 단계별 특징 맵 목록도 함께 준다."""
         if self.uses_features_only:
             feats = self.model(x)
         else:
             feats = self.model.forward_features(x)
-        return self._to_spatial_map(feats, x.shape[-2:])
+        last = self._to_spatial_map(feats, x.shape[-2:])
+        return (last, feats) if stages else last
+
+
+class _InkBlock(nn.Module):
+    def __init__(self, width):
+        super().__init__()
+        self.near = nn.Conv2d(width, width, 7, padding=3, groups=width)
+        self.norm = nn.GroupNorm(1, width)
+        self.up = nn.Conv2d(width, 3 * width, 1)
+        self.down = nn.Conv2d(3 * width, width, 1)
+
+    def forward(self, x):
+        return x + self.down(F.gelu(self.up(self.norm(self.near(x)))))
+
+
+class InkBranch(nn.Module):
+    """글자 속을 채운 색을 검정 · 흰색 · 유채색으로 가른다. 몸통의 앞 세 단계 특징을 한 크기로 모으고, 글자가 있는 자리에
+    무게를 두어 읽는다. 몸통과 글씨체 머리는 건드리지 않으므로 글씨체 답은 가지가 없을 때와 같다."""
+
+    def __init__(self, width=128, depth=3, stage_channels=(96, 192, 384)):
+        super().__init__()
+        self.take = nn.ModuleList(nn.Conv2d(channels, width, 1) for channels in stage_channels)
+        self.blocks = nn.Sequential(*(_InkBlock(width) for _ in range(depth)))
+        self.where = nn.Conv2d(width, 1, 1)
+        self.norm = nn.LayerNorm(width)
+        self.out = nn.Linear(width, 3)
+
+    def forward(self, stages):
+        size = stages[0].shape[-2:]
+        x = sum(F.interpolate(take(stage), size=size, mode="nearest") for take, stage in zip(self.take, stages))
+        x = self.blocks(x)
+        weight = self.where(x).flatten(2).softmax(-1)
+        return self.out(self.norm((x.flatten(2) * weight).sum(-1)))
 
 
 class FontClassifierModel(nn.Module):
@@ -130,6 +165,7 @@ class FontClassifierModel(nn.Module):
         style_mapping=None,
         backbone_name='convnextv2_tiny.fcmae_ft_in1k',
         dropout=0.4,
+        ink=0,
     ):
         super(FontClassifierModel, self).__init__()
         self.backbone = TimmSpatialBackbone(backbone_name)
@@ -141,13 +177,16 @@ class FontClassifierModel(nn.Module):
             nn.ReLU(inplace=True),
         )
         self.head_style = nn.Linear(512, num_classes)
+        self.ink = nn.ModuleList(InkBranch() for _ in range(ink))
         self.style_mapping = style_mapping
 
     def forward(self, x):
-        feats = self.backbone(x)
+        feats, stages = self.backbone(x, stages=True)
         pooled_avg = torch.flatten(self.pool_avg(feats), 1)
-        x = self.neck(pooled_avg)
-        return {"style": self.head_style(x)}
+        answer = {"style": self.head_style(self.neck(pooled_avg))}
+        if self.ink:  # 따로 가르친 가지들의 확률을 평균한다. 가지마다 다른 실수가 지워진다
+            answer["ink"] = torch.stack([branch(stages).float().softmax(-1) for branch in self.ink]).mean(0).log()
+        return answer
 
 
 def _infer_num_style_classes(checkpoint):
@@ -185,6 +224,7 @@ def load_font_checkpoint(model_path, role):
         num_classes,
         style_mapping,
         backbone_name=backbone,
+        ink=len({key.split(".")[1] for key in checkpoint["model_state_dict"] if key.startswith("ink.")}),
     )
     # 입력 칸 크기와 작은 조각을 키우는 한도는 모델마다 다르다. 적혀 있지 않은 옛 모델은 224칸에 키우지 않고 넣는다
     side = int(checkpoint.get("input_size", 224))

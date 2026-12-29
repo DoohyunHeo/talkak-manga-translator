@@ -278,47 +278,19 @@ def is_hollow_lettering_wide(image_rgb, text_box, font_size):
     return bool(ring.any()) and float(light[ring].mean()) >= _HOLLOW_MIN_PAPER
 
 
-# 톤·그림 바탕 위의 테두리 없는 흰 글자 — 글자 영역에 흰색이 많다는 것만으로는 흰 띠를 두른 검은 글자와 가릴 수 없어,
-# 글자 안에 어두운 것이 거의 없을 때만 흰 글자로 믿는다
-_TONE_GROUND_MAX_LIGHT = 0.4   # 글자 둘레 띠의 흰 픽셀이 이보다 많으면 종이에 가까운 바탕 — 보지 않는다
-_TONE_GROUND_MAX_DARK = 0.6    # 둘레 띠의 검은 픽셀이 이 이상이면 검은 면에 가까운 바탕 — 보지 않는다
-_TONE_LIGHT_GAIN = 0.15        # 글자 안의 흰 픽셀 비율이 둘레보다 이만큼 높아야 한다
-_TONE_CORE_MAX_DARK = 0.10     # 글자 안의 검은 픽셀 비율 상한
-_TONE_MAX_ENCLOSED = 0.05      # 흰색에 갇힌 검은 픽셀 ÷ 글자 영역의 흰 픽셀 상한
-_TONE_RING_PX = (5, 15)        # 둘레 띠의 안쪽·바깥쪽 경계 (글자 마스크를 넓히는 크기)
-_TONE_FAR_PX = 9               # 이만큼 넓힌 글자 마스크 바깥에 닿는 덩어리는 갇힌 것이 아니다
+def letter_polarity(ink_scores):
+    """글씨 모양 모델이 본 원고의 글자색 — 검정이 가장 그럴듯하면 "dark", 흰색이면 "light". 유채색이거나 답이 없으면 None."""
+    return ("dark", "light", None)[int(np.argmax(ink_scores))] if ink_scores else None
 
 
-def _light_on_tone(gray, glyph_mask, region, light, dark):
-    """톤·그림 바탕 위에 테두리 없이 쓴 흰 글자인가."""
-    mask = glyph_mask.astype(np.uint8)
-    core = cv2.erode(mask, np.ones((3, 3), np.uint8)) > 0
-    inner, outer = _TONE_RING_PX
-    ring = ((cv2.dilate(mask, np.ones((outer, outer), np.uint8)) > 0)
-            & ~(cv2.dilate(mask, np.ones((inner, inner), np.uint8)) > 0))
-    if not core.any() or not ring.any():
-        return False
-    ground_light = float(light[ring].mean())
-    if ground_light > _TONE_GROUND_MAX_LIGHT or float(dark[ring].mean()) >= _TONE_GROUND_MAX_DARK:
-        return False
-    if float(light[core].mean()) - ground_light < _TONE_LIGHT_GAIN or np.median(gray[core]) <= np.median(gray[ring]):
-        return False
-    if float(dark[core].mean()) > _TONE_CORE_MAX_DARK:
-        return False
-    far = ~(cv2.dilate(mask, np.ones((_TONE_FAR_PX, _TONE_FAR_PX), np.uint8)) > 0)
-    _, parts = cv2.connectedComponents((~light).astype(np.uint8), connectivity=4)
-    enclosed = ~light & ~np.isin(parts, np.unique(parts[far & ~light])) & region
-    return float((enclosed & dark).sum()) <= _TONE_MAX_ENCLOSED * max(1, int((light & region).sum()))
-
-
-def measure_text_look(crop_rgb, glyph_mask, font_size, freeform=False):
+def measure_text_look(crop_rgb, glyph_mask, font_size, freeform=False, polarity=None):
     """원문 글자 모양 {polarity, outline, outline_px, basis} — 모르면 None. 외곽선을 확인한 글은 채움의 획 두께
     fill_px도 함께 준다 (식자가 테두리와 획의 비율을 본다).
 
     basis는 극성을 정한 근거: "plain"(한 가지 색 바탕의 반대색) / "outline"(외곽선 확인) / "halo"(흰 띠에 둘러싸인 검은
-    채움 — 띠가 외곽선인지는 모른다) / "tone"(톤·그림 바탕 위의 테두리 없는 흰 글자, 말풍선 밖 글자만) /
-    "ink"(글자 영역에 많은 색 — 덜 믿을 만해 식자에는 쓰지 않는다) / None. 지우기 뒤에 흰 글자로 확인되면 "erased"
-    (read_white_text, read_ringed_white).
+    채움 — 띠가 외곽선인지는 모른다) / "model"(글씨 모양 모델의 답) / "ink"(글자 영역에 많은 색 — 덜 믿을 만해 식자에는
+    쓰지 않는다) / None. 지우기 뒤에 흰 글자로 확인되면 "erased"(read_flat_white).
+    polarity(letter_polarity)를 주면 글자색을 다시 정하지 않고 그 색의 외곽선만 찾는다.
     freeform=True(말풍선 밖 글자)면 흰 종이 바탕에서도 '흰 채움+검은 외곽선' 가설을 한 번 본다. 말풍선 속 글자는 이 가설을 보지 않는다.
     """
     look = {"polarity": None, "outline": None, "outline_px": 0.0, "basis": None}
@@ -346,6 +318,17 @@ def measure_text_look(crop_rgb, glyph_mask, font_size, freeform=False):
             return None, enclosed_px
         return {"polarity": polarity, "outline": True, "outline_px": width, "basis": "outline",
                 "fill_px": _fill_thickness(gray, enclosed, polarity == "dark")}, enclosed_px
+
+    if polarity is not None:
+        # 흰 종이의 검은 글자와 검은 면의 흰 글자는 외곽선이 바탕과 같은 색이라 보이지 않는다
+        same = light if polarity == "dark" else dark
+        if outside.sum() >= max(_MIN_OUTSIDE_PX, _MIN_OUTSIDE_SHARE * outside.size) and float(same[outside].mean()) >= _PLAIN_BACKGROUND:
+            return {**look, "polarity": polarity, "basis": "plain"}
+        found, _ = outlined(polarity)
+        if found is None and polarity == "dark" and _outline_test(
+                dark, light, region, font_size, max_px, band_drop=_HALO_BAND_DROP, **_DARK_FILL_TEST)[0] is not None:
+            return {**look, "polarity": polarity, "basis": "halo"}
+        return found or {**look, "polarity": polarity, "basis": "model"}
 
     # 글자가 조각을 거의 채워 바탕을 충분히 볼 수 없으면(작은 세로 글자 등) 모름 — 가장자리 몇 줄만 보고 바탕을 정하면
     # 흰 종이 위 검은 글자를 '검은 면 위 흰 글자'로 뒤집는다. 말풍선 밖 글자의 '검은 채움+흰 외곽선' 가설만은 바탕 표본
@@ -411,36 +394,7 @@ def measure_text_look(crop_rgb, glyph_mask, font_size, freeform=False):
         return look
     look["polarity"] = polarity
     look["basis"] = "ink"  # 외곽선은 '못 찾음'이지 '없음'이 아니므로 None으로 둔다
-    if freeform and polarity == "light" and _light_on_tone(gray, glyph_mask, region, light, dark):
-        look["basis"] = "tone"
     return look
-
-
-# 글자 모양 마스크가 획보다 넓게 나온 글은 글자 영역에 바탕이 많이 섞여 글자색이 흐려진다. 글자색을 모르거나 많은 색으로 짐작만 한
-# 말풍선 밖 글자는 마스크 가장자리를 글자 크기의 _SNUG_RATIO배만큼 깎아 한 번 더 재고, 근거가 더 확실해졌을 때만 그 값을 쓴다
-_SNUG_RATIO = 0.02
-_SNUG_MIN_SHARE = 0.25   # 깎아서 이 몫도 남지 않는 가는 글자는 깎지 않는다
-_BASIS_RANK = {None: 0, "ink": 1}
-
-
-def _snug_mask(glyph_mask, font_size):
-    """가장자리를 깎은 글자 마스크. 깎을 폭이 1px이 안 되거나 남는 것이 적으면 None."""
-    px = int(round(_SNUG_RATIO * float(font_size or 0)))
-    if glyph_mask is None or px < 1:
-        return None
-    snug = cv2.erode(glyph_mask.astype(np.uint8), _ellipse(2 * px + 1)) > 0
-    return snug if snug.sum() >= _SNUG_MIN_SHARE * glyph_mask.sum() else None
-
-
-def measure_firm_look(crop_rgb, glyph_mask, font_size, freeform=False):
-    """measure_text_look와 같되, 글자색이 확실하지 않은 말풍선 밖 글자는 가장자리를 깎은 마스크로 한 번 더 잰다. 깎은 마스크의
-    값이면 "snug": True를 붙인다."""
-    look = measure_text_look(crop_rgb, glyph_mask, font_size, freeform=freeform)
-    snug = _snug_mask(glyph_mask, font_size) if freeform and look["basis"] in _BASIS_RANK else None
-    if snug is None:
-        return look
-    again = measure_text_look(crop_rgb, snug, font_size, freeform=True)
-    return {**again, "snug": True} if _BASIS_RANK.get(again["basis"], 2) > _BASIS_RANK[look["basis"]] else look
 
 
 # ── 원문 테두리 두께 — 지운 그림을 글자 뒤 바탕으로 삼아 잰다 ─────────────────────────
@@ -556,37 +510,28 @@ def read_rim(orig_rgb, erased_rgb, glyph_mask, font_size, dark_letter=False):
     return (round(found[polarity][0], 2), polarity), bare
 
 
-# 글자색을 모르는 테두리 없는 글 — 지운 그림보다 밝은 흰 화소가 글자 마스크의 _WHITE_MIN_SHARE 이상이고 지운 그림보다 어두운
-# 화소가 _WHITE_MAX_DARK 이하일 때만 흰 글자로 본다 (흰 테두리를 두른 검은 글, 흰 판 위의 글 제외)
-_WHITE_MIN_SHARE = 0.3
-_WHITE_MAX_DARK = 0.08
-_WHITE_LIGHTNESS = 80.0
+# 흰 글자의 획 — 식자가 획 폭의 하한과 테두리 색으로 쓴다
+_WHITE_LIGHTNESS = 75.0         # 흰 화소의 최소 밝기(L)
 _WHITE_LIFT = 15.0              # 흰 글자는 지운 바탕보다 밝기(L)가 이만큼 높다
-_WHITE_APART = (15.0, 10.0)     # 어두운 화소: 지운 바탕과의 색 거리(Lab), 어두워진 밝기
 _WHITE_SURROUND = (2, 6)        # 글자 둘레의 색은 흰 화소에서 이만큼(px) 떨어진 띠에서 읽는다
+_WHITE_RIM_LIGHTNESS = 60.0     # 둘레가 이보다 밝으면(L) 그 색으로 둘러도 흰 글자가 드러나지 않는다
 
 
-def read_white_text(orig_rgb, erased_rgb, glyph_mask, font_size):
-    """지운 그림을 글자 뒤 바탕으로 볼 때 원문 글자가 흰색뿐이면 {"stroke_em": 획 폭 ÷ 글자 크기, "surround": 글자 둘레의 색}, 아니면
-    None."""
-    total = int(glyph_mask.sum())
-    if total < _MIN_FILL_PX or not font_size:
-        return None
+def measure_white_stroke(orig_rgb, erased_rgb, glyph_mask, font_size):
+    """흰 글자의 {"stroke_em": 획 폭 ÷ 글자 크기, "surround": 글자 둘레의 색 — 밝으면 None}. 흰 획이 거의 보이지 않으면 None."""
     L, a, b = _lab_planes(orig_rgb)
-    back_l, back_a, back_b = _lab_planes(cv2.blur(erased_rgb, (5, 5)))
+    back = _lab_planes(cv2.blur(erased_rgb, (5, 5)))[0]
     region = cv2.dilate(glyph_mask.astype(np.uint8), _ellipse(5)) > 0
-    white = region & (L >= _WHITE_LIGHTNESS) & (np.hypot(a, b) < _TINT_RIM_FILL_CHROMA) & (L - back_l >= _WHITE_LIFT)
-    if int(white.sum()) < _WHITE_MIN_SHARE * total:
+    white = (region & (L >= _WHITE_LIGHTNESS) & (np.hypot(a, b) < _TINT_RIM_FILL_CHROMA) & (L - back >= _WHITE_LIFT)).astype(np.uint8)
+    area = int(white.sum())
+    if area < _MIN_FILL_PX or not font_size:
         return None
-    apart = np.sqrt((L - back_l) ** 2 + (a - back_a) ** 2 + (b - back_b) ** 2) >= _WHITE_APART[0]
-    if int((region & apart & (back_l - L >= _WHITE_APART[1])).sum()) > _WHITE_MAX_DARK * total:
-        return None
-    ink = white.astype(np.uint8)
-    edge = int(white.sum()) - int(cv2.erode(ink, cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))).sum())
-    near, far = (cv2.dilate(ink, _ellipse(2 * px + 1)) > 0 for px in _WHITE_SURROUND)
+    edge = area - int(cv2.erode(white, cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))).sum())
+    near, far = (cv2.dilate(white, _ellipse(2 * px + 1)) > 0 for px in _WHITE_SURROUND)
     ring = far & ~near
-    return {"stroke_em": round(2.0 * float(white.sum()) / max(1, edge) / float(font_size), 4),   # 획 폭 = 넓이 × 2 ÷ 가장자리 (_fill_thickness와 같은 셈)
-            "surround": tuple(int(v) for v in np.median(orig_rgb[ring], axis=0)) if ring.any() else None}
+    dark = ring.any() and np.median(L[ring]) <= _WHITE_RIM_LIGHTNESS
+    return {"stroke_em": round(2.0 * area / max(1, edge) / float(font_size), 4),   # 획 폭 = 넓이 × 2 ÷ 가장자리 (_fill_thickness와 같은 셈)
+            "surround": tuple(int(v) for v in np.median(orig_rgb[ring], axis=0)) if dark else None}
 
 
 # 고른 바탕에 쓴 흰 글 — 글자 자리의 지운 그림이 밝기(L) _FLAT_SPREAD 안으로 고르고 먹칠도 흰 종이도 아니면(_FLAT_LIGHTNESS), 원문에서
@@ -595,10 +540,10 @@ def read_white_text(orig_rgb, erased_rgb, glyph_mask, font_size):
 # _FLAT_OTHER_SHARE배 이하일 때만 흰 글자로 본다
 _FLAT_SPREAD = 12.0
 _FLAT_LIGHTNESS = (30.0, 75.0)
-_FLAT_WHITE = 75.0
 _FLAT_STEP = 10.0                # 바탕과 밝기가 이만큼 다르면 바탕이 아니다
 _FLAT_MIN_WHITE = 0.35           # 흰 획의 넓이 ÷ 글자 크기²
 _FLAT_OTHER_SHARE = 0.15
+_FLAT_MIN_SIDE = 0.25            # 흰 덩어리의 긴 변 ÷ 글자 크기가 이보다 작으면 톤의 점·부스러기로 보고 뺀다
 
 
 def read_flat_white(orig_rgb, erased_rgb, glyph_mask, font_size):
@@ -611,9 +556,9 @@ def read_flat_white(orig_rgb, erased_rgb, glyph_mask, font_size):
     if high - low > _FLAT_SPREAD or not _FLAT_LIGHTNESS[0] <= middle <= _FLAT_LIGHTNESS[1]:
         return None
     L, a, b = _lab_planes(orig_rgb)
-    white = region & (L >= _FLAT_WHITE) & (np.hypot(a, b) < _TINT_RIM_FILL_CHROMA) & (L - back >= _WHITE_LIFT)
+    white = region & (L >= _WHITE_LIGHTNESS) & (np.hypot(a, b) < _TINT_RIM_FILL_CHROMA) & (L - back >= _WHITE_LIFT)
     count, parts, stats, _ = cv2.connectedComponentsWithStats(white.astype(np.uint8), connectivity=8)
-    white = np.isin(parts, [i for i in range(1, count) if stats[i, 2:4].max() >= _RINGED_MIN_SIDE * font_size])
+    white = np.isin(parts, [i for i in range(1, count) if stats[i, 2:4].max() >= _FLAT_MIN_SIDE * font_size])
     area = int(white.sum())
     if area < _FLAT_MIN_WHITE * font_size ** 2:
         return None
@@ -629,48 +574,7 @@ def read_flat_white(orig_rgb, erased_rgb, glyph_mask, font_size):
     if other > _FLAT_OTHER_SHARE * area:
         return None
     edge = area - int(cv2.erode(white.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))).sum())
-    return round(2.0 * area / max(1, edge) / float(font_size), 4)   # read_white_text의 stroke_em과 같은 셈
-
-
-# 톤·그림 위에 어두운 외곽선이나 번진 그림자를 두른 흰 글 — 흰 획의 바깥 띠가 지운 그림보다 어두운 몫이 _RINGED_MIN_DARK 이상이고
-# 흰 획에 갇힌 어두운 곳이 _RINGED_MAX_HELD배 이하일 때만 본다. 흰 테두리를 두른 검은 글자는 띠의 바깥이 바탕과 같거나 검은 획이 갇힌다
-_RINGED_LIGHT = 200              # 흰 획의 최소 밝기
-_RINGED_LIFT = 20                # 흰 획은 지운 그림보다 이만큼 밝다
-_RINGED_DROP = 15                # 띠는 지운 그림보다 이만큼 어둡다
-_RINGED_BAND = (1.5, 3.5)        # 흰 획에서 띠까지의 거리(px)
-_RINGED_MIN_SIDE = 0.25          # 흰 덩어리의 긴 변 ÷ 글자 크기가 이보다 작으면 톤의 점·부스러기로 보고 뺀다
-_RINGED_MIN_DARK = 0.85
-_RINGED_MAX_HELD = 0.1
-_RINGED_MIN_WHITE = 0.1          # 흰 획의 넓이 ÷ 글자 크기²
-
-
-def read_ringed_white(orig_rgb, erased_rgb, glyph_mask, font_size):
-    """어두운 띠를 두른 흰 글이면 read_white_text와 같은 값에 표시를 단 {"stroke_em", "surround": 띠의 색, "ringed": True}, 아니면 None."""
-    if not glyph_mask.any() or not font_size:
-        return None
-    gray = cv2.cvtColor(orig_rgb, cv2.COLOR_RGB2GRAY)
-    ground = cv2.blur(cv2.cvtColor(erased_rgb, cv2.COLOR_RGB2GRAY), (7, 7)).astype(int)
-    region = cv2.dilate(glyph_mask.astype(np.uint8), _ellipse(5)) > 0
-    white = region & (gray >= _RINGED_LIGHT) & (gray.astype(int) - ground >= _RINGED_LIFT)
-    white = cv2.morphologyEx(white.astype(np.uint8), cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
-    count, parts, stats, _ = cv2.connectedComponentsWithStats(white, connectivity=8)
-    strokes = [i for i in range(1, count) if stats[i, 2:4].max() >= _RINGED_MIN_SIDE * font_size]
-    white = np.isin(parts, strokes)
-    area = int(white.sum())
-    if area < _RINGED_MIN_WHITE * font_size ** 2:
-        return None
-    dark = cv2.blur(gray, (3, 3)).astype(int) - ground <= -_RINGED_DROP
-    _, spaces = cv2.connectedComponents((~white).astype(np.uint8), connectivity=4)
-    open_spaces = np.unique(np.concatenate([spaces[0], spaces[-1], spaces[:, 0], spaces[:, -1]]))
-    outside = ~white & np.isin(spaces, open_spaces)
-    away = cv2.distanceTransform((~white).astype(np.uint8), cv2.DIST_L2, 5)
-    band = outside & (away >= _RINGED_BAND[0]) & (away <= _RINGED_BAND[1])
-    if (not band.any() or float(dark[band].mean()) < _RINGED_MIN_DARK
-            or int((dark & ~white & ~outside).sum()) > _RINGED_MAX_HELD * area):
-        return None
-    edge = area - int(cv2.erode(white.astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))).sum())
-    return {"stroke_em": round(2.0 * area / max(1, edge) / float(font_size), 4),
-            "surround": tuple(int(v) for v in np.median(orig_rgb[band], axis=0)), "ringed": True}
+    return round(2.0 * area / max(1, edge) / float(font_size), 4)   # measure_white_stroke의 stroke_em과 같은 셈
 
 
 # 가로 글의 줄 — 글자 마스크를 가로로 훑어 글자가 이어진 띠를 줄로 본다

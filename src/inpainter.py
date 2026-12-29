@@ -17,7 +17,7 @@ from src.data_models import PageData
 from src.freeform_frame import find_frame
 from src.font_attributes import (
     distinct_tints, is_grayscale as _is_grayscale,
-    measure_firm_look, measure_text_tint, measure_tint_rim, read_flat_white, read_rim, read_ringed_white, read_white_text,
+    letter_polarity, measure_text_look, measure_text_tint, measure_tint_rim, measure_white_stroke, read_flat_white, read_rim,
     rim_window_px, text_rows,
 )
 
@@ -2805,10 +2805,11 @@ def _without_others(glyph, entries, index):
 def _measure_looks(image_rgb, entries, glyphs, freeform=False):
     """(대사, 박스)마다 지우기 전 원문 글자 모양을 재서 대사에 붙인다 — 식자가 흰 글자·외곽선을 따른다.
 
-    freeform=True는 말풍선 밖 글자 — 흰 종이 위 검은 외곽선 흰 글자 검사를 더 한다 (말풍선 속 글자는 이 검사 없이 잰다).
+    freeform=True는 말풍선 밖 글자 — 글씨 모양 모델이 본 글자색을 쓰고, 답이 없으면 흰 종이 위 검은 외곽선 흰 글자 검사를 더 한다.
     """
     for index, ((element, (x1, y1, x2, y2)), glyph) in enumerate(zip(entries, glyphs)):
-        element.look = (measure_firm_look(image_rgb[y1:y2, x1:x2], glyph, _source_size(element), freeform=freeform)
+        element.look = (measure_text_look(image_rgb[y1:y2, x1:x2], glyph, _source_size(element), freeform=freeform,
+                                          polarity=letter_polarity(element.ink_scores) if freeform else None)
                         if glyph is not None else None)
         rows = text_rows(_without_others(glyph, entries, index)) if freeform and element.look is not None else ()
         if rows:
@@ -2885,7 +2886,7 @@ def _measure_row_looks(original, erased, element, box, glyph):
         x1, y1, x2, y2 = row
         own = glyph[y1 - top:y2 - top, x1 - left:x2 - left]
         source, ground, mask = _rim_crops(original, erased, row, own, size)
-        look = measure_firm_look(source, mask, size, freeform=True)
+        look = measure_text_look(source, mask, size, freeform=True)
         tint = measure_text_tint(source, mask, size)
         if tint:
             look["tint"] = tint
@@ -2914,24 +2915,18 @@ def _settle_flat_white(look, source, ground, mask, size):
 
 
 def _measure_plain_rim(look, source, ground, mask, size):
-    """무채색 테두리, 테두리 없는 흰 글자, 어두운 띠를 두른 흰 글자를 글상자와 각 줄에서 같은 기준으로 잰다."""
-    # 깎은 마스크로 짐작한 글자색에는 번진 줄을 봐주지 않는다 — 느슨한 기준 둘이 겹치지 않게
-    rim, bare = read_rim(source, ground, mask, size, look.get("polarity") == "dark" and not look.get("snug"))
+    """무채색 테두리와 흰 글자의 획을 글상자와 각 줄에서 같은 기준으로 잰다."""
+    rim, bare = read_rim(source, ground, mask, size, look.get("polarity") == "dark")
     if rim is not None:
         look["rim_px"], look["rim_polarity"] = rim
     if bare:
         look["bare"] = bare
-    if (bare and rim is None and look.get("basis") in (None, "ink") and look.get("polarity") != "dark"
-            and not look.get("tint") and not look.get("rim_tint")):
-        white = read_white_text(source, ground, mask, size)
+    if look.get("basis") == "model" and look["polarity"] == "light" and not look.get("tint") and not look.get("rim_tint"):
+        white = measure_white_stroke(source, ground, mask, size)
         if white:
-            look.update(polarity="light", basis="erased", white=white, bare=("light",))
-            return
-    if rim is None and look.get("basis") in (None, "ink") and not look.get("tint") and not look.get("rim_tint"):
-        white = read_ringed_white(source, ground, mask, size)
-        if white:
-            look.update(polarity="light", basis="erased", white=white)
-            return
+            # 어두운 바탕에 그대로 얹힌 흰 글자가 아니면 테두리를 두른 것이다 — 그 테두리는 검게 그린다
+            look["white"] = white if white["surround"] and "light" in bare else {**white, "surround": None, "ringed": True}
+        return
     _settle_flat_white(look, source, ground, mask, size)
 
 
@@ -2980,9 +2975,7 @@ def _letter_role(source, ground, own, look):
     if (look.get("rim_px", 0) and h > 2*w and dark.sum() > .25*n and light.sum() > .11*n
             and np.percentile(back[own], 10) > 80 and np.median(back[own]) > 180):
         return "strong_face", None
-    # 가장자리를 깎아 다시 잰 "halo"는 속 빈 글씨의 검은 윤곽을 획으로 본 것일 수 있다 — 근거로 치지 않고 아래의 모양으로 가른다
-    known = look.get("basis") and not (look.get("snug") and look["basis"] == "halo")
-    plain = w >= 3*h and np.mean(back[own] > 225) >= .96 and not known and .08*n < dark.sum() < .28*n
+    plain = w >= 3*h and np.mean(back[own] > 225) >= .96 and not look.get("basis") and .08*n < dark.sum() < .28*n
     # 얇은 검은 윤곽 안의 흰 면은 보통 글자의 작은 빈 공간과 면적과 개수로 구별한다.
     _, labels, stats, _ = cv2.connectedComponentsWithStats((gray >= 145).astype(np.uint8), connectivity=4)
     x, y, width, height, area = stats.T

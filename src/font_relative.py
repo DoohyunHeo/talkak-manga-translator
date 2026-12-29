@@ -50,6 +50,7 @@ from PIL import Image
 
 from src import config
 from src.bubble_shape import CAPTION_SQUARE, CAPTION_SURE, CAPTION_TILTED, caption_boxes
+from src.color_stats import is_grayscale
 from src.font_attributes import is_hollow_lettering, is_hollow_lettering_wide, outlined_fill_view
 from src.font_strokes import OWN_WEIGHT_STYLES
 from src.glyph_metrics import estimate_text_angle
@@ -752,13 +753,19 @@ def _measure_book(book_pages, input_dir, size_model=None, *, only=None, captions
             return
         batch = torch.stack(tensors).to(device)
         with cuda_autocast_context():
-            probs = torch.softmax(model(batch)["style"].float(), dim=1).cpu().numpy()
-        for key, row in zip(keys, probs):
+            answer = {name: torch.softmax(row.float(), dim=1).cpu().numpy() for name, row in model(batch).items()}
+        for key, row in zip(keys, answer["style"]):
             records[key]["p"] = [round(float(v), 4) for v in row]
+        for key, (dark, light, tint) in zip(keys, answer.get("ink", ())):
+            if records[key]["inv"]:  # 뒤집은 그림의 검정은 원고의 흰색이다
+                dark, light = light, dark
+            if key in grey:  # 흑백 조각에는 유채색 글자가 없다
+                dark, light, tint = dark / (dark + light), light / (dark + light), 0.0
+            records[key]["ink"] = [round(float(v), 4) for v in (dark, light, tint)]
         keys.clear()
         tensors.clear()
 
-    strokes, unmeasured, views, glyph_views = {}, {}, {}, {}
+    strokes, unmeasured, views, glyph_views, grey = {}, {}, {}, {}, set()
     loose = {id(text) for page in book_pages for text in page.freeform_texts}
     speech = {}
 
@@ -860,6 +867,8 @@ def _measure_book(book_pages, input_dir, size_model=None, *, only=None, captions
         elif records[key]["short"]:
             records[key]["cell"] = measure_cell(image, element.text_box, element.original_text)
         keys.append(key)
+        if is_grayscale(crop):
+            grey.add(key)
         strokes[key] = element.stroke_per_em
         if element.stroke_per_em is None:
             unmeasured[key] = crop_pil
@@ -1628,6 +1637,7 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
                 element.font_style_raw = shape
                 element.font_style_scores = {shape: r["x"][shape], **element.font_style_scores}
             element.font_style_reason = reason
+            element.ink_scores = tuple(r["ink"]) if r.get("ink") else None
             element.style_inverted = bool(r.get("inv"))  # 어두운 바탕을 뒤집어 잰 흰 글자 (채팅 화면 줄 묶음에 쓴다)
             # 손글씨·장식 글씨를 굵은 대사의 획 폭 쪽으로 얼마나 키울지 — 글꼴은 그대로 두고 획만 키워 그린다 (text_layout).
             # 말풍선 밖 글은 톤·그림 위에서 낮게 재지므로 굵기 칸을 가를 때와 같은 점수를 쓴다
@@ -1686,7 +1696,8 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
 # 못 잰 조각만 가장 긴 조각의 것을 따른다 — 못 잰 글은 보통 굵기로 식자되어 곁의 굵은 조각과 갈린다
 _LINE_PIECE_FIELDS = ("font_size", "font_char_ratio", "angle", "visible_size", "visible_body", "judged_size",
                       "drawn_cap")
-_LINE_PIECE_VOICE = ("font_style", "font_style_raw", "font_style_scores", "font_style_reason", "style_inverted", "stroke_gain",
+_LINE_PIECE_VOICE = ("font_style", "font_style_raw", "font_style_scores", "font_style_reason", "style_inverted", "ink_scores",
+                     "stroke_gain",
                      "speech_style", "stroke_weight", "boldness", "stem_ratio", "stroke_score", "weight_score",
                      "stem_tier")
 

@@ -149,8 +149,7 @@ def _solid_style(old, element, original, ground):
     dark = max(style.stroke_color) < 128
     if dark == (max(style.color) < 128):
         return None
-    # 가장자리를 깎아 다시 잰 글자색은 속 빈 글씨의 테를 획으로 볼 수 있다 — 아래의 단면 대조로 정한다
-    if look.get("polarity") and not look.get("snug") and (look["polarity"] == "dark") != dark:
+    if look.get("polarity") and (look["polarity"] == "dark") != dark:
         return None
     if not dark:
         gray, paper = 255 - gray, 255 - paper
@@ -706,7 +705,9 @@ def _back_inside(ground, gray, report, i, old, others, first=False):
         area |= 1 - own[0]
         floor = min(plan.font_size, max(config.MIN_READABLE_TEXT_SIZE, int(np.ceil(_SHEET_FLOOR * plan.font_size))))
         reach = max(reach, round((old.ink_bbox[2] - old.ink_bbox[0]) / 2))
-    light = max(plan.style.color[:3]) > 128
+    x, y, r, b = (max(0, int(v)) for v in element.text_box[:4])
+    # 글자가 놓인 바탕과 다른 쪽이 그림이다 — 흰 종이 위의 흰 글자는 검은 테두리로 읽히므로 검은 선을 피한다
+    light = max(plan.style.color[:3]) > 128 and np.median(gray[y:b, x:r]) <= _SPILL_GROUND[1]
     drawing = gray > _SPILL_GROUND[1] if light else gray < 100
     gap = 2 * max(2, round(_SPILL_GAP * element.font_size)) + 1
     new = _pull_in(old, cv2.dilate(area, np.ones((gap, gap), np.uint8)), drawing, others, floor, reach)

@@ -271,13 +271,13 @@ def _shade_look(style, look, freeform, font_size, stroke_px):
 
     흰 글자면 글자색과 테두리색을 맞바꾸고, 원문에 외곽선이 있으면 그 두께로 두른다(skia 테두리는 윤곽선 양쪽에
     그려지므로 두 배). 검은 글자에 외곽선이 없는 말풍선 글자는 그대로 둔다. 극성을 '글자 영역에 많은 색'으로만
-    짐작한 경우(basis="ink")는 쓰지 않고, plain·outline·halo·tone·erased 근거만 반영한다 (halo·tone·erased는 글자색만 알려 준다).
+    짐작한 경우(basis="ink")는 쓰지 않고, plain·outline·halo·model·erased 근거만 반영한다 (halo·model·erased는 글자색만 알려 준다).
     stroke_px(그리는 글꼴의 획 폭)가 오고 원문 채움의 획 두께(look["fill_px"])를 알면, 그리는 획이 원문 획보다 가는
     만큼 외곽선도 줄인다 — 원문 폭 그대로 두르면 가는 글꼴에서는 테두리가 글자를 덮는다.
     """
     if not look or not look.get("polarity"):
         return None
-    if look.get("basis") not in ("plain", "outline", "halo", "tone", "erased"):
+    if look.get("basis") not in ("plain", "outline", "halo", "model", "erased"):
         return None
     dark = look["polarity"] == "dark"
     outline = bool(look.get("outline"))
@@ -299,10 +299,8 @@ def _shade_look(style, look, freeform, font_size, stroke_px):
         if font_size:
             visible = min(visible, _LOOK_MAX_OUTLINE_RATIO * float(font_size))
         width = max(style.stroke_width, 2.0 * visible)
-    elif not freeform or look.get("basis") == "tone":
-        # 검은 말풍선 속 흰 글자와 톤·그림 위의 테두리 없는 흰 글자 — 원문처럼 테두리 없이. 톤 위에서 검은 테두리를 두르면
-        # 가는 글꼴의 흰 획이 테두리에 덮여 검은 글자로 읽힌다
-        width = 0.0
+    elif not freeform:
+        width = 0.0  # 검은 말풍선 속 흰 글자 — 원문처럼 테두리 없이
     return replace(style, color=ink, stroke_color=rim, stroke_width=width)
 
 
@@ -451,7 +449,7 @@ def kinder_wrap_alternatives(element, target_width, target_height, font_path, st
 
 
 # 화면 속 채팅·슈퍼챗 한 줄 — 원문이 가로 한 줄(상자 폭이 높이의 3배 이상, 높이가 글자 크기의 1.8배 미만)이고 흰 글자면
-# 한국어도 한 줄로, 왼쪽 정렬로 쓴다 (여러 줄로 흩으면 띠 밖으로 나간다). 줄여서 한 줄에 들어갈 때만(원문 크기의 0.6배 이상)
+# 한국어도 한 줄로, 왼쪽 정렬로 쓴다 (여러 줄로 흩으면 띠 밖으로 나간다). 검은 윤곽을 두른 흰 글은 띠 위의 글이 아니라 뺀다. 줄여서 한 줄에 들어갈 때만(원문 크기의 0.6배 이상)
 _CHAT_MIN_ASPECT = 3.0
 _CHAT_MAX_LINE_RATIO = 1.8
 _CHAT_MIN_SIZE_RATIO = 0.6
@@ -462,7 +460,8 @@ def is_chat_line(element):
     x1, y1, x2, y2 = element.text_box[:4]
     look = getattr(element, "look", None) or {}
     text = element.translated_text or ""
-    return (look.get("polarity") == "light" and "\n" not in text and element.font_size
+    outlined = look.get("outline") or (look.get("white") or {}).get("ringed")
+    return (look.get("polarity") == "light" and not outlined and "\n" not in text and element.font_size
             and (x2 - x1) >= _CHAT_MIN_ASPECT * (y2 - y1) and (y2 - y1) < _CHAT_MAX_LINE_RATIO * element.font_size)
 
 

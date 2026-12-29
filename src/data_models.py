@@ -84,6 +84,7 @@ class TextElement:
     speech_style: Optional[str] = field(default=None, init=False, compare=False, repr=False)     # 대사로 쓸 때 원문 굵기에 맞는 글씨체 칸
     folded_decoration: bool = field(default=False, init=False, compare=False, repr=False)
     style_inverted: bool = field(default=False, init=False, compare=False, repr=False)           # 어두운 바탕을 뒤집어 잰 흰 글자
+    ink_scores: Optional[tuple] = field(default=None, init=False, compare=False, repr=False)     # 글씨 모양 모델이 본 원고 글자색의 확률 (검정, 흰색, 유채색)
     stroke_gain: Optional[float] = field(default=None, init=False, compare=False, repr=False)    # 손글씨·장식 글씨의 획을 키울 몫 (0~1)
     auto_style: Optional[str] = field(default=None, init=False, compare=False, repr=False)       # style_choice로 바꾸기 전의 글씨체
     source_angle: Optional[float] = field(default=None, init=False, compare=False, repr=False)   # angle_choice로 바꾸기 전의 기울기

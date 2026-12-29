@@ -419,7 +419,7 @@ def _piece_look(page, element, slot):
     crop = page.image_rgb[t:b+h//2, a:r+h//2]
     mask = np.zeros(crop.shape[:2], np.uint8)
     mask[y-t:b-t, x-a:r-a] = slot.mask
-    measured = measure_text_look(crop, mask, h, freeform=True)
+    measured = measure_text_look(crop, mask, h, freeform=True, polarity=look.get("polarity") if look.get("basis") == "model" else None)
     if measured.get("basis") not in (None, "ink"):
         if look.get("polarity") and measured["polarity"] != look["polarity"]:
             return

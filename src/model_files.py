@@ -48,8 +48,8 @@ class ModelFile:
 MODEL_FILES: List[ModelFile] = [
     ModelFile("MODEL_PATH", "MangaTextDetector-RFDETR.pt", 137876924,
               "faaf4f2b7cab91a1869504f006e982ff6232aac2481c61ded9c3428b5d757965", "글자 찾기 모델"),
-    ModelFile("FONT_STYLE6_MODEL_PATH", "font_style8_analyzer_v2.pth", 56499411,
-              "3b58c2a9e305cf9cef090e21eb8ce7cc382c261d3c1f35dfc09edd7d6e000926", "글씨 모양 모델"),
+    ModelFile("FONT_STYLE6_MODEL_PATH", "font_style8_analyzer_v3.pth", 59771315,
+              "82e6ee4afb0efce3d60ea35c232c8dacdcdf018d6d95fb5b5243a161066c29ff", "글씨 모양 모델"),
     ModelFile("FONT_SIZE_MODEL_PATH", "font_size_weight.pth", 55698927,
               "dec7436e36d066085fa9c88aaad526177b98f56936675026bb6bce27096f2c34", "글자 크기·굵기 모델"),
     ModelFile("FONT_WEIGHT_MODEL_PATH", "font_weight.pth", 55697987,
