@@ -682,8 +682,9 @@ _PAPER_TEXT_OUT = 0.1         # 넓혀 찾은 흰 바탕에서, 글자 가운데
 
 # 말풍선에서 글자 상자 밑의 흰 바탕 — 크롭 상자(쪽 좌표)와 그 크롭 크기의 배열들: 글자 상자 자리(bool), 흰 화소(bool),
 # 흰 바탕(글자 상자의 흰 화소가 가장 많이 속한 흰 덩어리, uint8), 윤곽 안(흰 바탕과 그 속 글자, bool), 글자 모양(bool, 모르면 None),
-# 톤 위의 글자를 떼어 낸 바탕인가(_without_rims)
-_BubblePaper = namedtuple("_BubblePaper", "crop_box own light interior hull text parted", defaults=(False,))
+# 톤 위의 글자를 떼어 낸 바탕인가(_without_rims), 틈을 막을 때 윤곽에 잘린 글자의 윤곽 밖 부분과 그 둘레(_gap_sealed, bool —
+# 틈을 막지 않았으면 None)
+_BubblePaper = namedtuple("_BubblePaper", "crop_box own light interior hull text parted pushed", defaults=(False, None))
 
 
 def _box_overhang(text_box, bubble_box):
@@ -808,6 +809,25 @@ _SEAL_PX = (1, 2, 3)  # 테두리 선의 틈을 막아 볼 폭 — 좁은 것부
 _SEAL_JOIN_PX = 5     # 글자 획으로 갈린 흰 바탕 조각을 이 폭까지 이어 한 윤곽으로 본다
 
 
+def _cut_letters(paper, hull, box):
+    """흰 바탕 윤곽(hull)에 걸쳐 잘린 글자의 먹(bool).
+
+    윤곽에서 통째로 벗어난 먹, 글 상자(box) 밖으로 이어지거나 상자의 반 넘게 걸친 먹은 글자 모양에 들었어도 말풍선을 두르는
+    선일 수 있어 뺀다."""
+    dark = ~paper.light
+    if paper.text is None:
+        return np.zeros_like(dark)
+    x1, y1, x2, y2 = box
+    count, pieces, stats, _ = cv2.connectedComponentsWithStats(dark.astype(np.uint8), connectivity=8)
+    left, top, width, height = stats[:, :4].T
+    cut = ((left > x1) & (top > y1) & (left + width < x2) & (top + height < y2)
+           & (2 * width * height < (x2 - x1) * (y2 - y1)))
+    for region in (paper.text, hull):
+        cut &= np.bincount(pieces[region], minlength=count) > 0
+    cut[0] = False
+    return cut[pieces]
+
+
 def _gap_sealed(paper):
     """닫히지 않은 흰 바탕에서 테두리 선의 가는 틈으로 새어 나간 바깥쪽을 떼어 낸 흰 바탕. 그래도 닫히지 않으면 None.
 
@@ -842,7 +862,10 @@ def _gap_sealed(paper):
         hull = (hull > 0) & ~outside
         if not _paper_closed(hull):
             continue
-        return paper._replace(interior=interior, hull=hull)
+        # 틈이 넓으면 나란한 글자가 선처럼 바탕을 막아 글자가 윤곽에 잘린다. 그런 글자와 그 둘레를 따로 적어 둔다
+        letters = _cut_letters(paper, hull, (tx1, ty1, tx2, ty2))
+        around = cv2.dilate(letters.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
+        return paper._replace(interior=interior, hull=hull, pushed=around & (paper.light | letters) & ~hull)
     return None
 
 
@@ -1260,6 +1283,8 @@ def _bubble_paper_fill(image_rgb, full_page_mask, paper, spill=False, absorbed=N
             and np.count_nonzero(paper.text & ~hull) > _PAPER_TEXT_OUT * np.count_nonzero(paper.text):
         closed = False
     if closed and np.count_nonzero(hull & mask) >= _PAPER_COVERED * np.count_nonzero(hull):
+        if paper.pushed is not None:
+            hull = hull | paper.pushed
         beyond = ~hull & ~neighbours  # 테두리와 그 밖은 선에 닿은 글자만 지운다
         letters, thick = _letters_on_outline(paper, font_size), _thick_strokes_on_outline(paper, font_size)
         mask_crop[beyond if letters is None else beyond & ~letters] = 0
