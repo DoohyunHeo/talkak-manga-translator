@@ -17,7 +17,7 @@ import cv2
 import numpy as np
 
 from src import config, phrase_rules
-from src.freeform_frame import Frame, find_frame, leaning_slat, source_strip
+from src.freeform_frame import Frame, find_frame, narrow_slat, source_strip
 from src.text_fitting import (
     FitRequest,
     count_attached_breaks,
@@ -70,7 +70,7 @@ _SOURCE_MAX_SHARED = 0.05
 # 가로로 맞춰 원래 단 안에서 놓을 자리를 찾고(_settle_block), 그 가로 계획이 안 될 때만 한 단 세로로 쓴다(_upright_column).
 # 여러 줄이 되거나 원래 상자 밖으로 퍼지는 것만으로는 세로로 바꾸지 않는다
 _COLUMN_ASPECT = 1.5
-# 기울여 세운 좁은 판의 글은 가로로 쓰면 판 밖으로 나간다 — 세로가 가로 크기의 이 배 이상이면 세로로 쓴다
+# 좁은 판의 글은 가로로 쓰면 판 밖으로 나간다 — 세로가 가로 크기의 이 배 이상이면 세로로 쓴다
 _SLAT_MIN_RATIO = 0.6
 # 높이가 폭의 _STRIP_ASPECT배 이상인 한 단(폭이 글자 크기의 _STRIP_COLUMN_EM배 미만 — 두 단은 글자 둘과 사이 틈이 든다)이 쪽의
 # 옆 끝까지 글자 크기의 _STRIP_EDGE_EM배 안에 놓이면 쪽 끝의 긴 띠다 — 가로로 놓을 자리가 없는 글로 본다
@@ -1416,13 +1416,13 @@ def _settle_block(element, plan, page_gray, occupied, neighbors, bubbles, img_si
 
 
 def _slat_column(element, geometry, plan, font_path, style, gray, yield_ratio=_SLAT_MIN_RATIO):
-    """기울여 세운 좁은 판의 세로 한 줄을 가로로 놓아 판 밖으로 나갈 때 쓸 한 단 세로 (_upright_column 값) — 아니면 None."""
+    """좁은 판의 세로 한 줄을 가로로 놓아 판 밖으로 나갈 때 쓸 한 단 세로 (_upright_column 값) — 아니면 None."""
     if gray is None or geometry.frame or element.line_box or element.look_chosen or element.keeps_breaks:
         return None
     if sum(ch.isalnum() for ch in element.translated_text or "") < 2:
         return None  # 한 글자는 세워도 부호만 아래로 떨어진다
     angle = element.angle if element.source_angle is None else element.source_angle
-    slat = leaning_slat(gray, element.text_box, element.font_size, angle)
+    slat = narrow_slat(gray, element.text_box, element.font_size, angle)
     if slat is None or measure_text(plan.text, font_path, plan.font_size, style)[0] <= slat[0]:
         return None
     return _upright_column(element, replace(geometry, column_span=None), plan, font_path, style, yield_ratio, slat)

@@ -243,14 +243,17 @@ _SLAT_REACH = 0.5      # 글 양옆에서 판의 테두리를 찾는 거리 ÷ �
 _SLAT_INSET = 0.15     # 글 상자가 테두리를 품은 만큼 안쪽부터 찾는다 (글 폭에 대한 비율)
 _SLAT_DARK = 110       # 이보다 어두운 곳이 테두리다
 _SLAT_SHARE = 0.8      # 테두리가 글 높이의 이 비율 이상 이어져야 한다
+_SLAT_GROUND = 0.5     # 곧게 선 글의 바탕이 이 비율 넘게 어두우면 테두리를 가릴 수 없다고 본다
 
 
-def leaning_slat(gray, box, size, angle):
-    """기울여 세운 좁은 판에 세로 한 줄로 적은 글이 쓸 수 있는 (폭, 높이) — 바로 세워 잰다. 양옆 가까이에 글과 나란한 테두리가
-    둘 다 없으면 None. 판 바탕의 무늬는 가리지 않는다."""
+def narrow_slat(gray, box, size, angle):
+    """좁은 판에 세로 한 줄로 적은 글이 쓸 수 있는 (폭, 높이) — 기울여 세운 판은 바로 세워 잰다. 양옆 가까이에 글과 나란한
+    테두리가 둘 다 없으면 None. 판 바탕의 무늬는 가리지 않고, 위아래가 트인 판도 찾는다."""
     x, y, r, b = map(float, box[:4])
-    if not 2 < abs(angle) <= 40 or not size:
+    if abs(angle) > 40 or not size:
         return None
+    if abs(angle) <= 2:
+        angle = 0.0  # 글자 획에서 잰 각도의 오차 — 판은 바로 서 있다
     w, h, lean = r-x, b-y, math.radians(abs(angle))
     c, s = math.cos(lean), math.sin(lean)
     width, height = (w*c - h*s) / (c*c - s*s), (h*c - w*s) / (c*c - s*s)
@@ -262,6 +265,8 @@ def leaning_slat(gray, box, size, angle):
     turn = cv2.getRotationMatrix2D(center, -angle, 1)
     turn[:, 2] += np.array([cols, rows])/2 - center
     dark = (cv2.warpAffine(gray, turn, (cols, rows), borderValue=255) < _SLAT_DARK).astype(np.uint8)
+    if not angle and dark[:, reach + inset:cols - reach - inset].mean() > _SLAT_GROUND:
+        return None
     lines = cv2.dilate(dark, np.ones((1, 5), np.uint8)).mean(axis=0) >= _SLAT_SHARE
     left, right = np.flatnonzero(lines[:reach+inset]), np.flatnonzero(lines[cols-reach-inset:])
     if not len(left) or not len(right):
