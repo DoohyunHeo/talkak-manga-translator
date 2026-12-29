@@ -309,6 +309,24 @@ def _same_box(text, other):
     return shared > 0 and shared >= SAME_BOX_OVERLAP * (_area(a) + _area(b) - shared)
 
 
+def carry_free_scores(page_texts, free_texts):
+    """같은 자리를 말풍선 밖 글자로도 잡았고 그쪽 탐지 점수가 더 높으면, 말풍선 안 글자 블록이 그 점수와 점수로 매긴 표시
+    (미덥지 않은 판독·흐린 한 글자)를 물려받는다.
+
+    두 분류로 잡은 글자는 말풍선 안 쪽만 남긴다 (drop_duplicate_free_texts). 남긴 쪽이 문턱을 겨우 넘은 상자여도 다른 분류로는
+    글자라고 확신한 것이라, 낮은 점수를 그대로 두면 말풍선을 찾지 못해 말풍선 밖으로 나온 짧은 글이 그림 조각으로 버려진다.
+    """
+    for text in page_texts:
+        if text.detection_score is None:
+            continue
+        surer = [free for free in free_texts if (free.detection_score or 0.0) > text.detection_score
+                 and (_reads_again(free, text) or _same_box(free, text))]
+        if surer:
+            best = max(surer, key=lambda free: free.detection_score)
+            text.detection_score = best.detection_score
+            text.unsure_reading, text.faint_kana = best.unsure_reading, best.faint_kana
+
+
 def drop_duplicate_free_texts(page_texts, free_texts):
     """말풍선 안 글자, 또는 앞서 남긴 말풍선 밖 글자와 같은 자리·같은 판독의 말풍선 밖 글자를 버린다 (먼저 것을 남긴다).
 
@@ -360,6 +378,7 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
         page_texts = drop_repeated_texts(page_texts)
         page_texts = drop_outvoted_texts(page_texts, free_texts, page_bubbles, batch_images_rgb[page_idx])
         page_texts, free_texts = drop_partial_rereads(page_texts, free_texts)
+        carry_free_scores(page_texts, free_texts)
         dual = {id(t) for t in page_texts if short_reading(t.original_text)
                 and any(_reads_again(f, t) for f in free_texts)}
         free_texts = drop_duplicate_free_texts(page_texts, free_texts)
