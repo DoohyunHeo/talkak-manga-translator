@@ -73,7 +73,7 @@ _SHAPE_TO_FONT_KEY = {"standard": "standard", "mincho": "narration", "handwritin
 # 확신하는 조각의 1위 확률이 몰리는 자리는 모델마다 다르고(지금 모델은 보통체 조각의 가운데 값이 0.99), 분류마다도 다르다 —
 # 모델 파일을 바꾸면 아래 문턱도 그 모델의 확률에 맞춰 다시 잡는다.
 # 가는명조 확률이 이 값 미만이면 보통체로 바꾼다.
-MINCHO_MIN_PROB = 0.87
+MINCHO_MIN_PROB = 0.7
 # 손글씨 확률이 이 값 미만이면 보통체로 바꾸고 굵기 판정도 적용한다 (어두운 바탕의 흰 글자를 뒤집어 넣은 조각도 같다).
 # 손글씨나 붓글씨가 1위면 둘의 확률을 더해 견준다 (_drawn_share).
 HANDWRITING_MIN_PROB = 0.6
