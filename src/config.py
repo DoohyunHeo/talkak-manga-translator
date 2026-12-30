@@ -54,6 +54,7 @@ USER_SETTINGS = {
     "POLISH_TRANSLATION",    # 번역한 티가 나는 대사를 한 번 더 다듬기
     "TRANSLATE_SFX",         # 효과음·의태어도 번역하기
     "SLANT_EXCLAMATIONS",    # 외침(느낌표 대사)은 기울여 쓰기
+    "PAIR_SIZE_MODE",        # 맞닿은 말풍선의 글자 크기 맞추기 방식: 작은 쪽·큰 쪽·보정 안 함
     "ARTWORK_FILTER",        # 그림을 글자로 잡은 상자 거르기 세기
     "TRANSLATION_GUIDE",     # 번역 지침(문체·말투·표기) — 빈 값이면 기본 지침(prompt.txt)
 }
@@ -70,6 +71,8 @@ FREEFORM_RIM_SCALE_MAX = 2.0
 # 더 작아져야 하면 자리를 넓힌다, widen: 원문 크기로 들어갈 때까지 자리를 먼저 넓힌다. 자리는 원래 상자 폭의
 # FREEFORM_WIDEN_MAX배까지, 칸 테두리 안에서만 넓히고, 넓혀도 안 들어가면 글자를 더 줄인다 (text_layout.FreeformFit)
 FREEFORM_FIT_MODES = ("shrink", "widen")
+# 맞닿은 말풍선의 글자 크기 맞추기 방식 — small: 작은 쪽에 맞춤(기본), large: 큰 쪽에 맞춤, none: 보정 안 함
+PAIR_SIZE_MODES = ("small", "large", "none")
 FREEFORM_SHRINK_RANGE = (50, 100)
 FREEFORM_WIDEN_RANGE = (1.0, 3.0)
 # 평범한·굵은 대사 장평(%)으로 고를 수 있는 범위
@@ -274,6 +277,9 @@ class PipelineConfig:
     # 굵게 쓰는 글씨체(중간 굵기 대사·굵은 대사·굵은 꾸밈 글꼴)의 뾰족한 말풍선 느낌표 대사를 가로쓰기일 때 기울여 쓴다
     # (bubble_jobs._slanted_bubbles). 기본은 끔.
     SLANT_EXCLAMATIONS: bool = False
+    # 맞닿은 말풍선의 글자 크기 맞추기 방식 (PAIR_SIZE_MODES: "small"=작은 쪽에 맞춤(기본), "large"=큰 쪽에 맞춤,
+    # "none"=보정 안 함) — page_drawer.py · drawn_cap.cap_bubbles.
+    PAIR_SIZE_MODE: str = "small"
     MIN_ROTATION_ANGLE: int = 2
 
     # ── 원문 크기 따라가기 ──
@@ -364,6 +370,8 @@ class PipelineConfig:
         self.FREEFORM_RIM_SCALE = round(min(max(rim, 0.0), FREEFORM_RIM_SCALE_MAX), 2)
         if self.FREEFORM_FIT_MODE not in FREEFORM_FIT_MODES:
             self.FREEFORM_FIT_MODE = PipelineConfig.FREEFORM_FIT_MODE
+        if self.PAIR_SIZE_MODE not in PAIR_SIZE_MODES:
+            self.PAIR_SIZE_MODE = PipelineConfig.PAIR_SIZE_MODE
         shrink = _number(self.FREEFORM_SHRINK_MIN, int, PipelineConfig.FREEFORM_SHRINK_MIN)
         self.FREEFORM_SHRINK_MIN = min(max(shrink, FREEFORM_SHRINK_RANGE[0]), FREEFORM_SHRINK_RANGE[1])
         widen = _number(self.FREEFORM_WIDEN_MAX, float, PipelineConfig.FREEFORM_WIDEN_MAX)

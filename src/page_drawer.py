@@ -1278,7 +1278,8 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     grow_emphasis(bubble_jobs, dialogue_px, skip=screen_bubbles)
     grow_emphasis_at_seams(page_data, page_gray, bubble_jobs, dialogue_px, skip=screen_bubbles)
     apply_dialogue_consistency(bubble_jobs, img_size, report)
-    attached_groups = unify_attached_sizes(page_data, bubble_jobs, img_size, joined)
+    attached_groups = ([] if config.PAIR_SIZE_MODE == "none"
+                       else unify_attached_sizes(page_data, bubble_jobs, img_size, joined))
     # 말풍선을 합성하기 전까지만 같은 회색조 그림을 쓴다. 합성 뒤의 _draw_freeform_texts는 다시 변환한다.
     # 한 줄에서 갈라 낸 조각은 줄 단위로 크기와 자리를 정한다 — 묶음 크기 맞추기에는 그 크기로 견주고, 묶음이 더 줄였으면
     # 그 크기로 다시 놓는다

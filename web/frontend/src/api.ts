@@ -203,6 +203,8 @@ export type Settings = {
   polish_translation?: boolean // 묶음마다 번역을 한 번 더 읽혀 번역한 티가 나는 대사 다듬기 (기본 끔, config.POLISH_TRANSLATION)
   translate_sfx?: boolean // 효과음·의태어도 번역하고 지워 쓰기 (기본 끔)
   slant_exclamations: boolean // 뾰족한 말풍선의 굵은 느낌표 대사를 가로쓰기일 때 글자마다 기울여 쓰기 (기본 끔, config.SLANT_EXCLAMATIONS)
+  // 맞닿은 말풍선의 글자 크기 맞추기 방식: small(작은 쪽·기본) · large(큰 쪽) · none(보정 안 함)
+  pair_size_mode?: { value: string; default: string; choices: Choice[] }
   // 그림 선·낙서를 글자로 잡은 상자 거르기 세기 — 저장할 때는 artwork_filter에 choices의 id (config.ARTWORK_FILTER)
   artwork_filter?: { value: string; default: string; choices: Choice[] }
   // 번역 지침(문체·말투·표기): value = 지금 쓰는 지침, default = 기본 지침, custom = 고친 지침을 쓰는지, max = 최대 글자 수.

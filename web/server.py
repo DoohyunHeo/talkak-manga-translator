@@ -67,6 +67,7 @@ SETTING_FIELDS = {
     "polish_translation": "POLISH_TRANSLATION",
     "translate_sfx": "TRANSLATE_SFX",
     "slant_exclamations": "SLANT_EXCLAMATIONS",
+    "pair_size_mode": "PAIR_SIZE_MODE",
     "artwork_filter": "ARTWORK_FILTER",
     "translation_guide": "TRANSLATION_GUIDE",
 }
@@ -94,6 +95,8 @@ ARTWORK_FILTER_LABELS = {"off": "끔", "weak": "약하게", "normal": "보통", 
 BATCH_SCALE_LABELS = {100: "기본", 75: "기본의 3/4", 50: "기본의 절반", 25: "기본의 1/4"}
 # 말풍선 밖 글이 자리보다 길 때 먼저 할 일의 화면 이름 (config.FREEFORM_FIT_MODES)
 FREEFORM_FIT_LABELS = {"shrink": "글자 줄이기", "widen": "자리 넓히기"}
+# 맞닿은 말풍선 글자 크기 맞추기 방식의 화면 이름 (config.PAIR_SIZE_MODES)
+PAIR_SIZE_LABELS = {"small": "작은 쪽에 맞춤 (기본)", "large": "큰 쪽에 맞춤", "none": "보정 안 함 (말풍선마다 따로)"}
 
 def _trim_thumbnails():
     """화면용으로 줄여 둔 그림이 THUMB_LIMIT를 넘으면 먼저 만든 것부터 지운다 — 지운 그림은 그 쪽을 다시 볼 때 새로 만들어진다."""
@@ -324,6 +327,8 @@ def _settings():
         # 효과음·의태어도 번역하는지 — 다음 번역부터 따른다 (이미 번역한 책은 처음부터 다시 번역해야 바뀐다)
         "translate_sfx": bool(c.TRANSLATE_SFX),
         "slant_exclamations": bool(c.SLANT_EXCLAMATIONS),
+        "pair_size_mode": {"value": c.PAIR_SIZE_MODE, "default": config.PipelineConfig.PAIR_SIZE_MODE,
+                           "choices": [{"id": k, "label": v} for k, v in PAIR_SIZE_LABELS.items()]},
         # 그림을 글자로 잡은 상자 거르기 세기 (id는 config.ARTWORK_FILTER_LEVELS의 키) — 다음 번역부터 따른다
         "artwork_filter": {"value": c.ARTWORK_FILTER, "default": config.PipelineConfig.ARTWORK_FILTER,
                            "choices": [{"id": k, "label": v} for k, v in ARTWORK_FILTER_LABELS.items()]},
@@ -465,6 +470,10 @@ def _apply_settings(c, body: dict):
         if body["artwork_filter"] not in config.ARTWORK_FILTER_LEVELS:
             _error(400, "그림 거르기 세기 값이 올바르지 않습니다.")
         c.ARTWORK_FILTER = body["artwork_filter"]
+    if "pair_size_mode" in body:
+        if body["pair_size_mode"] not in config.PAIR_SIZE_MODES:
+            _error(400, "맞닿은 말풍선 크기 맞추기 값이 올바르지 않습니다.")
+        c.PAIR_SIZE_MODE = body["pair_size_mode"]
     if "translation_guide" in body:  # 비우거나 기본 지침과 같으면 기본 지침을 쓴다 (기본 지침이 바뀌어도 따라간다)
         if not isinstance(body["translation_guide"], str):
             _error(400, "번역 지침 값이 올바르지 않습니다.")

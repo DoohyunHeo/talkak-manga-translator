@@ -9,12 +9,17 @@ from src.job_finalize import finalize_job
 from src.text_layout import largest_fitting_size, rewrap_horizontal_at_size
 
 
-def _limit(page, job, rendered):
-    """(판정 크기, 상한) — 그린 크기가 상한을 넘을 때만. 크기를 정한 글과 판정보다 작게 그린 글은 None."""
+def _judged(page, job):
+    """(원래 글, 판정 크기)"""
     item = (page.speech_bubbles[job.index].text_element if job.kind == "bubble"
             else page.freeform_texts[job.index])
     source = page.copied_from.get(id(item), item)
-    judged = source.judged_size if source.judged_size is not None else float(source.font_size or 0)
+    return source, source.judged_size if source.judged_size is not None else float(source.font_size or 0)
+
+
+def _limit(page, job, rendered):
+    """(판정 크기, 상한) — 그린 크기가 상한을 넘을 때만. 크기를 정한 글과 판정보다 작게 그린 글은 None."""
+    source, judged = _judged(page, job)
     drawn = rendered.plan.font_size
     if job.fixed_size or source.size_choice is not None or judged <= 0 or drawn < judged:
         return None
@@ -153,17 +158,28 @@ def _try_larger(job, finalized, k, gain, img_size, row):
 
 def cap_bubbles(jobs, finalized, groups, img_size, report):
     """말풍선 글을 상한 안으로 줄인다. 같은 크기로 맞춘 무리(groups)는 모두의 판정 크기를 지킬 수 있으면 함께 줄이고,
-    끝에 무리의 크기를 다시 맞춘 뒤, 그 크기로 방향을 다시 견준다 (settle_uprights)."""
+    끝에 무리의 크기를 다시 맞춘 뒤, 그 크기로 방향을 다시 견준다 (settle_uprights).
+
+    무리는 원문에서 같은 크기로 쓴 글이다. 짧은 글은 판정 크기가 작게 재지기 쉬워, 제 상한까지만 그리면 다시 맞출 때 짝까지
+    짝의 판정 크기보다 작아진다. config.PAIR_SIZE_MODE가 "large"면 함께 줄일 수 없을 때, 같은 크기로 맞춘 글의 상한을
+    그 글들의 가장 큰 판정 크기까지 올린다."""
     limits = {j.index: _limit(report.page, j, r) for j, r in zip(jobs, finalized)}
     preferred = {}
     sizes = {j.index: r.plan.font_size for j, r in zip(jobs, finalized)}
+    judged = ({j.index: int(_judged(report.page, j)[1]) for j in jobs if not j.fixed_size}
+              if config.PAIR_SIZE_MODE == "large" else {})
     for group in groups:
         for size in {sizes[i] for i in group}:
             members = [i for i in group if sizes[i] == size and limits[i]]
-            if len(members) < 2:
+            if not members:
                 continue
             common = min(limits[i][1] for i in members)
-            if common >= max(limits[i][0] for i in members):
+            level = max(judged.get(i, 0) for i in group if sizes[i] == size)
+            if common < level:
+                for i in members:
+                    if limits[i][1] < level:
+                        limits[i] = (limits[i][0], level) if size > level else None
+            elif len(members) > 1 and common >= max(limits[i][0] for i in members):
                 preferred.update(dict.fromkeys(members, common))
     for k, job in enumerate(jobs):
         if limits[job.index]:

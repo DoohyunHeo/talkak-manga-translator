@@ -291,6 +291,81 @@ function useSliderSetting(key: string, save: Save) {
   return { draft, change, reset, choose }
 }
 
+/** 맞닿은 말풍선 크기 예시 — 원문에서 크기가 다르게 판정된 두 말풍선이 고른 방식(작은 쪽·큰 쪽·보정 안 함)에 따라 어떻게 달라지는지 나란히 보인다. */
+function PairSizePreview({ file, mode }: { file: string; mode: string }) {
+  const unreadable = useFontFace(file)
+  const fontFamilyValue = file && !unreadable ? `'${fontFamily(file)}', var(--font)` : undefined
+  const smallSize = 12
+  const largeSize = 16.5
+  const leftSize = mode === 'large' ? largeSize : smallSize
+  const rightSize = mode === 'small' ? smallSize : largeSize
+  const rightStep = rightSize > 14 ? 20 : 15
+  const accent = '#1b8fe0'
+  const leftAccent = mode === 'small'
+  const rightAccent = mode === 'large'
+  const outLabel =
+    mode === 'large' ? '번역 · 큰 쪽에 맞춤' : mode === 'none' ? '번역 · 보정 안 함 (각각 따로)' : '번역 · 작은 쪽에 맞춤 (기본)'
+  return (
+    <div className="pair-sample" aria-hidden="true">
+      <div className="pair-card">
+        <span className="pair-cap">원문 판정 크기</span>
+        <svg className="pair-svg" viewBox="0 0 228 96" width="228" height="96">
+          <g fill="none" strokeWidth="4">
+            <ellipse cx="52" cy="56" rx="40" ry="26" stroke={leftAccent ? accent : '#111'} />
+            <ellipse cx="150" cy="46" rx="68" ry="38" stroke={rightAccent ? accent : '#111'} />
+          </g>
+          <g fill="#fff">
+            <ellipse cx="52" cy="56" rx="40" ry="26" />
+            <ellipse cx="150" cy="46" rx="68" ry="38" />
+          </g>
+          <text x="48" y="56" textAnchor="middle" dominantBaseline="central" fill={leftAccent ? accent : '#111'} style={{ fontSize: `${smallSize}px` }}>
+            うん…
+          </text>
+          <text x="152" y="36" textAnchor="middle" dominantBaseline="central" fill={rightAccent ? accent : '#111'} style={{ fontSize: `${largeSize}px` }}>
+            今日は少し
+            <tspan x="152" dy="20">肌寒いね。</tspan>
+          </text>
+        </svg>
+      </div>
+      <span className="pair-arrow">→</span>
+      <div className="pair-card">
+        <span className="pair-cap">{outLabel}</span>
+        <svg className="pair-svg" viewBox="0 0 228 96" width="228" height="96">
+          <g stroke="#111" strokeWidth="4" fill="none">
+            <ellipse cx="52" cy="56" rx="40" ry="26" />
+            <ellipse cx="150" cy="46" rx="68" ry="38" />
+          </g>
+          <g fill="#fff">
+            <ellipse cx="52" cy="56" rx="40" ry="26" />
+            <ellipse cx="150" cy="46" rx="68" ry="38" />
+          </g>
+          <text
+            x="48"
+            y="56"
+            textAnchor="middle"
+            dominantBaseline="central"
+            fill="#111"
+            style={{ fontFamily: fontFamilyValue, fontSize: `${leftSize}px` }}
+          >
+            응…
+          </text>
+          <text
+            x="152"
+            y={46 - rightStep / 2}
+            textAnchor="middle"
+            dominantBaseline="central"
+            fill="#111"
+            style={{ fontFamily: fontFamilyValue, fontSize: `${rightSize}px` }}
+          >
+            오늘 날씨가
+            <tspan x="152" dy={rightStep}>꽤 쌀쌀하네.</tspan>
+          </text>
+        </svg>
+      </div>
+    </div>
+  )
+}
+
 /** 말풍선 밖 글자 테두리 예시 — 스크린톤 위 검은 글자의 흰 테두리, 먹칠과 톤에 걸친 흰 글자의 검은 테두리.
  *  테두리는 글자 크기의 약 7%(식자의 기본 두께)에 배율을 곱해 그린다. */
 function RimPreview({ file, value }: { file: string; value: number }) {
@@ -1534,6 +1609,33 @@ export function SettingsScreen({ area }: { area: string }) {
                 <span />
               </button>
             </div>
+            {settings.pair_size_mode && (
+              <>
+                <div className="divider" />
+                <div className="setting-row fit">
+                  <div className="text">
+                    <b id="pair-size-label">맞닿은 말풍선 크기 맞추기</b>
+                    <span><Prose>서로 붙은 말풍선의 원문 크기가 다르게 판정되었을 때 크기를 맞추는 방식입니다. ‘작은 쪽에 맞춤’은 원문 여백을 살려 작은 쪽에 맞추고, ‘큰 쪽에 맞춤’은 큰 쪽에 맞춰 글자가 커집니다. ‘보정 안 함’은 말풍선마다 각자 원래 크기로 씁니다. 이미 번역한 책은 ‘글자만 다시 쓰기’를 해야 바뀝니다.</Prose></span>
+                    <div className="fit-mode">
+                      <label htmlFor="pair-size-mode">맞추기 방식</label>
+                      <select
+                        id="pair-size-mode"
+                        name="pair-size-mode"
+                        className="select"
+                        aria-labelledby="pair-size-label"
+                        value={settings.pair_size_mode.value}
+                        onChange={(e) => save({ pair_size_mode: e.target.value })}
+                      >
+                        {settings.pair_size_mode.choices.map((c) => (
+                          <option key={c.id} value={c.id}>{c.label}</option>
+                        ))}
+                      </select>
+                    </div>
+                    <PairSizePreview file={fontOf('standard')} mode={settings.pair_size_mode.value} />
+                  </div>
+                </div>
+              </>
+            )}
             {settings.freeform_rim && (
               <>
                 <div className="divider" />
