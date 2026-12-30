@@ -15,8 +15,11 @@ class TranslationStatus(StrEnum):
 
 
 # 번역 고치기에서 정하는 글자 모양 — 번역문과 줄 나누기는 빼고
-LOOK_CHOICES = ("font_choice", "size_choice", "style_choice", "slant_choice", "angle_choice", "weight_choice", "offset_choice")
+LOOK_CHOICES = ("font_choice", "size_choice", "style_choice", "slant_choice", "angle_choice", "weight_choice", "offset_choice",
+                "direction_choice", "width_choice", "color_choice", "rim_choice")
 
+HORIZONTAL, VERTICAL = "horizontal", "vertical"  # direction_choice의 값
+NO_RIM = "none"  # rim_choice의 값 — 테두리를 두르지 않는다
 AUTO_WEIGHT = "auto"  # weight_choice의 값 — 글씨체만 대사로 정하고(style_choice는 standard) 굵기는 원문 굵기를 따른다
 
 
@@ -54,6 +57,12 @@ class TextElement:
     weight_choice: Optional[str] = None
     # 번역 고치기에서 사용자가 글을 옮긴 만큼(쪽 화소, 가로·세로) — 식자가 정한 자리에서 그만큼 옮겨 그린다
     offset_choice: Optional[List[int]] = None
+    # 번역 고치기에서 사용자가 정한 쓰는 방향(HORIZONTAL·VERTICAL)과 가로로 쓸 때의 글 상자 폭(쪽 화소) — 비면 식자가 정한다
+    direction_choice: Optional[str] = None
+    width_choice: Optional[int] = None
+    # 번역 고치기에서 사용자가 정한 글자색과 테두리색("#rrggbb", 테두리는 NO_RIM이면 없앤다) — 비면 원문 글자 모양을 따른다
+    color_choice: Optional[str] = None
+    rim_choice: Optional[str] = None
     # 사용자가 번역문을 고치기 전의 자동 번역문 — 고친 적이 없으면 None, 번역이 없던 글에 번역을 적었으면 빈 글
     auto_text: Optional[str] = None
     detection_score: Optional[float] = None                # 글자 탐지 점수 — 합친 대사는 가장 높은 점수
@@ -124,6 +133,11 @@ class TextElement:
     def look_chosen(self) -> bool:
         """번역 고치기에서 글자 모양을 하나라도 정한 글인가."""
         return any(getattr(self, name) is not None for name in LOOK_CHOICES)
+
+    @property
+    def layout_chosen(self) -> bool:
+        """번역 고치기에서 쓰는 방향이나 글 상자 폭을 정한 글인가."""
+        return self.direction_choice is not None or self.width_choice is not None
 
     @property
     def user_edited(self) -> bool:

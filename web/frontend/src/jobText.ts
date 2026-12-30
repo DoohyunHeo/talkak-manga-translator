@@ -1,4 +1,4 @@
-import type { Job } from './api'
+import { isPageMode, type Job } from './api'
 import { formatDuration } from './hooks'
 
 /** 멈추기를 누른 뒤 무엇을 마치고 멈추는지 — 단계마다 다르다. */
@@ -8,6 +8,7 @@ export function stoppingLine(job: Job): string {
       ? '쓰던 쪽과 이미 요청한 번역까지 마친 뒤 멈춥니다. 끝낸 쪽은 저장됩니다.'
       : '쓰던 쪽까지 마친 뒤 멈춥니다. 끝낸 쪽은 저장됩니다.'
   if (job.mode === 'rebreak') return '이미 보낸 요청의 응답까지 받은 뒤 멈춥니다. 받은 응답은 저장됩니다.'
+  if (isPageMode(job.mode)) return '이미 보낸 요청의 응답까지 받은 뒤 멈춥니다. 전의 번역은 그대로 남습니다.'
   if (job.stage === 'reading' || job.stage === 'translating')
     return '읽던 묶음과 이미 요청한 번역까지 마친 뒤 멈춥니다. 읽은 쪽은 저장되므로 이어서 번역할 때 다시 읽지 않습니다.'
   return '곧 멈춥니다.'
@@ -48,10 +49,12 @@ function jobStateLine(job: Job): string {
     }
   }
   if (job.status === 'done') {
+    if (isPageMode(job.mode)) return `고른 ${job.pages.length}쪽을 다시 번역했습니다`
     if (job.pages.length) return `고친 ${job.pages.length}쪽을 다시 썼습니다`
     if (job.mode === 'rebreak') return '줄바꿈을 다듬어 다시 썼습니다'
     return job.mode === 'retypeset' ? '글자를 다시 썼습니다' : '번역을 모두 끝냈습니다'
   }
+  if (job.status === 'stopped' && isPageMode(job.mode)) return '쪽을 다시 번역하다가 멈췄습니다'
   if (job.status === 'stopped')
     return job.mode === 'rebreak'
       ? '멈췄습니다. 책 화면의 메뉴에서 줄바꿈 다듬기를 다시 할 수 있습니다'
@@ -77,7 +80,8 @@ export function jobShort(job: Job): string {
       }
     }
   }
-  if (job.status === 'done') return job.pages.length ? `고친 ${job.pages.length}쪽을 다시 씀` : '완료했습니다'
+  if (job.status === 'done')
+    return isPageMode(job.mode) ? `${job.pages.length}쪽을 다시 번역함` : job.pages.length ? `고친 ${job.pages.length}쪽을 다시 씀` : '완료했습니다'
   if (job.status === 'incomplete') return '남은 쪽이 있습니다'
   return job.status === 'stopped' ? '멈췄습니다' : '멈췄습니다 — 이유 보기'
 }

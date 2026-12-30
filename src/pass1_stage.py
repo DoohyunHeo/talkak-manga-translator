@@ -8,7 +8,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor
 from concurrent.futures import wait as futures_wait
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence
 
 import cv2
 
@@ -17,6 +17,7 @@ from src.data_models import PageData, TranslationStatus
 from src.glossary import read_dictionary, unify_honorifics
 from src.kana_hangul import hangul_for_kana
 from src.progress import EventLevel, PipelinePhase, ProgressCallback, ProgressEvent, StageClock, noop_callback
+from src.text_filters import spoken_words
 from src.utils import read_image_bgr
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,7 @@ class Pass1Stage:
         self._pool_close_attempted = False
         self._jobs: List[_TranslationJob] = []
         self._page_numbers = {}
+        self._reference_pages: List[PageData] = []  # 쪽 몇 장만 다시 번역할 때 요청에 참고로 실을 앞뒤 쪽 (translate_pages)
         self._check = None  # 뒤에서 도는 의심 대사 확인 (start_check가 돌려준 것) — finish_check가 채운다
         self._check_started = 0.0
         self._manual_name_evidence = {}
@@ -70,18 +72,22 @@ class Pass1Stage:
         # 번역 답을 기다리는 동안 번역을 다 받은 쪽을 먼저 지우고 쓰는 일 (파이프라인이 넣는다) — 그 쪽 목록을 받는다
         self.typeset_translated: Optional[Callable[[List[PageData]], None]] = None
 
-    def run(self, image_paths: Sequence[str], ckpt) -> List[PageData]:
+    def _begin(self, image_paths):
         # 번역 창구는 실행(책)마다 새로 연다 — 사전은 열 때 파일에서 읽어 그동안 고친 항목도 쓴다
         self._pool = None
         self._pool_close_attempted = False
         self._jobs = []
         self._check = None
         self._manual_name_evidence = {}
-        manual_evidence = {}
+        self._reference_pages = []
         self._sent = translator.KeyedItems()  # 이번 실행에서 번역을 보낸 대사 — 다 받은 뒤 의심 대사를 다시 묻는다
         self._spoken = set()  # 이번 실행에서 읽은 말풍선 대사 속 가타카나 낱말 — 크게 외친 같은 낱말을 효과음으로 거르지 않게
         self._stats = Counter()
         self._page_numbers = {os.path.basename(path): number for number, path in enumerate(image_paths, start=1)}
+
+    def run(self, image_paths: Sequence[str], ckpt) -> List[PageData]:
+        self._begin(image_paths)
+        manual_evidence = {}
         try:
             all_page_data = self._prepare_pass1_data(image_paths, ckpt=ckpt)
             self._release_read_models()
@@ -111,6 +117,61 @@ class Pass1Stage:
             if self._check is not None:
                 self._manual_name_evidence = manual_evidence
             return all_page_data
+        except BaseException:
+            self.abort_review()
+            raise
+
+    def translate_pages(self, image_paths: Sequence[str], chosen: Dict[str, Optional[PageData]],
+                        rest: List[PageData]) -> List[PageData]:
+        """고른 쪽만 번역해 돌려준다 — 대사집에는 쓰지 않는다. 멈췄으면 빈 목록.
+
+        chosen은 {쪽 이름: 번역할 대사를 대기로 되돌린 쪽}이고, 쪽이 None이면 글 찾기부터 한다. rest는 책의 나머지 쪽의 사본이다 —
+        가까운 쪽의 번역을 요청에 참고로 싣고 호칭 꼴을 맞추는 데 쓰며, 여기에 생긴 변화는 버린다.
+        """
+        self._begin(image_paths)
+        self._spoken |= spoken_words(b for page in rest for b in page.speech_bubbles)
+        numbers = self._page_numbers
+        kept = [page for page in chosen.values() if page is not None]
+        centers = [numbers[name] for name in chosen]
+        # 책 전체를 번역할 때 한 묶음에 함께 실리는 쪽 수만큼 앞뒤를 본다
+        near = [page for page in rest + kept if page.source_page in numbers
+                and min(abs(numbers[page.source_page] - center) for center in centers) <= config.TRANSLATION_BATCH_SIZE // 2]
+        self._reference_pages = sorted(near, key=lambda page: numbers[page.source_page])
+        manual_evidence = {}
+        try:
+            for page in kept:
+                image = read_image_bgr(next(path for path in image_paths if os.path.basename(path) == page.source_page))
+                page.image_rgb = None if image is None else cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+            start = 0
+            for size in _even_batches(len(kept), config.TRANSLATION_BATCH_SIZE):
+                self._send_translation(kept[start:start + size], ckpt=None, new=False)
+                start += size
+            unread = [path for path in image_paths
+                      if (name := os.path.basename(path)) in chosen and chosen[name] is None]
+            done = list(kept)
+            if unread and not self.should_stop():
+                with self.clock.measure("모델 준비"):
+                    self._ensure_pass1_models()
+                done += self._extract_and_translate_data(unread)
+                self._release_read_models()
+            if self._jobs:
+                self._emit_waiting()
+            self._collect_translations(None, wait=True)
+            if self.should_stop():
+                self.abort_review()
+                return []
+            book = self.sort_page_data_by_input_order(rest + done, image_paths)
+            if self._pool is not None:
+                self._emit_polished()
+                self._unify_names(book, manual_evidence=manual_evidence)
+            self._start_check()
+            if self._check is None:
+                self._close_pool()
+                self._emit_summary()
+            else:
+                self._manual_name_evidence = manual_evidence
+            self.finish_check(book)
+            return [] if self.should_stop() else done
         except BaseException:
             self.abort_review()
             raise
@@ -234,7 +295,9 @@ class Pass1Stage:
         numbers = [self._page_numbers.get(page.source_page, index) for index, page in enumerate(pages, start=1)]
         # prepare_items가 요청 없이 제외로 바꾸는 항목도 있다. 기존 완료분은 저장 대상에서 뺀다.
         retry_targets = () if new else tuple(e for page in pages for e in page.text_elements() if e.needs_translation)
+        reference = translator.reference_note(self._reference_pages)
         keyed_items = translator.prepare_items(pages, numbers, self._spoken)
+        keyed_items.reference = reference
         for page in pages:
             page.image_rgb = None  # 읽는 순서를 정했으니 그림은 더 쓰지 않는다
         if not keyed_items:

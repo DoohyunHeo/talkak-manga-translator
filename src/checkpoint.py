@@ -6,9 +6,9 @@ import logging
 import os
 import shutil
 import time
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
-from src import edited_pages
+from src import edited_pages, replaced_pages
 from src.data_models import PageData, TranslationStatus
 from src.page_source import read_page
 from src.serialization import (
@@ -108,8 +108,8 @@ class CheckpointManager:
         self.meta_path = os.path.join(output_dir, META_FILENAME)
         self.json_path = os.path.join(output_dir, "translation_data.json")
         self._meta: Optional[dict] = None
-        self._input_names = set()  # 이번 실행에서 지문을 확인한 쪽
-        self._before = None  # 새로 번역하기 전의 (기록, 대사집 내용, 번역이 있는 쪽) — undo_new_run
+        self._inputs = {}  # 이번 실행에서 확인한 원고 그림의 지문 — {쪽 이름: 지문}
+        self._before = None  # 새로 번역하기 전의 (기록, {파일: 대사집과 전 대사의 내용}, 번역이 있는 쪽) — undo_new_run
         self._edited = {}  # 대사를 고쳐 이번 실행에서 다시 그릴 쪽 — {이름: 고친 때} (src/edited_pages.py)
 
     def load_or_create(self, total_images: int, restart: bool = False) -> dict:
@@ -195,7 +195,7 @@ class CheckpointManager:
             json.dump(self._meta, f, ensure_ascii=False, indent=2)
         replace_file(tmp_path, self.meta_path)  # 웹 화면이 책 상태를 읽는 순간과 겹쳐도 실패하지 않게
 
-    def sync_input_fingerprints(self, image_paths) -> Tuple[List[str], List[str]]:
+    def sync_input_fingerprints(self, image_paths, only=None) -> Tuple[List[str], List[str]]:
         """입력 파일 내용 지문을 기록하고, 내용이 달라진 페이지를 체크포인트에서 뺀다. (달라진 쪽, 새로 빠진 쪽) 이름을 돌려준다.
 
         다른 책을 같은 출력 폴더로 돌리거나 파일을 바꿔 넣으면 이름이 같아도 지문이 달라져
@@ -204,6 +204,9 @@ class CheckpointManager:
 
         전에 번역했는데 지금 폴더에 그림이 없는 쪽은 끝난 쪽에서만 빼고 번역은 대사집에 남긴다 — 그림이 돌아오면 다시
         번역하지 않고 글자만 쓴다. 저장된 쪽이 폴더에 하나도 없으면 다른 원고로 보고 CheckpointUnreadable.
+
+        only를 주면 그 쪽들만 맞춘다 — 고른 쪽만 다시 쓰거나 다시 번역하는 실행이 다른 쪽의 번역을 빼지 않게. 다른 쪽은 책 전체를
+        하는 다음 실행이 맞춘다.
         """
         saved = {page.source_page for page in self.load_pass1_data()}
         absent = saved - {os.path.basename(path) for path in image_paths}
@@ -216,8 +219,13 @@ class CheckpointManager:
         absent = sorted(absent.intersection(self._meta["pass1_completed_pages"]))  # 전에 이미 빠진 쪽은 다시 알리지 않는다
         current = {os.path.basename(path): _file_fingerprint(path) for path in image_paths}
         stored = self._meta.get("page_fingerprints") or {}
+        self._inputs = current
         changed = sorted(name for name, fingerprint in current.items()
                          if name in stored and stored[name] != fingerprint)
+        if only is not None:
+            left = set(changed).difference(only)
+            changed, absent = [name for name in changed if name in only], []
+            current = {name: fingerprint for name, fingerprint in current.items() if name not in left}
         if changed or absent:
             self._backup_translations()  # 파일을 다시 저장만 한 경우에도 번역을 되살릴 수 있게
             undone = {*changed, *absent}
@@ -234,7 +242,7 @@ class CheckpointManager:
             self._meta["pass2_complete"] = False
             logger.warning("내용이 바뀐 입력 %d페이지는 처음부터 다시 처리합니다.", len(changed))
         # 앞서 책 기준 일부를 읽지 못한 채 그린 쪽은 다시 판정한다. 번역 기록은 그대로 둔다.
-        provisional = self._meta.pop("provisional_style_pages", None)
+        provisional = self._meta.pop("provisional_style_pages", None) if only is None else None
         if isinstance(provisional, list) and provisional:
             pending = {p for p in provisional if isinstance(p, str)}
             self._meta["pass2_completed_pages"] = [
@@ -243,7 +251,6 @@ class CheckpointManager:
             self._meta["pass2_complete"] = False
         # 지금 폴더에 없는 쪽의 지문도 남긴다 — 다른 그림을 같은 이름으로 다시 넣으면 옛 번역을 쓰지 않게
         self._meta["page_fingerprints"] = {**stored, **current}
-        self._input_names = set(current)
         self._meta["input_dir"] = self.input_dir
         self._save_meta()
         return changed, absent
@@ -251,8 +258,11 @@ class CheckpointManager:
     @property
     def page_fingerprints(self):
         """이번 실행 시작 때 확인한 입력 지문 사본. 판정에서 같은 원고를 두 번 읽지 않는다."""
-        return {name: fingerprint for name, fingerprint in (self._meta.get("page_fingerprints") or {}).items()
-                if name in self._input_names}
+        return dict(self._inputs)
+
+    def input_changed(self, name: str) -> bool:
+        """이 쪽의 원고 그림이 저장된 번역을 만들 때의 그림과 다른지."""
+        return name in self._inputs and (self._meta.get("page_fingerprints") or {}).get(name) != self._inputs[name]
 
     # --- Pass 1 ---
 
@@ -261,6 +271,7 @@ class CheckpointManager:
         new_pages = [pd.source_page for pd in page_data_list]
         self._meta["pass1_completed_pages"].extend(new_pages)
         append_page_data_json(page_data_list, self.json_path)
+        replaced_pages.forget(self.output_dir, new_pages)
         self._save_meta()
         logger.info(f"체크포인트 업데이트: Pass 1 {len(self._meta['pass1_completed_pages'])}페이지 완료")
 
@@ -315,13 +326,31 @@ class CheckpointManager:
             f"체크포인트 동기화: Pass 1 {len(source_pages)}페이지, complete={complete}"
         )
 
+    def replace_pages(self, pages: List[PageData]) -> Dict[str, bool]:
+        """이 쪽들만 새 번역으로 바꾸고 {쪽 이름: 전의 번역이 남아 되돌릴 수 있는지}를 돌려준다. 다른 쪽은 지금 대사집에 있는
+        그대로 둔다. 새 그림이 나올 때까지는 전의 그림이 그 쪽의 번역본으로 남는다."""
+        with edited_pages.editing():
+            replaced = replaced_pages.put(self.output_dir, self.json_path, self.load_pass1_data(), pages)
+            self._edited = edited_pages.read(self.output_dir)
+        done = self._meta["pass1_completed_pages"]
+        done.extend(name for name in replaced if name not in done)
+        self._meta["page_fingerprints"] = {**(self._meta.get("page_fingerprints") or {}),
+                                           **{name: self._inputs[name] for name in replaced if name in self._inputs}}
+        self._save_meta()
+        logger.info("체크포인트: %d쪽의 번역을 바꿨습니다.", len(replaced))
+        return replaced
+
     def reset_for_new_run(self):
         """새 번역 실행을 위해 체크포인트 상태를 초기화합니다."""
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
             pages = load_page_data_json(self.json_path)
             if _translated(pages):
                 with open(self.json_path, "rb") as f:
-                    self._before = copy.deepcopy(self._meta), f.read(), {p.source_page for p in pages if _translated([p])}
+                    files = {self.json_path: f.read()}
+                replaced = os.path.join(self.output_dir, replaced_pages.FILENAME)
+                with contextlib.suppress(OSError), open(replaced, "rb") as f:
+                    files[replaced] = f.read()
+                self._before = copy.deepcopy(self._meta), files, {p.source_page for p in pages if _translated([p])}
         self._backup_translations()  # 기록을 비우기 전에 — 백업하지 못하면(디스크가 꽉 찼을 때 등) 아무것도 바꾸지 않고 멈춘다
         self._meta["pass1_completed_pages"] = []
         self._meta["pass1_complete"] = False
@@ -338,16 +367,17 @@ class CheckpointManager:
         before, self._before = self._before, None
         if before is None or self._meta.get("pass2_complete"):
             return False
-        meta, saved, spoken = before
+        meta, files, spoken = before
         with edited_pages.editing():
             with open(self.json_path, "rb") as f:
-                emptied = f.read() != saved  # 비우다가 멈췄으면 대사집은 그대로이고 기록만 비었다
+                emptied = f.read() != files[self.json_path]  # 비우다가 멈췄으면 대사집은 그대로이고 기록만 비었다
             if emptied:
                 if _translated(self.load_pass1_data()):
                     return False
-                with open(self.json_path + ".tmp", "wb") as f:
-                    f.write(saved)
-                replace_file(self.json_path + ".tmp", self.json_path)
+                for path, saved in files.items():
+                    with open(path + ".tmp", "wb") as f:
+                        f.write(saved)
+                    replace_file(path + ".tmp", path)
         redrawn = spoken.intersection(self._meta["pass2_completed_pages"])  # 그사이 대사 없이 새로 쓴 쪽은 다시 쓰게 한다
         self._meta = meta
         if redrawn:

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from 'react'
 import type { Work } from './api'
 
 // 창 제목 = [작업 진행] + 지금 화면 + 이름 — 다른 창을 보고 있어도 탭·작업 표시줄에서 진행이 보이게
@@ -35,13 +35,14 @@ const focusable = (root: ParentNode, selector = FOCUSABLE) =>
 /** 창(대화 상자)이 열려 있는 동안 Tab 초점을 그 안에 가두고, 닫히면 연 자리로 돌려놓는다. 창 위에 뜬 알림의 단추는
  *  창의 마지막 단추 다음에 이어 간다. */
 export function useFocusTrap(ref: RefObject<HTMLElement | null>, active = true) {
-  // 닫힐 때만 연 자리로 돌려놓는다 (안에서 확인 창이 잠시 초점을 가져가도 그대로)
-  useEffect(() => {
-    const opener = document.activeElement as HTMLElement | null
-    return () => {
+  // 닫힐 때만 연 자리로 돌려놓는다 (안에서 확인 창이 잠시 초점을 가져가도 그대로). 연 자리는 안의 단추가 초점을 받기 전에 적어 둔다
+  const [opener] = useState(() => document.activeElement as HTMLElement | null)
+  useEffect(
+    () => () => {
       if (opener && document.contains(opener)) opener.focus()
-    }
-  }, [])
+    },
+    [opener],
+  )
   useEffect(() => {
     if (!active) return
     const onKey = (e: KeyboardEvent) => {
@@ -65,6 +66,21 @@ export function useFocusTrap(ref: RefObject<HTMLElement | null>, active = true) 
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
   }, [ref, active])
+}
+
+/** 하나만 고르는 단추 묶음(role="radiogroup")에서 화살표 키로 다음·앞 단추를 고른다. 읽는 화면의 머리와 쪽 띠에서는 Tab으로 옮겨
+ * 왔을 때만 — 마우스로 누른 뒤의 화살표 키는 그대로 쪽을 넘긴다. */
+export function onRadioKey(e: ReactKeyboardEvent<HTMLElement>) {
+  const by = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key]
+  if (!by || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+  if (e.currentTarget.closest('.reader:not([data-tabbed])') && !e.currentTarget.closest('.reader-panel')) return
+  const radios = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]:not([disabled])'))
+  const at = radios.indexOf(e.target as HTMLElement)
+  if (at < 0) return
+  e.preventDefault()
+  const next = radios[(at + by + radios.length) % radios.length]
+  next.focus()
+  next.click()
 }
 
 // 화면이 저장하지 않은 것을 들고 있을 때 주소가 바뀌는 것(뒤로 가기 등)을 막는 문지기 — 가려는 주소를 받아 지나가도
@@ -119,7 +135,7 @@ export const replaceRoute = (path: string) => {
 }
 
 const CATCH_UP_TIMEOUT = 3000
-const NO_WORK: Work = { job: null, queue: [], paused: '', skipped: [], revision: 0 }
+const NO_WORK: Work = { job: null, queue: [], paused: '', skipped: [], page_results: [], revision: 0 }
 
 /** 서버가 흘려보내는 작업과 대기열 상태 (SSE). 끊기면 브라우저가 알아서 다시 잇는다.
  * receive는 다른 요청의 답으로 받은 상태를 바로 보이고, catchUp은 서버가 알려 준 번호(revision)까지 상태를 받을 때까지 기다린다. */

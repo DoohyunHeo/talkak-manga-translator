@@ -27,13 +27,16 @@ logger = logging.getLogger(__name__)
 _READING = {PipelinePhase.DETECTION, PipelinePhase.OCR, PipelinePhase.PASS1_BATCH}
 _LOG_LIMIT = 300
 # 번역하지 않는 실행 방식이 끝났을 때의 문구
-_DONE_MESSAGES = {"retypeset": "글자를 다시 썼습니다.", "rebreak": "줄바꿈을 다듬어 다시 썼습니다."}
+_DONE_MESSAGES = {"retypeset": "글자를 다시 썼습니다.", "rebreak": "줄바꿈을 다듬어 다시 썼습니다.",
+                  "retranslate": "고른 쪽을 다시 번역했습니다.", "reread": "고른 쪽을 글 찾기부터 다시 번역했습니다."}
 _NOTICE_LIMIT = 30
 # 실행 방식 — 이어서 번역, 처음부터 다시 번역, 글자만 다시 쓰기, 줄바꿈 다듬기 (pipeline.RunMode)
 RUN_MODES = ("resume", "fresh", "retypeset", "rebreak")
 # 대기열에만 있는 실행 방식 — 고친 대사가 아직 그림에 들어가지 않은 쪽만 다시 쓴다. 어느 쪽인지는 차례가 왔을 때 결과 폴더의
 # 기록에서 읽으므로(library.pages_to_redraw), 기다리는 동안 더 고친 쪽도 함께 쓴다
 EDITED = "edited"
+# 고른 쪽만 다시 번역하는 실행 방식 — 번역만 새로 받거나(retranslate) 글 찾기부터 다시 한다(reread)
+PAGE_MODES = ("retranslate", "reread")
 QUEUE_PATH = os.path.join(library.ROOT, "queue.json")
 _CODE_DIRS = {os.path.normcase(os.path.normpath(os.path.join(library.ROOT, folder))) for folder in ("", "src", "web")}
 _SKIPPED_LIMIT = 50
@@ -46,6 +49,9 @@ _NO_DRIVE = "원본이 있는 드라이브({})를 찾지 못했습니다. 드라
 _PAUSED_NOT_READY = "다음 책을 시작하지 못해 대기열을 멈췄습니다. 잠시 뒤 ‘대기열 계속하기’를 누르세요."
 # 묶음을 이만큼 잇달아 하나도 못 받으면 번역 AI가 답하지 않는 것으로 본다 — 한 묶음만 거절당한 책 때문에 멈추지 않게
 _NO_ANSWER_BATCHES = 2
+# 고른 쪽을 다시 번역하는 일이 그 쪽에서 끝나지 못한 까닭
+_NOT_RECEIVED = "새 번역을 다 받지 못해 전의 번역을 그대로 두었습니다. 잠시 뒤 다시 시도하세요."
+_NOT_DRAWN = "새 번역은 저장했지만 아직 그림에 쓰지 못했습니다. 책 화면의 ‘고친 쪽 다시 쓰기’를 누르세요."
 # 다음 책도 똑같이 실패할 오류 — 대기열을 멈춘다
 _STOPPING_ERRORS = ("translation_unavailable", "model_download", "drive_missing", "gpu_memory")
 
@@ -56,12 +62,14 @@ class NotNow(Exception):
 
 @dataclass(eq=False)
 class Waiting:
-    """대기열에서 차례를 기다리는 책 — 한 권은 한 번만 선다."""
+    """대기열에서 차례를 기다리는 책 — 책 전체 작업은 한 권에 하나만 선다."""
     book_id: str
     mode: str
+    pages: Tuple[str, ...] = ()  # 다시 번역할 쪽 (PAGE_MODES일 때만)
+    now: bool = False            # 대기열이 멈춰 있어도 할 일인지 — 방금 화면에서 시킨 쪽
 
     def record(self) -> dict:
-        return {"book_id": self.book_id, "mode": self.mode}
+        return {"book_id": self.book_id, "mode": self.mode, **({"pages": list(self.pages)} if self.pages else {})}
 
 
 class Job:
@@ -69,7 +77,7 @@ class Job:
         self.book_id = book["id"]
         self.title = book["title"]
         self.mode = mode
-        self.pages = list(pages or [])   # 고른 쪽만 다시 쓸 때 (번역 고치기)
+        self.pages = list(pages or [])   # 고른 쪽만 다시 쓰거나 다시 번역할 때
         self.started_at = time.time()
         self.finished_at: Optional[float] = None
         self.status = "running"          # running / done / incomplete / stopped / error
@@ -94,6 +102,7 @@ class Job:
         self.no_answer = False            # 마지막으로 끝난 번역 묶음의 대사를 하나도 못 받았는지
         self.refusal = ""                 # 번역 AI가 마지막으로 보낸 오류 문장
         self.kept_last = False            # 새 번역을 하나도 받지 못해 전의 번역본을 그대로 두었는지
+        self.replaced: Dict[str, bool] = {}  # 대사집을 새 번역으로 바꾼 쪽 — {쪽 이름: 전의 번역이 남아 되돌릴 수 있는지}
         self.put_back = False             # 멈추면 대기열 맨 앞에 되돌릴지 (대기열까지 모두 멈출 때)
         self.version = 0
 
@@ -129,12 +138,14 @@ def _error_place(error: Exception) -> str:
     return " ".join([type(error).__name__, *(f"{os.path.basename(frame.filename)}:{frame.lineno}" for frame in own[-1:])])
 
 
-def _mode_to_finish(job: Job) -> str:
-    """끝내지 못한 작업을 마저 할 실행 방식 — 준비를 마친 뒤에는 이미 한 데를 버리지 않게 이어서 번역으로 한다 (줄바꿈
-    다듬기는 다시 하면 이어진다)."""
+def _left_to_do(job: Job) -> Waiting:
+    """끝내지 못한 작업을 마저 할 일 — 준비를 마친 뒤에는 이미 한 데를 버리지 않게 이어서 번역으로 한다 (줄바꿈 다듬기는 다시 하면
+    이어진다). 고른 쪽의 새 번역을 저장한 뒤에는 글자만 마저 쓴다."""
     if job.pages:
-        return EDITED
-    return job.mode if job.stage == "preparing" or job.mode == "rebreak" or job.kept_last else "resume"
+        asking = job.mode in PAGE_MODES and not job.replaced
+        return Waiting(job.book_id, job.mode, tuple(job.pages)) if asking else Waiting(job.book_id, EDITED)
+    again = job.stage == "preparing" or job.mode == "rebreak" or job.kept_last
+    return Waiting(job.book_id, job.mode if again else "resume")
 
 
 class JobManager:
@@ -142,9 +153,12 @@ class JobManager:
         self._lock = threading.Lock()
         self.current: Optional[Job] = None  # 마지막 작업 — 끝난 뒤에도 화면에 결과를 보인다
         self.queue: List[Waiting] = []  # 지금 작업이 끝나면 맨 앞부터 시작한다
-        # 대기열을 멈춘 까닭 (멈추지 않았으면 빈 글) — 멈춘 동안에도 고친 쪽만 다시 쓰는 일은 한다 (번역 AI를 쓰지 않고 짧다)
+        # 대기열을 멈춘 까닭 (멈추지 않았으면 빈 글) — 멈춘 동안에도 고친 쪽만 다시 쓰는 일(번역 AI를 쓰지 않고 짧다)과 방금 시킨
+        # 쪽을 다시 번역하는 일은 한다
         self.paused = ""
         self.skipped: List[Dict] = []  # 끝내지 못하고 넘어간 책 {book_id, title, message} — 사용자가 닫을 때까지 보인다
+        # 다시 번역하게 한 쪽마다 마지막 결과 {book_id, page, revision 결과가 나온 판 번호, ok, message, kept 되돌릴 수 있는지}
+        self.page_results: List[Dict] = []
         self._queue_version = 0
         self._revision = 0  # 작업이나 대기열이 바뀔 때마다 는다 — 화면에 새 상태를 보낼지 정한다
         self._claim: Optional[Waiting] = None  # 시작하려고 책 정보를 읽고 있는 항목 — 그사이 대기열에서 빠지면 비운다
@@ -156,15 +170,15 @@ class JobManager:
 
     def snapshot_with_revision(self, after_revision: Optional[int] = None) -> Tuple[int, Optional[dict]]:
         """(지금 판 번호, 상태) — after_revision 뒤로 바뀐 것이 없으면 상태는 None. 상태는 {job 마지막 작업(없으면 None),
-        queue 기다리는 책, paused 대기열을 멈춘 까닭, skipped 넘어간 책, revision}."""
+        queue 기다리는 책, paused 대기열을 멈춘 까닭, skipped 넘어간 책, page_results 다시 번역한 쪽의 결과, revision}."""
         with self._lock:
             revision = self._revision
             if revision == after_revision:
                 return revision, None
             job = deepcopy(self.current.snapshot()) if self.current else None
-            queue, paused, skipped = self.queue.copy(), self.paused, self.skipped.copy()
-        return revision, {"job": job, "queue": self._queue_view(queue), "paused": paused, "skipped": skipped,
-                          "revision": revision}
+            queue, paused, skipped, results = self.queue.copy(), self.paused, self.skipped.copy(), self.page_results.copy()
+        return revision, {"job": job, "queue": self._queue_view(queue, bool(paused)), "paused": paused, "skipped": skipped,
+                          "page_results": results, "revision": revision}
 
     def snapshot(self) -> dict:
         return self.snapshot_with_revision()[1]
@@ -194,18 +208,20 @@ class JobManager:
     # ── 대기열 ──
 
     @staticmethod
-    def _queue_view(queue: List[Waiting]) -> List[dict]:
+    def _queue_view(queue: List[Waiting], paused: bool) -> List[dict]:
         if not queue:
             return []
         books = library.books_by_id()
         out = []
         for item in queue:
             book = books.get(item.book_id)
-            out.append({"book_id": item.book_id, "title": book["title"] if book else item.book_id, "mode": item.mode})
+            out.append({"book_id": item.book_id, "title": book["title"] if book else item.book_id, "mode": item.mode,
+                        "pages": list(item.pages),
+                        "held": paused and item.mode != EDITED and not item.now})  # 대기열을 다시 돌려야 차례가 온다
         return out
 
     def _record_locked(self) -> dict:
-        return {"running": Waiting(self._active.book_id, _mode_to_finish(self._active)).record() if self._active else None,
+        return {"running": _left_to_do(self._active).record() if self._active else None,
                 "items": [item.record() for item in self.queue], "paused": self.paused, "skipped": self.skipped.copy()}
 
     def _save(self):
@@ -235,9 +251,18 @@ class JobManager:
         items, skipped = record.get("items"), record.get("skipped")
         with self._lock:
             for item in [record.get("running"), *(items if isinstance(items, list) else [])]:
-                if (isinstance(item, dict) and isinstance(item.get("book_id"), str)
-                        and item.get("mode") in (*RUN_MODES, EDITED)):
+                if not isinstance(item, dict) or not isinstance(item.get("book_id"), str):
+                    continue
+                pages = item.get("pages")
+                pages = tuple(name for name in pages if isinstance(name, str)) if isinstance(pages, list) else ()
+                if item.get("mode") in (*RUN_MODES, EDITED):
                     self.queue.append(Waiting(item["book_id"], item["mode"]))
+                elif item.get("mode") in PAGE_MODES and pages:
+                    same = next((i for i in self.queue if (i.book_id, i.mode) == (item["book_id"], item["mode"])), None)
+                    if same:  # 돌던 쪽과 기다리던 쪽을 한 줄로
+                        same.pages = tuple(dict.fromkeys(same.pages + pages))
+                    else:
+                        self.queue.append(Waiting(item["book_id"], item["mode"], pages))
             self.skipped = [item for item in (skipped if isinstance(skipped, list) else [])
                             if isinstance(item, dict) and all(isinstance(item.get(key), str)
                                                               for key in ("book_id", "title", "message"))]
@@ -252,13 +277,18 @@ class JobManager:
         self._revision += 1
 
     def _books_wait_locked(self) -> bool:
-        """책 전체 작업이 기다리는지."""
+        """고친 쪽만 다시 쓰는 일 말고 기다리는 일이 있는지."""
         return any(item.mode != EDITED for item in self.queue)
 
     def _drop_locked(self, item: Waiting):
         self.queue.remove(item)
         if self._claim is item:
             self._claim = None
+
+    def _drop_covered_locked(self, book_id: str, mode: str):
+        """책 전체 작업이 대신하는 기다리는 일을 뺀다 — 고른 쪽을 다시 번역하는 일은 책을 처음부터 다시 번역할 때만."""
+        for item in [item for item in self.queue if item.book_id == book_id and (item.mode not in PAGE_MODES or mode == "fresh")]:
+            self._drop_locked(item)
 
     def _forget_skipped_locked(self, book_id: str):
         self.skipped = [item for item in self.skipped if item["book_id"] != book_id]
@@ -267,13 +297,22 @@ class JobManager:
         self._forget_skipped_locked(book_id)
         self.skipped = [*self.skipped, {"book_id": book_id, "title": title, "message": message}][-_SKIPPED_LIMIT:]
 
+    def _tell_pages_locked(self, book_id: str, pages, told):
+        """다시 번역하게 한 쪽들의 결과를 적는다 — told(쪽 이름)는 (끝냈는지, 안내, 되돌릴 수 있는지)."""
+        rest = [r for r in self.page_results if r["book_id"] != book_id or r["page"] not in pages]
+        for name in pages:
+            ok, message, kept = told(name)
+            rest.append({"book_id": book_id, "page": name, "revision": self._revision + 1, "ok": ok, "message": message,
+                         "kept": kept})
+        self.page_results = rest[-_SKIPPED_LIMIT:]
+
     def _put_back_locked(self, job: Job):
         """끝내지 못한 책을 대기열 맨 앞에 되돌린다."""
         if job.pages:
-            return  # 고친 쪽은 결과 폴더의 기록에 남아 있다
-        for item in [item for item in self.queue if item.book_id == job.book_id]:
-            self._drop_locked(item)
-        self.queue.insert(0, Waiting(job.book_id, _mode_to_finish(job)))
+            return  # 고친 쪽은 결과 폴더의 기록에 남아 있고, 다시 번역하던 쪽은 전의 번역이 그대로 있다
+        left = _left_to_do(job)
+        self._drop_covered_locked(job.book_id, left.mode)
+        self.queue.insert(0, left)
 
     def enqueue(self, books: List[dict], mode: str) -> int:
         """책들을 대기열에 세우고 새로 세운 권 수를 돌려준다. 지금 작업이 없으면 맨 앞부터 바로 시작한다.
@@ -284,22 +323,21 @@ class JobManager:
         책 전체 작업은 고친 쪽도 함께 다시 쓰므로 한 책이 둘 다 서지는 않는다 — 대기열이 멈춰 있어 언제 할지 모를 때만 따로
         선다."""
         with self._lock:
-            running = self._active.book_id if self._active else None
+            running = self._active.book_id if self._active and not self._active.pages else None  # 책 전체를 하는 중인 책
             added, paused = 0, self.paused
             for book in books:
                 if library.is_moving(book["id"]):
                     continue
                 waiting = [item for item in self.queue if item.book_id == book["id"]]
                 if mode == EDITED:
-                    if any(item.mode == EDITED or not self.paused for item in waiting):
+                    if any(item.mode == EDITED or (item.mode in RUN_MODES and not self.paused) for item in waiting):
                         continue
                     ahead = next((i for i, item in enumerate(self.queue) if item.mode != EDITED), len(self.queue))
                     self.queue.insert(ahead, Waiting(book["id"], mode))
                 else:
-                    if book["id"] == running or any(item.mode != EDITED for item in waiting):
+                    if book["id"] == running or any(item.mode in RUN_MODES for item in waiting):
                         continue
-                    for item in waiting:
-                        self._drop_locked(item)
+                    self._drop_covered_locked(book["id"], mode)
                     self.queue.insert(added if paused else len(self.queue), Waiting(book["id"], mode))
                     self._forget_skipped_locked(book["id"])
                 added += 1
@@ -310,10 +348,41 @@ class JobManager:
         self._start_next()
         return added
 
-    def dequeue(self, book_ids):
-        """이 책들을 대기열에서 뺀다."""
+    def enqueue_pages(self, book: dict, mode: str, names) -> Optional[int]:
+        """이 책에서 고른 쪽만 다시 번역하게 세우고 그때의 판 번호를 돌려준다 — 결과(page_results)는 이보다 큰 번호로 나온다. 책 전체
+        작업보다 앞에 서고 대기열이 멈춰 있어도 하며, 같은 책의 같은 일이 이미 기다리면 쪽을 보탠다. 지금 바로 그 일을 하고 있는
+        쪽은 두 번 하지 않는다. mode는 PAGE_MODES. 폴더를 옮기는 중이면 None."""
         with self._lock:
-            for item in [item for item in self.queue if item.book_id in book_ids]:
+            if library.is_moving(book["id"]):
+                return None
+            active = self._active
+            doing = set()
+            if active and (active.book_id, active.mode) == (book["id"], mode) and not app_state.stop_requested:
+                doing = set(active.pages).difference(page["name"] for page in active.done_pages)
+            names = [name for name in dict.fromkeys(names) if name not in doing]
+            if not names:
+                return self._revision
+            for item in [item for item in self.queue if item.book_id == book["id"] and item.mode in PAGE_MODES]:
+                rest = [name for name in item.pages if name not in names]
+                if item.mode == mode:
+                    names = rest + names
+                if item.mode == mode or not rest:
+                    self._drop_locked(item)
+                else:  # 옛 쪽 목록으로 시작하려던 참이면 새 목록으로 다시 고르게 새 항목으로 바꾼다
+                    self.queue[self.queue.index(item)] = Waiting(item.book_id, item.mode, tuple(rest), item.now)
+            ahead = next((i for i, item in enumerate(self.queue) if item.mode in RUN_MODES), len(self.queue))
+            self.queue.insert(ahead, Waiting(book["id"], mode, tuple(names), now=True))
+            self._forget_skipped_locked(book["id"])
+            self._queue_changed_locked()
+            asked = self._revision
+        self._save()
+        self._start_next()
+        return asked
+
+    def dequeue(self, book_ids, mode: str = ""):
+        """이 책들을 대기열에서 뺀다 — mode를 주면 그 방식으로 기다리는 것만."""
+        with self._lock:
+            for item in [item for item in self.queue if item.book_id in book_ids and mode in ("", item.mode)]:
                 self._drop_locked(item)
             self._queue_changed_locked()
         self._save()
@@ -326,11 +395,11 @@ class JobManager:
             self._queue_changed_locked()
         self._save()
 
-    def reorder(self, book_ids: List[str]):
-        """기다리는 책을 이 순서대로 다시 세운다 — 적지 않은 책은 있던 순서대로 뒤에 선다."""
-        place = {book_id: i for i, book_id in enumerate(book_ids)}
+    def reorder(self, order: List[Tuple[str, str]]):
+        """기다리는 것을 이 (책, 방식) 순서대로 다시 세운다 — 적지 않은 것은 있던 순서대로 뒤에 선다."""
+        place = {key: i for i, key in enumerate(order)}
         with self._lock:
-            self.queue.sort(key=lambda item: place.get(item.book_id, len(place)))
+            self.queue.sort(key=lambda item: place.get((item.book_id, item.mode), len(place)))
             self._queue_changed_locked()
         self._save()
 
@@ -375,12 +444,12 @@ class JobManager:
         if library.lacks_room(book):
             return book, None, "번역본을 저장할 공간이 부족해 건너뛰었습니다."
         if item.mode != EDITED:
-            return book, Job(book, item.mode), ""
+            return book, Job(book, item.mode, item.pages), ""
         pages = library.pages_to_redraw(book)
         return book, Job(book, "retypeset", pages) if pages else None, ""
 
     def _next_locked(self) -> Optional[Waiting]:
-        return next((item for item in self.queue if not self.paused or item.mode == EDITED), None)
+        return next((item for item in self.queue if not self.paused or item.mode == EDITED or item.now), None)
 
     def _start_next(self):
         """다음 차례의 책을 시작한다 — 책 정보는 잠금을 풀고 읽고, 그사이 차례가 바뀌었으면 다시 고른다."""
@@ -412,6 +481,7 @@ class JobManager:
                 self.queue.remove(item)
                 if skip:
                     self._skip_locked(item.book_id, book["title"], skip)
+                    self._tell_pages_locked(item.book_id, item.pages, lambda name: (False, skip, False))
                 self._queue_changed_locked()
             self._save()
             if job is None:
@@ -429,9 +499,14 @@ class JobManager:
                         logger.error("작업 시작 뒤 최근 사용 상태를 갱신하지 못했습니다.")
                 return
 
+    def _pause_locked(self, reason: str):
+        self.paused = reason
+        for item in self.queue:
+            item.now = False
+
     def _pause(self, reason: str):
         with self._lock:
-            self.paused = reason
+            self._pause_locked(reason)
             self._queue_changed_locked()
         self._save()
 
@@ -458,8 +533,7 @@ class JobManager:
                 raise RuntimeError("번역본 폴더를 옮기는 중입니다. 끝난 뒤에 다시 시도하세요.")
             if self._claim is not None or not self._activate_locked(job):
                 raise RuntimeError("다른 작업을 하는 중입니다. 끝나거나 멈춘 뒤에 다시 시도하세요.")
-            for item in [item for item in self.queue if item.book_id == job.book_id]:
-                self._drop_locked(item)
+            self._drop_covered_locked(job.book_id, mode)
             self._forget_skipped_locked(job.book_id)
             self._queue_changed_locked()
         self._save()
@@ -499,7 +573,7 @@ class JobManager:
                     self._drop_locked(item)  # 멈춘 뒤에 저절로 시작하지 않게 — 고친 쪽은 결과 폴더의 기록에 남아 있다
                 if self._active is not None:
                     self._active.put_back = self._books_wait_locked()
-                self.paused = self.paused or _PAUSED_BY_USER
+                self._pause_locked(self.paused or _PAUSED_BY_USER)
             self._queue_changed_locked()
             if self.current:
                 self.current.version += 1
@@ -565,6 +639,9 @@ class JobManager:
 
     @staticmethod
     def _stopped_message(job: Job) -> str:
+        if job.mode in PAGE_MODES:
+            return ("멈췄습니다. 새 번역은 저장되어 있고, 글자는 아직 다시 쓰지 않았습니다." if job.replaced
+                    else "멈췄습니다. 전의 번역을 그대로 두었습니다.")
         if job.pages:
             return "멈췄습니다. 고친 대사는 저장되어 있습니다."
         if job.kept_last:
@@ -577,8 +654,12 @@ class JobManager:
         place = _error_place(error)
         logger.error("작업 실행 중 오류가 발생했습니다: %s", place)
         again = "메뉴의 ‘줄바꿈 다듬기’로" if job.mode == "rebreak" else "‘이어서 번역’으로"
-        message = (f"작업이 예상치 못하게 멈췄습니다. 진행한 곳까지는 저장되어 있으니 {again} "
-                   "다시 시도하세요. 또 멈추면 ‘자세한 기록’의 마지막 줄을 확인하세요.")
+        if job.mode in PAGE_MODES:
+            saved = "새 번역은 저장되어 있으니 책 화면의 ‘고친 쪽 다시 쓰기’로" if job.replaced else "전의 번역은 그대로 있으니"
+        else:
+            saved = f"진행한 곳까지는 저장되어 있으니 {again}"
+        message = (f"작업이 예상치 못하게 멈췄습니다. {saved} 다시 시도하세요. "
+                   "또 멈추면 ‘자세한 기록’의 마지막 줄을 확인하세요.")
         return "error", message, "error", (f"작업 중 내부 오류가 발생했습니다({place}). 다시 시도해도 반복되면 멈춘 작업 단계와 함께 "
                                            "이 메시지를 알려주세요.")
 
@@ -593,9 +674,15 @@ class JobManager:
         if kind:
             return "error", ""
         if job.kept_last:
-            return "error", _with_refusal("새로 번역한 대사가 하나도 없어 전의 번역본을 그대로 두었습니다.", job), "error"
+            message = (_NOT_RECEIVED if job.mode in PAGE_MODES
+                       else "새로 번역한 대사가 하나도 없어 전의 번역본을 그대로 두었습니다.")
+            return "error", _with_refusal(message, job), "error"
+        left = [name for name in job.pages if name not in written]
+        if left and job.mode in PAGE_MODES:
+            part = f"고른 {len(job.pages)}쪽 가운데 {len(left)}쪽은 끝내지 못했습니다. " if len(job.pages) > 1 else ""
+            return "incomplete", part + (_NOT_DRAWN if left[0] in job.replaced else _NOT_RECEIVED)
         try:
-            finished = written.issuperset(job.pages) if job.pages else library.book_state(book)["status"] == "done"
+            finished = not left if job.pages else library.book_state(book)["status"] == "done"
             return "done" if finished else "incomplete", ""
         except Exception as e:  # noqa: BLE001 — 끝난 상태를 읽지 못해도 잠금은 푼다
             logger.error("작업 결과 상태를 확인하지 못했습니다.")
@@ -617,6 +704,12 @@ class JobManager:
             job.message = message or job.message
             job.finished_at = time.time()
             job.version += 1
+            if job.mode in PAGE_MODES:
+                written = {page["name"] for page in job.done_pages}
+                why = {True: _NOT_DRAWN, False: _NOT_RECEIVED} if status == "incomplete" else {}
+                self._tell_pages_locked(job.book_id, job.pages, lambda name: (
+                    name in written, "" if name in written else why.get(name in job.replaced, job.message),
+                    job.replaced.get(name, False)))
             pause, short = "", job.error_kind == "gpu_memory"
             if job.error_kind in _STOPPING_ERRORS and not (short and self._memory_short == job.book_id):
                 pause = f"대기열을 멈췄습니다. {job.message}"
@@ -626,7 +719,7 @@ class JobManager:
             if self._books_wait_locked():
                 if pause or (status == "stopped" and job.put_back):
                     self._put_back_locked(job)
-                    self.paused = pause or self.paused
+                    self._pause_locked(pause or self.paused)
                     if job.pages and status == "error":  # 되돌리면 대기열이 멈춰 있어도 바로 다시 돌아 같은 오류가 되풀이된다
                         self._skip_locked(job.book_id, job.title, job.message)
                 elif status == "error":
@@ -649,14 +742,16 @@ class JobManager:
             stage = job.stage
             job.refusal = extras.get("reason") or job.refusal
             job.kept_last = job.kept_last or "new_run_undone" in extras
+            job.replaced = extras.get("replaced_pages", job.replaced)
             if "batch_failed" in extras:
                 job.no_answer = extras["batch_failed"]
                 self._unanswered = self._unanswered + 1 if job.no_answer else 0
             if text and not extras.get("waiting"):  # 번역을 기다리는 동안 2초마다 오는 알림은 기록에 남기지 않는다
                 job.log.append(text)
             # 멈춰 달라고 한 뒤의 경고와 끝(COMPLETE) 알림은 결과 문구와 겹치므로 기록에만 남긴다
+            # 고른 쪽만 다시 번역할 때 답이 오지 않은 대사에는 전의 번역이 남으므로, 남은 대사를 마저 하라는 알림도 기록에만 남긴다
             if (event.level in (EventLevel.WARNING, EventLevel.ERROR) and text and not app_state.stop_requested
-                    and phase != PipelinePhase.COMPLETE):
+                    and phase != PipelinePhase.COMPLETE and not (job.mode in PAGE_MODES and "failed_keys" in extras)):
                 job.notices.append({"level": str(event.level), "message": text,
                                     "settings": extras.get("settings", "")})  # 이 알림을 풀 설정 영역 (없으면 빈 값)
             # 확인 답을 기다린다는 알림 다음에 오는 알림(사전 맞춤·고친 수·나머지 쪽 쓰기)은 기다림이 끝났다는 뜻
@@ -709,7 +804,7 @@ class JobManager:
             job.activity = _activity(job, event, text) or job.activity
             job.version += 1
             self._revision += 1
-            entered = job.stage != stage
+            entered = job.stage != stage or "replaced_pages" in extras
         if entered:
             self._save()  # 준비를 마치면 꺼졌다 켰을 때 이어서 할 방식이 달라진다
 

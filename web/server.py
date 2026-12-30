@@ -29,7 +29,7 @@ from src.font_family import MIDDLE_SHARE
 from src.page_source import ArchiveError, page_stamp, read_page, split_archive
 from src.utils import list_page_images, natural_key, read_image_bgr, write_image_bgr
 from web import ai_connect, editor, export, folder_dialog, library, old_library, sources
-from web.jobs import EDITED, RUN_MODES, jobs
+from web.jobs import EDITED, PAGE_MODES, RUN_MODES, jobs
 from web.state import app_state
 
 logger = logging.getLogger(__name__)
@@ -1080,6 +1080,40 @@ def retypeset_page(book_id: str, name: str):
     return {"revision": jobs.revision()}
 
 
+@app.post("/api/books/{book_id}/retranslate/{name}")
+def retranslate_page(book_id: str, name: str, body: dict = Body(default={})):
+    """이 쪽만 번역을 새로 받아 다시 쓴다 — mode가 reread면 글 찾기부터 한다. 새 번역을 다 받을 때까지 전의 번역과 그림을 그대로
+    두고, 다른 쪽은 건드리지 않는다. 다른 작업이 돌고 있으면 그 작업이 끝난 뒤에 한다."""
+    book = _book_or_404(book_id)
+    _page_or_404(book, name)
+    mode = body.get("mode") or PAGE_MODES[0]
+    if mode not in PAGE_MODES:
+        _error(400, "실행 방식이 올바르지 않습니다.")
+    if library.lacks_room(book):
+        _error(507, "번역본을 저장할 공간이 부족합니다. 책장이 있는 드라이브의 공간을 비운 뒤 다시 시도하세요.")
+    _require_ai([(book, mode)])
+    asked = jobs.enqueue_pages(book, mode, [name])
+    if asked is None:
+        _error(409, "번역본 폴더를 옮기는 중입니다. 끝난 뒤에 다시 시도하세요.")
+    return {"revision": asked}
+
+
+@app.post("/api/books/{book_id}/restore/{name}")
+def restore_page(book_id: str, name: str):
+    """이 쪽을 다시 번역하기 전의 대사로 되돌려 다시 쓴다 (번역 요청 없음). 한 번 더 부르면 새 번역으로 돌아온다. left는 번역하지
+    못한 대사 수 — 남아 있으면 다 채운 뒤에 쓴다."""
+    book = _book_or_404(book_id)
+    _page_or_404(book, name)
+    _need_editable(book_id)
+    try:
+        left = editor.restore_replaced(book, name)
+    except KeyError as e:
+        _error(404, e.args[0])
+    if not left:
+        jobs.enqueue([book], EDITED)
+    return {"revision": jobs.revision(), "left": left}
+
+
 # ── 사전 ──
 
 def _dictionary_terms() -> list:
@@ -1226,8 +1260,12 @@ def enqueue_books(body: dict = Body(...)):
 
 @app.post("/api/queue/order")
 def order_queue(body: dict = Body(...)):
-    """기다리는 책을 book_ids 순서대로 다시 세운다."""
-    jobs.reorder(_book_ids(body))
+    """기다리는 것을 items([{book_id, mode}])의 순서대로 다시 세운다."""
+    try:
+        order = [(str(item["book_id"]), str(item["mode"])) for item in body["items"]]
+    except (TypeError, KeyError):
+        _error(400, "순서를 읽지 못했습니다. 새로 고친 뒤 다시 시도하세요.")
+    jobs.reorder(order)
     return jobs.snapshot()
 
 
@@ -1254,8 +1292,8 @@ def clear_queue():
 
 
 @app.delete("/api/queue/{book_id}")
-def dequeue_book(book_id: str):
-    jobs.dequeue({book_id})
+def dequeue_book(book_id: str, mode: str = ""):
+    jobs.dequeue({book_id}, mode)
     return jobs.snapshot()
 
 

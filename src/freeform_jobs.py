@@ -166,6 +166,10 @@ def _rim_floor(font_size):
     return min(_FREEFORM_RIM_PX[1], max(_FREEFORM_RIM_PX[0], _FREEFORM_RIM_RATIO * float(font_size or 0)))
 
 
+# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
+rim_floor = _rim_floor
+
+
 def _visible_rim(style, font_size):
     if style.stroke_width <= 0:
         return style

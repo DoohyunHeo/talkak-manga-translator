@@ -11,6 +11,8 @@ export const MODE_TEXT: Record<QueueMode, string> = {
   retypeset: '글자만 다시 쓰기',
   rebreak: '줄바꿈 다듬기',
   edited: '고친 쪽만 다시 쓰기',
+  retranslate: '번역만 다시 받기',
+  reread: '글 찾기부터 다시',
 }
 
 /** 차례를 기다리는 책 — 순서를 바꾸고, 빼고, 멈춘 대기열을 계속한다. 끝내지 못하고 넘어간 책도 여기서 알린다.
@@ -23,6 +25,7 @@ export function QueuePanel() {
   const root = useRef<HTMLElement>(null)
   if (!queue.length && !skipped.length) return null
 
+  const books = new Set(queue.map((item) => item.book_id)).size // 한 책이 다른 일로 두 번 서 있을 수 있다
   // 답으로 받은 대기열을 바로 보인다 — 흘러오는 상태를 기다리지 않고
   const change = async (request: () => Promise<Work>) => {
     if (busy) return
@@ -39,11 +42,11 @@ export function QueuePanel() {
   }
   const move = (index: number, to: number) => {
     if (to < 0 || to >= queue.length || to === index) return
-    const order = queue.map((item) => item.book_id)
+    const order = queue.map(({ book_id, mode }) => ({ book_id, mode }))
     order.splice(to, 0, ...order.splice(index, 1))
-    change(() => post<Work>('/api/queue/order', { book_ids: order }))
+    change(() => post<Work>('/api/queue/order', { items: order }))
   }
-  const drop = (item: QueueItem) => change(() => api<Work>(`/api/queue/${item.book_id}`, { method: 'DELETE' }))
+  const drop = (item: QueueItem) => change(() => api<Work>(`/api/queue/${item.book_id}?mode=${item.mode}`, { method: 'DELETE' }))
 
   return (
     <section className="queue" aria-label="대기열" ref={root} tabIndex={-1}>
@@ -74,7 +77,7 @@ export function QueuePanel() {
       {queue.length > 0 && (
         <>
           <div className="queue-head">
-            <h2 className="num">대기열 {queue.length}권</h2>
+            <h2 className="num">대기열 {books}권</h2>
             <button className="btn small ghost" onClick={() => setClearing(true)}>
               비우기…
             </button>
@@ -84,7 +87,7 @@ export function QueuePanel() {
               <li key={`${item.book_id}:${item.mode}`}>
                 <span className="num">{index + 1}</span>
                 <a href={`#/book/${item.book_id}`}>{item.title}</a>
-                <span className="what">{MODE_TEXT[item.mode]}</span>
+                <span className="what">{MODE_TEXT[item.mode]}{item.pages.length > 0 && ` (${item.pages.length}쪽)`}</span>
                 <span className="queue-actions">
                   <button className="btn small icon ghost" aria-label={`‘${item.title}’ 맨 앞으로`} title="맨 앞으로" onClick={() => move(index, 0)} aria-disabled={index === 0}>
                     <ToTopIcon />
@@ -107,7 +110,7 @@ export function QueuePanel() {
       {clearing && (
         <ConfirmDialog
           title="대기열을 비울까요?"
-          body={`기다리는 책 ${queue.length}권을 대기열에서 뺍니다. 책과 지금까지 만든 번역본은 그대로 남습니다.`}
+          body={`기다리는 책 ${books}권을 대기열에서 뺍니다. 책과 지금까지 만든 번역본은 그대로 남습니다.`}
           confirmLabel="대기열 비우기"
           onCancel={() => setClearing(false)}
           onConfirm={() => {

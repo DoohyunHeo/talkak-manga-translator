@@ -152,6 +152,17 @@ def _write_record(record: dict, path: str) -> None:
     replace_file(path + ".tmp", path)
 
 
+def forget_pages(output_dir: str, names) -> None:
+    """번역이 바뀐 쪽들의 처리 이력을 지운다 — 새 번역도 다시 보게."""
+    path = os.path.join(output_dir, FIT_FILE)
+    if not names or not os.path.exists(path):
+        return
+    record = _read_record(path)
+    for part in ("adopted", "kept", "answers"):
+        record[part] = {key: value for key, value in record.get(part, {}).items() if key.rsplit(":", 1)[0] not in names}
+    _write_record(record, path)
+
+
 def shorten_hard_bubbles(book_pages: List[PageData], typeset_pages: List[PageData], output_dir: str, input_dir: str,
                          json_path: str, session_factory: Callable, dictionary=None) -> Optional[dict]:
     """처리 이력에 없는 어려운 말풍선의 짧은 대안을 받아 나아진 것만 번역에 넣는다. 새 후보가 없으면 None.
@@ -189,7 +200,8 @@ def shorten_hard_bubbles(book_pages: List[PageData], typeset_pages: List[PageDat
             element = typeset.copied_from[id(drawn)]            # 번역을 바꿔 넣을 대사
             line = typeset.line_keys[id(drawn)]
             key = f"{page.source_page}:{line}"
-            if not element.translated_text or element.keeps_breaks or index not in jobs or key in seen:
+            if (not element.translated_text or element.keeps_breaks or index not in jobs or key in seen
+                    or element.user_added or element.auto_text is not None):  # 사람이 적은 번역은 줄이지 않는다
                 continue
             reasons = _hard_reasons(drawn, plan, dialogue_px)
             if not reasons:

@@ -21,7 +21,7 @@ import time
 import uuid
 from typing import Dict, List, Optional, Set, Tuple
 
-from src import edited_pages
+from src import edited_pages, replaced_pages
 from src.checkpoint import META_FILENAME
 from src.data_models import TranslationStatus
 from src.page_source import FORBIDDEN_NAME_CHARS, RESERVED_NAME, page_image_names, page_stamp, split_archive
@@ -772,8 +772,11 @@ def page_names(book: dict) -> List[str]:
 
 
 def pages_to_redraw(book: dict) -> List[str]:
-    """대사를 고쳤지만 아직 그림에 들어가지 않은 쪽 (원고에 있는 쪽만, 쪽 순서대로)."""
-    edited = edited_pages.read(book["output_dir"])
+    """대사를 고쳤지만 아직 그림에 들어가지 않은 쪽 (원고에 있는 쪽만, 쪽 순서대로) — 번역하지 못한 대사가 남은 쪽은 아직 그리지
+    않으므로 뺀다."""
+    edited = set(edited_pages.read(book["output_dir"]))
+    if edited:
+        edited -= {page["name"] for page in book_state(book)["pages"] if not page["typeset"] and not page["translated"]}
     return [name for name in map(os.path.basename, list_page_images(book["input_dir"])) if name in edited] if edited else []
 
 
@@ -781,7 +784,8 @@ def _state(book: dict, with_pages: bool) -> dict:
     output_dir = book["output_dir"]
     source = _pages_at(book["input_dir"])
     # 쪽 그림을 새로 쓰면 진행 기록도 새로 쓰고, 파일이 생기거나 없어지면 폴더의 시각이 바뀐다
-    stamps = [_stamp(os.path.join(output_dir, name)) for name in ("", META_FILENAME, _JSON_FILENAME, edited_pages.FILENAME)]
+    stamps = [_stamp(os.path.join(output_dir, name))
+              for name in ("", META_FILENAME, _JSON_FILENAME, edited_pages.FILENAME, replaced_pages.FILENAME)]
     fingerprint = hashlib.sha1(repr((source, stamps)).encode("utf-8", "surrogatepass")).hexdigest()
     known = _states.get(output_dir)
     if known is None or known[0] != fingerprint or (with_pages and "pages" not in known[1]):
@@ -852,7 +856,7 @@ def _compute_state(book: dict, source: List[str]) -> dict:
     finished = _finished_pages(book, meta)
     names = sorted(source or finished, key=natural_key)
     json_path = os.path.join(output_dir, _JSON_FILENAME)
-    translated_pages, failed, lines = set(), {}, 0
+    translated_pages, unfinished, failed, lines = set(), set(), {}, 0
     if os.path.exists(json_path):
         try:
             present = set(names)
@@ -862,16 +866,17 @@ def _compute_state(book: dict, source: List[str]) -> dict:
                 elements = page.text_elements()
                 lines += len(elements)
                 failed[page.source_page] = sum(e.translation_status == TranslationStatus.FAILED for e in elements)
-                if page.is_translated:
-                    translated_pages.add(page.source_page)
+                (translated_pages if page.is_translated else unfinished).add(page.source_page)
         except (OSError, ValueError, KeyError, TypeError):
             pass
-    pages, edited = [], edited_pages.read(output_dir)
+    pages, edited, replaced = [], edited_pages.read(output_dir), replaced_pages.read(output_dir)
     for name in names:
-        done = name in typeset and os.path.exists(os.path.join(output_dir, name))
+        # 번역하지 못한 대사가 남은 쪽은 그림이 있어도 다른 번역으로 쓴 것이다 (다시 번역하기 전으로 되돌린 쪽)
+        done = name in typeset and name not in unfinished and os.path.exists(os.path.join(output_dir, name))
         # 쪽 그림 버전은 수정 시각(1/1000초) — 같은 초에 다시 써도 주소가 바뀌어 화면이 옛 그림을 붙들지 않는다
         pages.append({"name": name, "typeset": done, "translated": name in translated_pages,
                       "failed_lines": failed.get(name, 0),
+                      "replaced": name in replaced,  # 다시 번역하기 전의 대사로 되돌릴 수 있는지
                       "version": os.stat(os.path.join(output_dir, name)).st_mtime_ns // 1_000_000 if done else 0,
                       # 이 그림에 아직 들어가지 않은 고침을 저장한 시각 (초, 없으면 0) — 번역하지 못한 대사를 직접 채운 쪽은 첫
                       # 그림을 아직 만들지 않았다

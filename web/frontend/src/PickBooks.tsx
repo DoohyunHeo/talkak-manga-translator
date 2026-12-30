@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { post, type Book, type RunMode, type Work } from './api'
+import { isWholeBook, post, type Book, type RunMode, type Work } from './api'
 import { useApp } from './App'
 import { failedLine, MoveDialog } from './FolderDialogs'
 import { byTitle } from './folders'
@@ -43,7 +43,7 @@ export function useQueueBooks() {
 
 /** 지금 작업 중이거나 대기열에 있는 책 (고친 쪽만 다시 쓰는 일은 치지 않는다). */
 export function busyBooks({ job, queue }: Work): Set<string> {
-  const busy = new Set(queue.filter((item) => item.mode !== 'edited').map((item) => item.book_id))
+  const busy = new Set(queue.filter((item) => isWholeBook(item.mode)).map((item) => item.book_id))
   if (job?.status === 'running') busy.add(job.book_id)
   return busy
 }
@@ -55,8 +55,8 @@ export const booksToDo = (books: Book[], work: Work) => {
 }
 
 /** 책 고르기 — 고른 책들을 한꺼번에 번역하거나 다른 폴더로 옮긴다. picked는 고르는 중이 아니면 null, actions는 고르는 동안
- * 머리에 놓을 단추들. */
-export function usePickBooks(books: Book[], fromId: string) {
+ * 머리에 놓을 단추들. shown은 지금 보이는 책 — 이름으로 찾는 동안에는 그 책들만 모두 선택한다. */
+export function usePickBooks(books: Book[], fromId: string, shown = books) {
   const { work, toast } = useApp()
   const { queueing, queueBooks } = useQueueBooks()
   const [picked, setPicked] = useState<Set<string> | null>(null)
@@ -73,11 +73,17 @@ export function usePickBooks(books: Book[], fromId: string) {
   // 고르는 동안 책장에서 빠진 책은 세지 않는다. 앞 권부터 번역하게 제목 차례로 놓는다
   const chosen = picked ? books.filter((book) => picked.has(book.id)).sort(byTitle) : []
   const todo = booksToDo(chosen, work)
-  const all = chosen.length === books.length
+  const all = shown.length > 0 && shown.every((book) => picked?.has(book.id))
   const toggle = (id: string) =>
     setPicked((before) => {
       const next = new Set(before)
       if (!next.delete(id)) next.add(id)
+      return next
+    })
+  const toggleAll = () =>
+    setPicked((before) => {
+      const next = new Set(before)
+      for (const { id } of shown) all ? next.delete(id) : next.add(id)
       return next
     })
   const actions = (
@@ -85,7 +91,7 @@ export function usePickBooks(books: Book[], fromId: string) {
       <button className="btn" ref={cancelRef} onClick={() => setPicked(null)}>
         취소
       </button>
-      <button className="btn" onClick={() => setPicked(new Set(all ? [] : books.map((book) => book.id)))}>
+      <button className="btn" onClick={toggleAll} disabled={!shown.length}>
         {all ? '모두 선택 해제' : '모두 선택'}
       </button>
       <button className="btn" onClick={() => setMoving(true)} disabled={!chosen.length}>

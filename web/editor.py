@@ -6,8 +6,9 @@
 - 글 찾기가 놓친 글은 자리와 번역을 직접 넣는다 — 말풍선 밖 글자로 대사집의 맨 뒤에 더하고, 번역을 비우면 도로 뺀다
 - 번역을 새로 적으면 '번역됨' — 효과음처럼 건너뛴 글자도 이렇게 번역할 수 있다
 - 번역을 비우면 '번역 제외' — 원문을 지우지 않고 그대로 둔다
-- 글꼴(글꼴 폴더의 파일 이름)·글자 크기(px)·글씨체 칸·기울여 쓰기·회전 각도를 정하면 식자가 그대로 쓴다 — 비우면
-  다시 자동(글씨체 판정·원문 크기·뾰족한 말풍선 규칙·원문 기울기). 회전은 가로로 쓰는 글에만 먹는다
+- 글꼴(글꼴 폴더의 파일 이름)·글자 크기(px)·글씨체 칸·기울여 쓰기·회전 각도·쓰는 방향·글 상자 폭·글자색·테두리색을 정하면
+  식자가 그대로 쓴다 — 비우면 다시 자동(글씨체 판정·원문 크기·뾰족한 말풍선 규칙·원문 기울기·원문 글자 모양). 회전과 글 상자
+  폭은 가로로 쓰는 글에만 먹는다
 대사를 고친 쪽은 다시 그려야 하는 쪽으로 결과 폴더에 적어 두고(src/edited_pages.py), 그 쪽들만 '식자만 다시'로 다시 쓴다
 (web/jobs.py → pipeline.only_pages).
 
@@ -17,13 +18,14 @@
 import io
 import json
 import os
+import re
 import threading
 from typing import Dict, List, Optional, Tuple, Union
 
 from PIL import ExifTags, Image, UnidentifiedImageError
 
-from src import config, edited_pages, font_relative, system_fonts
-from src.data_models import AUTO_WEIGHT, TextElement, TranslationStatus
+from src import config, edited_pages, font_relative, replaced_pages, system_fonts
+from src.data_models import AUTO_WEIGHT, HORIZONTAL, NO_RIM, VERTICAL, TextElement, TranslationStatus
 from src.glossary import (clean_entry, dictionary_to_edit, guess_rendering, normalize_source, read_dictionary, rename,
                           save_dictionary, term_appears)
 from src.page_source import read_page
@@ -66,6 +68,8 @@ STYLE_LABELS = {"standard": "평범한 대사", "semibold": "중간 굵기 대�
                 "round": "둥근 글씨", "brush": "붓글씨"}
 ANGLE_CHOICE_RANGE = (-45, 45)  # 회전 각도로 정할 수 있는 범위 (°)
 OFFSET_CHOICE_MAX = 20000       # 글을 옮길 수 있는 가장 먼 거리 (쪽 화소)
+WIDTH_CHOICE_MIN = 20           # 글 상자 폭으로 정할 수 있는 가장 좁은 값 (쪽 화소)
+_COLOR = re.compile(r"#[0-9a-f]{6}")
 ADDED_PREFIX = "+"              # 직접 넣는 글의 번호 앞에 붙는 글자 — 저장하면 다른 글처럼 f<순서>가 된다
 ADDED_MAX = 50                  # 한 번에 넣을 수 있는 글 수
 ADDED_BOX_MIN = 8               # 직접 넣는 글 자리의 가장 짧은 변 (쪽 화소)
@@ -175,9 +179,26 @@ def _in_folder(book: dict, pages) -> list:
     return [page for page in pages if page.source_page in names]
 
 
+def _hex(color) -> str:
+    """식자 기록의 색 [빨강, 초록, 파랑] → "#rrggbb"."""
+    return "#" + "".join(f"{int(v):02x}" for v in color[:3])
+
+
+def _drawn_shape(row: dict) -> dict:
+    """지난번 식자가 그 대사를 그린 자리·방향·글자색·테두리색 — 기록이 없으면 모두 빈 값 (테두리가 없던 글은 NO_RIM)."""
+    try:
+        box = [int(v) for v in row["drawn"]]
+        rim = row["rim"]
+        return {"drawn_box": box, "direction_drawn": VERTICAL if row["vertical"] else HORIZONTAL,
+                "color_drawn": _hex(row["color"]), "rim_drawn": _hex(rim) if rim else NO_RIM}
+    except (KeyError, TypeError, ValueError):
+        return {"drawn_box": None, "direction_drawn": "", "color_drawn": "", "rim_drawn": ""}
+
+
 def _known_looks(book: dict, pages, page) -> Dict[str, tuple]:
     """그 쪽 대사의 {대사 번호: (자동일 때 그리는 글씨체 칸, 대사로 쓸 때의 칸(모르면 빈 값), 지난번에 그린 크기, 지난번에 돌려
-    그린 각도(둘 다 모르면 None))} — 지난번 식자의 기록에서, 없으면 책의 글씨체 판정 기록에서, 그것도 없으면 대사집의 값. 식자의 기록은 원문 글 상자로 찾는다
+    그린 각도(둘 다 모르면 None), 지난번에 그린 자리와 색(_drawn_shape))} — 지난번 식자의 기록에서, 없으면 책의 글씨체 판정
+    기록에서, 그것도 없으면 대사집의 값. 식자의 기록은 원문 글 상자로 찾는다
     (대사집을 읽을 때 겹친 글이 빠지면 번호가 기록할 때와 다를 수 있다)."""
     rows = _drawn(book["output_dir"], STYLES_FILE, page.source_page)
     drawn = {(key[:1], str(row.get("box"))): row for key, row in rows.items()
@@ -191,7 +212,7 @@ def _known_looks(book: dict, pages, page) -> Dict[str, tuple]:
             row = {"style": element.font_style, "size": sizes.get(key)}
         speech = str(row.get("speech"))
         size, angle = (value if isinstance(value, int) else None for value in (row.get("size"), row.get("angle")))
-        looks[key] = (row["style"], speech if speech in WEIGHT_LABELS else "", size, angle)
+        looks[key] = (row["style"], speech if speech in WEIGHT_LABELS else "", size, angle, _drawn_shape(row))
     if any(element.translation_status == TranslationStatus.TRANSLATED for _, element in missing):
         judged = font_relative.recorded_styles(_in_folder(book, pages), page, book["output_dir"], book["input_dir"])
         for key, element in missing:
@@ -221,9 +242,11 @@ def page_lines(book: dict, name: str) -> dict:
     style = 고른 글씨체(빈 값 = 자동), style_auto = 자동일 때 그리는 글씨체, weight = 고른 굵기(빈 값 = 자동), weight_auto =
     대사로 쓸 때의 자동 굵기(모르면 빈 값), slant = 기울여 쓰기(true·false, null = 자동), angle = 정한 회전 각도(null = 자동),
     angle_auto = 지난번 식자가 돌려 그린 각도(아직 안 그렸으면 원문에서 잰 기울기 — 책 단위 판정 기록, 없으면 대사집의 값),
-    score = 글자 탐지 점수(없으면 null), added = 사용자가 직접 넣은 글인가.
+    direction = 정한 쓰는 방향(horizontal·vertical, 빈 값 = 자동), width = 정한 글 상자 폭(null = 자동), color·rim = 정한
+    글자색과 테두리색("#rrggbb", 빈 값 = 자동, rim의 none = 테두리 없음), drawn_box·direction_drawn·color_drawn·rim_drawn = 지난번
+    식자가 그린 자리·방향·색(모르면 null이나 빈 값), score = 글자 탐지 점수(없으면 null), added = 사용자가 직접 넣은 글인가.
     쪽에는 고를 수 있는 글씨체 칸(styles)·칸마다 쓰는 글꼴 파일(style_fonts)·고를 수 있는 글꼴 파일(fonts)·크기 범위(size_range)·
-    회전 각도 범위(angle_range)를 함께 준다.
+    회전 각도 범위(angle_range)·글 상자 폭 범위(width_range)를 함께 준다.
     """
     path = _json_path(book["output_dir"])
     pages = _load_pages(path) if os.path.exists(path) else []
@@ -237,7 +260,7 @@ def page_lines(book: dict, name: str) -> dict:
         for key, kind, box, element in _places(page):
             translated = element.translation_status == TranslationStatus.TRANSLATED
             tilt = font_relative.tilt_of(tilts, name, element)
-            auto, speech, size_drawn, angle_drawn = looks[key]
+            auto, speech, size_drawn, angle_drawn, shape = looks[key]
             lines.append({
                 "id": key,
                 "kind": kind,
@@ -259,6 +282,11 @@ def page_lines(book: dict, name: str) -> dict:
                 "angle": element.angle_choice,
                 "offset": element.offset_choice,
                 "angle_auto": next((v for v in (angle_drawn, tilt) if v is not None), element.angle),
+                "direction": element.direction_choice or "",
+                "width": element.width_choice,
+                "color": element.color_choice or "",
+                "rim": element.rim_choice or "",
+                **shape,
                 "score": element.detection_score,
                 "added": element.user_added,
             })
@@ -268,7 +296,8 @@ def page_lines(book: dict, name: str) -> dict:
             "weights": [{"id": k, "label": v} for k, v in WEIGHT_LABELS.items()], "fonts": font_files(),
             "style_fonts": {k: os.path.basename(config.FONT_MAP.get(k, config.DEFAULT_FONT_PATH)) for k in STYLE_LABELS},
             "font_labels": font_labels(),
-            "size_range": [config.MIN_FONT_SIZE, config.MAX_FONT_SIZE], "angle_range": list(ANGLE_CHOICE_RANGE)}
+            "size_range": [config.MIN_FONT_SIZE, config.MAX_FONT_SIZE], "angle_range": list(ANGLE_CHOICE_RANGE),
+            "width_range": [WIDTH_CHOICE_MIN, max(WIDTH_CHOICE_MIN, size[0])]}
 
 
 def _added_line(box, text: str, size) -> TextElement:
@@ -295,10 +324,45 @@ def _drop_added(page, element):
     page.set_aside = [(name, index - (name == "freeform_texts" and index > at), item) for name, index, item in page.set_aside]
 
 
+def _picked_color(value, message: str, words=()) -> Optional[str]:
+    """고른 색 값("#rrggbb"나 words 가운데 하나) — 빈 값이면 None, 올바르지 않으면 ValueError."""
+    if value is None or value == "":
+        return None
+    color = value.lower() if isinstance(value, str) else ""
+    if color not in words and not _COLOR.fullmatch(color):
+        raise ValueError(message)
+    return color
+
+
+def _apply_shape_edit(element, edit: dict) -> bool:
+    """쓰는 방향·글 상자 폭·글자색·테두리색 고침을 대사에 넣고 바뀌었는지 돌려준다. 값이 올바르지 않으면 ValueError."""
+    picked = {}
+    if "direction" in edit:
+        if edit["direction"] not in (None, "", HORIZONTAL, VERTICAL):
+            raise ValueError("고를 수 없는 쓰는 방향입니다.")
+        picked["direction_choice"] = edit["direction"] or None
+    if "width" in edit:
+        width = edit["width"]
+        if width is not None:
+            if isinstance(width, bool) or not isinstance(width, (int, float)) \
+                    or not WIDTH_CHOICE_MIN <= width <= OFFSET_CHOICE_MAX:
+                raise ValueError(f"글 상자 폭은 {WIDTH_CHOICE_MIN} 이상으로 입력하세요.")
+            width = int(round(width))
+        picked["width_choice"] = width
+    if "color" in edit:
+        picked["color_choice"] = _picked_color(edit["color"], "글자색 값이 올바르지 않습니다.")
+    if "rim" in edit:
+        picked["rim_choice"] = _picked_color(edit["rim"], "테두리색 값이 올바르지 않습니다.", (NO_RIM,))
+    changed = any(getattr(element, name) != value for name, value in picked.items())
+    for name, value in picked.items():
+        setattr(element, name, value)
+    return changed
+
+
 def _apply_look_edit(element, edit: dict, auto: str) -> bool:
-    """글꼴·글자 크기·글씨체·기울여 쓰기·회전 각도 고침을 대사에 넣고 바뀌었는지 돌려준다. auto는 그 대사의 자동 글씨체 칸
-    (_known_looks). 값이 올바르지 않으면 ValueError."""
-    changed = False
+    """글꼴·글자 크기·글씨체·기울여 쓰기·회전 각도·쓰는 방향·글 상자 폭·색 고침을 대사에 넣고 바뀌었는지 돌려준다. auto는 그
+    대사의 자동 글씨체 칸(_known_looks). 값이 올바르지 않으면 ValueError."""
+    changed = _apply_shape_edit(element, edit)
     if "style" in edit or "weight" in edit:
         family = str(edit["style"] or "") if "style" in edit else _family(element.style_choice)
         if family and family not in FAMILY_LABELS:
@@ -306,7 +370,7 @@ def _apply_look_edit(element, edit: dict, auto: str) -> bool:
         weight = str(edit["weight"] or "") if "weight" in edit else _weight(element)
         if weight and weight not in WEIGHT_LABELS:
             raise ValueError(f"고를 수 없는 굵기입니다: {weight}")
-        changed = _store_family_weight(element, family, weight, auto)
+        changed |= _store_family_weight(element, family, weight, auto)
     if "slant" in edit:
         slant = edit["slant"]
         if slant is not None and not isinstance(slant, bool):
@@ -378,13 +442,27 @@ def request_redraw(book: dict, name: str):
 
 
 @edited_pages.editing()
+def restore_replaced(book: dict, name: str) -> int:
+    """이 쪽을 다시 번역하기 전의 대사로 되돌리고 이 쪽에 남은 번역하지 못한 대사 수를 돌려준다 — 지금 대사가 그 자리에 남아, 한 번
+    더 부르면 다시 돌아온다. 남아 있는 대사가 없으면 KeyError."""
+    output_dir = book["output_dir"]
+    pages = _load_pages(_json_path(output_dir))
+    before = replaced_pages.previous(output_dir, name, next((page for page in pages if page.source_page == name), None))
+    if before is None:
+        raise KeyError("다시 번역하기 전의 번역이 남아 있지 않습니다.")
+    replaced_pages.put(output_dir, _json_path(output_dir), pages, [before])
+    return sum(element.needs_translation for element in before.text_elements())
+
+
+@edited_pages.editing()
 def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], expected_version: str) -> Tuple[int, int]:
     """고친 번역·글자 모양을 저장하고 (바꾼 대사 수, 이 쪽에 남은 번역하지 못한 대사 수)를 돌려준다. 불러온 뒤 대사집이
     바뀌었으면 Conflict, 글자 모양 값이 올바르지 않으면 ValueError. 바꾼 대사가 있으면 그 쪽은 다시 그려야 하는 쪽이 된다 —
     번역하지 못한 대사가 남은 쪽은 다 채운 뒤에.
 
     edits = {대사 번호: 번역 글} 또는 {대사 번호: {"translation"?: 글, "font"?: 파일 이름|빈 값, "size"?: px|null,
-    "style"?: 글씨체|빈 값, "weight"?: 굵기|빈 값, "offset"?: [가로, 세로]|null, "slant"?: true|false|null, "angle"?: °|null}}.
+    "style"?: 글씨체|빈 값, "weight"?: 굵기|빈 값, "offset"?: [가로, 세로]|null, "slant"?: true|false|null, "angle"?: °|null,
+    "direction"?: 쓰는 방향|빈 값, "width"?: 글 상자 폭 px|null, "color"?: "#rrggbb"|빈 값, "rim"?: "#rrggbb"|none|빈 값}}.
     번호가 ADDED_PREFIX로 시작하면 글 찾기가 놓친 글을 새로 넣는다 — "box"(쪽 화소의 [왼쪽, 위, 오른쪽, 아래])와 "translation"이
     있어야 한다. 직접 넣은 글의 번역을 비우면 그 글을 뺀다."""
     path = _json_path(book["output_dir"])
@@ -408,7 +486,7 @@ def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], e
             if not text:
                 raise ValueError("넣을 대사의 번역을 입력하세요.")
             elements[key] = _added_line(edit.get("box"), text, size)
-            looks[key] = ("standard", "", None, None)
+            looks[key] = ("standard", "", None, None, _drawn_shape({}))
             page.freeform_texts.append(elements[key])
     changed = 0
     for key, edit in edits.items():

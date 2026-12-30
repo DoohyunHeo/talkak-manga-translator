@@ -2,21 +2,24 @@ import { useState } from 'react'
 import { AddMenu } from '../AddBooks'
 import { useApp } from '../App'
 import { NewFolderDialog } from '../FolderDialogs'
+import { FIND_FROM, FindBox, findOnShelf, NothingFound, type Found } from '../Find'
 import { BookTile, FolderTile, shelfItems } from '../folders'
-import { go, useDocumentTitle } from '../hooks'
+import { go, replaceRoute, useDocumentTitle } from '../hooks'
 import { CarryDialog, MoveOldBooks, useOldLibrary } from '../OldLibrary'
 import { usePickBooks } from '../PickBooks'
 import { Prose } from '../Prose'
 import { QueuePanel } from '../QueuePanel'
 
-/** 책장 — 폴더와 폴더에 넣지 않은 책을 최근에 연 것부터 놓는다. */
-export function Home() {
+/** 책장 — 폴더와 폴더에 넣지 않은 책을 최근에 연 것부터 놓는다. query가 있으면 이름이 맞는 것만. */
+export function Home({ query }: { query: string }) {
   const { books, shelfFolders, work } = useApp()
   const { status, setStatus } = useOldLibrary()
   const [open, setOpen] = useState<null | 'folder' | 'carry'>(null)
   const items = shelfItems(books, shelfFolders)
   const loose = items.flatMap((item) => item.book ?? []) // 폴더에 넣지 않은 책 — 여기서 골라 번역하거나 폴더로 옮긴다
-  const pick = usePickBooks(loose, '')
+  const find = (next: string) => replaceRoute(next ? `find/${encodeURIComponent(next)}` : '')
+  const found: Found[] = query ? findOnShelf(items, query) : items
+  const pick = usePickBooks(loose, '', query ? loose.filter((book) => found.some((item) => item.book === book)) : loose)
   const picking = pick.picked !== null && loose.length > 0
   useDocumentTitle(items.length ? '책장' : '')
 
@@ -72,12 +75,15 @@ export function Home() {
   }
 
   const folders = items.filter((item) => item.folder).length
+  // 고르는 동안에는 고를 수 있는 책만 보인다
+  const shown = picking ? found.filter((item) => item.book && !item.place) : found
+  const count = query ? `‘${query}’ 찾음 ${shown.length}개` : folders ? `폴더 ${folders}개, ${books.length}권` : `${books.length}권`
   return (
     <>
       <header className="shelf-head">
         <div className="titles">
           <h1 className="page-title">책장</h1>
-          <p className="num" aria-live="polite">{picking ? pick.line : folders ? `폴더 ${folders}개, ${books.length}권` : `${books.length}권`}</p>
+          <p className="num" aria-live="polite">{picking ? pick.line : count}</p>
         </div>
         {picking ? (
           pick.actions
@@ -98,8 +104,10 @@ export function Home() {
       <MoveOldBooks status={status} onStatus={setStatus} />
       <QueuePanel />
       <section aria-label="책 목록">
+        {(query || books.length >= FIND_FROM) && <FindBox label="책이나 폴더 이름 찾기" query={query} onQuery={find} />}
+        {query && !shown.length && <NothingFound query={query} hidden={found.length} onClear={() => find('')} />}
         <div className="shelf folders">
-          {items.map((item) =>
+          {shown.map((item) =>
             item.book ? (
               <BookTile
                 key={item.book.id}
@@ -107,8 +115,9 @@ export function Home() {
                 work={work}
                 onPick={picking ? () => pick.toggle(item.book.id) : undefined}
                 picked={pick.picked?.has(item.book.id)}
+                place={item.place}
               />
-            ) : picking ? null : ( // 고르는 동안에는 고를 수 있는 책만 보인다
+            ) : (
               <FolderTile key={item.folder.id} folder={item.folder} work={work} />
             ),
           )}

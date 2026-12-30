@@ -55,10 +55,12 @@ type TileProps = {
   /** 주면 고르는 중 — 책을 여는 대신 누를 때마다 고르고 뺀다 */
   onPick?: () => void
   picked?: boolean
+  /** 책장에서 찾았을 때 그 책이 든 폴더 이름 */
+  place?: string
 }
 
 /** 책 한 권 — 표지, 제목, 한 줄 상태. */
-export function BookTile({ book, work, onPick, picked }: TileProps) {
+export function BookTile({ book, work, onPick, picked, place }: TileProps) {
   const line = statusLine(book, work)
   const progress = bookProgress(book, work.job)
   // 아직 안 쓴 만큼을 표지 아래에서부터 덮는다 — 시작 전인 책은 통째로
@@ -71,6 +73,12 @@ export function BookTile({ book, work, onPick, picked }: TileProps) {
         {onPick && <span className="pick-mark">{picked && <CheckIcon size={20} />}</span>}
       </div>
       <b>{book.title}</b>
+      {place && (
+        <span className="place">
+          <FolderIcon size={14} />
+          {place}
+        </span>
+      )}
       <span className={`num ${line.tone}`}>{line.text}</span>
     </>
   )

@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { api, downloadExport, pageUrl, post, put, type Book, type ExportFormat, type Job, type RunMode, type Work } from '../api'
+import { api, downloadExport, isPageMode, isWholeBook, pageUrl, post, put, type Book, type ExportFormat, type Job, type RunMode, type Work } from '../api'
 import { useApp } from '../App'
 import { ConfirmDialog } from '../ConfirmDialog'
 import { failedLine, MoveDialog, NameDialog, PickFolderDialog } from '../FolderDialogs'
 import { MoreMenu } from '../MoreMenu'
 import { Prose } from '../Prose'
 import { formatDuration, go, replaceRoute, useDocumentTitle, useNow } from '../hooks'
-import { awaitsRedraw, pageNumbers, statusLine, unfinishedReason } from '../bookStatus'
+import { awaitsRedraw, filterPages, pageNumbers, PageFilters, statusLine, unfinishedReason, type PageFilter } from '../bookStatus'
 import { nextVolume } from '../folders'
 import { AlertIcon, CheckIcon, ChevronLeft, FolderIcon, PauseIcon, PlayIcon, ReadIcon } from '../icons'
 import { stoppingLine, translationLeft } from '../jobText'
@@ -18,8 +18,8 @@ type Open = null | 'fresh' | 'remove' | 'rename' | 'move' | 'relink' | ExportFor
 type StopRequest = { startedAt: number; accepted: boolean }
 type StopPhase = 'requesting' | 'stopping' | null
 
-/** page: 주소에 적힌 크게 보는 쪽 (1부터, 없으면 null). resume: 읽던 쪽(없으면 읽을 수 있는 첫 쪽)을 찾아 바로 연다. */
-export function BookScreen({ id, page, resume }: { id: string; page: number | null; resume: boolean }) {
+/** page: 주소에 적힌 크게 보는 쪽 (1부터, 없으면 null). only: 골라 보는 쪽. resume: 읽던 쪽(없으면 읽을 수 있는 첫 쪽)을 찾아 바로 연다. */
+export function BookScreen({ id, page, only, resume }: { id: string; page: number | null; only: PageFilter; resume: boolean }) {
   const { work, job, books, shelfFolders, receive, toast, fail, refreshBooks } = useApp()
   const [book, setBook] = useState<Book | null>(null)
   const [error, setError] = useState('')
@@ -31,17 +31,23 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
 
   // 크게 보는 쪽은 주소에 둔다 — 새로 고침·뒤로 가기에도 같은 쪽이 열린다. 쪽을 넘길 때는 기록을 늘리지 않고,
   // 이 화면에서 연 쪽 보기를 닫을 때는 뒤로 가서 책 화면 기록이 겹치지 않게 한다
-  const openedHere = useRef(false)
+  const openedHere = useRef<PageFilter | null>(null) // 이 화면의 목록에서 쪽을 열었으면 그때 골라 보던 것
   const view = (index: number) => {
-    openedHere.current = true
+    openedHere.current = only
     go(`book/${id}/page/${index + 1}`)
   }
-  const turn = (index: number) => replaceRoute(`book/${id}/page/${index + 1}`)
+  const pagePath = (index: number, filter = only) => `book/${id}/page/${index + 1}${filter ? `/${filter}` : ''}`
+  const listPath = (filter = only) => `book/${id}${filter ? `/only/${filter}` : ''}`
+  const turn = (index: number) => replaceRoute(pagePath(index))
+  const closingTo = useRef<PageFilter | null>(null) // 크게 보기를 닫고 돌아갈 목록의 골라 보기
   const closeView = () => {
-    if (openedHere.current) {
-      openedHere.current = false
-      window.history.back()
-    } else replaceRoute(`book/${id}`)
+    const from = openedHere.current
+    closingTo.current = only
+    openedHere.current = null
+    if (from === null) return replaceRoute(listPath())
+    // 크게 보는 동안 골라 보기를 바꿨으면 돌아간 목록도 그대로 맞춘다
+    if (from !== only) window.addEventListener('hashchange', () => replaceRoute(listPath()), { once: true })
+    window.history.back()
   }
 
   const requestId = useRef(0)
@@ -88,8 +94,10 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
   }, [running, stopConfirmed, startedAt])
   const otherRunning = job && job.status === 'running' && job.book_id !== id
   const { queue, paused } = work
-  const queuedAt = queue.findIndex((item) => item.book_id === id && item.mode !== 'edited') // 차례를 기다리는 책이면 몇 번째인지 (0부터)
+  const queuedAt = queue.findIndex((item) => item.book_id === id && isWholeBook(item.mode)) // 차례를 기다리는 책이면 몇 번째인지 (0부터)
+  const booksAhead = new Set(queue.slice(0, Math.max(0, queuedAt)).map((item) => item.book_id)).size // 앞서 기다리는 책 수
   const queuedEdits = queue.some((item) => item.book_id === id && item.mode === 'edited') // 고친 쪽만 다시 쓰려고 기다리는 중
+  const queuedPages = queue.filter((item) => item.book_id === id).reduce((count, item) => count + item.pages.length, 0) // 다시 번역하려고 기다리는 쪽
   const nextBooks = !paused && queue.some((item) => item.mode !== 'edited') // 지금 작업이 끝나면 다음 책을 시작한다
 
   // 이 책의 작업이 시작·끝나면 책 상태를 다시 읽는다. 차례를 기다리던 다음 책이 곧바로 시작되면 이 책이 끝났다는
@@ -149,11 +157,16 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
       return
     }
     if (lastViewed.current === null) return
-    const tile = document.querySelectorAll<HTMLElement>('.page-tile')[lastViewed.current]
+    if (closingTo.current !== null && closingTo.current !== only) return // 목록의 골라 보기를 맞춘 다음에
+    closingTo.current = null
+    // 골라 보는 동안 그 쪽이 목록에서 빠졌으면 골라 보기 단추로
+    const tile =
+      document.querySelector<HTMLElement>(`.page-tile[data-index="${lastViewed.current}"]`) ??
+      document.querySelector<HTMLElement>('.page-filters [aria-checked="true"]')
     lastViewed.current = null
     tile?.focus({ preventScroll: true })
     tile?.scrollIntoView({ block: 'center' })
-  }, [viewing])
+  }, [viewing, only])
 
   if (!book && error) {
     return (
@@ -179,6 +192,7 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
   }
 
   const pages = book.pages ?? []
+  const found = filterPages(book, mine, fresh)
   const next = nextVolume(books, book)
   const editedCount = pages.filter((p) => awaitsRedraw(p, mine)).length // 고친 대사가 아직 그림에 들어가지 않은 쪽
   // 번역을 받지 못한 대사 때문에 완성하지 못한 쪽 번호 — 방금 끝난 작업이 이미 알렸거나 다시 요청하려고 기다리는 중이면 비운다
@@ -249,7 +263,7 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
 
   const dequeue = async () => {
     try {
-      receive(await api<Work>(`/api/queue/${id}`, { method: 'DELETE' }))
+      receive(await api<Work>(`/api/queue/${id}?mode=${queue[queuedAt].mode}`, { method: 'DELETE' }))
       toast('대기를 취소했습니다.')
     } catch (e) {
       toast((e as Error).message, 'error')
@@ -342,7 +356,7 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
   // 제목 아래 한 줄: 쪽 수, 지금 상태, 원본의 위치
   const line = statusLine(book, work)
   const state =
-    running || queuedAt >= 0 || (book.status !== 'done' && book.status !== 'new')
+    running || queuedAt >= 0 || queuedPages > 0 || (book.status !== 'done' && book.status !== 'new')
       ? line
       : { text: book.status === 'done' ? '번역 완료' : '시작 전', tone: '' }
 
@@ -480,7 +494,7 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
             번역을 받지 못한 대사가 {book.failed_lines}개 있어 {pageNumbers(failedPages)}을 완성하지 못했습니다. ‘
             {otherRunning ? '대기열에 추가' : '이어서 번역'}’ 버튼을 누르면 그 대사만 다시 요청합니다. 그래도 받지 못하면 번역을 직접 입력할 수 있습니다.
           </span>
-          <FillLink book={book} pages={failedPages} onFill={() => { openedHere.current = true }} />
+          <FillLink book={book} pages={failedPages} onFill={() => { openedHere.current = only }} />
         </div>
       )}
       {editedCount > 0 && !running && book.status !== 'missing' && (
@@ -505,7 +519,7 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
           <AlertIcon />
           <span className="grow">
             {queuedAt >= 0
-              ? `대기 중입니다 (${queuedAt + 1}번째). ‘${job?.title}’ 작업${queuedAt ? `과 앞서 대기 중인 ${queuedAt}권` : ''}이 끝나면 자동으로 시작합니다.`
+              ? `대기 중입니다 (${queuedAt + 1}번째). ‘${job?.title}’ 작업${booksAhead ? `과 앞서 대기 중인 ${booksAhead}권` : ''}이 끝나면 자동으로 시작합니다.`
               : `지금은 ‘${job?.title}’ 작업 중입니다. 작업은 한 번에 한 권씩 합니다.${
                   book.status !== 'done' && book.status !== 'missing' ? ' ‘대기열에 추가’를 누르면 그 책이 끝난 뒤 자동으로 시작합니다.' : ''
                 }`}{' '}
@@ -516,12 +530,19 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
         </div>
       )}
 
-      {mine && <ProgressPanel job={mine} book={book} stopPhase={stopPhase} onFill={() => { openedHere.current = true }} />}
-      {(running || queuedAt >= 0) && <QueuePanel />}
+      {mine && <ProgressPanel job={mine} book={book} stopPhase={stopPhase} onFill={() => { openedHere.current = only }} />}
+      {(running || queuedAt >= 0 || queuedPages > 0) && <QueuePanel />}
 
       <section aria-label="쪽 목록">
+        <PageFilters found={found} total={pages.length} value={only} onChange={(filter) => replaceRoute(listPath(filter))} />
+        {only && !found[only].length && (
+          <p className="none-left">
+            {only === 'failed' && running && !mine.pages.length ? '번역하는 중입니다. 끝난 뒤에도 완성하지 못한 쪽이 있으면 여기에 보입니다.' : '남은 쪽이 없습니다.'}
+          </p>
+        )}
         <div className="page-grid">
           {pages.map((page, index) => {
+            if (only && !found[only].includes(index)) return null
             const typeset = isTypeset(page.name, page.typeset)
             const version = fresh.get(page.name) ?? page.version
             const current = index === currentIndex
@@ -533,9 +554,10 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
               <a
                 key={page.name}
                 className={`page-tile${current ? ' current' : ''}${typeset ? '' : ' pending'}`}
-                href={`#/book/${id}/page/${index + 1}`}
+                data-index={index}
+                href={`#/${pagePath(index)}`}
                 onClick={() => {
-                  openedHere.current = true
+                  openedHere.current = only
                 }}
                 aria-label={`${index + 1}쪽 ${typeset ? '번역본' : '원본'} 크게 보기${waits ? ' (고친 대사 반영 전)' : reason ? ` (${reason})` : ''}`}
               >
@@ -565,6 +587,9 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
           book={book}
           index={viewing}
           fresh={fresh}
+          only={only}
+          found={found}
+          onOnly={(filter) => replaceRoute(pagePath(viewing, filter))}
           next={next && {
             title: next.title,
             readable: next.typeset_count > 0,
@@ -658,8 +683,9 @@ function ProgressPanel({ job, book, stopPhase, onFill }: { job: Job; book: Book;
   const now = useNow(running && !stoppingText)
   const retypeset = job.mode === 'retypeset'
   const rebreak = job.mode === 'rebreak' // 줄바꿈 다듬기 — 읽기 없이 묻기와 다시 쓰기 두 단계
+  const unread = rebreak || job.mode === 'retranslate' // 읽기 단계가 없는 작업
   const order = ['reading', 'translating', 'typesetting']
-  const firstStage = rebreak ? 'translating' : 'reading'
+  const firstStage = unread ? 'translating' : 'reading'
   const stageIndex = running ? Math.max(0, order.indexOf(job.stage === 'preparing' ? firstStage : job.stage)) : 3
 
   if (!running) return <ResultNotice job={job} book={book} onFill={onFill} />
@@ -708,7 +734,7 @@ function ProgressPanel({ job, book, stopPhase, onFill }: { job: Job; book: Book;
           },
           { key: 'translating', title: '번역', sub: translateSub },
           { key: 'typesetting', title: '지우고 쓰기', sub: pageCountText },
-        ]
+        ].slice(unread ? 1 : 0)
 
   const typesetting = job.stage === 'typesetting'
   const ratio = typesetting ? hasPageTotal ? job.pages_done / job.pages_total : null
@@ -764,7 +790,7 @@ function ProgressPanel({ job, book, stopPhase, onFill }: { job: Job; book: Book;
         </div>
         <ol className="steps">
           {steps.map((step, i) => {
-            const position = retypeset ? 2 : rebreak ? i + 1 : i
+            const position = retypeset ? 2 : unread ? i + 1 : i
             let state = position < stageIndex ? 'done' : position === stageIndex ? 'current' : 'todo'
             // 읽거나 쓰는 동안 뒤에서 번역도 돈다
             if (position === 1 && (translatingAlongside || typesettingAlongside)) state = 'current'
@@ -788,13 +814,15 @@ function ResultNotice({ job, book, onFill }: { job: Job; book: Book; onFill: () 
   let tone = 'info'
   let text = job.message
   if (job.status === 'done') {
-    text = job.pages.length
-      ? `고친 ${job.pages.length}쪽을 다시 썼습니다.`
-      : job.mode === 'retypeset'
-        ? '글자를 다시 썼습니다.'
-        : job.mode === 'rebreak'
-          ? '줄바꿈을 다듬어 다시 썼습니다.'
-          : '번역을 모두 끝냈습니다.'
+    text = isPageMode(job.mode)
+      ? `고른 ${job.pages.length}쪽을 다시 번역했습니다. 전의 번역이 더 나으면 그 쪽을 열어 ‘이 쪽’ 메뉴에서 되돌릴 수 있습니다.`
+      : job.pages.length
+        ? `고친 ${job.pages.length}쪽을 다시 썼습니다.`
+        : job.mode === 'retypeset'
+          ? '글자를 다시 썼습니다.'
+          : job.mode === 'rebreak'
+            ? '줄바꿈을 다듬어 다시 썼습니다.'
+            : '번역을 모두 끝냈습니다.'
   } else if (job.status === 'incomplete') {
     tone = 'warning'
     text = incompleteLine(job, book)
@@ -845,6 +873,7 @@ const unansweredPages = (book: Book) =>
 
 /** 끝내지 못한 작업의 결과 문구 — 무엇이 남았고 어느 단추로 마저 하는지. */
 function incompleteLine(job: Job, book: Book): string {
+  if (isPageMode(job.mode)) return '고른 쪽을 끝까지 다시 만들지 못했습니다. 그 쪽을 열어 확인하세요.'
   if (job.pages.length) {
     // 고른 쪽만 다시 쓴 경우 — 저장까지 끝난 쪽만 done_pages에 들어온다
     const written = new Set(job.done_pages.map((p) => p.name))

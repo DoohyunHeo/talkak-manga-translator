@@ -9,6 +9,7 @@ import torch
 
 from src import break_request, config, detection, fit_translation, model_files, model_loader, phrase_rules, serialization
 from src.checkpoint import CheckpointManager
+from src.data_models import TranslationStatus
 from src.font_relative import apply_book_styles, harmonize_typeset_freeforms, prepare_book_styles
 from src.pass1_stage import Pass1Stage
 from src.pass2_stage import Pass2Stage
@@ -25,7 +26,12 @@ class RunMode(StrEnum):
     FRESH = "fresh"          # 새로 번역: 기존 대사집은 백업해 두고 처음부터
     RETYPESET = "retypeset"  # 식자만 다시: 저장된 번역으로 지우기·식자만 (번역 요청·1단계 모델 없음)
     REBREAK = "rebreak"      # 줄바꿈 다듬기: 저장된 번역문에 끊어 읽기 표시만 받아 적고 지우기·식자를 다시 (번역은 그대로)
+    RETRANSLATE = "retranslate"  # 고른 쪽만 번역을 새로 받아 다시 쓰기: 찾은 글과 읽은 원문, 사람이 고친 번역은 그대로
+    REREAD = "reread"        # 고른 쪽만 글 찾기부터 다시 하기
 
+
+PAGE_MODES = (RunMode.RETRANSLATE, RunMode.REREAD)  # 고른 쪽(only_pages)의 번역을 새로 받는 방식
+_ANSWER_FIELDS = ("translated_text", "translation_status", "break_marks", "breaks_choice")  # 번역을 새로 받으면 바뀌는 값
 
 # 책 단위 글씨체 판정(apply_book_styles)이 대사에 쓰는 값 — 의심 대사 확인이 번역할지를 바꾼 쪽은 판정 전 값으로 돌려
 # 다시 정한다
@@ -60,6 +66,23 @@ def _translation_print(page):
     return tuple((element.translated_text, element.translation_status) for element in page.text_elements())
 
 
+def _ask_again(page) -> dict:
+    """쪽의 대사를 번역 전으로 되돌리고 {대사 객체 id: 되돌리기 전 값(_ANSWER_FIELDS)}을 돌려준다 — 사람이 번역을 적은 대사는 그대로
+    둔다."""
+    before = {}
+    for element in page.text_elements():
+        if element.user_added or element.auto_text is not None:
+            continue
+        before[id(element)] = tuple(getattr(element, name) for name in _ANSWER_FIELDS)
+        element.translated_text = element.break_marks = element.breaks_choice = None
+        element.translation_status = TranslationStatus.PENDING
+    return before
+
+
+def _untranslated_count(page) -> int:
+    return sum(element.needs_translation for element in page.text_elements())
+
+
 class MangaTranslationPipeline:
     def __init__(self, progress_callback: ProgressCallback = None):
         """파이프라인을 초기화합니다. 모델은 실행 시점에 지연 로드합니다."""
@@ -74,7 +97,7 @@ class MangaTranslationPipeline:
         # UI가 실행 중 중단 신호를 보낼 수 있도록 교체 가능한 콜러블로 둔다.
         # 각 단계는 배치/페이지 경계에서만 확인하므로 체크포인트가 항상 유효하다.
         self.should_stop = None
-        # 식자만 다시에서 이 쪽들만 다시 쓴다 (웹의 번역 고치기 — 쪽 이름 집합, 비우면 책 전체)
+        # 식자만 다시에서 이 쪽들만 다시 쓴다 (웹의 번역 고치기 — 쪽 이름 집합, 비우면 책 전체). 고른 쪽만 다시 번역할 때는 그 쪽들
         self.only_pages = None
         self.pass1_stage = Pass1Stage(
             models=self.models,
@@ -160,10 +183,12 @@ class MangaTranslationPipeline:
         if not model_files.ensure_model_files(self.callback, self._stop_requested):
             return  # 받는 중에 멈춰 달라고 했다
 
-        ckpt = self._open_checkpoint(image_paths, mode)
+        only_pages = set(self.only_pages or ()) if mode in (RunMode.RETYPESET, *PAGE_MODES) else set()
+        if mode in PAGE_MODES and not only_pages:
+            raise ValueError("다시 번역할 쪽을 고르지 않았습니다.")
+        ckpt = self._open_checkpoint(image_paths, mode, only_pages)
         self._style_fingerprints = ckpt.page_fingerprints
         self._early, self._early_tried, self._early_paths, self._early_book = {}, set(), (image_paths, ckpt), None
-        only_pages = set(self.only_pages or ()) if mode == RunMode.RETYPESET else set()
         loaded = self._load_pages(mode, image_paths, ckpt, only_pages)
         if loaded is None:
             return
@@ -219,6 +244,8 @@ class MangaTranslationPipeline:
             all_page_data, changed_pages = self._finish_check(book_pages, ckpt, all_page_data, styles)
             # 확인·인명 표기 맞추기로 대사가 바뀐 쪽은 다시 쓴다 — 이번에 먼저 쓴 쪽이든 지난 실행에서 쓴 쪽이든
             early_names -= self._redo_written(changed_pages, ckpt)
+        elif mode in PAGE_MODES and config.ENABLE_FIT_TRANSLATION and not incomplete:
+            self._fit_translations(book_pages, all_page_data, ckpt, again=only_pages)
         pages_to_process = ckpt.get_pass2_remaining_pages(all_page_data)
         remaining_names = {page.source_page for page in pages_to_process}
         skipped_pages = [page for page in all_page_data
@@ -258,15 +285,16 @@ class MangaTranslationPipeline:
                 "새 번역을 하나도 받지 못해 전의 번역본을 그대로 두었습니다. 다시 번역하려면 ‘처음부터 다시 번역’을 다시 누르세요.",
                 level=EventLevel.WARNING, extras={"new_run_undone": True}))
 
-    def _open_checkpoint(self, image_paths, mode):
-        """출력 폴더의 체크포인트를 열고 입력 그림 지문을 맞춘다 — 내용이 바뀐 입력은 알린다(새로 번역이면 알리지 않는다)."""
+    def _open_checkpoint(self, image_paths, mode, only_pages=()):
+        """출력 폴더의 체크포인트를 열고 입력 그림 지문을 맞춘다 — 내용이 바뀐 입력은 알린다(새로 번역이면 알리지 않는다). 고른 쪽만
+        하는 실행은 다른 쪽을 건드리지 않고, 고른 쪽을 다시 번역할 때는 새 번역을 받은 뒤에 맞춘다(replace_pages)."""
         ckpt = CheckpointManager(self.output_dir, config.INPUT_DIR)
         ckpt.load_or_create(len(image_paths), restart=mode == RunMode.FRESH)
         if mode == RunMode.FRESH:  # 지문을 맞추기 전에 비운다 — 바뀐 쪽이 있으면 읽을 수 없는 대사집을 읽다가 멈춘다
             logger.info("새로 번역: 기존 대사집은 백업하고 처음부터 시작합니다.")
             self._new_run = ckpt
             ckpt.reset_for_new_run()
-        changed, absent = ckpt.sync_input_fingerprints(image_paths)
+        changed, absent = ckpt.sync_input_fingerprints(image_paths, () if mode in PAGE_MODES else only_pages or None)
         if absent:
             self.callback(ProgressEvent(
                 PipelinePhase.LOADING_MODELS, 0, 0,
@@ -290,7 +318,12 @@ class MangaTranslationPipeline:
             all_page_data = self.pass1_stage.run(image_paths, ckpt=ckpt)
             return all_page_data, all_page_data
         rebreak = mode == RunMode.REBREAK
-        if rebreak:
+        if mode in PAGE_MODES:
+            only_pages &= self._translate_again(mode, image_paths, ckpt, only_pages)
+            if not only_pages:
+                return None
+            ckpt.redraw_pages(only_pages)
+        elif rebreak:
             logger.info("줄바꿈 다듬기: 저장된 번역문에 끊어 읽기 표시를 받아 지우기·식자를 다시 합니다 (번역은 그대로).")
         else:
             logger.info("식자만 다시: 저장된 번역으로 지우기·식자만 합니다 (번역 요청 없음)%s.",
@@ -322,6 +355,66 @@ class MangaTranslationPipeline:
                 level=EventLevel.WARNING,
             ))
         return all_page_data, book_pages
+
+    def _translate_again(self, mode, image_paths, ckpt, only_pages) -> set:
+        """고른 쪽만 번역을 새로 받아 대사집의 그 쪽을 바꾸고 바꾼 쪽 이름들을 돌려준다. 번역을 다 받은 뒤에 한 번에 바꿔 쓰므로, 그 전에
+        멈추거나 오류가 나면 대사집과 그림은 그대로다. 새 번역을 받지 못한 대사에는 전의 번역을 남긴다. 원고 그림이 바뀐 쪽은 전에
+        찾은 글이 맞지 않으므로 글 찾기부터 한다."""
+        saved = {page.source_page: page for page in ckpt.load_pass1_data()}
+        names = [name for name in map(os.path.basename, image_paths) if name in only_pages]
+        if not names:
+            raise ValueError("원본 폴더에서 다시 번역할 쪽을 찾지 못했습니다.")
+        chosen = {name: saved.get(name) if mode == RunMode.RETRANSLATE and not ckpt.input_changed(name) else None
+                  for name in names}
+        missing = {name: _untranslated_count(saved[name]) for name in names if name in saved}
+        before = {}
+        for page in filter(None, chosen.values()):
+            before.update(_ask_again(page))
+        translated = self.pass1_stage.translate_pages(
+            image_paths, chosen, [page for name, page in saved.items() if name not in only_pages])
+        if self._stop_requested():
+            self._emit_stopped()
+            return set()
+        changed, kept, asked, silent = [], 0, False, False
+        for page in translated:
+            lines = [e for e in page.text_elements() if chosen[page.source_page] is None or id(e) in before]
+            unanswered = [e for e in lines if e.needs_translation]
+            asked = asked or bool(lines)
+            if not any(e.translation_status == TranslationStatus.TRANSLATED for e in lines) \
+                    and (unanswered or page.source_page in saved):
+                silent = silent or bool(lines) and not unanswered
+                continue
+            for element in unanswered:
+                values = before.get(id(element))
+                if values and values[1] not in (TranslationStatus.PENDING, TranslationStatus.FAILED):
+                    kept += 1
+                    for name, value in zip(_ANSWER_FIELDS, values):
+                        setattr(element, name, value)
+            if lines and _untranslated_count(page) <= missing.get(page.source_page, len(lines)):
+                changed.append(page)
+        if not asked:
+            self.callback(ProgressEvent(
+                PipelinePhase.COMPLETE, 0, 0, "새로 번역할 대사가 없어 그대로 두었습니다. 직접 고친 대사는 다시 번역하지 않습니다."
+                if before or mode == RunMode.RETRANSLATE else "이 쪽에서 번역할 글을 찾지 못해 그대로 두었습니다.", level=EventLevel.ERROR))
+            return set()
+        if not changed:
+            if silent:
+                self.callback(ProgressEvent(
+                    PipelinePhase.COMPLETE, 0, 0, "번역 AI가 이 쪽의 글을 모두 번역하지 않을 글로 답해 전의 번역을 그대로 두었습니다.",
+                    level=EventLevel.ERROR))
+                return set()
+            self.callback(ProgressEvent(
+                PipelinePhase.LOADING_MODELS, 0, 0, "새 번역을 다 받지 못해 전의 번역을 그대로 두었습니다. 잠시 뒤 다시 번역해 보세요.",
+                level=EventLevel.WARNING, extras={"new_run_undone": True}))
+            return set()
+        if kept:
+            self.callback(ProgressEvent(
+                PipelinePhase.TRANSLATION, 0, 0, f"대사 {kept}개는 새 번역을 받지 못해 전의 번역을 그대로 두었습니다.",
+                level=EventLevel.WARNING))
+        replaced = ckpt.replace_pages(changed)
+        self.callback(ProgressEvent(PipelinePhase.SAVING_JSON, 0, 0, f"{len(replaced)}쪽의 새 번역을 저장했습니다",
+                                    extras={"replaced_pages": replaced}))
+        return set(replaced)
 
     def _mark_breaks(self, book_pages, ckpt) -> bool:
         """줄바꿈 다듬기의 앞 절반 — 번역문에 끊어 읽기 표시를 받아 대사와 대사집에 적는다. 다시 쓸 까닭이 없으면(멈춤,
@@ -396,13 +489,15 @@ class MangaTranslationPipeline:
             ))
             logger.info("일부 페이지 미완료로 종료 (다음 실행에서 이어서 처리).")
 
-    def _fit_translations(self, book_pages, typeset_pages, ckpt):
-        """미처리된 어려운 말풍선의 짧은 번역을 요청한다 (ENABLE_FIT_TRANSLATION). 실패하면 받은 번역을 유지한다."""
+    def _fit_translations(self, book_pages, typeset_pages, ckpt, again=()):
+        """미처리된 어려운 말풍선의 짧은 번역을 요청한다 (ENABLE_FIT_TRANSLATION). 실패하면 받은 번역을 유지한다. again은 번역을
+        새로 받아 전의 처리 이력을 버릴 쪽들."""
         if self._stop_requested():
             return
         self.callback(ProgressEvent(PipelinePhase.TRANSLATION, 0, 0, "좁은 말풍선에 맞춰 짧은 번역을 받는 중...",
                                     extras={"fit_started": True}))
         try:
+            fit_translation.forget_pages(self.output_dir, again)
             with self.clock.measure("짧은 번역"):
                 record = fit_translation.shorten_hard_bubbles(
                     book_pages, typeset_pages, self.output_dir, config.INPUT_DIR, ckpt.json_path,

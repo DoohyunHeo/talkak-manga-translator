@@ -851,6 +851,8 @@ class PageTypesetReport:
     # {대사 번호(page의 line_keys): 글씨체 칸} — 번역 고치기에서 정한 것이 없을 때 그 글을 그리는 글씨체
     auto_styles: Dict[str, str] = field(default_factory=dict)
 
+    # {대사 번호: {"drawn": 글자가 놓인 쪽 좌표 상자, "vertical": 세로로 썼는지, "color"·"rim": 글자색과 테두리색(없으면 None)}}
+    drawn: dict = field(default_factory=dict)
     # 원래 대사 번호별로 조각의 순서·크기·위치·검수 수치와 분리 판단을 남긴다.
     pieces: dict = field(default_factory=dict)
     row_decisions: dict = field(default_factory=dict)

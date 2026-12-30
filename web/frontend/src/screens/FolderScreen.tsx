@@ -4,6 +4,7 @@ import { api, post, put, type ShelfFolder } from '../api'
 import { useApp } from '../App'
 import { ConfirmDialog } from '../ConfirmDialog'
 import { ExportFolderDialog, NameDialog } from '../FolderDialogs'
+import { FIND_FROM, FindBox, matches, NothingFound } from '../Find'
 import { BookTile, finishedCount, groupFolders } from '../folders'
 import { go, replaceRoute, useDocumentTitle } from '../hooks'
 import { AlertIcon, ChevronLeft } from '../icons'
@@ -15,13 +16,15 @@ import { QueuePanel } from '../QueuePanel'
 type Open = null | 'rename' | 'retypeset' | 'export' | 'remove'
 
 /** 책장 폴더 하나 — 그 안의 책들. 만화를 넣고, 책을 골라서 번역하거나 다른 폴더로 옮기고, 남은 책을 차례로 번역하거나 번역해 둔 책의
- * 글자를 한꺼번에 다시 쓴다. */
-export function FolderScreen({ id }: { id: string }) {
+ * 글자를 한꺼번에 다시 쓴다. query가 있으면 이름이 맞는 책만 보인다. */
+export function FolderScreen({ id, query }: { id: string; query: string }) {
   const { books, shelfFolders, booksLoaded, work, job, refreshBooks, toast } = useApp()
   const { queueing, queueBooks } = useQueueBooks()
   const [open, setOpen] = useState<Open>(null)
   const folder = groupFolders(books, shelfFolders).find((f) => f.id === id)
-  const pick = usePickBooks(folder?.books ?? [], id)
+  const shown = (folder?.books ?? []).filter((book) => !query || matches(book.title, query))
+  const find = (next: string) => replaceRoute(`folder/${id}${next ? `/find/${encodeURIComponent(next)}` : ''}`)
+  const pick = usePickBooks(folder?.books ?? [], id, shown)
   const { picked } = pick
   const gone = booksLoaded && !folder
   useDocumentTitle(folder?.title ?? (gone ? '폴더를 찾지 못했습니다' : ''))
@@ -109,6 +112,7 @@ export function FolderScreen({ id }: { id: string }) {
             ) : (
               <>
                 {count > 0 && <span className="num">{count}권</span>}
+                {query && <span className="num active">‘{query}’ 찾음 {shown.length}권</span>}
                 {count > 0 && <span className="num">{finished === count ? '모두 완료' : `${finished}권 완료`}</span>}
                 {folder.old ? <span>아직 책장으로 옮기지 않은 책이 있습니다</span> : <span className="path">{folder.dir}</span>}
               </>
@@ -169,8 +173,10 @@ export function FolderScreen({ id }: { id: string }) {
 
       {count ? (
         <section aria-label="책 목록">
+          {(query || count >= FIND_FROM) && <FindBox label="이 폴더에서 책 이름 찾기" query={query} onQuery={find} />}
+          {query && !shown.length && <NothingFound query={query} onClear={() => find('')} />}
           <div className="shelf">
-            {folder.books.map((book) => (
+            {shown.map((book) => (
               <BookTile
                 key={book.id}
                 book={book}

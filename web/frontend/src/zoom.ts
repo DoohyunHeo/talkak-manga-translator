@@ -215,7 +215,7 @@ export function useZoom(stage: RefObject<HTMLDivElement | null>, name: string, w
     // 두 번 누르기 — 쪽 전체와 두 배를 오간다. 대사 자리는 처음 누를 때 고치기가 열리므로 키우지 않는다
     onDoubleClick: (e: ReactMouseEvent<HTMLDivElement>) => {
       const whole = pageWidth()
-      if (!whole || !width || e.timeStamp - spotClicked.current < 500) return
+      if (!whole || !width || e.timeStamp - spotClicked.current < 500 || (e.target as Element).closest('.width-grip')) return
       if (shown > whole * 1.01) change('page')
       else change((whole * 2) / width, { x: e.clientX, y: e.clientY })
     },

@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { useAddBooks } from './AddBooks'
 import { api, ApiError, type Book, type Job, type ShelfFolder, type System, type Work } from './api'
+import { pageFilter } from './bookStatus'
 import { go, setTitleProgress, useRoute, useWork } from './hooks'
 import { typesetPercent } from './jobText'
 import { BookScreen } from './screens/BookScreen'
@@ -130,7 +131,7 @@ export function App() {
   }, [jobKey, connected, refreshBooks])
 
   // 탐색기에서 책장 폴더나 원본을 바꾸고 돌아왔을 수 있다 — 책장과 폴더 화면은 창으로 돌아올 때 다시 읽는다 (책 화면은 스스로 한다)
-  const onShelf = !route[0] || route[0] === 'folder'
+  const onShelf = !route[0] || route[0] === 'folder' || route[0] === 'find'
   useEffect(() => {
     if (!onShelf) return
     const onReturn = () => document.visibilityState === 'visible' && refreshBooks()
@@ -153,7 +154,7 @@ export function App() {
   // 설정을 고쳐야 풀리는 알림(깨진 사전 등)은 그 책 화면 밖에서도 놓치지 않게 닫을 때까지 띄운다. 작업마다 한 번
   const told = useRef('')
   const fixable = job?.status === 'running' ? job.notices.find((notice) => notice.settings) : undefined
-  const watching = route[0] === 'book' && route[1] === job?.book_id && !route[2]
+  const watching = route[0] === 'book' && route[1] === job?.book_id && route[2] !== 'page'
   useEffect(() => {
     if (!fixable || told.current === jobId) return
     told.current = jobId
@@ -187,6 +188,7 @@ export function App() {
         key={route[1]}
         id={route[1]}
         page={route[2] === 'page' ? Number(route[3]) || null : null}
+        only={pageFilter(route[2] === 'page' ? route[4] : route[2] === 'only' ? route[3] : '')}
         resume={route[2] === 'read'}
       />
     )
@@ -194,8 +196,8 @@ export function App() {
   else if (!booksLoaded || (firstRun && !system && !systemFailed)) screen = shelfFailure ?? <p role="status">책장을 불러오는 중…</p>
   else {
     showShelfRefreshError = true
-    if (route[0] === 'folder' && route[1]) screen = <FolderScreen key={route[1]} id={route[1]} />
-    else screen = <Home />
+    if (route[0] === 'folder' && route[1]) screen = <FolderScreen key={route[1]} id={route[1]} query={route[2] === 'find' ? route[3] ?? '' : ''} />
+    else screen = <Home query={route[0] === 'find' ? route[1] ?? '' : ''} />
   }
 
   return (

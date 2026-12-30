@@ -22,7 +22,7 @@ export function Rail(props: { route: string[]; job: Job | null; onDismiss: () =>
         </span>
       </a>
       <nav className="rail-nav" aria-label="화면" hidden={guided}>
-        <a href="#/" aria-current={route[0] ? undefined : 'page'}>
+        <a href="#/" aria-current={route[0] && route[0] !== 'find' ? undefined : 'page'}>
           책장
         </a>
         <a href="#/settings" aria-current={route[0] === 'settings' ? 'page' : undefined}>

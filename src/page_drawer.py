@@ -22,7 +22,7 @@ from src.final_ink import refine, restore_shouts, strengthen_folded, strengthen_
 from src.source_rim import mark_source_rims
 from src.reading_order import panel_frame
 from src.text_renderer import page_vertical_work
-from src.data_models import AUTO_WEIGHT, PageData, TextElement
+from src.data_models import AUTO_WEIGHT, HORIZONTAL, LOOK_CHOICES, VERTICAL, PageData, TextElement
 from src.text_layout import (
     DIRECTION_MIN_RATIO, place_freeform_plan, plan_freeform_text, is_column_box, resolve_freeform_geometry,
     rewrap_horizontal_at_size,
@@ -42,6 +42,7 @@ from src.body_size import calibrated_freeform, match_bodies, restore_small_capti
 from src.outside_pop import keep_off_originals, pull_in_spilled, settle_outside_pop
 from src.bubble_rows import place_bubble_rows
 from src.bubble_position import avoid_ink, balance_source_center, ease_contacts, part_side_texts, settle_asides
+from src.chosen_layout import finish, lay_out_bubbles, lay_out_freeform
 from src.freeform_layers import source_layers
 from src.opening_emphasis import emphasize_openings
 from src.speech_lead import place_speech_leads
@@ -523,8 +524,12 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
         if geometries is not None:
             geometries[index] = geometry
         plan = follow_rim(plan, element)
-        fixed = bool(element.size_choice)
-        if fixed:  # 번역 고치기에서 정한 크기 — 가로는 그 크기로 다시 줄바꿈, 세로는 크기만
+        laid = (lay_out_freeform(element, plan, geometry, font_path, style, occupied, img_size,
+                                 (screen_sizes or {}).get(index)) if element.layout_chosen else None)
+        fixed = bool(element.size_choice or laid)
+        if laid:  # 번역 고치기에서 정한 방향과 글 상자 폭
+            plan, geometry = laid
+        elif fixed:  # 번역 고치기에서 정한 크기 — 가로는 그 크기로 다시 줄바꿈, 세로는 크기만
             size = int(element.size_choice)
             if plan.vertical:
                 plan = place_freeform_plan(element, geometry, plan.text, size, True, font_path, style, occupied, img_size)
@@ -589,16 +594,16 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
                 rendered = keep_off_originals(background, clean_gray, report, index, rendered, tuple(others))
         members, angle = group_of.get(index, ((), None))
         if members and (element.offset_choice or angle):
-            waiting.setdefault(members[0], (element.offset_choice, angle, []))[2].append(len(finalized))
+            waiting.setdefault(members[0], (element, angle, []))[2].append(len(finalized))
         else:
-            rendered = typeset_qa.legible(img_pil, typeset_qa.moved(rendered, element.offset_choice))
+            rendered = finish(img_pil, typeset_qa.moved(rendered, element.offset_choice), element)
             typeset_qa.composite(img_pil, rendered)
         finalized.append(rendered)
         drawn.append(rendered)
         occupied_rects.append(rendered.bbox)
-    for offset, angle, spots in waiting.values():
+    for element, angle, spots in waiting.values():
         for at, rendered in zip(spots, typeset_qa.turned([finalized[at] for at in spots], angle)):
-            finalized[at] = typeset_qa.legible(img_pil, typeset_qa.moved(rendered, offset))
+            finalized[at] = finish(img_pil, typeset_qa.moved(rendered, element.offset_choice), element)
             typeset_qa.composite(img_pil, finalized[at])
     return framed
 
@@ -664,10 +669,19 @@ def _of_line(drawn, page_data, line):
             if page_data.line_keys[id(_element_at(page_data, kind, index))] == line]
 
 
-def _settled_choice(element, auto_style):
+# 글을 다 놓은 뒤에 얹는 것들 — 이것만 정한 글은 크기와 줄 나누기가 자동 그대로다
+_OVERLAID = {"offset_choice", "color_choice", "rim_choice"}
+
+
+def _keeps_layout(element, aside=()):
+    """배치를 바꾸는 것을 하나도 정하지 않은 글인가 — aside에 적은 것은 보지 않는다."""
+    return all(getattr(element, name) is None for name in LOOK_CHOICES if name not in _OVERLAID and name not in aside)
+
+
+def _settled_choice(element, auto_style, auto_direction):
     """자동으로도 대사로 쓰는 글(auto_style)이면 글씨체를 정한 것과 굵기를 정한 것을 글씨체 칸 하나로 모은 대사 — 글씨체만
     정했으면 자동과 똑같이, 굵기만 정했으면 그 굵기의 대사로 그린다. 정한 것이 자동과 같으면 정하지 않은 글로 본다 — 정한 글은
-    쪽 안 굵기 · 크기 맞추기에서 빠져, 같은 굵기를 골라도 크기가 달라질 수 있다."""
+    쪽 안 굵기 · 크기 맞추기에서 빠져, 같은 굵기나 방향을 골라도 크기가 달라질 수 있다."""
     if auto_style in WEIGHT_STYLES:
         if element.weight_choice == AUTO_WEIGHT:
             element = element.copy_with(style_choice=None, weight_choice=None)
@@ -675,6 +689,8 @@ def _settled_choice(element, auto_style):
             element = element.copy_with(style_choice=element.weight_choice, weight_choice=None)
     if element.style_choice and element.style_choice == auto_style and not element.weight_choice:
         element = element.copy_with(style_choice=None)
+    if element.direction_choice == auto_direction and _keeps_layout(element, {"direction_choice"}):
+        element = element.copy_with(direction_choice=None)
     return element
 
 
@@ -708,6 +724,7 @@ def _take_line(report, drawn, own_report, own_drawn, line, source):
     made = [own_drawn[at] for at in _of_line(own_drawn, own_page, line)]
     if not slots or not made:
         return
+    report.pieces.pop(line, None)  # 자동으로 그릴 때 여러 자리로 나눈 글도 정한 모양대로 그린 것 하나로 바꾼다
     rows = {(row.kind, row.index): row for row in own_report.elements}
     places = [drawn[at][:2] for at in slots]
     report.elements = [row for row in report.elements if (row.kind, row.index) not in places]
@@ -729,6 +746,22 @@ def _take_line(report, drawn, own_report, own_drawn, line, source):
         del drawn[at]
 
 
+def _drawn_looks(page, drawn):
+    """{대사 번호: 그린 모양} — 여러 자리에 나눠 쓴 글은 자리를 모두 합치고, 색과 방향은 첫 자리의 것."""
+    looks = {}
+    for kind, index, rendered in drawn:
+        box = rendered.ink_bbox
+        if box is None:
+            continue
+        style, vertical = rendered.plan.style, rendered.plan.vertical
+        look = looks.setdefault(page.line_keys[id(_element_at(page, kind, index))], {
+            "drawn": box, "vertical": vertical, "color": list(style.color[:3]),
+            "rim": list(style.stroke_color[:3]) if style.stroke_width > 0 else None})
+        x1, y1, x2, y2 = look["drawn"]
+        look["drawn"] = [int(v) for v in (min(x1, box[0]), min(y1, box[1]), max(x2, box[2]), max(y2, box[3]))]
+    return looks
+
+
 @panel_frame()
 @page_vertical_work()
 def render_page_text(inpainted_image, page_data: PageData, skip_steps=(), trace=None, *, final_ground=False):
@@ -736,19 +769,26 @@ def render_page_text(inpainted_image, page_data: PageData, skip_steps=(), trace=
 
     번역 고치기에서 글자 모양을 정한 글이 있으면, 정한 것을 모두 걷어 낸 쪽을 먼저 그려 나머지 글은 그 결과를 쓰고, 정한 글은
     그 글의 것만 남긴 쪽을 따로 그려 바꿔 끼운다 — 크기·굵기 묶음은 자동으로 정한 값끼리 맞으므로 한 글을 고쳐도 이웃 글은
-    그대로다. skip_steps·trace와 보고서의 page는 _draw_page에 적은 대로다."""
+    그대로다. 자리와 색만 정한 글은 따로 그리지 않고 자동으로 놓은 결과를 옮기고 칠한다. skip_steps·trace와 보고서의 page는
+    _draw_page에 적은 대로다."""
     chosen = [element for element in page_data.text_elements() if element.look_chosen]
-    if not chosen:
-        img_pil, report, drawn = _draw_page(inpainted_image, page_data, skip_steps, trace, final_ground=final_ground)
-    else:
-        plain = page_data.without_choices()
-        _, report, drawn = _draw_page(inpainted_image, plain, skip_steps, trace, separate=False)
+    plain = page_data.without_choices() if chosen else page_data
+    img_pil, report, drawn = _draw_page(inpainted_image, plain, skip_steps, trace, final_ground=final_ground)
+    if chosen:
         sources = {id(copy): source for copy, source in zip(plain.text_elements(), page_data.text_elements())}
         report.page.copied_from = {key: sources[id(copy)] for key, copy in report.page.copied_from.items()}
         numbers = page_data.line_numbers()
-        settled = [(numbers[id(source)], source, _settled_choice(source, report.auto_styles.get(numbers[id(source)])))
+        columns = {report.page.line_keys[id(_element_at(report.page, kind, index))]: rendered.plan.vertical
+                   for kind, index, rendered in drawn}
+        settled = [(line := numbers[id(source)], source, _settled_choice(
+                        source, report.auto_styles.get(line), VERTICAL if columns.get(line) else HORIZONTAL))
                    for source in chosen]
-        settled = [(line, source, element) for line, source, element in settled if element.look_chosen]
+        img_pil = Image.fromarray(inpainted_image)
+        for line, _, element in settled:
+            for at in _of_line(drawn, report.page, line) if _keeps_layout(element) else ():
+                kind, index, rendered = drawn[at]
+                drawn[at] = kind, index, finish(img_pil, typeset_qa.moved(rendered, element.offset_choice), element)
+        settled = [(line, source, element) for line, source, element in settled if not _keeps_layout(element)]
         settled.sort(key=lambda item: not item[2].offset_choice)  # 직접 옮긴 글을 먼저 놓아, 모양만 정한 글이 그 자리를 비키게
         mine = {at for line, _, _ in settled for at in _of_line(drawn, report.page, line)}
         neighbours = [rendered for at, (_, _, rendered) in enumerate(drawn) if at not in mine]
@@ -757,10 +797,10 @@ def render_page_text(inpainted_image, page_data: PageData, skip_steps=(), trace=
             _take_line(report, drawn, own_report, own_drawn, line, source)
             # 뒤에 놓을 정한 글은 앞에 놓은 정한 글도 비킨다
             neighbours += [own_drawn[at][2] for at in _of_line(own_drawn, own_report.page, line)]
-        img_pil = Image.fromarray(inpainted_image)
         for _, _, rendered in drawn:
             typeset_qa.composite(img_pil, rendered)
     report.log()
+    report.drawn = _drawn_looks(report.page, drawn)
     result = np.array(img_pil)
     restore_kept_strokes(page_data, result, inpainted_image)
     # 수동 이동을 포함한 최종 합성에서도 번호판 안에는 글을 찍지 않는다.
@@ -1297,6 +1337,7 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     level_row_sizes(row_groups, line_flow, screen_sizes)
     line_flow = line_piece_flow(img_pil, page_data, screen_sizes)
     screen_sizes.update({index: flow[2] for index, flow in line_flow.items()})
+    bubble_jobs, attached_groups = lay_out_bubbles(bubble_jobs, attached_groups)
     tilt_bubble_plans(bubble_jobs)
 
     finalized: List[typeset_qa.RenderedText] = []
@@ -1314,7 +1355,7 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     bubble_text_rects = []
     for at, rendered in enumerate(finalized):
         rendered = typeset_qa.moved(rendered, bubble_jobs[at].element.offset_choice)  # 번역 고치기에서 옮긴 자리
-        rendered = finalized[at] = typeset_qa.legible(img_pil, rendered)
+        rendered = finalized[at] = finish(img_pil, rendered, bubble_jobs[at].element)
         typeset_qa.composite(img_pil, rendered)
         bubble_text_rects.append(rendered.bbox)
 

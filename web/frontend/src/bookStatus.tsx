@@ -1,4 +1,5 @@
-import { pageUrl, type Book, type Job, type PageInfo, type Work } from './api'
+import { isPageMode, pageUrl, type Book, type Job, type PageInfo, type Work } from './api'
+import { onRadioKey } from './hooks'
 
 /** 책장과 책 화면에서 쓰는 한 줄 상태. */
 export function statusLine(book: Book, { job, queue, paused }: Work): { text: string; tone: '' | 'active' | 'attention' } {
@@ -8,12 +9,13 @@ export function statusLine(book: Book, { job, queue, paused }: Work): { text: st
     if (job.stage === 'typesetting')
       return { text: job.pages_total ? `${job.pages_done} / ${job.pages_total}쪽 쓰는 중` : '쓰는 중', tone: 'active' }
     if (job.stage === 'translating')
-      return { text: job.mode === 'rebreak' ? '줄바꿈 다듬는 중' : '번역하는 중', tone: 'active' }
-    return { text: '읽는 중', tone: 'active' }
+      return { text: isPageMode(job.mode) ? `${job.pages.length}쪽 다시 번역하는 중` : job.mode === 'rebreak' ? '줄바꿈 다듬는 중' : '번역하는 중', tone: 'active' }
+    return { text: isPageMode(job.mode) ? `${job.pages.length}쪽 다시 읽는 중` : '읽는 중', tone: 'active' }
   }
   const queuedAt = queue.findIndex((item) => item.book_id === book.id)
   if (queuedAt >= 0) {
     if (queue[queuedAt].mode === 'edited') return { text: '고친 쪽 대기 중', tone: '' }
+    if (isPageMode(queue[queuedAt].mode)) return { text: `${queue[queuedAt].pages.length}쪽 다시 번역 대기 중`, tone: '' }
     return { text: `${paused ? '대기열 멈춤' : '대기 중'} (${queuedAt + 1}번째)`, tone: '' }
   }
   if (book.edited_count) return { text: `고친 ${book.edited_count}쪽 반영 전`, tone: 'attention' }
@@ -41,6 +43,52 @@ export function awaitsRedraw(page: PageInfo, mine: Job | null): boolean {
 export function unfinishedReason(page: PageInfo): string {
   if (page.failed_lines) return `대사 ${page.failed_lines}개 번역 못 함`
   return page.translated ? '글자 쓰기 전' : '번역 전'
+}
+
+/** 쪽 목록에서 골라 보는 쪽 — 빈 값이면 모두. */
+export type PageFilter = '' | 'failed' | 'edited'
+const FILTERS: { id: PageFilter; label: string }[] = [
+  { id: '', label: '모든 쪽' },
+  { id: 'failed', label: '완성하지 못한 쪽' },
+  { id: 'edited', label: '고침 반영 전' },
+]
+export const filterLabel = (id: PageFilter) => FILTERS.find((filter) => filter.id === id)!.label
+
+/** 주소에 적힌 말을 골라 보기로 — 모르는 말이면 모두. */
+export const pageFilter = (text: string | undefined): PageFilter => FILTERS.find((filter) => filter.id === text)?.id ?? ''
+
+/** 골라 보기마다 맞는 쪽 번호(0부터). fresh는 이번 작업에서 새로 쓴 쪽. 번역하는 동안에는 곧 채워질 쪽을 세지 않고, 번역을 받지 못한
+ * 대사가 남은 쪽만 완성하지 못한 쪽으로 본다. */
+export function filterPages(book: Book, mine: Job | null, fresh: Map<string, number>): Record<Exclude<PageFilter, ''>, number[]> {
+  const working = mine?.status === 'running' ? mine : null
+  const settled = book.status !== 'new' && !(working && !working.pages.length) // 책 전체를 번역하는 동안은 아직 차례가 오지 않은 쪽일 수 있다
+  const pick = (test: (page: PageInfo) => boolean) => (book.pages ?? []).flatMap((page, index) => (test(page) ? [index] : []))
+  return {
+    failed: pick((page) => !page.typeset && !fresh.has(page.name) && (settled || page.failed_lines > 0)),
+    edited: pick((page) => awaitsRedraw(page, mine) && !working?.pages.includes(page.name)), // 지금 다시 쓰는 쪽은 뺀다
+  }
+}
+
+/** 쪽 골라 보기 단추 — 걸리는 쪽이 하나도 없으면 두지 않는다. */
+export function PageFilters(props: { found: ReturnType<typeof filterPages>; total: number; value: PageFilter; onChange: (value: PageFilter) => void }) {
+  const { found, total, value, onChange } = props
+  const shown = FILTERS.filter(({ id }) => !id || id === value || found[id].length)
+  if (shown.length < 2) return null
+  const choose = (id: PageFilter, button: HTMLElement) => {
+    onChange(id)
+    // 마지막으로 걸린 쪽까지 끝나 단추 줄이 사라지면 초점을 쪽(읽는 중)이나 본문으로 옮긴다
+    if (!id && shown.every((filter) => !filter.id || !found[filter.id].length))
+      (button.closest('.reader')?.querySelector<HTMLElement>('.stage-view') ?? document.getElementById('main'))?.focus({ preventScroll: true })
+  }
+  return (
+    <div className="page-filters" role="radiogroup" aria-label="쪽 골라 보기" onKeyDown={onRadioKey}>
+      {shown.map(({ id, label }) => (
+        <button key={id} type="button" role="radio" aria-checked={value === id} onClick={(e) => choose(id, e.currentTarget)}>
+          {label} <span className="num">{id ? found[id].length : total}</span>
+        </button>
+      ))}
+    </div>
+  )
 }
 
 /** 쪽 번호를 늘어놓은 말 — '3, 7쪽', 많으면 '3, 7, 8, 9, 12쪽 등 20쪽'. */

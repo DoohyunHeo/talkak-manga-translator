@@ -249,7 +249,8 @@ class Pass2Stage:
         값}}, 대사 번호는 원래 쪽에서의 말풍선 b<순서>·말풍선 밖 f<순서>(번역 고치기 화면과 같은 번호 — 식자용 사본의
         line_keys). 보고서 항목의 번호는 식자한 쪽 자료(report.page)의 목록을 가리킨다.
         모양은 {"style": 자동으로 고른 글씨체 칸, "speech": 대사로 쓸 때의 칸, "size": 그린 크기, "angle": 돌려 그린
-        각도 °, "box": 원문 글 상자} — 화면은 번호가 밀려도 맞는 글을 찾도록 상자로 찾는다."""
+        각도 °, "box": 원문 글 상자}에 그린 자리와 방향, 색(PageTypesetReport.drawn)을 더한 것 — 화면은 번호가 밀려도 맞는 글을
+        찾도록 상자로 찾는다."""
         received = page_data
         page_data = report.page or page_data
         keys = getattr(page_data, "line_keys", {})
@@ -270,6 +271,7 @@ class Pass2Stage:
             key: {"style": report.auto_styles[key], "speech": element.speech_style, "size": drawn.get(key),
                   "box": [int(v) for v in element.text_box],
                   **({"angle": angles[key]} if key in angles else {}),
+                  **report.drawn.get(key, {}),
                   **({"pieces": report.pieces[key]} if key in report.pieces else {})}
             for element in received.text_elements() if (key := numbers[id(element)]) in report.auto_styles})
 

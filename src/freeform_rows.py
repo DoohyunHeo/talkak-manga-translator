@@ -97,7 +97,8 @@ def split_staggered_texts(img_pil, page_data, skip=()):
     for index in range(len(texts)):
         element = texts[index]
         rows = (element.look or {}).get("rows")
-        if (not rows or element.line_box or element.size_choice or abs(element.angle) > config.MIN_ROTATION_ANGLE
+        if (not rows or element.line_box or element.size_choice or element.layout_chosen
+                or abs(element.angle) > config.MIN_ROTATION_ANGLE
                 or index in skip or not _staggered(rows)):
             continue
         parts = _row_texts(element, rows)

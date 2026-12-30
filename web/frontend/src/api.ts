@@ -8,6 +8,7 @@ export type PageInfo = {
   failed_lines: number
   version: number
   edited_at: number
+  replaced: boolean // 다시 번역하기 전의 번역이 남아 있어 되돌릴 수 있는지
 }
 
 export type BookStatus = 'new' | 'partial' | 'needs_retry' | 'done' | 'missing'
@@ -81,6 +82,9 @@ export type JobStage = 'preparing' | 'reading' | 'translating' | 'typesetting'
 export type LineStatus = 'pending' | 'translated' | 'failed' | 'excluded'
 
 /** 쪽 하나의 대사 — box는 원본 그림 픽셀 좌표 (x1, y1, x2, y2). 글자 모양 값(font·size·style·slant·angle)이 비면 자동. */
+/** 글을 쓰는 방향 — 빈 값은 자동이거나 모름. */
+export type Direction = '' | 'horizontal' | 'vertical'
+
 export type Line = {
   id: string
   kind: 'bubble' | 'freeform'
@@ -102,6 +106,14 @@ export type Line = {
   angle: number | null // 정한 회전 각도 ° (가로로 쓰는 글에만 먹는다)
   angle_auto: number // 자동으로 돌리는 각도 ° (아직 안 그렸으면 원문에서 잰 기울기)
   offset: [number, number] | null // 글을 옮긴 만큼 (쪽 화소, 가로·세로 — null = 식자가 정한 자리)
+  direction: Direction // 정한 쓰는 방향 (빈 값 = 자동)
+  width: number | null // 정한 글 상자 폭 px (null = 자동, 가로로 쓰는 글에만 먹는다)
+  color: string // 정한 글자색 '#rrggbb' (빈 값 = 자동)
+  rim: string // 정한 테두리색 '#rrggbb', 'none' = 테두리 없음 (빈 값 = 자동)
+  drawn_box: [number, number, number, number] | null // 지난번 식자가 글자를 그린 자리 (모르면 null)
+  direction_drawn: Direction // 지난번에 쓴 방향·글자색·테두리색 (모르면 빈 값)
+  color_drawn: string
+  rim_drawn: string
   score: number | null // 글자 탐지 점수 (예전에 번역한 책은 없음)
   added: boolean // 사용자가 자리와 번역을 직접 넣은 글
 }
@@ -116,6 +128,10 @@ export type LineEdit = {
   slant?: boolean | null
   angle?: number | null
   offset?: [number, number] | null
+  direction?: Direction
+  width?: number | null
+  color?: string
+  rim?: string
   box?: Line['box'] // 새로 넣는 대사(번호가 '+'로 시작)의 자리
 }
 
@@ -132,13 +148,14 @@ export type PageLines = {
   font_labels?: Record<string, string> // 윈도우에 설치된 글꼴의 화면 이름 (파일 이름 → 글꼴 이름)
   size_range: [number, number]
   angle_range: [number, number]
+  width_range: [number, number]
 }
 
 export type Job = {
   book_id: string
   title: string
-  mode: RunMode
-  pages: string[]
+  mode: RunMode | PageMode
+  pages: string[] // 고른 쪽만 다시 쓰거나 다시 번역할 때 그 쪽들
   status: JobStatus
   stopping: boolean
   stage: JobStage
@@ -164,19 +181,27 @@ export type Job = {
   received_at?: number
 }
 
-export type QueueItem = { book_id: string; title: string; mode: QueueMode }
+// held: 대기열을 다시 돌려야 차례가 온다 (멈춰 둔 동안에도 하는 일이면 false)
+export type QueueItem = { book_id: string; title: string; mode: QueueMode; pages: string[]; held: boolean }
 
 // rebreak: 줄바꿈 다듬기 — 번역은 그대로 두고 끊어 읽을 자리만 물어 글자를 다시 쓴다
 export type RunMode = 'resume' | 'fresh' | 'retypeset' | 'rebreak'
 // edited: 고친 대사가 아직 그림에 들어가지 않은 쪽만 다시 쓴다 (차례가 오면 그 쪽들을 고른 retypeset 작업이 된다)
-export type QueueMode = RunMode | 'edited'
+export type QueueMode = RunMode | PageMode | 'edited'
+// 고른 쪽만 다시 번역한다 — retranslate는 번역만 새로 받고, reread는 글 찾기부터 다시 한다
+export type PageMode = 'retranslate' | 'reread'
+export const isPageMode = (mode: QueueMode): mode is PageMode => mode === 'retranslate' || mode === 'reread'
+/** 책 전체를 다루는 작업인지. */
+export const isWholeBook = (mode: QueueMode): mode is RunMode => mode !== 'edited' && !isPageMode(mode)
 
 // 서버가 흘려보내는 상태 — 마지막 작업과 대기열
 export type Work = {
   job: Job | null
   queue: QueueItem[] // 차례를 기다리는 책
-  paused: string // 대기열을 멈춘 까닭 (멈추지 않았으면 빈 글) — 멈춘 동안에도 고친 쪽(edited)은 다시 쓴다
+  paused: string // 대기열을 멈춘 까닭 (멈추지 않았으면 빈 글) — 멈춘 동안에도 고친 쪽(edited)과 방금 시킨 쪽은 한다
   skipped: { book_id: string; title: string; message: string }[] // 끝내지 못하고 넘어간 책
+  // 고른 쪽만 다시 번역한 결과 — 쪽마다 마지막 것. revision: 결과가 나온 번호, kept: 전의 번역이 남아 되돌릴 수 있는지
+  page_results: { book_id: string; page: string; revision: number; ok: boolean; message: string; kept: boolean }[]
   revision: number // 작업이나 대기열이 바뀔 때마다 느는 번호
 }
 

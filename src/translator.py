@@ -101,6 +101,9 @@ _DICTIONARY_HEADER = """## 사전
 사용자가 정한 표기입니다. 아래 원문이 나오면 반드시 이 표기를 그대로 씁니다 (조사는 문장에 맞게).
 다른 표기가 더 나아 보여도 바꾸지 않습니다."""
 
+_REFERENCE_HEADER = """## 앞뒤 쪽의 번역 (참고)
+이 책에서 이미 번역해 둔 대사입니다. 인물 이름과 부르는 말의 표기, 말투를 여기에 맞춥니다. 이 대사들은 답에 넣지 않습니다."""
+
 # 번역 요청 앞에 늘 붙는 고정 규칙 — 프로그램이 결과를 이 규칙대로 다룬다 (사용자가 고치는 번역 지침과 따로)
 SYSTEM_RULES = """이 요청은 만화 번역 프로그램이 보냅니다. 당신이 옮긴 글은 프로그램이 원문 글자를 지운 자리에 그대로 써 넣습니다.
 아래 '고정 규칙'은 프로그램이 답을 받아 쓰는 데 꼭 필요한 약속이고, 그 뒤의 '번역 지침'은 문체·말투·표기에 관한 것입니다.
@@ -529,13 +532,14 @@ def _request_with_retry(session: TranslationSession, prompt_builder: Callable[[]
 
 class KeyedItems(dict):
     """'쪽.번호' → 대사. free에는 말풍선 밖 글자의 번호를, look에는 번호마다 그림 단서(src/look_cues.py)를 둔다 —
-    둘 다 번역 요청에 함께 싣는다. batches에는 한 요청으로 함께 번역한 번호들을, splits에는
+    둘 다 번역 요청에 함께 싣는다. reference는 요청 앞에 붙일 참고 글(reference_note)이다. batches에는 한 요청으로 함께 번역한 번호들을, splits에는
     묶음마다 갈린 말 때문에만 다시 묻는 번호의 갈린 말을 둔다 (check_notes가 채우고 apply_review가 본다)."""
 
     def __init__(self, *args, free=(), look=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.free = set(free)
         self.look = dict(look or {})
+        self.reference = ""
         self.groups = []
         self.batches = []
         self.splits: Dict[str, TermSplit] = {}
@@ -789,6 +793,15 @@ def prepare_items(pages: List[PageData], page_numbers: Optional[Sequence[int]] =
     return keyed_items
 
 
+def reference_note(pages: Iterable[PageData]) -> str:
+    """이미 번역해 둔 대사들을 요청에 참고로 싣는 글 — 쪽 몇 장만 다시 번역할 때 이름 표기와 말투가 책의 나머지와 어긋나지 않게.
+    번역한 대사가 없으면 빈 글."""
+    lines = [{"text": request_text(element.original_text), "ko": element.translated_text}
+             for page in pages for element in reading_order(page)
+             if element.translation_status == TranslationStatus.TRANSLATED and element.original_text and element.translated_text]
+    return f"{_REFERENCE_HEADER}\n{json.dumps(lines, ensure_ascii=False)}\n\n" if lines else ""
+
+
 def translate_items(session: TranslationSession, keyed_items: Dict[str, TextElement], label: str = "",
                     dictionary=None, callback: Optional[Callable] = None, should_stop=None):
     """대사 묶음 하나를 번역해 채운다. 빠진 대사는 한 번 더 요청하고, 끝내 못 받은 대사는 '실패'로 둔다.
@@ -802,7 +815,8 @@ def translate_items(session: TranslationSession, keyed_items: Dict[str, TextElem
     heading = f"## 이번 묶음 — 책의 {label}" if label else "## 이번 묶음"
 
     def batch_note():
-        return f"{heading}\n책을 여러 번에 나눠 보냅니다. 사전이 붙어 있으면 그 표기를 그대로 따르세요."
+        return (f"{keyed_items.reference}{heading}\n책을 여러 번에 나눠 보냅니다. "
+                "사전이 붙어 있으면 그 표기를 그대로 따르세요.")
 
     def ask(items, note):
         structured = _request_with_retry(session, lambda: _build_prompt(session, items, note(), dictionary),
