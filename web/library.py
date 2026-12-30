@@ -14,10 +14,12 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -39,6 +41,7 @@ _PATH_MAX = 259  # Windows가 긴 경로를 따로 허용하지 않을 때의 �
 _LONGEST_RECORD = 48  # 번역본 폴더에 생기는 기록 파일 이름의 길이 한도
 MOVING_SUFFIX = ".옮기는중"  # 폴더를 복사해 오는 동안의 이름 — 다 옮기기 전에는 책으로 보이지 않는다
 _SYSTEM_FILES = ("desktop.ini", "thumbs.db")
+_BROKEN_RECORD = re.compile(re.escape(BOOK_FILENAME) + r"\..*corrupt")  # 깨져서 옆에 옮겨 둔 책 정보
 _RENAME_TRIES = 20
 _SPARE_BYTES = 200 * 1024 * 1024  # 디스크에 남겨 둘 여유
 # 계산해 둔 상태(쪽 목록은 빼고)를 남겨 두는 파일 — 다시 켰을 때도 바뀐 책만 계산하게. 없어지면 다시 계산할 뿐이다
@@ -235,7 +238,8 @@ def check_readable():
 
 def _checked_name(name, what: str) -> str:
     """사용자가 입력한 이름 — 폴더 이름으로 쓸 수 없으면 까닭을 담은 LibraryError."""
-    name = " ".join(str(name or "").split()).rstrip(". ")
+    name = unicodedata.normalize("NFC", str(name or "")).encode("utf-8", "ignore").decode("utf-8")  # 반쪽만 남은 이모지는 뺀다
+    name = " ".join(name.split()).rstrip(". ")
     if not name:
         raise LibraryError(f"{what} 이름을 입력하세요.")
     if len(name) > NAME_MAX:
@@ -248,15 +252,15 @@ def _checked_name(name, what: str) -> str:
 
 
 def cut_name(name: str, room: int = NAME_MAX) -> str:
-    """폴더 이름을 room자 안으로 자른다."""
-    return name[:max(1, min(room, NAME_MAX))].rstrip(". ") or "이름 없음"
+    """폴더 이름을 room자 안으로 자른다 — 맥에서 만들어 자모가 풀린 한글은 붙여, 눈에 같은 이름은 같은 폴더가 되게 한다."""
+    return unicodedata.normalize("NFC", name)[:max(1, min(room, NAME_MAX))].rstrip(". ") or "이름 없음"
 
 
 def _vacant(parent: str, name: str, longest_inside: int) -> str:
     """parent 안에서 아직 쓰지 않는 자리 — 같은 이름이 있으면 '이름 (2)'. longest_inside는 그 안에 둘 파일 이름의 최대 길이."""
     room = _PATH_MAX - len(parent) - longest_inside - 2
     if room < 1:
-        raise LibraryError("프로그램 폴더의 경로가 너무 길어 책을 넣을 수 없습니다. 더 짧은 경로로 옮긴 뒤 다시 시도하세요.")
+        raise LibraryError("프로그램 폴더의 경로나 그림 파일의 이름이 너무 길어 책을 넣을 수 없습니다. 짧게 바꾼 뒤 다시 시도하세요.")
     path, serial = os.path.join(parent, cut_name(name, room)), 2
     while os.path.exists(path):
         tail = f" ({serial})"
@@ -288,7 +292,7 @@ def _rename(src: str, dest: str, longest_inside: int = 0):
                                        "확인하세요.") from None
                 time.sleep(0.05)
         for memory in (_records, _states):
-            for path in [path for path in memory if path == src or path.startswith(src + os.sep)]:
+            for path in [path for path in list(memory) if path == src or path.startswith(src + os.sep)]:
                 memory[dest + path[len(src):]] = memory.pop(path)
         for book_id, path in _places.items():
             if path == src or path.startswith(src + os.sep):
@@ -400,16 +404,16 @@ def _stranger_in(folder: str) -> str:
     for base, dirs, names in os.walk(folder):
         dirs[:] = [name for name in dirs if not name.endswith(MOVING_SUFFIX) and not sources.is_result_dir(os.path.join(base, name))]
         for name in names:
-            if name.lower() not in _SYSTEM_FILES:
+            if name.lower() not in _SYSTEM_FILES and not _BROKEN_RECORD.fullmatch(name):
                 return os.path.relpath(os.path.join(base, name), folder)
     return ""
 
 
-def _buried_in(folder: str) -> str:
-    """책장 폴더에서 너무 깊이 있어 책장에 보이지 않는 번역본 하나 — 없으면 빈 글."""
+def _buried_in(folder: str, is_book: bool = False) -> str:
+    """책장 폴더에서 너무 깊이 있어(책이면 그 안에 있어) 책장에 보이지 않는 번역본 하나 — 없으면 빈 글."""
     for base, dirs, _ in os.walk(folder):
         results = [name for name in dirs if sources.is_result_dir(os.path.join(base, name))]
-        if results and base != folder:
+        if results and (is_book or base != folder):
             return os.path.relpath(os.path.join(base, results[0]), folder)
     return ""
 
@@ -430,7 +434,7 @@ def add_books(found: List[sources.Source], folder: Optional[dict] = None) -> dic
 
     원고는 옮기거나 복사하지 않는다. {"added": 새 책들, "already": 이미 책장에 있던 책들, "linked": 원고를 잃었던 책 가운데
     이 폴더가 그 원고라서 다시 연결한 책들, "resumed": 원고 옆에 있던 예전 방식의 번역본을 책장으로 가져와 이어 하게 된
-    책들, "failed": [{"title", "message"}], "left_out": 새로 넣은 책의 하위 폴더에 있어 넣지 않은 그림 [{"title", "pages"}]}."""
+    책들, "failed": [{"title", "message"}], "left_out": 새로 넣은 책의 하위 폴더나 책들을 묶은 폴더에 있어 넣지 않은 그림 [{"title", "pages"}]}."""
     result = {"added": [], "already": [], "linked": [], "resumed": [], "failed": [], "left_out": []}
     with _arranging:
         linked = _link_lost([normalize(source.path) for source in found if not source.problem])
@@ -470,9 +474,10 @@ def _link_lost(paths: List[str]) -> Set[str]:
     linked = set()
     for path in paths if lost else []:
         with contextlib.suppress(OSError, LibraryError):
+            if _key(path) in used:  # 다른 책의 원고다
+                continue
             book = next((book for book in lost if book["id"] not in linked
-                         and (sources.is_same_source(book["output_dir"], path)
-                              or _key(path) not in used and _looks_moved(book, path))), None)
+                         and (sources.is_same_source(book["output_dir"], path) or _looks_moved(book, path))), None)
             if book is not None:
                 linked.update(each["id"] for each in link_source(book, path))
     return linked
@@ -507,7 +512,7 @@ def _shelf_for(source: sources.Source, work_name: str, homes: Set[str]) -> str:
         return next(iter(homes))
     if source.folder:
         return cut_name(source.folder)
-    beside = os.path.basename(sources.container(source.path))
+    beside = unicodedata.normalize("NFC", os.path.basename(sources.container(source.path)))
     if beside and os.path.isdir(os.path.join(SHELF_DIR, beside)) and not sources.is_result_dir(os.path.join(SHELF_DIR, beside)):
         return beside
     return cut_name(work_name) if work_name and not homes else ""
@@ -596,6 +601,10 @@ def move_book(book: dict, folder: Optional[dict]) -> dict:
 
 def remove_book(book: dict):
     """번역본을 휴지통으로 보내 책장에서 뺀다. 원고는 그대로 둔다."""
+    buried = _buried_in(book["output_dir"], is_book=True)
+    if buried:
+        raise LibraryError(f"이 책의 폴더 안에 다른 번역본이 들어 있어 휴지통으로 보내지 않았습니다({buried}). 탐색기에서 그 번역본을 "
+                           "책장 폴더 바로 아래로 옮긴 뒤 다시 시도하세요.")
     if os.path.isdir(book["output_dir"]):
         _recycle(book["output_dir"])
     if book["old"]:
@@ -752,6 +761,14 @@ def missing_drive(book: dict) -> str:
     return drive if drive and not os.path.exists(drive + os.sep) else ""
 
 
+def _written_at(path: str) -> int:
+    """파일의 수정 시각(1/1000초) — 없으면 0. 살피는 사이에 책을 옮겨 없어질 수 있다."""
+    try:
+        return os.stat(path).st_mtime_ns // 1_000_000
+    except OSError:
+        return 0
+
+
 def lacks_room(book: dict) -> bool:
     """번역본을 저장할 공간이 모자랄 것 같은지 — 아직 완성하지 않은 쪽마다 원고 그림의 두 배를 쓴다고 어림한다."""
     done = set(read_meta(book["output_dir"]).get("pass2_completed_pages") or [])
@@ -890,15 +907,15 @@ def _compute_state(book: dict, source: List[str]) -> dict:
     pages, edited, replaced = [], edited_pages.read(output_dir), replaced_pages.read(output_dir)
     for name in names:
         # 번역하지 못한 대사가 남은 쪽은 그림이 있어도 다른 번역으로 쓴 것이다 (다시 번역하기 전으로 되돌린 쪽)
-        done = name in typeset and name not in unfinished and os.path.exists(os.path.join(output_dir, name))
+        written_at = _written_at(os.path.join(output_dir, name)) if name in typeset and name not in unfinished else 0
         # 쪽 그림 버전은 수정 시각(1/1000초) — 같은 초에 다시 써도 주소가 바뀌어 화면이 옛 그림을 붙들지 않는다
-        pages.append({"name": name, "typeset": done, "translated": name in translated_pages,
+        pages.append({"name": name, "typeset": written_at > 0, "translated": name in translated_pages,
                       "failed_lines": failed.get(name, 0),
                       "replaced": name in replaced,  # 다시 번역하기 전의 대사로 되돌릴 수 있는지
-                      "version": os.stat(os.path.join(output_dir, name)).st_mtime_ns // 1_000_000 if done else 0,
+                      "version": written_at,
                       # 이 그림에 아직 들어가지 않은 고침을 저장한 시각 (초, 없으면 0) — 번역하지 못한 대사를 직접 채운 쪽은 첫
                       # 그림을 아직 만들지 않았다
-                      "edited_at": edited.get(name, 0) / 1e9 if done or name in translated_pages else 0})
+                      "edited_at": edited.get(name, 0) / 1e9 if written_at or name in translated_pages else 0})
     typeset_count = sum(p["typeset"] for p in pages)
     if not source:
         status = "missing"

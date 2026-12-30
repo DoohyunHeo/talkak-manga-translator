@@ -169,11 +169,20 @@ def _error(status: int, message: str):
     raise HTTPException(status_code=status, detail=message)
 
 
-def _book_or_404(book_id: str, indexed: dict = None) -> dict:
-    book = library.get_book(book_id) if indexed is None else indexed.get(book_id)
+def _book_or_404(book_id: str) -> dict:
+    book = library.get_book(book_id)
     if not book:
         _error(404, "책장에 없는 책입니다.")
     return book
+
+
+def _books_or_404(book_ids: list) -> list:
+    """고른 책들 — 그사이 책장에서 없어진 책은 빼고, 하나도 남지 않았으면 404."""
+    indexed = library.books_by_id()
+    books = [indexed[book_id] for book_id in dict.fromkeys(book_ids) if book_id in indexed]
+    if not books:
+        _error(404, "책장에 없는 책입니다.")
+    return books
 
 
 # ── 시스템 ──
@@ -301,7 +310,7 @@ def _per_backend(value, what: str):
 
 def _lost_font(c, style: str) -> str:
     """그 칸에 골랐지만 지금은 없는 글꼴 파일의 이름 (없으면 빈 글)."""
-    return os.path.basename(c.LOST_FONTS.get(style, ""))
+    return os.path.basename(c.lost_choices().get(style, ""))
 
 
 def _setting_notices() -> list:
@@ -313,7 +322,7 @@ def _setting_notices() -> list:
                         "확인하세요. 깨진 파일은 프로그램 폴더에 ‘config.json.날짜.corrupt’로 남겨 두었습니다."})
     unused = {*c.PLAIN_STYLES, *(["shouting"] if c.BOLD_FROM_STANDARD else [])}
     lost = [f"{label} ‘{_lost_font(c, style)}’" for style, label in editor.STYLE_LABELS.items()
-            if style in c.LOST_FONTS and style not in unused]
+            if style in c.lost_choices() and style not in unused]
     if lost:
         notices.append({"settings": "fonts", "message": f"고른 글꼴 파일을 찾지 못해 다른 글꼴로 씁니다: {', '.join(lost)}. 파일을 "
                         "글꼴 폴더에 다시 넣거나 다른 글꼴을 고르세요."})
@@ -780,8 +789,7 @@ def move_books(body: dict = Body(...)):
     folder = _folder_or_404(body.get("folder_id")) if body.get("folder_id") else None
     moved, failed = [], []
     with _arranging(book_id for book_id in book_ids if book_id != running):
-        indexed = library.books_by_id()
-        for book in [_book_or_404(book_id, indexed) for book_id in book_ids]:
+        for book in _books_or_404(book_ids):
             if book["id"] == running:
                 failed.append({"title": book["title"], "message": "번역하는 중이라 옮기지 않았습니다. 끝나거나 멈춘 뒤에 옮기세요."})
                 continue
@@ -801,8 +809,7 @@ def remove_books(body: dict = Body(...)):
     running, _ = jobs.active_book_ids()
     removed, failed = [], []
     with _arranging(book_id for book_id in book_ids if book_id != running):
-        indexed = library.books_by_id()
-        for book in [_book_or_404(book_id, indexed) for book_id in book_ids]:
+        for book in _books_or_404(book_ids):
             if book["id"] == running:
                 failed.append({"title": book["title"], "message": "번역하는 중이라 빼지 않았습니다. 끝나거나 멈춘 뒤에 빼세요."})
                 continue
@@ -1316,8 +1323,7 @@ def enqueue_books(body: dict = Body(...)):
     mode = body.get("mode") or "resume"
     if mode not in (*RUN_MODES, EDITED):
         _error(400, "실행 방식이 올바르지 않습니다.")
-    indexed = library.books_by_id()
-    books = [_book_or_404(book_id, indexed) for book_id in book_ids]
+    books = _books_or_404(book_ids)
     ready = [book for book in books if library.has_source(book)]
     missing = [book["title"] for book in books if book not in ready]
     if not ready:

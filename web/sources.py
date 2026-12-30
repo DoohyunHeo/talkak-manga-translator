@@ -6,6 +6,7 @@
 import json
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field, replace
 from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
@@ -34,7 +35,7 @@ class TooManyFolders(Exception):
 
 class Source(NamedTuple):
     """책 한 권의 원고 — folder는 넣을 책장 폴더의 이름(고른 것이 곧 책이면 빈 글). problem이 있으면 그 까닭으로 넣을 수 없는
-    것이다. left_out은 책 폴더의 하위 폴더에 있어 책에 들지 않는 그림의 (폴더 이름, 그림 수)들."""
+    것이다. left_out은 책 폴더의 하위 폴더나 책들을 묶은 폴더에 있어 어느 책에도 들지 않는 그림의 (폴더 이름, 그림 수)들."""
     folder: str
     title: str
     path: str
@@ -114,7 +115,7 @@ def work_of(input_dir: str) -> Tuple[Optional[Tuple[str, str]], str]:
     보고 작품을 알 수 없으면(번호가 없거나 번호로 시작하는 '1권 부제', 바탕 화면에 바로 둔 '1권') (None, 빈 글)."""
     inside = split_archive(input_dir)
     place = inside[0] if inside else input_dir
-    name, from_folder = _stem(place) if inside else os.path.basename(place), False
+    name, from_folder = _composed(_stem(place) if inside else os.path.basename(place)), False
     while True:
         before, after, sure = _around_volume(name) or ("", name, False)
         if before:
@@ -123,7 +124,7 @@ def work_of(input_dir: str) -> Tuple[Optional[Tuple[str, str]], str]:
             work = name if from_folder else ""
         else:  # 번호뿐인 이름
             place = os.path.dirname(place)
-            name, from_folder = os.path.basename(place), True
+            name, from_folder = _composed(os.path.basename(place)), True
             if name and not _holds_anything(place):
                 continue
             work = ""
@@ -131,6 +132,11 @@ def work_of(input_dir: str) -> Tuple[Optional[Tuple[str, str]], str]:
             return None, ""
         same = " ".join(re.sub(r"[\W_]+", " ", work).split()).casefold() or work
         return (os.path.normcase(os.path.dirname(place)), same), (work if sure else name) if from_folder else ""
+
+
+def _composed(name: str) -> str:
+    """맥에서 만들어 자모가 풀린 한글 이름을 붙인 꼴로."""
+    return unicodedata.normalize("NFC", name)
 
 
 def _holds_anything(folder: str) -> bool:
@@ -175,7 +181,7 @@ def find_books(picked: str, one_folder: bool = False) -> List[Source]:
         found = _look(_Dir(os.path.basename(picked), picked), _DEEPEST, budget)
     if found.is_book or found.problem:
         return [found.source("", found.name)]
-    return list(_books_below(found, found.name, one_folder))
+    return _books_below(found, found.name, one_folder)
 
 
 def _look(folder: _Dir, depth: int, budget: List[int]) -> _Dir:
@@ -259,16 +265,21 @@ def _stem(path: str) -> str:
     return os.path.splitext(os.path.basename(path))[0]
 
 
-def _books_below(parent: _Dir, folder: str, one_folder: bool, prefix: str = ""):
+def _books_below(parent: _Dir, folder: str, one_folder: bool, prefix: str = "") -> List[Source]:
+    """묶음 폴더(parent) 아래의 책들. 묶음 폴더에 바로 든 그림이 책마다 표지 한 장씩보다 많으면 첫 책의 left_out에 적는다."""
+    books = []
     groups = [child for child in parent.children if not child.is_book and not child.problem and child.most_below]
     together = one_folder or all(re.search(r"\d", child.name) for child in groups)
     for child in sorted(parent.children, key=lambda child: natural_key(child.name)):
         if child.is_book or child.problem:
-            yield child.source(folder, prefix + child.name)
+            books.append(child.source(folder, prefix + child.name))
         elif together:
-            yield from _books_below(child, folder, True, f"{prefix}{child.name} ")
+            books += _books_below(child, folder, True, f"{prefix}{child.name} ")
         else:
-            yield from _books_below(child, child.name, False)
+            books += _books_below(child, child.name, False)
+    if books and parent.pages > len(books):
+        books[0] = books[0]._replace(left_out=((parent.name, parent.pages), *books[0].left_out))
+    return books
 
 
 def is_packed(name: str) -> bool:

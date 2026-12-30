@@ -123,7 +123,7 @@ export function useAddBooks({ toast, refreshBooks }: Needs, { folder, blocked }:
       if (failed.length) toast(failedLine(failed, '넣지'), 'error')
       if (leftOut.length)
         toast(
-          `하위 폴더에 있는 그림은 넣지 않았습니다: ${leftOut.map(({ title, pages }) => `‘${title}’ ${pages}쪽`).join(', ')}. 필요하면 그 폴더를 따로 넣으세요.`,
+          `어느 책에도 넣지 않은 그림이 있습니다: ${leftOut.map(({ title, pages }) => `‘${title}’ ${pages}쪽`).join(', ')}. 필요하면 그 그림만 든 폴더를 따로 넣으세요.`,
           'error',
         )
       const lines = []

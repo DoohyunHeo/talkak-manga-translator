@@ -16,14 +16,13 @@
 사람이 넣는 사전(config.DICTIONARY_PATH)도 여기서 보여 주고 고친다 — 번역 고치기에서 원문 조각을 사전에 넣을 때 이
 책이 그 원문을 어떻게 옮겼는지 짐작해 보여 주고, 그 표기로 쓴 대사를 새 표기로 바꾼다(조사 받침도 맞춤).
 """
-import io
 import json
 import os
 import re
 import threading
 from typing import Dict, List, Optional, Tuple, Union
 
-from PIL import ExifTags, Image, UnidentifiedImageError
+import numpy as np
 
 from src import config, edited_pages, font_relative, replaced_pages, system_fonts
 from src.data_models import AUTO_WEIGHT, HORIZONTAL, NO_RIM, VERTICAL, TextElement, TranslationStatus
@@ -33,7 +32,7 @@ from src.page_source import read_page
 from src.pass2_stage import SIZES_FILE, STYLES_FILE
 from src.serialization import load_page_data_json, save_page_data_json
 from src.text_filters import dialogue_size, exclusion_reason
-from src.utils import list_page_images
+from src.utils import decode_image_bgr, list_page_images
 
 _DICTIONARY_LOCK = threading.Lock()  # 사전 파일을 읽고 고쳐 쓰는 동안
 
@@ -226,15 +225,12 @@ def _known_looks(book: dict, pages, page) -> Dict[str, tuple]:
 
 
 def _page_size(book: dict, name: str) -> List[int]:
-    """쪽 원본 그림의 [폭, 높이] (화소). 읽지 못하면 BookUnreadable."""
-    try:
-        with Image.open(io.BytesIO(read_page(os.path.join(book["input_dir"], name)))) as image:
-            size = list(image.size)
-            if image.getexif().get(ExifTags.Base.Orientation) in (5, 6, 7, 8):  # 눕혀 찍은 그림 — 번역과 화면은 돌려서 읽는다
-                size.reverse()
-    except (UnidentifiedImageError, Image.DecompressionBombError):
-        raise BookUnreadable("원본 그림 파일이 깨져 이 쪽을 열 수 없습니다.") from None
-    return size
+    """쪽 원본 그림의 [폭, 높이] (화소) — 눕혀 찍은 그림도 대사의 자리와 맞게 번역할 때와 같은 방법으로 읽는다. 깨진 그림이면
+    BookUnreadable."""
+    image = decode_image_bgr(np.frombuffer(read_page(os.path.join(book["input_dir"], name)), np.uint8))
+    if image is None:
+        raise BookUnreadable("원본 그림 파일이 깨져 이 쪽을 열 수 없습니다.")
+    return [image.shape[1], image.shape[0]]
 
 
 def page_lines(book: dict, name: str) -> dict:
@@ -253,6 +249,7 @@ def page_lines(book: dict, name: str) -> dict:
     회전 각도 범위(angle_range)·글 상자 폭 범위(width_range)를 함께 준다.
     """
     path = _json_path(book["output_dir"])
+    read_at = version(book["output_dir"])  # 대사집보다 먼저 — 읽는 사이에 바뀌었으면 저장할 때 다시 불러오게 한다
     pages = _load_pages(path) if os.path.exists(path) else []
     page = next((p for p in pages if p.source_page == name), None)
     size = _page_size(book, name)
@@ -296,7 +293,7 @@ def page_lines(book: dict, name: str) -> dict:
                 "erase": element.erase_only,
                 "erased": element.erased_text or "",
             })
-    return {"page": name, "size": size, "version": version(book["output_dir"]),
+    return {"page": name, "size": size, "version": read_at,
             "has_page": page is not None, "lines": lines,
             "styles": [{"id": k, "label": v} for k, v in FAMILY_LABELS.items()],
             "weights": [{"id": k, "label": v} for k, v in WEIGHT_LABELS.items()], "fonts": font_files(),
@@ -526,7 +523,7 @@ def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], e
             # 번역을 받지 못한 글은 빈 번역으로 저장하면 원문으로 두기로 정한 것이다
             if text != current or erase != element.erase_only or (element.needs_translation and not text):
                 if element.user_added:  # 직접 넣은 글에는 되돌릴 자동 번역문이 없다
-                    if text and element.erase_only:
+                    if text:
                         element.font_size = _added_size(element.text_box, text, page)
                 elif element.auto_text is not None and text == element.auto_text.strip() and not erase:
                     element.auto_text = None  # 자동 번역문으로 되돌렸다

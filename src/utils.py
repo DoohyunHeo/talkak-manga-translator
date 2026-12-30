@@ -92,6 +92,9 @@ def list_page_images(folder):
     return [os.path.join(folder, name) for name in sorted(names, key=natural_key)]
 
 
+_JPEG_START, _JPEG_END = b"\xff\xd8", b"\xff\xd9"
+
+
 def _on_white_paper(image_bgr, data):
     """투명한 곳이 있는 그림(PNG·WebP)을 흰 종이에 놓은 모습으로 바꾼다 — 투명도를 버리고 읽으면 투명한 곳에 숨은 색(흔히
     검정)이 드러나 흰 종이가 까맣게 된다. 투명한 곳이 없으면 받은 그림을 그대로 돌려준다."""
@@ -100,13 +103,24 @@ def _on_white_paper(image_bgr, data):
             if image.mode not in ("RGBA", "LA", "PA") and "transparency" not in image.info:
                 return image_bgr
             layer = ImageOps.exif_transpose(image).convert("RGBA")
-    except (OSError, ValueError, Image.DecompressionBombError):
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):  # 촬영 정보(EXIF)가 깨지면 SyntaxError
         return image_bgr
     if layer.getextrema()[3][0] == 255:
         return image_bgr
     paper = Image.new("RGBA", layer.size, "white")
     paper.alpha_composite(layer)
     return cv2.cvtColor(np.asarray(paper.convert("RGB")), cv2.COLOR_RGB2BGR)
+
+
+def decode_image_bgr(data):
+    """그림 파일의 내용(uint8 배열)을 BGR 그림으로 — 읽을 수 없으면 None. 받다가 끝이 잘린 JPEG는 받은 데까지 읽는다."""
+    try:
+        image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
+        if image is None and data[:2].tobytes() == _JPEG_START:
+            image = cv2.imdecode(np.append(data, np.frombuffer(_JPEG_END, np.uint8)), cv2.IMREAD_COLOR)
+    except cv2.error:  # 크기가 터무니없이 크게 적힌 그림
+        return None
+    return None if image is None else _on_white_paper(image, data)
 
 
 def read_image_bgr(path, *, expected_sha1=None):
@@ -118,11 +132,7 @@ def read_image_bgr(path, *, expected_sha1=None):
     # 비교하는 바이트와 실제 디코딩하는 바이트는 같아야 한다. 파일을 두 번 열지 않는다.
     if expected_sha1 and hashlib.sha1(data).hexdigest() != expected_sha1:
         return None
-    try:
-        image = cv2.imdecode(data, cv2.IMREAD_COLOR) if data.size else None
-    except cv2.error:  # 크기가 터무니없이 크게 적힌 그림
-        return None
-    return None if image is None else _on_white_paper(image, data)
+    return decode_image_bgr(data)
 
 
 def write_image_bgr(path, image_bgr, params=()) -> bool:

@@ -49,8 +49,7 @@ class _PageDataEncoder(json.JSONEncoder):
 
 
 def _write_json_atomic(obj, path: str, cls=None) -> None:
-    """임시 파일에 다 쓴 뒤 바꿔치기한다 — 중간에 꺼져도 기존 파일이 깨지지 않는다."""
-    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    """임시 파일에 다 쓴 뒤 바꿔치기한다 — 중간에 꺼져도 기존 파일이 깨지지 않는다. 폴더가 없으면 OSError."""
     tmp_path = path + ".tmp"
     with open(tmp_path, 'w', encoding='utf-8') as f:
         json.dump(obj, f, ensure_ascii=False, indent=4, cls=cls)

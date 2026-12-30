@@ -61,7 +61,7 @@ export type Added = {
   linked: Book[]
   resumed: Book[]
   failed: Failed
-  left_out: { title: string; pages: number }[] // 책 폴더의 하위 폴더에 있어 넣지 않은 그림
+  left_out: { title: string; pages: number }[] // 책 폴더의 하위 폴더나 책들을 묶은 폴더에 있어 넣지 않은 그림
 }
 
 /** 아직 책장으로 옮기지 않은 예전 방식의 책 (web/old_library.py) — resumed는 옮기다 멈춘 적이 있는지, moving은 지금 옮기는 중일 때의 진행. */

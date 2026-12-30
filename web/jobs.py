@@ -46,14 +46,22 @@ _PAUSED_BY_RESTART = "프로그램을 다시 시작해 이전 대기열을 멈�
 _PAUSED_NO_ANSWER = ("번역 AI가 응답하지 않아 대기열을 멈췄습니다. 사용량 한도에 도달했거나 연결이 끊겼을 수 있습니다. "
                      "잠시 뒤 ‘대기열 계속하기’를 누르세요.")
 _NO_DRIVE = "원본이 있는 드라이브({})를 찾지 못했습니다. 드라이브를 연결한 뒤 다시 시도하세요."
+_NO_ROOM = "번역본을 저장하는 드라이브({})에 공간이 부족합니다. 공간을 비운 뒤 다시 시도하세요."
+_MOVED_AWAY = ("작업하는 동안 번역본 폴더의 이름이나 자리가 바뀌었거나 폴더가 지워져 멈췄습니다. 책장에 이 책이 남아 있으면 ‘이어서 번역’을 눌러 "
+               "이어서 하세요.")
 _PAUSED_NOT_READY = "다음 책을 시작하지 못해 대기열을 멈췄습니다. 잠시 뒤 ‘대기열 계속하기’를 누르세요."
 # 묶음을 이만큼 잇달아 하나도 못 받으면 번역 AI가 답하지 않는 것으로 본다 — 한 묶음만 거절당한 책 때문에 멈추지 않게
 _NO_ANSWER_BATCHES = 2
 # 고른 쪽을 다시 번역하는 일이 그 쪽에서 끝나지 못한 까닭
 _NOT_RECEIVED = "새 번역을 다 받지 못해 전의 번역을 그대로 두었습니다. 잠시 뒤 다시 시도하세요."
 _NOT_DRAWN = "새 번역은 저장했지만 아직 그림에 쓰지 못했습니다. 책 화면의 ‘고친 쪽 다시 쓰기’를 누르세요."
+_LINES_LEFT = "새 번역은 저장했지만 번역하지 못한 대사가 남아 그림에 쓰지 못했습니다. ‘이어서 번역’을 누르면 남은 대사만 다시 요청합니다."
 # 다음 책도 똑같이 실패할 오류 — 대기열을 멈춘다
-_STOPPING_ERRORS = ("translation_unavailable", "model_download", "drive_missing", "gpu_memory")
+_STOPPING_ERRORS = ("translation_unavailable", "model_download", "drive_missing", "disk_full", "gpu_memory")
+
+
+def _no_room(book: dict) -> str:
+    return _NO_ROOM.format(os.path.splitdrive(book["output_dir"])[0])
 
 
 class NotNow(Exception):
@@ -103,6 +111,7 @@ class Job:
         self.refusal = ""                 # 번역 AI가 마지막으로 보낸 오류 문장
         self.kept_last = False            # 새 번역을 하나도 받지 못해 전의 번역본을 그대로 두었는지
         self.replaced: Dict[str, bool] = {}  # 대사집을 새 번역으로 바꾼 쪽 — {쪽 이름: 전의 번역이 남아 되돌릴 수 있는지}
+        self.why_left: Dict[str, str] = {}   # 고른 쪽 가운데 끝내지 못한 쪽 — {쪽 이름: 까닭}
         self.put_back = False             # 멈추면 대기열 맨 앞에 되돌릴지 (대기열까지 모두 멈출 때)
         self.version = 0
 
@@ -438,9 +447,12 @@ class JobManager:
     @staticmethod
     def _prepare(item: Waiting) -> Tuple[Optional[dict], Optional[Job], str]:
         """차례가 온 (책, 그 작업, 건너뛰는 까닭). 책장에서 뺀 책이거나 다시 쓸 쪽이 없으면 작업도 까닭도 없다.
-        책장 기록을 읽지 못하면 LibraryError, 원고가 있는 드라이브가 없으면 NotNow."""
-        library.check_readable()
+        책이 보이지 않는데 책장에 읽지 못한 곳이 있으면 LibraryError, 원고가 있는 드라이브가 없거나 번역본을 저장할
+        공간이 부족하면 NotNow."""
         book = library.get_book(item.book_id)
+        if book is None:
+            library.check_readable()  # 읽지 못한 책을 없는 책으로 여기지 않게
+            book = library.get_book(item.book_id)
         if book is None:
             return None, None, ""
         if not library.has_source(book):
@@ -449,6 +461,8 @@ class JobManager:
                 raise NotNow(f"대기열을 멈췄습니다. {_NO_DRIVE.format(drive)}")
             return book, None, "원본을 찾지 못해 건너뛰었습니다."
         if library.lacks_room(book):
+            if item.mode != EDITED:  # 다음 책도 대개 같은 드라이브에 저장한다
+                raise NotNow(f"대기열을 멈췄습니다. {_no_room(book)}")
             return book, None, "번역본을 저장할 공간이 부족해 건너뛰었습니다."
         if item.mode != EDITED:
             return book, Job(book, item.mode, item.pages), ""
@@ -473,7 +487,9 @@ class JobManager:
                 with self._lock:
                     if self._claim is item:
                         self._claim = None
-                self._pause(str(error) if isinstance(error, NotNow) else _PAUSED_NOT_READY)
+                self._pause(str(error) if isinstance(error, NotNow)
+                            else f"대기열을 멈췄습니다. {error}" if isinstance(error, library.LibraryError)
+                            else _PAUSED_NOT_READY)
                 return
             with self._lock:
                 if self._claim is not item:
@@ -636,13 +652,22 @@ class JobManager:
                     else:
                         logger.error("실패한 작업의 파이프라인 상태를 정리하지 못했습니다.")
                 outcome = failure or self._job_outcome(job, book)
-                drive = library.missing_drive(book) if outcome[0] in ("error", "incomplete") else ""
-                if drive:  # 그림을 읽지 못해 난 오류나 덜 끝난 쪽은 이 책의 탓이 아니다
-                    outcome = "error", _NO_DRIVE.format(drive), "drive_missing"
+                if outcome[0] in ("error", "incomplete"):
+                    outcome = self._outside_cause(book) or outcome
                 self._complete(job, *outcome)
             finally:
                 self._complete(job, "error", "", "error")
         self._start_next()
+
+    @staticmethod
+    def _outside_cause(book: dict):
+        """끝내지 못한 까닭이 책의 내용이 아니라 드라이브나 폴더에 있으면 그 끝난 상태, 아니면 None."""
+        drive = library.missing_drive(book)
+        if drive:
+            return "error", _NO_DRIVE.format(drive), "drive_missing"
+        if not os.path.isdir(book["output_dir"]):
+            return "error", _MOVED_AWAY, "error"
+        return ("error", _no_room(book), "disk_full") if library.lacks_room(book) else None
 
     @staticmethod
     def _stopped_message(job: Job) -> str:
@@ -687,13 +712,25 @@ class JobManager:
         left = [name for name in job.pages if name not in written]
         if left and job.mode in PAGE_MODES:
             part = f"고른 {len(job.pages)}쪽 가운데 {len(left)}쪽은 끝내지 못했습니다. " if len(job.pages) > 1 else ""
-            return "incomplete", part + (_NOT_DRAWN if left[0] in job.replaced else _NOT_RECEIVED)
+            job.why_left = self._why_left(job, book, left)
+            return "incomplete", part + job.why_left[left[0]]
         try:
             finished = not left if job.pages else library.book_state(book)["status"] == "done"
             return "done" if finished else "incomplete", ""
         except Exception as e:  # noqa: BLE001 — 끝난 상태를 읽지 못해도 잠금은 푼다
             logger.error("작업 결과 상태를 확인하지 못했습니다.")
             return "incomplete", ""
+
+    @staticmethod
+    def _why_left(job: Job, book: dict, left: List[str]) -> Dict[str, str]:
+        """다시 번역하게 했지만 끝내지 못한 쪽마다의 까닭."""
+        try:
+            waiting = {page["name"] for page in library.book_state(book)["pages"] if page["failed_lines"]}
+        except Exception:  # noqa: BLE001 — 까닭을 가리지 못해도 작업은 끝낸다
+            logger.error("끝내지 못한 쪽의 상태를 확인하지 못했습니다.")
+            waiting = set()
+        return {name: _NOT_RECEIVED if name not in job.replaced else _LINES_LEFT if name in waiting else _NOT_DRAWN
+                for name in left}
 
     def _complete(self, job: Job, status: str, message: str, error_kind=None, detail=None):
         """작업을 끝낸다 — 두 번 불러도 처음 것만 남는다. 다음 책도 똑같이 실패할 오류면 이 책을 대기열 맨 앞에 되돌리고
@@ -713,9 +750,9 @@ class JobManager:
             job.version += 1
             if job.mode in PAGE_MODES:
                 written = {page["name"] for page in job.done_pages}
-                why = {True: _NOT_DRAWN, False: _NOT_RECEIVED} if status == "incomplete" else {}
+                why = job.why_left if status == "incomplete" else {}
                 self._tell_pages_locked(job.book_id, job.pages, lambda name: (
-                    name in written, "" if name in written else why.get(name in job.replaced, job.message),
+                    name in written, "" if name in written else why.get(name, job.message),
                     job.replaced.get(name, False)))
             pause, short = "", job.error_kind == "gpu_memory"
             if job.error_kind in _STOPPING_ERRORS and not (short and self._memory_short == job.book_id):
@@ -723,7 +760,7 @@ class JobManager:
             elif status in ("incomplete", "error") and job.no_answer and self._unanswered >= _NO_ANSWER_BATCHES:
                 pause = _with_refusal(_PAUSED_NO_ANSWER, job)
             self._memory_short = job.book_id if short else ""
-            if self._books_wait_locked():
+            if self.queue:  # 다음 일이 이 작업의 결과를 화면에서 밀어내기 전에 남긴다
                 if pause or (status == "stopped" and job.put_back):
                     self._put_back_locked(job)
                     self._pause_locked(pause or self.paused)

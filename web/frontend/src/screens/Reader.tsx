@@ -484,15 +484,20 @@ export function Reader({ book, index, fresh, only, found, onOnly, next, onIndex,
     setChosen(null)
     setOpenId(null)
   }
-  // 글을 새로 찾으면 대사의 번호가 달라진다 — 저장하지 않은 고침은 원문과 자리가 같은 대사로 옮기고, 그런 대사가 없으면 버린다
+  // 글을 새로 찾으면 대사의 번호가 달라진다 — 저장하지 않은 고침은 원문과 자리가 같은 대사로 옮기고, 그런 대사가 없으면 버린다.
+  // 새 대사를 저장했는데 답만 받지 못했을 때도 이미 저장된 그 대사로 옮긴다 — 다시 저장해도 같은 대사가 둘이 되지 않게
   rebase.current = (data) => {
     const before = known.current?.bookId === book.id && known.current.data.page === name ? known.current.data : null
     if (!before || (!data.has_page && locked)) return // 번역하는 동안에는 새 대사가 올 때까지 기다린다
     const now = (line: Line) => data.lines.find((other) => other.original === line.original && String(other.box) === String(line.box))
+    const storedId = (id: string) => {
+      const box = String(added.find((line) => line.id === id)?.box)
+      return data.lines.find((line) => line.added && String(line.box) === box && !before.lines.some((old) => old.added && String(old.box) === box))?.id
+    }
     const line = before.lines.find(({ id }) => id === openId)
     const same = line && now(line)
     const typed = line && draft && JSON.stringify(editOf(line, draft, before)) !== '{}' // 열어 둔 대사에 적던 것이 있는가
-    if (before.lines.some((old) => now(old)?.id !== old.id)) {
+    if (before.lines.some((old) => now(old)?.id !== old.id) || added.some(({ id }) => storedId(id))) {
       setSaved(({ [name]: _, ...rest }) => rest)
       setChosen(null)
       closeToast(undoOffer.current)
@@ -500,12 +505,15 @@ export function Reader({ book, index, fresh, only, found, onOnly, next, onIndex,
       let lost = typed && !same && !(line.id in edits) ? 1 : 0
       for (const [id, edit] of Object.entries(edits)) {
         const old = before.lines.find((other) => other.id === id)
-        const to = old ? now(old)?.id : isNew(id) ? id : undefined
-        if (to) next[to] = edit
+        const to = old ? now(old)?.id : isNew(id) ? (storedId(id) ?? id) : undefined
+        const { box, ...rest } = edit
+        if (to) next[to] = isNew(to) ? edit : rest
         else lost++
       }
       setEdits(next)
+      setAdded((list) => list.filter(({ id }) => !storedId(id)))
       if (line) setOpenId(same?.id ?? null)
+      else if (openId) setOpenId(storedId(openId) ?? openId)
       if (lost) toast(`이 쪽의 글을 새로 찾아, 저장하지 않은 고침 ${lost}개를 버렸습니다.`, 'error')
     }
     if (!line || !same || !draft) return

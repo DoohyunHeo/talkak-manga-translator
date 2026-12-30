@@ -1,6 +1,7 @@
 import copy
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -329,7 +330,7 @@ class PipelineConfig:
     # 글꼴과 함께 다시 정하고 저장하지 않는다
     MIDDLE_FONT_CHOICE: str = ""
     MIDDLE_FONT: Optional[BoldFont] = None
-    # 고른 글꼴 파일이 없어 다른 글꼴로 대신하는 칸 → 고른 파일의 경로. 다른 글꼴을 고르기 전에는 config.json에 고른 값을
+    # 글꼴 파일이 없어 다른 글꼴로 대신하는 칸 → 없는 파일의 경로. 다른 글꼴을 고르기 전에는 config.json에 고른 값을
     # 그대로 저장하고, 파일이 돌아오면 다시 그 글꼴을 쓴다
     LOST_FONTS = MappingProxyType({})
     # 설정 파일이 깨져 있어 기본 설정으로 시작했는지 (저장하지 않는다)
@@ -397,16 +398,14 @@ class PipelineConfig:
 
     def _replace_missing_fonts(self):
         """글씨체 칸의 글꼴 파일이 없으면 Windows에 설치된 한글 글꼴로 바꾼다 — 글꼴을 아직 넣지 않은 컴퓨터에서도 한글이
-        그려지게. 처음부터 정해져 있던 글꼴이 아니라 고른 글꼴이면 LOST_FONTS에 적는다. 굵은 대사·중간 굵기 대사 칸은
-        _resolve_bold_font가 정한다."""
-        defaults = PipelineConfig.__dataclass_fields__["FONT_MAP"].default_factory()
+        그려지게. 없는 글꼴은 LOST_FONTS에 적어 파일을 넣으면 다시 쓴다. 굵은 대사·중간 굵기 대사 칸은 _resolve_bold_font가
+        정한다."""
         for style, path in list(self.FONT_MAP.items()):
             if style in _RESOLVED_FONT_SLOTS:
                 continue
             chosen = self.LOST_FONTS.get(style) or str(path or "")
             found = self._find_font(chosen)
-            lost = not found and chosen and os.path.normpath(chosen) != os.path.normpath(defaults.get(style, ""))
-            self.note_lost_font(style, chosen if lost else "")
+            self.note_lost_font(style, "" if found else chosen)
             self.FONT_MAP[style] = found or system_fonts.fallback(style) or chosen
 
     def _find_font(self, path: str) -> str:
@@ -428,6 +427,12 @@ class PipelineConfig:
         """style 칸에 고른 글꼴 파일이 없어졌다고 LOST_FONTS에 적는다 — path가 빈 글이면 적어 둔 것을 지운다."""
         others = {k: v for k, v in self.LOST_FONTS.items() if k != style}
         self.LOST_FONTS = {**others, style: path} if path else others
+
+    def lost_choices(self) -> Dict[str, str]:
+        """LOST_FONTS 가운데 사용자가 고른 글꼴만 — 처음부터 정해져 있던 글꼴은 뺀다."""
+        defaults = PipelineConfig.__dataclass_fields__["FONT_MAP"].default_factory()
+        return {style: path for style, path in self.LOST_FONTS.items()
+                if style in _RESOLVED_FONT_SLOTS or os.path.normpath(path) != os.path.normpath(defaults.get(style, ""))}
 
     def _normalize_translation(self):
         """번역 CLI·모델·생각 깊이·동시 요청 수 — CLI가 받지 않는 값은 남겨 두지 않는다 (모델은 이름 모양만 본다)."""
@@ -506,11 +511,15 @@ class PipelineConfig:
                     time.sleep(0.05)
 
     def update_from_dict(self, d: dict):
-        """딕셔너리에서 사용자 설정만 읽어 현재 설정에 반영합니다 (그 밖의 값은 코드 고정값)."""
-        self.LOST_FONTS = {}
+        """딕셔너리에서 사용자 설정만 읽어 현재 설정에 반영합니다 (그 밖의 값은 코드 고정값). 종류가 다른 값(글이 와야 할 자리의 목록
+        등)은 읽지 않고, 없어진 글꼴은 그 칸의 글꼴을 새로 읽었을 때만 잊는다."""
+        read = set()
         for f in fields(self):
-            if f.name in d and f.name not in _EXCLUDED_FIELDS:
+            if f.name in d and f.name not in _EXCLUDED_FIELDS and _same_kind(d[f.name], getattr(self, f.name)):
                 setattr(self, f.name, d[f.name])
+                read.add(f.name)
+        self.LOST_FONTS = {style: path for style, path in self.LOST_FONTS.items()
+                           if next((name for name, slot in _FONT_CHOICES.items() if slot == style), "FONT_MAP") not in read}
         # 예전 설정의 번역 품질(AGY_EFFORT)은 Antigravity의 생각 깊이로 옮긴다 (다음 저장부터는 새 이름으로)
         if "TRANSLATION_EFFORTS" not in d and d.get("AGY_EFFORT"):
             self.TRANSLATION_EFFORTS = {**self.TRANSLATION_EFFORTS, "antigravity": str(d["AGY_EFFORT"])}
@@ -539,11 +548,19 @@ _FONT_CHOICES = {"BOLD_FONT_CHOICE": "shouting", "MIDDLE_FONT_CHOICE": "semibold
 
 
 def _number(value, cast, default):
-    """설정 값을 숫자로 — 읽지 못하면 기본값."""
+    """설정 값을 숫자로 — 읽지 못하거나 셀 수 없는 값(무한대 등)이면 기본값."""
     try:
-        return cast(value)
-    except (TypeError, ValueError):
+        number = cast(value)
+        return number if math.isfinite(number) else default
+    except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _same_kind(value, now) -> bool:
+    """파일에서 읽은 value가 지금 값(now)과 같은 종류인지. 숫자는 _number가 읽으므로 가리지 않는다."""
+    if isinstance(now, (int, float)) and not isinstance(now, bool):
+        return True
+    return isinstance(value, type(now))
 
 
 def _backup_full_config(path: str):

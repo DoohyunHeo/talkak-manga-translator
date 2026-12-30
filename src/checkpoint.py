@@ -188,14 +188,13 @@ class CheckpointManager:
         return archived
 
     def _save_meta(self):
-        """메타데이터를 디스크에 저장합니다."""
-        os.makedirs(self.output_dir, exist_ok=True)
+        """메타데이터를 디스크에 저장합니다. 실행 중에 결과 폴더의 이름이 바뀌었으면 새로 만들지 않고 OSError."""
         tmp_path = self.meta_path + ".tmp"
         with open(tmp_path, 'w', encoding='utf-8') as f:
             json.dump(self._meta, f, ensure_ascii=False, indent=2)
         replace_file(tmp_path, self.meta_path)  # 웹 화면이 책 상태를 읽는 순간과 겹쳐도 실패하지 않게
 
-    def sync_input_fingerprints(self, image_paths, only=None) -> Tuple[List[str], List[str]]:
+    def sync_input_fingerprints(self, image_paths, only=None, keep_changed=False) -> Tuple[List[str], List[str]]:
         """입력 파일 내용 지문을 기록하고, 내용이 달라진 페이지를 체크포인트에서 뺀다. (달라진 쪽, 새로 빠진 쪽) 이름을 돌려준다.
 
         다른 책을 같은 출력 폴더로 돌리거나 파일을 바꿔 넣으면 이름이 같아도 지문이 달라져
@@ -207,6 +206,9 @@ class CheckpointManager:
 
         only를 주면 그 쪽들만 맞춘다 — 고른 쪽만 다시 쓰거나 다시 번역하는 실행이 다른 쪽의 번역을 빼지 않게. 다른 쪽은 책 전체를
         하는 다음 실행이 맞춘다.
+
+        keep_changed는 저장된 번역으로 글자만 다시 쓰는 실행 — 새로 번역하지 않으므로 달라진 쪽의 번역도 빼지 않고, 그 번역을 만든
+        그림의 지문을 그대로 두어(input_changed) 다음 번역이 알아보게 한다.
         """
         saved = {page.source_page for page in self.load_pass1_data()}
         absent = saved - {os.path.basename(path) for path in image_paths}
@@ -226,6 +228,9 @@ class CheckpointManager:
             left = set(changed).difference(only)
             changed, absent = [name for name in changed if name in only], []
             current = {name: fingerprint for name, fingerprint in current.items() if name not in left}
+        if keep_changed:
+            left = saved.intersection(changed)
+            changed, current = [], {name: fingerprint for name, fingerprint in current.items() if name not in left}
         if changed or absent:
             self._backup_translations()  # 파일을 다시 저장만 한 경우에도 번역을 되살릴 수 있게
             undone = {*changed, *absent}

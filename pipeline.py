@@ -15,7 +15,7 @@ from src.pass1_stage import Pass1Stage
 from src.pass2_stage import Pass2Stage
 from src.progress import EventLevel, GpuMemoryShort, ProgressCallback, ProgressEvent, PipelinePhase, StageClock, noop_callback
 from src.text_filters import dialogue_size, split_logo_parts
-from src.utils import list_page_images
+from src.utils import list_page_images, read_image_bgr
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +87,12 @@ def _ask_again(page) -> dict:
 
 def _untranslated_count(page) -> int:
     return sum(element.needs_translation for element in page.text_elements())
+
+
+def _resized(source: str, result: str) -> bool:
+    """원고 그림(source)의 크기가 그 쪽을 전에 쓴 그림(result)과 다른지 — 둘 가운데 읽지 못하는 것이 있으면 False."""
+    images = read_image_bgr(source), read_image_bgr(result)
+    return all(image is not None for image in images) and images[0].shape != images[1].shape
 
 
 class MangaTranslationPipeline:
@@ -274,7 +280,8 @@ class MangaTranslationPipeline:
             return
 
         # 모든 입력이 번역·식자·저장까지 끝났을 때만 완료로 기록한다
-        complete = not untranslated_pages and not failed_pages and len(all_page_data) == len(image_paths)
+        complete = (not untranslated_pages and not failed_pages
+                    and ckpt.is_pass2_done([os.path.basename(path) for path in image_paths]))
         self._report_finish(ckpt, image_paths, only_pages, failed_pages, complete)
 
     def _keep_last_translation(self):
@@ -292,15 +299,17 @@ class MangaTranslationPipeline:
                 level=EventLevel.WARNING, extras={"new_run_undone": True}))
 
     def _open_checkpoint(self, image_paths, mode, only_pages=()):
-        """출력 폴더의 체크포인트를 열고 입력 그림 지문을 맞춘다 — 내용이 바뀐 입력은 알린다(새로 번역이면 알리지 않는다). 고른 쪽만
-        하는 실행은 다른 쪽을 건드리지 않고, 고른 쪽을 다시 번역할 때는 새 번역을 받은 뒤에 맞춘다(replace_pages)."""
+        """출력 폴더의 체크포인트를 열고 입력 그림 지문을 맞춘다 — 내용이 바뀐 입력은 알린다(새로 번역이면 알리지 않는다). 글자만 다시
+        쓰는 실행은 그 쪽의 번역을 그대로 둔다(_changed_sources). 고른 쪽만 하는 실행은 다른 쪽을 건드리지 않고, 고른 쪽을 다시 번역할
+        때는 새 번역을 받은 뒤에 맞춘다(replace_pages)."""
         ckpt = CheckpointManager(self.output_dir, config.INPUT_DIR)
         ckpt.load_or_create(len(image_paths), restart=mode == RunMode.FRESH)
         if mode == RunMode.FRESH:  # 지문을 맞추기 전에 비운다 — 바뀐 쪽이 있으면 읽을 수 없는 대사집을 읽다가 멈춘다
             logger.info("새로 번역: 기존 대사집은 백업하고 처음부터 시작합니다.")
             self._new_run = ckpt
             ckpt.reset_for_new_run()
-        changed, absent = ckpt.sync_input_fingerprints(image_paths, () if mode in PAGE_MODES else only_pages or None)
+        changed, absent = ckpt.sync_input_fingerprints(image_paths, () if mode in PAGE_MODES else only_pages or None,
+                                                       keep_changed=mode in (RunMode.RETYPESET, RunMode.REBREAK))
         if absent:
             self.callback(ProgressEvent(
                 PipelinePhase.LOADING_MODELS, 0, 0,
@@ -323,7 +332,7 @@ class MangaTranslationPipeline:
         if mode in (RunMode.RESUME, RunMode.FRESH):
             all_page_data = self.pass1_stage.run(image_paths, ckpt=ckpt)
             return all_page_data, all_page_data
-        rebreak = mode == RunMode.REBREAK
+        rebreak, resized = mode == RunMode.REBREAK, set()
         if mode in PAGE_MODES:
             only_pages &= self._translate_again(mode, image_paths, ckpt, only_pages)
             if not only_pages:
@@ -334,10 +343,6 @@ class MangaTranslationPipeline:
         else:
             logger.info("식자만 다시: 저장된 번역으로 지우기·식자만 합니다 (번역 요청 없음)%s.",
                         f" — {len(only_pages)}쪽만" if only_pages else "")
-            if only_pages:
-                ckpt.redraw_pages(only_pages)
-            else:
-                ckpt.reset_pass2()
         all_page_data = self.pass1_stage.sort_page_data_by_input_order(ckpt.load_pass1_data(), image_paths)
         if not all_page_data:
             message = (f"저장된 번역이 없어 {'줄바꿈을 다듬을' if rebreak else '글자만 다시 쓸'} 수 없습니다. "
@@ -345,15 +350,23 @@ class MangaTranslationPipeline:
             logger.warning(message)
             self.callback(ProgressEvent(PipelinePhase.COMPLETE, 0, 0, message, level=EventLevel.ERROR))
             return None
-        if rebreak:
-            # 표시를 다 받아 적은 뒤에 식자 기록을 지운다 — 묻는 동안 멈추면 책은 앞서 쓴 그대로 남는다
-            if not self._mark_breaks(all_page_data, ckpt):
+        if mode not in PAGE_MODES:
+            chosen = only_pages or {page.source_page for page in all_page_data}
+            resized = self._changed_sources(image_paths, ckpt, chosen)
+            if chosen <= resized:
                 return None
-            ckpt.reset_pass2()
+            all_page_data = [page for page in all_page_data if page.source_page not in resized]
+            # 줄바꿈 표시를 다 받아 적은 뒤에 식자 기록을 지운다 — 묻는 동안 멈추면 책은 앞서 쓴 그대로 남는다
+            if rebreak and not self._mark_breaks(all_page_data, ckpt):
+                return None
+            if only_pages:
+                ckpt.redraw_pages(only_pages - resized)
+            else:
+                ckpt.reset_pass2(chosen - resized if resized else None)
         book_pages = all_page_data  # 글씨체 판정(굵기 기준)은 고른 쪽만이 아니라 늘 책 전체로 한다
         if only_pages:
             all_page_data = [page for page in all_page_data if page.source_page in only_pages]
-        missing = 0 if only_pages else len(image_paths) - len(all_page_data)
+        missing = 0 if only_pages else len(image_paths) - len(all_page_data) - len(resized)
         if missing:
             self.callback(ProgressEvent(
                 PipelinePhase.TRANSLATION, 0, len(image_paths),
@@ -361,6 +374,25 @@ class MangaTranslationPipeline:
                 level=EventLevel.WARNING,
             ))
         return all_page_data, book_pages
+
+    def _changed_sources(self, image_paths, ckpt, chosen) -> set:
+        """저장된 번역으로 글자만 다시 쓸 때 원고 그림이 번역할 때와 달라진 쪽을 다루고, 그림의 크기까지 달라진 쪽들을 돌려준다 —
+        대사의 자리가 맞지 않으므로 쓰지 않는다. 다시 쓸 쪽(chosen)에 달라진 쪽이 있으면 알리고, 하나도 쓸 수 없으면 오류로 알린다."""
+        changed = {os.path.basename(path): path for path in image_paths if ckpt.input_changed(os.path.basename(path))}
+        resized = {name for name, path in changed.items() if _resized(path, os.path.join(self.output_dir, name))}
+        again, left, nothing = chosen & changed.keys() - resized, chosen & resized, chosen <= resized
+        if again:
+            self.callback(ProgressEvent(
+                PipelinePhase.LOADING_MODELS, 0, 0,
+                f"원본 그림이 번역할 때와 다른 {len(again)}쪽도 저장된 번역으로 다시 씁니다. 글자 자리가 맞지 않으면 그 쪽을 열어 "
+                "‘이 쪽만 다시 번역’을 누르세요.", level=EventLevel.WARNING))
+        if left:
+            self.callback(ProgressEvent(
+                PipelinePhase.COMPLETE if nothing else PipelinePhase.LOADING_MODELS, 0, 0,
+                f"원본 그림의 크기가 바뀐 {len(left)}쪽은 글자 자리가 맞지 않아 다시 쓰지 않았습니다. 번역은 그대로 있습니다. 바뀐 그림으로 "
+                "번역하려면 그 쪽을 열어 ‘이 쪽만 다시 번역’을 누르세요.",
+                level=EventLevel.ERROR if nothing else EventLevel.WARNING))
+        return resized
 
     def _translate_again(self, mode, image_paths, ckpt, only_pages) -> set:
         """고른 쪽만 번역을 새로 받아 대사집의 그 쪽을 바꾸고 바꾼 쪽 이름들을 돌려준다. 번역을 다 받은 뒤에 한 번에 바꿔 쓰므로, 그 전에
