@@ -631,10 +631,12 @@ export function Reader({ book, index, fresh, only, found, onOnly, next, onIndex,
         return
       }
       if (e.altKey || e.ctrlKey || e.metaKey || (e.shiftKey && e.key !== '+' && e.key !== ' ')) return
+      if (e.target instanceof Element && e.target.closest('.menu')) return // 열어 둔 메뉴가 다른 쪽을 가리키게 되지 않게
+      if (chosen?.size && /^( |Page|Home|End|Arrow)/.test(e.key)) return // 골라 둔 대사를 쪽을 넘기다 잃지 않게
       if ([' ', 'PageDown', 'PageUp', 'Home', 'End'].includes(e.key) && e.target instanceof Element) {
         // 고치기 칸은 그 칸을 내리고, 알림의 단추는 그대로 눌리고, Tab으로 옮겨 간 단추에서 Space는 그 단추를 누른다. 마우스로 누른 단추에 초점이 남아
         // 있을 때는 읽기를 이어 간다
-        if (e.target.closest('.reader-panel, .menu, .toasts')) return
+        if (e.target.closest('.reader-panel, .toasts')) return
         if (e.key === ' ' && e.target.closest('[data-tabbed] button')) return
       }
       const goForward = () => !(atEnd && e.repeat) && forward() // 누르고 있다가 다음 권까지 넘어가지 않게

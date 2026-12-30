@@ -52,6 +52,7 @@ _arranging = threading.RLock()  # 책장에 폴더를 만들거나 옮기는 동
 _records: Dict[str, Tuple[tuple, dict]] = {}  # 번역본 폴더 → (book.json의 크기와 시각, 내용)
 _places: Dict[str, str] = {}  # 책 번호 → 번역본 폴더 (마지막으로 훑었을 때)
 _states: Dict[str, Tuple[str, dict]] = {}  # 번역본 폴더 → (상태를 계산한 파일들의 지문, 상태)
+_listing = threading.Lock()  # 처음에는 책마다 대사집을 읽어 오래 걸린다 — 겹쳐 온 요청은 앞의 것이 읽어 둔 것을 쓴다
 _moving = set()  # 폴더를 옮기는 중인 책 번호 — 옮기는 동안에는 번역하거나 고치지 않는다
 
 
@@ -845,14 +846,15 @@ def summary(book: dict) -> dict:
 
 def summaries() -> List[dict]:
     """책장 목록 — 최근에 연 책부터, 책마다 쪽 목록을 뺀 상태."""
-    if not _states:
-        _states.update(_read_states())
-    before = {path: known[0] for path, known in list(_states.items())}  # 도는 사이에 다른 요청이 더하기도 한다
-    states = [summary(book) for book in list_books()]
-    now = {state["output_dir"]: _states[state["output_dir"]] for state in states if state["output_dir"] in _states}
-    if any(before.get(path) != known[0] for path, known in now.items()):
-        _save_states(now)
-    return states
+    with _listing:
+        if not _states:
+            _states.update(_read_states())
+        before = {path: known[0] for path, known in list(_states.items())}  # 도는 사이에 다른 요청이 더하기도 한다
+        states = [summary(book) for book in list_books()]
+        now = {state["output_dir"]: _states[state["output_dir"]] for state in states if state["output_dir"] in _states}
+        if any(before.get(path) != known[0] for path, known in now.items()):
+            _save_states(now)
+        return states
 
 
 def _program_stamp() -> int:

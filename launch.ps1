@@ -262,9 +262,21 @@ function Install-Packages {
     throw '필요한 프로그램을 설치하지 못했습니다. 인터넷 연결을 확인하고 다시 실행해 주세요.'
 }
 
+# 설정에 직접 적은 agy의 위치. 적지 않았거나 그 자리에 파일이 없으면 아무것도 돌려주지 않는다.
+function Get-ChosenAgy {
+    try {
+        $settings = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (Test-Path -LiteralPath $settings.AGY_PATH -PathType Leaf) { return $settings.AGY_PATH }
+    } catch {}
+}
+
 # 번역 AI 연결 프로그램의 실행 파일 경로. 없으면 아무것도 돌려주지 않는다.
 function Find-Cli([string]$key) {
     if ($Exe -and $key -eq $Connect) { return $Exe }
+    if ($key -eq 'agy') {
+        $chosen = Get-ChosenAgy
+        if ($chosen) { return $chosen }
+    }
     $found = Get-Command $key -CommandType Application -ErrorAction SilentlyContinue |
         Where-Object { $_.Extension -in '.exe', '.cmd' } | Select-Object -First 1
     if ($found) { return $found.Source }

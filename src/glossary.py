@@ -46,8 +46,13 @@ _JP_HONORIFICS = ("ちゃん", "くん", "さん", "さま", "先輩", "先生",
 PRONOUN_TARGETS = {"와시", "오레", "보쿠", "와타시", "와타쿠시", "아타시", "아타이", "우치", "오이라", "오라", "와이",
                    "와가하이", "오누시", "오마에", "안타", "아나타", "키사마", "테메", "테메에", "소나타", "키미", "셋샤"}
 
-# 받침 없는 이름 뒤에서 '이'가 빠진 '이다'의 활용
-_NAME_BARE_COPULA = ("다", "고", "지", "냐", "니까", "면", "든", "죠", "잖", "거든", "구나", "며", "란")
+# 받침 뒤와 받침 없는 말 뒤에서 꼴이 다른 조사와 '이다'의 활용 (받침 뒤, 받침 없는 말 뒤)
+_FINAL_PAIRS = (("이에요", "예요"), ("이었", "였"), ("이어서", "여서"), ("이어도", "여도"), ("이어야", "여야"),
+                ("은", "는"), ("을", "를"), ("과", "와"))
+# 받침 뒤에서만 앞에 '이'가 붙는 조사와 '이다'의 활용
+_BARE_ENDINGS = ("랑", "라", "란", "래", "다", "고", "지", "냐", "니", "면", "든", "죠", "잖", "거든", "구나", "며", "로군", "겠",
+                 "야말로", "여")
+_RO = re.compile("으?(?=로(?!군)|론)")
 
 
 def normalize_source(text) -> str:
@@ -75,12 +80,18 @@ def _is_hangul(ch: str) -> bool:
     return is_hangul_syllable(ch)
 
 
-def _has_final(ch: str) -> bool:
-    return _is_hangul(ch) and (ord(ch) - 0xAC00) % 28 != 0
+_RIEUL = 8  # 끝소리 번호 — '로'는 ㄹ 받침 뒤에서도 '으'가 붙지 않는다
+# 끝소리를 볼 때 숫자와 받침으로 끝나는 로마자를 읽는 소리 — 0은 앞자리가 있어도(십·백·천) ㄹ이 아닌 받침이다
+_ENDING_SOUNDS = str.maketrans("0123456789lmn", "영일이삼사오육칠팔구엘엠엔")
 
 
-def _final_is_rieul(ch: str) -> bool:
-    return _is_hangul(ch) and (ord(ch) - 0xAC00) % 28 == 8
+def _final_sound(text: str) -> Optional[int]:
+    """표기를 소리 내어 읽을 때의 끝소리 번호 (0 = 받침 없음) — 끝의 괄호·부호는 건너뛴다. 읽을 글자가 없으면 None."""
+    last = next((ch for ch in reversed(_hangul_comparison(text)) if ch.isalnum()), "")
+    if not last:
+        return None
+    last = last.lower()[0].translate(_ENDING_SOUNDS)
+    return (ord(last) - 0xAC00) % 28 if _is_hangul(last) else 0
 
 
 def _jamo(text: str) -> List[int]:
@@ -218,17 +229,16 @@ def dictionary_lines(dictionary: Optional[Dict[str, str]], texts: Iterable[str])
 
 def _fix_particle(rest: str, old: str, new: str) -> str:
     """표기를 바꾼 뒤 바로 뒤 조사를 새 표기의 받침에 맞춘다 (rest = 이름 뒤 글자들)."""
-    old_last, new_last = _hangul_comparison(old)[-1], _hangul_comparison(new)[-1]
-    old_final, new_final = _has_final(old_last), _has_final(new_last)
-    if old_final == new_final:
-        if old_final and _final_is_rieul(new_last) != _final_is_rieul(old_last):
-            if rest.startswith("으로") and _final_is_rieul(new_last):
-                return "로" + rest[2:]
-            if rest.startswith("로") and _final_is_rieul(old_last):
-                return "으" + rest
+    old_final, new_final = _final_sound(old), _final_sound(new)
+    if old_final is None or new_final is None:
+        return rest
+    ro = _RO.match(rest)
+    if ro:
+        return ("" if new_final in (0, _RIEUL) else "으") + rest[ro.end():]
+    if bool(old_final) == bool(new_final):
         return rest
     if old_final:  # 받침 있음 → 없음
-        for a, b in (("이에요", "예요"), ("이었", "였"), ("으로", "로"), ("은", "는"), ("을", "를"), ("과", "와")):
+        for a, b in _FINAL_PAIRS:
             if rest.startswith(a):
                 return b + rest[len(a):]
         if rest.startswith("이"):
@@ -238,13 +248,10 @@ def _fix_particle(rest: str, old: str, new: str) -> str:
             return "야" + rest[1:]
         return rest
     # 받침 없음 → 있음 (뜻이 둘로 갈리는 야·나·네는 그대로 둔다)
-    for a, b in (("예요", "이에요"), ("였", "이었"), ("랑", "이랑"), ("라", "이라"), ("는", "은"), ("를", "을"),
-                 ("와", "과"), ("가", "이"), *((end, "이" + end) for end in _NAME_BARE_COPULA)):
+    for b, a in _FINAL_PAIRS + (("이", "가"),):
         if rest.startswith(a):
             return b + rest[len(a):]
-    if rest.startswith("로") and not _final_is_rieul(new_last):
-        return "으" + rest
-    return rest
+    return "이" + rest if rest.startswith(_BARE_ENDINGS) else rest
 
 
 def _inside(text: str, at: int, part: str, whole: str) -> bool:
@@ -265,7 +272,7 @@ _NAME_AUX = ("(?:까지|까진|부터|조차|마저|밖에|뿐|만큼|대로|마
              "로|에게|에|요)")
 # 뒤에 다른 어미가 더 이어져도 되는 활용 줄기 ('이야기'는 새 낱말이다)
 _NAME_COPULA_STEM = ("(?:이라|라고|라는|라니|라며|라던|라든|라서|라면|라도|이란|이랄|이래|이었|였|이에요|예요|이다|이고|이지|이네|이냐|이니|"
-                     "이군|이구나|이며|이면|이든|이자|이죠|이거든|이잖|이겠|이긴|이기도|이시|이셨|이요|인가|인데|인지|인걸|입니|일까|일수록|이던|이더|이세|이려|이므|이어|라곤|로군|"
+                     "이군|이구나|이며|이면|이든|이자|이죠|이거든|이잖|이겠|이긴|이기도|이시|이셨|이요|인가|인데|인지|인걸|입니|일까|일수록|이던|이더|이세|이려|이므|이어|여서|여도|여야|라곤|로군|"
                      "잖아|니까|지만|거든|구나|겠지|이야말로|야말로|이야(?!기))[가-힣]*")
 _NAME_COPULA_END = "(?:아|야|여|이여|일지도?|다|라|(?<!군)인|냐|지|란|고|든|면|서|니|죠|래|며)"
 _NAME_TAIL = re.compile(f"{_NAME_TITLE}?들?{_NAME_CASE}?{_NAME_AUX}{{0,2}}(?:{_NAME_COPULA_STEM}|{_NAME_COPULA_END})?")
@@ -360,7 +367,7 @@ def guess_rendering(pairs: Iterable[Tuple[str, str]], source: str, target: str) 
 
 def rename(pages, source: str, old: str, new: str) -> list:
     """source가 나오는 번역문에서 낱말로 쓰인 old 표기를 new로 바꾼다 — 원문에 source가 나온 수보다 old가 많으면 그
-    대사는 그대로 둔다. 바뀐 대사들을 돌려준다."""
+    대사는 그대로 둔다. 되돌릴 때 쓰는 자동 번역문도 함께 바꾼다. 바뀐 대사들을 돌려준다."""
     source = normalize_source(source)
     changed = []
     if not source or not old or old == new:
@@ -372,7 +379,9 @@ def rename(pages, source: str, old: str, new: str) -> list:
             original = normalize_source(element.original_text)
             if source not in original or not _appears_as_word(original, source):
                 continue
-            fixed = replace_rendering(element.translated_text, old, new, most=original.count(source))
+            most = original.count(source)
+            element.auto_text = replace_rendering(element.auto_text or "", old, new, most) or element.auto_text
+            fixed = replace_rendering(element.translated_text, old, new, most)
             if fixed != element.translated_text:
                 element.translated_text = fixed
                 changed.append(element)

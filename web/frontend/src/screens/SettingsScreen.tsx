@@ -1055,6 +1055,7 @@ export function SettingsScreen({ area }: { area: string }) {
   const target = settings.translation_backends.find((b) => b.id === targetId) ?? null
   const modelId = target ? settings.translation_models[target.id] ?? '' : ''
   const modelKnown = !!target?.models.some((m) => m.id === modelId) // 목록을 아직 못 받았거나 목록에서 빠진 모델이면 false
+  const modelGone = !!target?.ready && !target.failed && !modelKnown
   const model = target?.models.find((m) => m.id === modelId) ?? target?.models[0]
   const efforts = model?.efforts ?? target?.efforts ?? []
   const effortDefault = settings.translation_effort_default
@@ -1143,7 +1144,7 @@ export function SettingsScreen({ area }: { area: string }) {
                     style={{ alignSelf: 'flex-start', minWidth: 240 }}
                     value={modelId}
                     disabled={!target.ready}
-                    aria-describedby={target.ready && !target.failed ? undefined : 'translation-model-state'}
+                    aria-describedby={target.ready && !target.failed && !modelGone ? undefined : 'translation-model-state'}
                     onChange={(e) => save({ translation_models: { [target.id]: e.target.value } })}
                   >
                     {!modelKnown && <option value={modelId}>{modelId || '기본 모델'}</option>}
@@ -1153,8 +1154,8 @@ export function SettingsScreen({ area }: { area: string }) {
                       </option>
                     ))}
                   </select>
-                  {(!target.ready || target.failed) && (
-                    <span className={`help models-state${target.failed ? ' warn' : ''}`} id="translation-model-state" role="status">
+                  {(!target.ready || target.failed || modelGone) && (
+                    <span className={`help models-state${target.failed || modelGone ? ' warn' : ''}`} id="translation-model-state" role="status">
                       {target.failed ? (
                         <>
                           모델 목록을 읽지 못해 기본 모델만 고를 수 있습니다. 인터넷 연결과 {target.label} 로그인을 확인하세요.
@@ -1170,6 +1171,8 @@ export function SettingsScreen({ area }: { area: string }) {
                             다시 시도
                           </button>
                         </>
+                      ) : modelGone ? (
+                        <Prose>고른 모델이 지금 쓸 수 있는 모델 목록에 없습니다. 번역이 되지 않으면 다른 모델을 고르세요.</Prose>
                       ) : modelsError ? (
                         <>
                           모델 목록을 불러오지 못했습니다. {modelsError}

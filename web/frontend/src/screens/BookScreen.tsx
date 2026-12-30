@@ -101,8 +101,9 @@ export function BookScreen({ id, page, only, resume }: { id: string; page: numbe
   const nextBooks = !paused && queue.some((item) => item.mode !== 'edited') // 지금 작업이 끝나면 다음 책을 시작한다
 
   // 이 책의 작업이 시작·끝나면 책 상태를 다시 읽는다. 차례를 기다리던 다음 책이 곧바로 시작되면 이 책이 끝났다는
-  // 알림 없이 작업이 다음 책으로 넘어가므로, 작업이 이 책을 떠날 때도 다시 읽는다 (이 책의 다음 작업으로 넘어갈 때도)
-  const mineKey = mine ? `${mine.started_at}:${mine.status}` : ''
+  // 알림 없이 작업이 다음 책으로 넘어가므로, 작업이 이 책을 떠날 때도 다시 읽는다 (이 책의 다음 작업으로 넘어갈 때도). 다시 쓰는
+  // 작업은 쓰기 직전에 완성한 쪽의 기록을 비우므로 단계가 바뀔 때도 읽는다
+  const mineKey = mine ? `${mine.started_at}:${mine.status}:${mine.stage}` : ''
   useEffect(() => {
     load()
   }, [mineKey, load])
@@ -280,7 +281,11 @@ export function BookScreen({ id, page, only, resume }: { id: string; page: numbe
   // 덜 끝났거나 고친 대사가 아직 그림에 들어가지 않은 책은 무엇이 담기는지 먼저 알린다
   const exportsAll = book.complete && !editedCount && !running
   const readyCount = pages.filter((p) => isTypeset(p.name, p.typeset)).length // 번역하는 동안에는 지금까지 완성한 쪽
-  const exportAs = (format: ExportFormat) => (exportsAll ? download(format) : setOpen(format))
+  const exportAs = async (format: ExportFormat) => {
+    if (exportsAll) return download(format)
+    await load() // 다시 쓰는 중이면 지금 무엇이 담기는지
+    setOpen(format)
+  }
   const download = (format: ExportFormat) => {
     setOpen(null)
     downloadExport(`books/${id}`, format)
@@ -649,7 +654,7 @@ export function BookScreen({ id, page, only, resume }: { id: string; page: numbe
       )}
       {(open === 'cbz' || open === 'zip') && (
         <ConfirmDialog
-          title={readyCount < pages.length ? `완성한 ${readyCount}쪽만 내보낼까요?` : running ? '지금 그림으로 내보낼까요?' : '고친 대사를 반영하기 전입니다'}
+          title={readyCount < pages.length ? `완성한 ${readyCount}쪽만 내보낼까요?` : editedCount > 0 && !running ? '고친 대사를 반영하기 전입니다' : '지금 그림으로 내보낼까요?'}
           body={[
             readyCount < pages.length && `전체 ${book.page_count}쪽 가운데 완성한 쪽만 담습니다. 모두 담으려면 번역을 끝낸 뒤에 내보내세요.`,
             running && readyCount === pages.length && '이 책을 다시 쓰는 중이라, 아직 다시 쓰지 않은 쪽은 전 그림으로 담깁니다.',

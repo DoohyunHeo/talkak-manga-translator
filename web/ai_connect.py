@@ -85,6 +85,8 @@ def start(backend: str):
     if again:
         command.append("-Again")
     with _lock:
+        if _current and _current.backend == backend:
+            return
         if _current:
             raise ConnectError("다른 AI를 연결하고 있습니다. 끝나거나 취소한 뒤에 다시 누르세요.")
         try:

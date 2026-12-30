@@ -214,7 +214,7 @@ def _read(file: zipfile.ZipFile, page: _Page) -> bytes:
     try:
         with file.open(entry) as f:
             return b"".join(iter(lambda: f.read(1024 * 1024), b""))
-    except (zipfile.BadZipFile, zlib.error, EOFError):
+    except (zipfile.BadZipFile, zlib.error, EOFError, ValueError, RuntimeError):  # 그 쪽의 머리글이 상하면 이름이나 압축 방식도 못 읽는다
         return b""
 
 

@@ -91,9 +91,12 @@ _CONFIRM_SCHEMA = {
 }
 
 _AUTH_HINTS = ("authentication required", "sign in", "log in", "login")
-# 다시 로그인해야만 풀리는 거절 — 로그인을 갱신하다 연결이 끊긴 것처럼 잠깐의 오류와 가른다
+# 다시 로그인해야만 풀리는 거절
 _LOGIN_GONE = re.compile(r"\b401\b|expired|revoked|not logged in|(sign|log) in again|authentication required|authentication_error"
                          r"|invalid api key", re.I)
+# 로그인을 갱신하다 연결이 끊긴 것 같은 잠깐의 오류 — 위의 거절이 아닐 때만 본다
+_CONNECTION_LOST = re.compile(r"network|\b(dis)?connect|econn|fetch failed|timed? ?out|deadline|unreachable|unavailable|socket"
+                              r"|getaddrinfo|enotfound|\b5\d\d\b", re.I)
 _MODEL_LEVEL_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$", re.I)
 
 # 번역 CLI 이름 (로그·안내 문구)과 그 CLI로 쓰는 AI 서비스 이름
@@ -155,21 +158,30 @@ def find_codex_executable() -> Optional[str]:
     return _find_cli("codex", [bundled, os.path.join(npm, "npm", "codex.cmd") if npm else ""])
 
 
-# npm 전역 설치의 껍데기(.cmd·.ps1)가 node로 부르는 스크립트
-_NPM_SCRIPTS = {"claude": ("@anthropic-ai", "claude-code", "cli.js"), "codex": ("@openai", "codex", "bin", "codex.js")}
+# npm 전역 설치의 껍데기(.cmd)가 인자를 그대로 넘겨 부르는 파일
+_SHIM_TARGET = re.compile(r'"%(?:~dp0|dp0%)\\?([^"%]+\.(?:exe|[cm]?js))"\s+%\*', re.I)
 
 
-def _launch_prefix(executable: str, backend: str) -> List[str]:
-    """실행 명령 앞부분. npm 껍데기는 껍데기가 하는 대로 node로 스크립트를 바로 부른다 — .cmd를 거치면
-    cmd.exe가 인자(스키마 JSON 등)를 다시 해석한다. 스크립트를 못 찾으면 껍데기를 그대로 부른다."""
-    if executable.lower().endswith(".exe") or backend not in _NPM_SCRIPTS:
+def _launch_prefix(executable: str) -> List[str]:
+    """실행 명령 앞부분. npm 껍데기는 껍데기에 적힌 실행 파일이나 스크립트(node로)를 바로 부른다 — .cmd를 거치면
+    cmd.exe가 경로와 인자(스키마 JSON 등)를 다시 해석한다. 적힌 파일을 못 찾으면 껍데기를 그대로 부른다."""
+    if not executable.lower().endswith(".cmd"):
         return [executable]
+    try:
+        with open(executable, encoding="utf-8", errors="replace") as f:
+            target = _SHIM_TARGET.search(f.read())
+    except OSError:
+        target = None
     folder = os.path.dirname(executable)
-    script = os.path.join(folder, "node_modules", *_NPM_SCRIPTS[backend])
+    path = os.path.normpath(os.path.join(folder, target[1])) if target else ""
+    if not os.path.isfile(path):
+        return [executable]
+    if path.lower().endswith(".exe"):
+        return [path]
     node = os.path.join(folder, "node.exe")
     if not os.path.isfile(node):
         node = shutil.which("node")
-    return [node, script] if node and os.path.isfile(script) else [executable]
+    return [node, path] if node else [executable]
 
 
 # 이 프로그램을 Claude Code 안에서 띄웠을 때 물려받는 바깥 대화 표시 — 번역 요청은 따로 선 대화여야 한다
@@ -219,8 +231,9 @@ _refused_logins = set()
 
 
 def _login_refused(backend: str, message: str) -> TranslationUnavailable:
-    if _LOGIN_GONE.search(message):
-        _refused_logins.add(backend)
+    if _CONNECTION_LOST.search(message) and not _LOGIN_GONE.search(message):
+        return TranslationUnavailable(_UNCHECKED)
+    _refused_logins.add(backend)  # 로그인하라고 안내하면 설정에도 로그인 단추가 있어야 한다
     return TranslationUnavailable(_LOGIN_HELP[backend])
 
 
@@ -246,15 +259,17 @@ def check_login(backend: str, executable: Optional[str] = None, timeout_sec: int
         return False, f"{BACKEND_LABELS[backend]}를 찾지 못했습니다."
     ok, message = _check_login(backend, executable, timeout_sec)
     key = (backend, executable)
-    if ok and _login_states.get(key) is False:
+    if ok:
         with _options_lock:
-            _options_cache.pop(key, None)  # 로그인하기 전에 읽지 못한 모델 목록을 다시 읽게 한다
+            _, options = _options_cache.get(key, (0, {}))
+            if _login_states.get(key) is False or options.get("failed"):
+                _options_cache.pop(key, None)  # 로그인하기 전에 읽지 못한 모델 목록을 다시 읽게 한다
     _login_states[key] = ok
     return ok, message
 
 
 def _check_login(backend: str, executable: str, timeout_sec: int) -> Tuple[Optional[bool], str]:
-    command = _launch_prefix(executable, backend) + _LOGIN_CHECKS[backend]
+    command = _launch_prefix(executable) + _LOGIN_CHECKS[backend]
     try:
         code, out, err = _run_quick(command, timeout_sec, env=child_env(backend))
     except (OSError, subprocess.TimeoutExpired) as e:
@@ -263,7 +278,7 @@ def _check_login(backend: str, executable: str, timeout_sec: int) -> Tuple[Optio
     ok = code == 0
     if ok and backend == "claude":
         # 상태 JSON에는 계정 정보가 들어 있어 로그인 여부만 본다
-        ok = bool((_parse_json_text(out.strip()) or {}).get("loggedIn"))
+        ok = bool((_json_from_text(out) or {}).get("loggedIn"))
     if ok and backend in _refused_logins:
         return False, _LOGIN_HELP[backend]
     if ok:
@@ -426,7 +441,7 @@ class AntigravitySession:
         structured = result.get("structured_output")
         if not isinstance(structured, dict):
             # 스키마가 적용되지 않은 응답 대비: 본문 전체를 JSON으로 읽어 본다
-            structured = _parse_json_text(str(result.get("response") or "")) or {}
+            structured = _json_from_text(str(result.get("response") or "")) or {}
         return structured
 
 
@@ -517,7 +532,7 @@ class _SingleShotSession:
         self.key = ""  # 번역 창구가 붙이는 요청 이름
         self.last_events: List[str] = []  # 마지막 응답에서 받은 이벤트 종류 (쓸 번역이 없을 때 원인 확인용)
         self.last_response = ""  # 마지막 응답 본문 앞부분
-        self._prefix = _launch_prefix(executable, self.backend)
+        self._prefix = _launch_prefix(executable)
         self._workdir = tempfile.mkdtemp(prefix=f"talkak_{self.backend}_")
 
     def close(self):
@@ -764,7 +779,7 @@ def _agy_models(executable: str) -> List[dict]:
 
 
 def _codex_models(executable: str) -> List[dict]:
-    code, out, _ = _run_quick(_launch_prefix(executable, "codex") + ["debug", "models"], 60)
+    code, out, _ = _run_quick(_launch_prefix(executable) + ["debug", "models"], 60)
     catalog = _parse_json_text(out) if code == 0 else None
     if not isinstance(catalog, dict):
         raise RuntimeError(f"모델 목록을 읽지 못했습니다 (exit {code})")
@@ -827,7 +842,9 @@ def _read_options(key: Tuple[str, str]) -> dict:
             options["models"] += models
             common = [level for level in options["efforts"] if all(level in m["efforts"] for m in models)]
             options["efforts"] = common or options["efforts"]
-    except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
+        if executable and len(options["models"]) < 2:
+            raise RuntimeError("모델 목록이 비었습니다")
+    except (OSError, RuntimeError, subprocess.TimeoutExpired, AttributeError, TypeError, ValueError) as e:  # 목록의 모양이 바뀌었을 때도
         logger.info("%s 모델 목록을 읽지 못했습니다: %s", BACKEND_LABELS[backend], e)
         options["failed"] = True
         keep = 60  # 로그인 전일 수 있어 곧 다시 본다

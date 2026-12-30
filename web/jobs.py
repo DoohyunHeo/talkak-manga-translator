@@ -16,6 +16,7 @@ from typing import Dict, List, Optional, Tuple
 
 from src import config, model_files, translation_cli
 from src.checkpoint import CheckpointUnreadable
+from src.page_source import ArchiveError
 from src.progress import EventLevel, GpuMemoryShort, PipelinePhase, ProgressEvent
 from src.utils import read_json_to_rewrite, replace_file
 from web import library, windows
@@ -133,7 +134,7 @@ class Job:
             "pages_done": skipped + self.pages_done, "pages_total": skipped + self.pages_total,
             "pages_skipped": self.pages_skipped, "eta_sec": eta,
             "elapsed_sec": round(now - self.started_at), "stage_elapsed_sec": round(now - self.stage_started_at),
-            "done_pages": self.done_pages[-400:], "notices": self.notices[-_NOTICE_LIMIT:],
+            "done_pages": list(self.done_pages), "notices": self.notices[-_NOTICE_LIMIT:],
             "log": self.log[-_LOG_LIMIT:], "message": self.message, "error_kind": self.error_kind,
             "activity": self.activity, "translation": self.translation, "download": self.download,
             "version": self.version,
@@ -690,8 +691,10 @@ class JobManager:
             saved = "새 번역은 저장되어 있으니 책 화면의 ‘고친 쪽 다시 쓰기’로" if job.replaced else "전의 번역은 그대로 있으니"
         else:
             saved = f"진행한 곳까지는 저장되어 있으니 {again}"
-        message = (f"작업이 예상치 못하게 멈췄습니다. {saved} 다시 시도하세요. "
-                   "또 멈추면 ‘자세한 기록’의 마지막 줄을 확인하세요.")
+        cause = (str(error) if isinstance(error, ArchiveError) else
+                 "파일을 읽거나 쓰지 못해 멈췄습니다. 다른 프로그램에서 열어 두었다면 닫으세요."
+                 if isinstance(error, PermissionError) else "작업이 예상치 못하게 멈췄습니다.")
+        message = f"{cause} {saved} 다시 시도하세요. 또 멈추면 ‘자세한 기록’의 마지막 줄을 확인하세요."
         return "error", message, "error", (f"작업 중 내부 오류가 발생했습니다({place}). 다시 시도해도 반복되면 멈춘 작업 단계와 함께 "
                                            "이 메시지를 알려주세요.")
 
