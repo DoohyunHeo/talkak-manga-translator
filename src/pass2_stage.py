@@ -239,7 +239,7 @@ class Pass2Stage:
         if self.should_stop():
             self.callback(ProgressEvent(
                 PipelinePhase.PASS2_PAGE, completed_pages, total_pages,
-                "중단 요청 — 완성된 페이지까지는 저장되었습니다",
+                "멈추는 중입니다. 완성한 쪽까지 저장했습니다.",
                 level=EventLevel.WARNING,
             ))
         return failed
@@ -334,7 +334,7 @@ class Pass2Stage:
         logger.warning("%d개의 페이지 로딩에 실패했습니다.", len(failed_names))
         self.callback(ProgressEvent(
             PipelinePhase.PASS2_PAGE, 0, 0,
-            f"식자 단계 이미지 로딩 실패: {', '.join(failed_names[:3])}"
+            f"그림을 읽지 못한 쪽이 있습니다: {', '.join(failed_names[:3])}"
             f"{'…' if len(failed_names) > 3 else ''}",
             level=EventLevel.WARNING,
             extras={"failed_count": len(failed_names), "failed_pages": failed_names},

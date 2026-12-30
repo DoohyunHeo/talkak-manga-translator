@@ -46,12 +46,14 @@ type Props = {
   confirmLabel: string
   cancelLabel?: string
   danger?: boolean
+  /** 취소와 확인 말고 고를 수 있는 다른 길 */
+  other?: { label: string; run: () => void }
   onCancel: () => void
   onConfirm: () => void
 }
 
 /** 되돌리기 어려운 일을 하기 전에 한 번 묻는 창. Esc·바깥 누르기 = 그만두기. */
-export function ConfirmDialog({ title, body, confirmLabel, cancelLabel = '취소', danger, onCancel, onConfirm }: Props) {
+export function ConfirmDialog({ title, body, confirmLabel, cancelLabel = '취소', danger, other, onCancel, onConfirm }: Props) {
   const cancelRef = useRef<HTMLButtonElement>(null)
   useEffect(() => {
     cancelRef.current?.focus()
@@ -66,6 +68,11 @@ export function ConfirmDialog({ title, body, confirmLabel, cancelLabel = '취소
         <button className="btn" ref={cancelRef} onClick={onCancel}>
           {cancelLabel}
         </button>
+        {other && (
+          <button className="btn" onClick={other.run}>
+            {other.label}
+          </button>
+        )}
         <button className={`btn primary${danger ? ' danger' : ''}`} onClick={onConfirm}>
           {confirmLabel}
         </button>

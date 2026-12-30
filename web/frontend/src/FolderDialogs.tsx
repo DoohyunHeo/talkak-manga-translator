@@ -9,11 +9,13 @@ import { Prose } from './Prose'
 /** 책과 폴더 이름의 길이 한도 — 서버와 같다 (web/library.py). */
 const NAME_MAX = 80
 
-/** 넣지 못하거나 옮기지 못한 것(verb = '넣지' · '옮기지')을 알리는 한 줄. */
-export const failedLine = (failed: Failed, verb: string) =>
-  failed.length === 1
-    ? `‘${failed[0].title}’: ${failed[0].message}`
-    : `${failed.length}개를 ${verb} 못했습니다. 그중 ‘${failed[0].title}’: ${failed[0].message}`
+/** 넣지 못하거나 옮기지 못한 것(verb = '넣지' · '옮기지')을 알리는 글 — 까닭마다 한 줄에 그 이름을 모두 적는다. */
+export function failedLine(failed: Failed, verb: string) {
+  const titles = new Map<string, string[]>()
+  for (const { title, message } of failed) titles.set(message, [...(titles.get(message) ?? []), `‘${title}’`])
+  const lines = [...titles].map(([message, names]) => `${names.join(', ')}: ${message}`)
+  return failed.length === 1 ? lines[0] : [`${failed.length}개를 ${verb} 못했습니다.`, ...lines].join('\n')
+}
 
 export const NO_PICKER = 501 // 고르기 창을 띄울 수 없는 컴퓨터 (web/server.py)
 
@@ -280,6 +282,7 @@ export function MoveDialog({ bookIds, fromId, title, onCancel, onMoved }: MovePr
   const action = useDialogAction(onCancel)
   const listRef = useRef<HTMLDivElement>(null)
   const nameRef = useRef<HTMLInputElement>(null)
+  const made = useRef<{ wanted: string; folder: ShelfFolder } | null>(null) // 옮기지 못하고 다시 누르면 앞서 만든 새 폴더를 쓴다
   useEffect(() => {
     listRef.current?.querySelector<HTMLInputElement>('input:checked')?.focus()
   }, [])
@@ -292,8 +295,9 @@ export function MoveDialog({ bookIds, fromId, title, onCancel, onMoved }: MovePr
       return
     }
     await action.run(async () => {
-      const made = target === NEW ? await post<ShelfFolder>('/api/folders', { name: name.trim() }) : null
-      const folder = made ?? folders.find((f) => f.id === target)
+      const wanted = name.trim()
+      if (target === NEW && made.current?.wanted !== wanted) made.current = { wanted, folder: await post<ShelfFolder>('/api/folders', { name: wanted }) }
+      const folder = target === NEW ? made.current?.folder : folders.find((f) => f.id === target)
       const result = await post<{ books: Book[]; failed: Failed }>('/api/books/move', { book_ids: bookIds, folder_id: folder?.id ?? null })
       await refreshBooks()
       if (!result.books.length) throw new Error(failedLine(result.failed, '옮기지'))

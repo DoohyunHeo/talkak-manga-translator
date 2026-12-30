@@ -16,9 +16,9 @@ from typing import Dict, List, Optional, Tuple
 
 from src import config, model_files, translation_cli
 from src.checkpoint import CheckpointUnreadable
-from src.progress import EventLevel, PipelinePhase, ProgressEvent
+from src.progress import EventLevel, GpuMemoryShort, PipelinePhase, ProgressEvent
 from src.utils import read_json_to_rewrite, replace_file
-from web import library
+from web import library, windows
 from web.state import app_state
 
 logger = logging.getLogger(__name__)
@@ -42,9 +42,16 @@ _PAUSED_BY_USER = "대기열을 멈췄습니다."
 _PAUSED_BY_RESTART = "프로그램을 다시 시작해 이전 대기열을 멈춘 상태로 불러왔습니다."
 _PAUSED_NO_ANSWER = ("번역 AI가 응답하지 않아 대기열을 멈췄습니다. 사용량 한도에 도달했거나 연결이 끊겼을 수 있습니다. "
                      "잠시 뒤 ‘대기열 계속하기’를 누르세요.")
+_NO_DRIVE = "원본이 있는 드라이브({})를 찾지 못했습니다. 드라이브를 연결한 뒤 다시 시도하세요."
 _PAUSED_NOT_READY = "다음 책을 시작하지 못해 대기열을 멈췄습니다. 잠시 뒤 ‘대기열 계속하기’를 누르세요."
 # 묶음을 이만큼 잇달아 하나도 못 받으면 번역 AI가 답하지 않는 것으로 본다 — 한 묶음만 거절당한 책 때문에 멈추지 않게
 _NO_ANSWER_BATCHES = 2
+# 다음 책도 똑같이 실패할 오류 — 대기열을 멈춘다
+_STOPPING_ERRORS = ("translation_unavailable", "model_download", "drive_missing", "gpu_memory")
+
+
+class NotNow(Exception):
+    """차례가 온 책을 지금은 시작할 수 없다 — 대기열을 멈추고 이 글을 까닭으로 보인다."""
 
 
 @dataclass(eq=False)
@@ -85,6 +92,8 @@ class Job:
         self.translation: Optional[Dict] = None  # 뒤에서 도는 번역 — 보낸·받은 묶음 수 (쪽을 읽는 동안에도 온다)
         self.download: Optional[Dict] = None     # 처음 한 번 받는 모델 파일 — 이름·받은 바이트·몇 번째 파일
         self.no_answer = False            # 마지막으로 끝난 번역 묶음의 대사를 하나도 못 받았는지
+        self.refusal = ""                 # 번역 AI가 마지막으로 보낸 오류 문장
+        self.kept_last = False            # 새 번역을 하나도 받지 못해 전의 번역본을 그대로 두었는지
         self.put_back = False             # 멈추면 대기열 맨 앞에 되돌릴지 (대기열까지 모두 멈출 때)
         self.version = 0
 
@@ -125,7 +134,7 @@ def _mode_to_finish(job: Job) -> str:
     다듬기는 다시 하면 이어진다)."""
     if job.pages:
         return EDITED
-    return job.mode if job.stage == "preparing" or job.mode == "rebreak" else "resume"
+    return job.mode if job.stage == "preparing" or job.mode == "rebreak" or job.kept_last else "resume"
 
 
 class JobManager:
@@ -140,6 +149,7 @@ class JobManager:
         self._revision = 0  # 작업이나 대기열이 바뀔 때마다 는다 — 화면에 새 상태를 보낼지 정한다
         self._claim: Optional[Waiting] = None  # 시작하려고 책 정보를 읽고 있는 항목 — 그사이 대기열에서 빠지면 비운다
         self._active: Optional[Job] = None  # 돌고 있는 작업
+        self._memory_short = ""  # 바로 앞에서 그래픽카드 메모리가 부족해 멈춘 책
         self._unanswered = 0  # 잇달아 하나도 못 받은 번역 묶음 수 (책이 바뀌어도 이어 센다)
         self._save_lock = threading.Lock()
         self._saved = self._record_locked()  # 파일에 적은 마지막 대기열
@@ -352,12 +362,15 @@ class JobManager:
     @staticmethod
     def _prepare(item: Waiting) -> Tuple[Optional[dict], Optional[Job], str]:
         """차례가 온 (책, 그 작업, 건너뛰는 까닭). 책장에서 뺀 책이거나 다시 쓸 쪽이 없으면 작업도 까닭도 없다.
-        책장 기록을 읽지 못하면 LibraryError."""
+        책장 기록을 읽지 못하면 LibraryError, 원고가 있는 드라이브가 없으면 NotNow."""
         library.check_readable()
         book = library.get_book(item.book_id)
         if book is None:
             return None, None, ""
         if not library.has_source(book):
+            drive = library.missing_drive(book)
+            if drive and item.mode != EDITED:
+                raise NotNow(f"대기열을 멈췄습니다. {_NO_DRIVE.format(drive)}")
             return book, None, "원본을 찾지 못해 건너뛰었습니다."
         if library.lacks_room(book):
             return book, None, "번역본을 저장할 공간이 부족해 건너뛰었습니다."
@@ -379,12 +392,12 @@ class JobManager:
                 self._claim = item
             try:
                 book, job, skip = self._prepare(item)
-            except Exception:  # noqa: BLE001
+            except Exception as error:  # noqa: BLE001
                 logger.error("대기열에서 작업을 준비하지 못했습니다.")
                 with self._lock:
                     if self._claim is item:
                         self._claim = None
-                self._pause(_PAUSED_NOT_READY)
+                self._pause(str(error) if isinstance(error, NotNow) else _PAUSED_NOT_READY)
                 return
             with self._lock:
                 if self._claim is not item:
@@ -503,6 +516,7 @@ class JobManager:
         pipeline = None
         failure = None
         try:
+            windows.keep_awake()
             if not stopped:
                 pipeline = app_state.pipeline
                 config._config.INPUT_DIR = book["input_dir"]   # 실행 중에만 — config.json에는 쓰지 않는다
@@ -519,6 +533,9 @@ class JobManager:
         except model_files.ModelDownloadError as e:
             logger.error("모델 준비를 완료하지 못했습니다.")
             failure = "error", str(e), "model_download", None
+        except GpuMemoryShort as e:
+            logger.error("그래픽카드 메모리가 부족합니다.")
+            failure = "error", str(e), "gpu_memory", None
         except CheckpointUnreadable as e:
             logger.error("저장된 작업을 읽지 못함: %s", e)
             failure = "error", str(e), "error", None
@@ -537,7 +554,11 @@ class JobManager:
                         failure = self._failure(job, e)
                     else:
                         logger.error("실패한 작업의 파이프라인 상태를 정리하지 못했습니다.")
-                self._complete(job, *(failure or self._job_outcome(job, book)))
+                outcome = failure or self._job_outcome(job, book)
+                drive = library.missing_drive(book) if outcome[0] in ("error", "incomplete") else ""
+                if drive:  # 그림을 읽지 못해 난 오류나 덜 끝난 쪽은 이 책의 탓이 아니다
+                    outcome = "error", _NO_DRIVE.format(drive), "drive_missing"
+                self._complete(job, *outcome)
             finally:
                 self._complete(job, "error", "", "error")
         self._start_next()
@@ -546,8 +567,10 @@ class JobManager:
     def _stopped_message(job: Job) -> str:
         if job.pages:
             return "멈췄습니다. 고친 대사는 저장되어 있습니다."
-        return ("멈췄습니다. '줄바꿈 다듬기'를 다시 누르면 이어서 합니다." if job.mode == "rebreak"
-                else "멈췄습니다. '이어서 번역'을 누르면 멈춘 곳부터 다시 합니다.")
+        if job.kept_last:
+            return "멈췄습니다. 아직 받은 번역이 없어 전의 번역본을 그대로 두었습니다."
+        return ("멈췄습니다. 메뉴의 ‘줄바꿈 다듬기’를 다시 누르면 이어서 합니다." if job.mode == "rebreak"
+                else "멈췄습니다. ‘이어서 번역’을 누르면 멈춘 곳부터 다시 합니다.")
 
     def _failure(self, job: Job, error: Exception):
         """예상하지 못한 오류를 끝난 상태 (상태, 안내, 오류 종류, 기록에 남길 줄)로."""
@@ -569,6 +592,8 @@ class JobManager:
             return "stopped", self._stopped_message(job)
         if kind:
             return "error", ""
+        if job.kept_last:
+            return "error", _with_refusal("새로 번역한 대사가 하나도 없어 전의 번역본을 그대로 두었습니다.", job), "error"
         try:
             finished = written.issuperset(job.pages) if job.pages else library.book_state(book)["status"] == "done"
             return "done" if finished else "incomplete", ""
@@ -578,7 +603,7 @@ class JobManager:
 
     def _complete(self, job: Job, status: str, message: str, error_kind=None, detail=None):
         """작업을 끝낸다 — 두 번 불러도 처음 것만 남는다. 다음 책도 똑같이 실패할 오류면 이 책을 대기열 맨 앞에 되돌리고
-        대기열을 멈춘다. 이 책만의 오류면 넘어간 책으로 적어 둔다."""
+        대기열을 멈춘다. 이 책만의 오류나 같은 책에서 거듭된 메모리 부족이면 넘어간 책으로 적어 둔다."""
         with self._lock:
             if self._active is not job:
                 return
@@ -592,19 +617,22 @@ class JobManager:
             job.message = message or job.message
             job.finished_at = time.time()
             job.version += 1
-            pause = ""
-            if job.error_kind in ("translation_unavailable", "model_download"):
+            pause, short = "", job.error_kind == "gpu_memory"
+            if job.error_kind in _STOPPING_ERRORS and not (short and self._memory_short == job.book_id):
                 pause = f"대기열을 멈췄습니다. {job.message}"
-            elif status == "incomplete" and job.no_answer and self._unanswered >= _NO_ANSWER_BATCHES:
-                pause = _PAUSED_NO_ANSWER
+            elif status in ("incomplete", "error") and job.no_answer and self._unanswered >= _NO_ANSWER_BATCHES:
+                pause = _with_refusal(_PAUSED_NO_ANSWER, job)
+            self._memory_short = job.book_id if short else ""
             if self._books_wait_locked():
                 if pause or (status == "stopped" and job.put_back):
                     self._put_back_locked(job)
                     self.paused = pause or self.paused
+                    if job.pages and status == "error":  # 되돌리면 대기열이 멈춰 있어도 바로 다시 돌아 같은 오류가 되풀이된다
+                        self._skip_locked(job.book_id, job.title, job.message)
                 elif status == "error":
-                    self._skip_locked(job.book_id, job.title, "오류가 발생해 끝내지 못했습니다.")
-                elif status == "incomplete" and job.no_answer:
-                    self._skip_locked(job.book_id, job.title, "번역하지 못한 대사가 남았습니다.")
+                    self._skip_locked(job.book_id, job.title, detail or job.message or "오류가 발생해 끝내지 못했습니다.")
+                elif status == "incomplete" and not job.pages:
+                    self._skip_locked(job.book_id, job.title, _with_refusal("끝내지 못한 쪽이 남았습니다.", job))
             self._active = None
             config.apply_chosen()
             app_state.release()
@@ -619,6 +647,8 @@ class JobManager:
             text = (event.message or "").strip()
             extras = event.extras or {}
             stage = job.stage
+            job.refusal = extras.get("reason") or job.refusal
+            job.kept_last = job.kept_last or "new_run_undone" in extras
             if "batch_failed" in extras:
                 job.no_answer = extras["batch_failed"]
                 self._unanswered = self._unanswered + 1 if job.no_answer else 0
@@ -689,6 +719,11 @@ class JobManager:
             job.stage = stage
             job.stage_started_at = time.time()
         job.substage = substage
+
+
+def _with_refusal(message: str, job: Job) -> str:
+    """안내에 번역 AI가 보낸 오류 문장을 덧붙인다 — 한도가 언제 풀리는지 같은 까닭은 그 문장에만 있다."""
+    return f"{message} 번역 AI가 보낸 오류: {job.refusal}" if job.refusal else message
 
 
 def _translation_left(job: Job) -> int:

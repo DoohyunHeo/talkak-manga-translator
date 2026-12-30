@@ -211,7 +211,7 @@ class Pass1Stage:
         pending = sum(1 for page in pages for element in page.text_elements() if element.needs_translation)
         self.callback(ProgressEvent(
             PipelinePhase.TRANSLATION, 0, len(pages),
-            f"지난 실행에서 번역이 안 된 대사 {pending}개를 다시 요청합니다 ({len(pages)}페이지)",
+            f"지난 실행에서 번역이 안 된 대사 {pending}개를 다시 요청합니다 ({len(pages)}쪽)",
             extras={"failed_retry": pending},
         ))
         paths = {os.path.basename(path): path for path in image_paths}

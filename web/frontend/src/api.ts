@@ -54,7 +54,14 @@ export type ShelfFolder = { id: string; title: string; dir: string; created_at: 
 export type Failed = { title: string; message: string }[]
 
 /** 책을 넣은 결과 — 새로 넣은 책, 이미 있던 책, 원본의 위치만 다시 연결한 책, 전에 번역해 둔 것을 이어받은 책, 넣지 못한 것. */
-export type Added = { added: Book[]; already: Book[]; linked: Book[]; resumed: Book[]; failed: Failed }
+export type Added = {
+  added: Book[]
+  already: Book[]
+  linked: Book[]
+  resumed: Book[]
+  failed: Failed
+  left_out: { title: string; pages: number }[] // 책 폴더의 하위 폴더에 있어 넣지 않은 그림
+}
 
 /** 아직 책장으로 옮기지 않은 예전 방식의 책 (web/old_library.py) — resumed는 옮기다 멈춘 적이 있는지, moving은 지금 옮기는 중일 때의 진행. */
 export type OldLibrary = {
@@ -96,6 +103,7 @@ export type Line = {
   angle_auto: number // 자동으로 돌리는 각도 ° (아직 안 그렸으면 원문에서 잰 기울기)
   offset: [number, number] | null // 글을 옮긴 만큼 (쪽 화소, 가로·세로 — null = 식자가 정한 자리)
   score: number | null // 글자 탐지 점수 (예전에 번역한 책은 없음)
+  added: boolean // 사용자가 자리와 번역을 직접 넣은 글
 }
 
 /** 대사 하나에 저장할 고침 — 넣은 칸만 바꾼다. 글자 모양은 빈 값·null이면 자동으로 돌린다. */
@@ -108,6 +116,7 @@ export type LineEdit = {
   slant?: boolean | null
   angle?: number | null
   offset?: [number, number] | null
+  box?: Line['box'] // 새로 넣는 대사(번호가 '+'로 시작)의 자리
 }
 
 export type PageLines = {
@@ -275,10 +284,10 @@ export type Ai = {
   login: boolean | null // 아직 확인하지 못했으면 null
   command: string // 직접 연결할 때 쓰는 명령
 }
-// connecting: 지금 하는 연결(설치 중 · 로그인 기다림), failure: 마지막 연결이 실패한 까닭
+// connecting: 지금 하는 연결(설치 중 · 로그인 기다림, again이면 만료된 로그인을 다시 하는 중), failure: 마지막 연결이 실패한 까닭
 export type AiStatus = {
   backends: Ai[]
-  connecting: { id: string; stage: 'install' | 'login' } | null
+  connecting: { id: string; stage: 'install' | 'login'; again: boolean } | null
   failure: { id: string; message: string } | null
 }
 

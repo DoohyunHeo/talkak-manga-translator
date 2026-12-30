@@ -105,9 +105,9 @@ def _read_record(folder: str) -> Optional[dict]:
     return record
 
 
-def _new_record(input_dir: str) -> dict:
+def _new_record(input_dir: str, opened_at: float = 0) -> dict:
     now = time.time()
-    return {"id": uuid.uuid4().hex[:12], "input_dir": input_dir, "added_at": now, "opened_at": now}
+    return {"id": uuid.uuid4().hex[:12], "input_dir": input_dir, "added_at": now, "opened_at": opened_at or now}
 
 
 def _write_record(folder: str, record: dict):
@@ -384,6 +384,10 @@ def remove_folder(folder: dict):
     if stranger:
         raise LibraryError(f"이 폴더에는 번역본이 아닌 파일이 들어 있어 휴지통으로 보내지 않았습니다({stranger}). "
                            "탐색기에서 그 파일을 다른 곳으로 옮긴 뒤 다시 시도하세요.")
+    buried = _buried_in(folder["dir"])
+    if buried:
+        raise LibraryError(f"이 폴더의 하위 폴더에 번역본이 들어 있어 휴지통으로 보내지 않았습니다({buried}). 책장에는 폴더 바로 아래에 "
+                           "있는 번역본만 보입니다. 탐색기에서 그 번역본을 책장 폴더 바로 아래로 옮긴 뒤 다시 시도하세요.")
     for book in folder_books(folder["id"]) if folder["old"] else []:
         if book["old"]:
             remove_book(book)
@@ -398,6 +402,15 @@ def _stranger_in(folder: str) -> str:
         for name in names:
             if name.lower() not in _SYSTEM_FILES:
                 return os.path.relpath(os.path.join(base, name), folder)
+    return ""
+
+
+def _buried_in(folder: str) -> str:
+    """책장 폴더에서 너무 깊이 있어 책장에 보이지 않는 번역본 하나 — 없으면 빈 글."""
+    for base, dirs, _ in os.walk(folder):
+        results = [name for name in dirs if sources.is_result_dir(os.path.join(base, name))]
+        if results and base != folder:
+            return os.path.relpath(os.path.join(base, results[0]), folder)
     return ""
 
 
@@ -417,12 +430,13 @@ def add_books(found: List[sources.Source], folder: Optional[dict] = None) -> dic
 
     원고는 옮기거나 복사하지 않는다. {"added": 새 책들, "already": 이미 책장에 있던 책들, "linked": 원고를 잃었던 책 가운데
     이 폴더가 그 원고라서 다시 연결한 책들, "resumed": 원고 옆에 있던 예전 방식의 번역본을 책장으로 가져와 이어 하게 된
-    책들, "failed": [{"title", "message"}]}."""
-    result = {"added": [], "already": [], "linked": [], "resumed": [], "failed": []}
+    책들, "failed": [{"title", "message"}], "left_out": 새로 넣은 책의 하위 폴더에 있어 넣지 않은 그림 [{"title", "pages"}]}."""
+    result = {"added": [], "already": [], "linked": [], "resumed": [], "failed": [], "left_out": []}
     with _arranging:
         linked = _link_lost([normalize(source.path) for source in found if not source.problem])
         by_source = {_key(book["input_dir"]): book for book in list_books() if book["input_dir"]}
-        for source in found:
+        started = time.time()
+        for at, source in enumerate(found):
             path = normalize(source.path)
             try:
                 if source.problem:
@@ -431,9 +445,10 @@ def add_books(found: List[sources.Source], folder: Optional[dict] = None) -> dic
                 if known is not None:
                     result["linked" if known["id"] in linked else "already"].append(known)
                     continue
-                kind, book = _add(source, path, folder)
+                kind, book = _add(source, path, folder, started - at / 1000)  # 책장은 최근에 연 책부터라, 함께 넣은 책은 앞 권일수록 나중으로
                 by_source[_key(path)] = book
                 result[kind].append(book)
+                result["left_out"] += [{"title": name, "pages": pages} for name, pages in source.left_out]
             except LibraryError as error:
                 result["failed"].append({"title": source.title, "message": str(error)})
             except OSError:
@@ -443,15 +458,26 @@ def add_books(found: List[sources.Source], folder: Optional[dict] = None) -> dic
 
 def _link_lost(paths: List[str]) -> Set[str]:
     """원고를 잃은 책 가운데 그 원고가 paths에 있는 책을 다시 연결하고, 연결한 책들의 번호를 준다."""
-    lost = [book for book in list_books() if book["input_dir"] and not has_source(book)]
+    books = [book for book in list_books() if book["input_dir"]]
+    used = {_key(book["input_dir"]) for book in books}
+    lost = [book for book in books if not has_source(book)]
     linked = set()
     for path in paths if lost else []:
         with contextlib.suppress(OSError, LibraryError):
             book = next((book for book in lost if book["id"] not in linked
-                         and sources.is_same_source(book["output_dir"], path)), None)
+                         and (sources.is_same_source(book["output_dir"], path)
+                              or _key(path) not in used and _looks_moved(book, path))), None)
             if book is not None:
                 linked.update(each["id"] for each in link_source(book, path))
     return linked
+
+
+def _looks_moved(book: dict, path: str) -> bool:
+    """아직 번역하지 않아 견줄 그림이 없는 책의 원고가 path로 옮겨진 것인지 — 이름과 놓인 폴더의 이름, 넣을 때 센 쪽 수가
+    같은지로 본다. 드라이브를 떼어 둔 책의 원고는 옮겨진 것이 아니다."""
+    before, after = (_key(os.sep.join(place.split(os.sep)[-2:])) for place in (book["input_dir"], path))
+    return (before == after and sources.is_untouched(book["output_dir"]) and not missing_drive(book)
+            and (_read_record(book["output_dir"]) or {}).get("pages") in (None, len(_pages_at(path))))
 
 
 def refuse_unusable(path: str):
@@ -465,7 +491,7 @@ def refuse_unusable(path: str):
         raise LibraryError("폴더나 그림 파일의 이름에 깨진 글자가 있습니다. 이름을 바꾼 뒤 다시 시도하세요.") from None
 
 
-def _add(source: sources.Source, path: str, folder: Optional[dict]) -> Tuple[str, dict]:
+def _add(source: sources.Source, path: str, folder: Optional[dict], opened_at: float) -> Tuple[str, dict]:
     refuse_unusable(path)
     name = folder["title"] if folder else cut_name(source.folder) if source.folder else ""
     if not name:  # 폴더를 정하지 않은 책이라도 원고가 놓인 폴더와 이름이 같은 책장 폴더가 있으면 거기에 — 그 작품의 다른 권이다
@@ -473,7 +499,7 @@ def _add(source: sources.Source, path: str, folder: Optional[dict]) -> Tuple[str
         if beside and os.path.isdir(os.path.join(SHELF_DIR, beside)) and not sources.is_result_dir(os.path.join(SHELF_DIR, beside)):
             name = beside
     beside = os.path.join(os.path.dirname(path), os.path.basename(path) + sources.OLD_OUTPUT_SUFFIX)
-    record = _new_record(path)
+    record = {**_new_record(path, opened_at), "pages": len(_pages_at(path))}
     owned = any(_key(book["output_dir"]) == _key(beside) for book in old_books())  # 원고 위치를 바꾼 다른 책의 번역본일 수 있다
     if os.path.isfile(os.path.join(beside, META_FILENAME)) and not owned:
         return "resumed", take_result(beside, name, source.title, record)
@@ -702,6 +728,12 @@ def has_source(book: dict) -> bool:
     return bool(_pages_at(book["input_dir"]))
 
 
+def missing_drive(book: dict) -> str:
+    """원고가 있어야 할 드라이브(또는 공유 폴더)가 지금 없으면 그 이름, 있으면 빈 글 — 외장 드라이브가 빠졌거나 네트워크가 끊겼다."""
+    drive = os.path.splitdrive(book["input_dir"])[0]
+    return drive if drive and not os.path.exists(drive + os.sep) else ""
+
+
 def lacks_room(book: dict) -> bool:
     """번역본을 저장할 공간이 모자랄 것 같은지 — 아직 완성하지 않은 쪽마다 원고 그림의 두 배를 쓴다고 어림한다."""
     done = set(read_meta(book["output_dir"]).get("pass2_completed_pages") or [])
@@ -719,7 +751,7 @@ def remember_reading(book: dict, name: str):
     if is_moving(book["id"]):
         return
     if not book["old"]:
-        _change_record(book["output_dir"], page=name)
+        _change_record(book["output_dir"], page=name, opened_at=time.time())
     elif os.path.isdir(book["output_dir"]):
         path = os.path.join(book["output_dir"], READING_FILENAME)
         with _lock:
@@ -841,8 +873,9 @@ def _compute_state(book: dict, source: List[str]) -> dict:
         pages.append({"name": name, "typeset": done, "translated": name in translated_pages,
                       "failed_lines": failed.get(name, 0),
                       "version": os.stat(os.path.join(output_dir, name)).st_mtime_ns // 1_000_000 if done else 0,
-                      # 이 그림에 아직 들어가지 않은 고침을 저장한 시각 (초, 없으면 0)
-                      "edited_at": edited.get(name, 0) / 1e9 if done else 0})
+                      # 이 그림에 아직 들어가지 않은 고침을 저장한 시각 (초, 없으면 0) — 번역하지 못한 대사를 직접 채운 쪽은 첫
+                      # 그림을 아직 만들지 않았다
+                      "edited_at": edited.get(name, 0) / 1e9 if done or name in translated_pages else 0})
     typeset_count = sum(p["typeset"] for p in pages)
     if not source:
         status = "missing"

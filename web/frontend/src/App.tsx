@@ -24,7 +24,8 @@ type AppContext = {
   job: Job | null // work.job
   receive: (state: Work) => void
   catchUp: (revision: number) => Promise<void>
-  toast: (text: string, tone?: Tone, action?: ToastAction) => void
+  toast: (text: string, tone?: Tone, action?: ToastAction) => number // 알림 번호
+  closeToast: (id: number) => void
   fail: (error: unknown) => void // 하려던 일이 실패한 까닭을 알린다 — 번역 AI를 연결해야 하면 가는 길도 붙인다
   adding: boolean // 만화를 넣는 중
   addBooks: (archives: boolean) => Promise<void> // 폴더나 압축 파일 고르기 창을 열어 만화 넣기 — 책장 폴더를 보고 있으면 그 폴더에
@@ -56,6 +57,7 @@ export function App() {
     const id = Date.now() + Math.random()
     // 같은 오류가 되풀이되면 쌓지 않고 새것 하나만 둔다
     setToasts((list) => [...list.filter((t) => tone !== 'error' || t.tone !== 'error' || t.text !== text), { id, text, tone, action }])
+    return id
   }, [])
   const closeToast = useCallback((id: number) => setToasts((list) => list.filter((t) => t.id !== id)), [])
 
@@ -127,6 +129,19 @@ export function App() {
     }
   }, [jobKey, connected, refreshBooks])
 
+  // 탐색기에서 책장 폴더나 원본을 바꾸고 돌아왔을 수 있다 — 책장과 폴더 화면은 창으로 돌아올 때 다시 읽는다 (책 화면은 스스로 한다)
+  const onShelf = !route[0] || route[0] === 'folder'
+  useEffect(() => {
+    if (!onShelf) return
+    const onReturn = () => document.visibilityState === 'visible' && refreshBooks()
+    window.addEventListener('focus', onReturn)
+    document.addEventListener('visibilitychange', onReturn)
+    return () => {
+      window.removeEventListener('focus', onReturn)
+      document.removeEventListener('visibilitychange', onReturn)
+    }
+  }, [onShelf, refreshBooks])
+
   // 창 제목에 진행을 붙인다 — 다른 창을 보고 있어도 작업 표시줄에서 보이게
   const [dismissed, setDismissed] = useState('')
   const jobId = job ? `${job.book_id}:${job.started_at}` : ''
@@ -184,7 +199,7 @@ export function App() {
   }
 
   return (
-    <Ctx.Provider value={{ system, refreshSystem, books, shelfFolders, booksLoaded, booksError, booksLoading, refreshBooks, work, job, receive, catchUp, toast, fail, adding: adder.adding, addBooks: adder.pick }}>
+    <Ctx.Provider value={{ system, refreshSystem, books, shelfFolders, booksLoaded, booksError, booksLoading, refreshBooks, work, job, receive, catchUp, toast, closeToast, fail, adding: adder.adding, addBooks: adder.pick }}>
       <a
         className="skip-link"
         href="#main"

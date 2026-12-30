@@ -1,7 +1,7 @@
-"""직접 만든 모델 파일을 GitHub 릴리즈에서 받아 제자리(data/models)에 둔다 — 처음 실행하는 사람이 손으로 받지 않게.
+"""모델 파일을 번역을 시작할 때 진행을 알리며 받는다 — 처음 실행하는 사람이 손으로 받지 않게.
 
-Hugging Face에서 받는 모델(읽기·지우기)은 각 모듈이 알아서 받고, 여기는 이 저장소의
-릴리즈에 올리는 파일만 맡는다. 받는 곳은 모델 전용 릴리즈 태그(RELEASE_TAG) 하나에 고정한다 — 프로그램을 새로
+직접 만든 모델은 GitHub 릴리즈에서 받아 제자리(data/models)에 둔다. Hugging Face의 모델(읽기·지우기)은 큰 가중치 파일만 여기서
+미리 받고, 설정 같은 작은 파일은 각 모듈이 읽을 때 받는다. 릴리즈에서 받는 곳은 모델 전용 릴리즈 태그(RELEASE_TAG) 하나에 고정한다 — 프로그램을 새로
 릴리즈해도 모델을 다시 올리지 않고, 모델이 바뀌면 그 릴리즈의 파일을 새 이름의 파일로 바꿔 올리고 여기 이름·크기·해시를
 고친다 (이름이 같으면 먼저 받은 사람의 옛 파일이 그대로 남는다).
 
@@ -13,11 +13,12 @@ import hashlib
 import logging
 import os
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Tuple
 
 from src import config
 from src.progress import PipelinePhase, ProgressEvent
@@ -34,6 +35,10 @@ _PROGRESS_EVERY_SEC = 0.5
 
 class ModelDownloadError(RuntimeError):
     """모델 파일을 받지 못했다 — 화면에 그대로 보여 줄 수 있는 문장을 담는다."""
+
+
+class _Stopped(Exception):
+    """받는 중에 멈춰 달라고 했다."""
 
 
 @dataclass(frozen=True)
@@ -59,9 +64,42 @@ MODEL_FILES: List[ModelFile] = [
 ]
 
 
-def missing_files() -> List[ModelFile]:
-    """제자리에 없는 모델 파일."""
-    return [item for item in MODEL_FILES if not os.path.exists(getattr(config, item.config_field))]
+# Hugging Face 모델의 (저장소, 판)
+HAYAI_MODEL = ("JustANormalTinkerer/hayai-ocr-v2.7-supernova", "90fc61482c33858ee9ea227cd797f6fdff33345c")
+CPT_MODEL = ("muscgab/manga-ocr-base-CPT", "783a691a35530dd6d09ca6331b5d58ba9e17bc39")
+VL_MODEL = ("sorryhyun/paddleocr-vl-1.8-manga-ft", "f5dd948d65cc616b2f19ceb039a4b7a0c7bfa049")
+VL_SUBFOLDER = "v1.1"
+LAMA_MODEL = ("dreMaz/AnimeMangaInpainting", None)
+LAMA_FILENAME = "lama_large_512px.ckpt"
+
+
+@dataclass(frozen=True)
+class HubFile:
+    model: Tuple[str, Optional[str]]
+    filename: str
+    size: int
+    label: str
+    config_field: str = ""  # 비우면 Hugging Face 캐시에, 아니면 이 config 필드의 폴더에 둔다
+
+    def ready(self) -> bool:
+        if self.config_field:
+            return os.path.exists(getattr(config, self.config_field))
+        from huggingface_hub import try_to_load_from_cache
+        return isinstance(try_to_load_from_cache(self.model[0], self.filename, revision=self.model[1]), str)
+
+
+HUB_FILES: List[HubFile] = [
+    HubFile(HAYAI_MODEL, "model.safetensors", 633564960, "글자 읽기 모델"),
+    HubFile(CPT_MODEL, "model.safetensors", 446168608, "글자 확인 모델"),
+    HubFile(VL_MODEL, f"{VL_SUBFOLDER}/model.safetensors", 1636208082, "글자 다시 읽기 모델"),
+    HubFile(LAMA_MODEL, LAMA_FILENAME, 204544673, "글자 지우기 모델", "INPAINT_MANGA_MODEL_PATH"),
+]
+
+
+def missing_files() -> list:
+    """아직 받지 않은 모델 파일."""
+    return [*(item for item in MODEL_FILES if not os.path.exists(getattr(config, item.config_field))),
+            *(item for item in HUB_FILES if not item.ready())]
 
 
 def ensure_model_files(callback: Optional[Callable[[ProgressEvent], None]] = None,
@@ -74,7 +112,8 @@ def ensure_model_files(callback: Optional[Callable[[ProgressEvent], None]] = Non
     for index, item in enumerate(todo, start=1):
         if should_stop and should_stop():
             return False
-        if not _download(item, index, len(todo), callback, should_stop):
+        download = _download_from_hub if isinstance(item, HubFile) else _download
+        if not download(item, index, len(todo), callback, should_stop):
             return False
     return True
 
@@ -131,6 +170,71 @@ def _download(item: ModelFile, index: int, count: int, callback, should_stop) ->
         if attempt < _ATTEMPTS:
             time.sleep(2 * attempt)
     raise ModelDownloadError(_message(item, last_error)) from last_error
+
+
+def _progress_bar(report):
+    """huggingface_hub이 받은 만큼 알리는 진행 막대 — 그리지 않고 report(받은 바이트 수)를 부른다."""
+    class Bar:
+        def __init__(self, *_, total=None, initial=0, **__):
+            self.total, self.written, self.received = total, initial or 0, initial or 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def __getattr__(self, name):  # 막대의 모양을 바꾸는 함수들
+            return lambda *_, **__: None
+
+        def update(self, count=1):
+            self.written += count or 0
+            report(max(self.written, self.received))
+
+        def update_transfer(self, count):
+            self.received += count or 0
+            report(max(self.written, self.received))
+    return Bar
+
+
+def _download_from_hub(item: HubFile, index: int, count: int, callback, should_stop) -> bool:
+    from huggingface_hub import hf_hub_download
+
+    last_sent, caller = 0.0, threading.get_ident()
+
+    def report(done):
+        nonlocal last_sent
+        # 라이브러리가 제 스레드에서 알리는 받기는 오류로 끊을 수 없다 — 그때는 이 파일을 다 받은 뒤에 멈춘다
+        if should_stop and should_stop() and threading.get_ident() == caller:
+            raise _Stopped
+        if time.monotonic() - last_sent >= _PROGRESS_EVERY_SEC:
+            _emit(callback, item, index, count, min(done, item.size - 1))
+            last_sent = time.monotonic()
+
+    place = {"local_dir": os.path.dirname(getattr(config, item.config_field)) or "."} if item.config_field else {}
+    _emit(callback, item, index, count, 0, f"모델 파일 받는 중 ({index}/{count}): {item.label}")
+    last_error = None
+    for attempt in range(1, _ATTEMPTS + 1):
+        try:
+            hf_hub_download(item.model[0], item.filename, revision=item.model[1], tqdm_class=_progress_bar(report), **place)
+            if should_stop and should_stop():
+                return False
+            _emit(callback, item, index, count, item.size, f"모델 파일을 받았습니다: {item.label}")
+            return True
+        except _Stopped:
+            return False
+        except Exception as e:  # noqa: BLE001 — 라이브러리의 연결 오류는 갈래가 많다
+            last_error = e
+            logger.warning("모델 파일 받기 실패 (%d/%d): %s — %s", attempt, _ATTEMPTS, item.label, e)
+        if should_stop and should_stop():
+            return False
+        if attempt < _ATTEMPTS:
+            time.sleep(2 * attempt)
+    if getattr(last_error, "errno", None) == 28:
+        raise ModelDownloadError(_message(item, last_error)) from last_error
+    refused = getattr(getattr(last_error, "response", None), "status_code", None) in (401, 403, 404)
+    raise ModelDownloadError(f"{item.label} 파일을 " + ("내려받을 곳에서 받을 수 없습니다. 잠시 뒤에 다시 시도하세요." if refused else
+                             "받지 못했습니다. 인터넷 연결을 확인하고 다시 시도하세요.")) from last_error
 
 
 def _message(item: ModelFile, error) -> str:

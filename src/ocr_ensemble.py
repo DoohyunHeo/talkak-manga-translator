@@ -14,15 +14,13 @@ from pathlib import Path
 
 import torch
 
-from src.batch_manga_ocr import BatchMangaOcr, CPT_MODEL
+from src.batch_manga_ocr import BatchMangaOcr
+from src.model_files import CPT_MODEL, HAYAI_MODEL, VL_MODEL, VL_SUBFOLDER
 from src.ocr_spaces import preserve_latin_word_spaces
 
 logger = logging.getLogger(__name__)
 
-HAYAI_MODEL = ("JustANormalTinkerer/hayai-ocr-v2.7-supernova", "90fc61482c33858ee9ea227cd797f6fdff33345c")
 HAYAI_VISION = ("google/siglip2-base-patch16-naflex", "b53b807d3a2d5e2b3911292f2d69e5341cdc064c")
-VL_MODEL = ("sorryhyun/paddleocr-vl-1.8-manga-ft", "f5dd948d65cc616b2f19ceb039a4b7a0c7bfa049")
-VL_SUBFOLDER = "v1.1"
 
 _RUBY = re.compile(r"<rt>.*?</rt>", re.DOTALL)
 _SPACE = re.compile(r"\s+")

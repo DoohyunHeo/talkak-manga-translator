@@ -265,7 +265,8 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
   }
 
   // 덜 끝났거나 고친 대사가 아직 그림에 들어가지 않은 책은 무엇이 담기는지 먼저 알린다
-  const exportsAll = book.complete && !editedCount
+  const exportsAll = book.complete && !editedCount && !running
+  const readyCount = pages.filter((p) => isTypeset(p.name, p.typeset)).length // 번역하는 동안에는 지금까지 완성한 쪽
   const exportAs = (format: ExportFormat) => (exportsAll ? download(format) : setOpen(format))
   const download = (format: ExportFormat) => {
     setOpen(null)
@@ -373,7 +374,7 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
           </div>
         </div>
         <div className="actions">
-          {book.typeset_count > 0 && !running && (
+          {readyCount > 0 && (
             <button className="btn" onClick={() => openFolder('output')}>
               <FolderIcon />
               번역본 폴더 열기
@@ -393,7 +394,7 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
                 처음부터 읽기
               </button>
             )}
-            {!running && book.typeset_count > 0 && (
+            {readyCount > 0 && (
               <>
                 <button role="menuitem" onClick={() => exportAs('cbz')}>
                   {`CBZ로 내보내기${exportsAll ? '' : '…'}`}
@@ -477,8 +478,9 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
           <AlertIcon />
           <span className="grow">
             번역을 받지 못한 대사가 {book.failed_lines}개 있어 {pageNumbers(failedPages)}을 완성하지 못했습니다. ‘
-            {otherRunning ? '대기열에 추가' : '이어서 번역'}’ 버튼을 누르면 그 대사만 다시 요청합니다.
+            {otherRunning ? '대기열에 추가' : '이어서 번역'}’ 버튼을 누르면 그 대사만 다시 요청합니다. 그래도 받지 못하면 번역을 직접 입력할 수 있습니다.
           </span>
+          <FillLink book={book} pages={failedPages} onFill={() => { openedHere.current = true }} />
         </div>
       )}
       {editedCount > 0 && !running && book.status !== 'missing' && (
@@ -514,7 +516,7 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
         </div>
       )}
 
-      {mine && <ProgressPanel job={mine} book={book} stopPhase={stopPhase} />}
+      {mine && <ProgressPanel job={mine} book={book} stopPhase={stopPhase} onFill={() => { openedHere.current = true }} />}
       {(running || queuedAt >= 0) && <QueuePanel />}
 
       <section aria-label="쪽 목록">
@@ -610,7 +612,7 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
         <ConfirmDialog
           title="처음부터 다시 번역할까요?"
           body={
-            '지금 번역문은 번역본 폴더에 날짜를 붙여 백업합니다. 완성된 그림은 백업하지 않고 새 그림으로 바꿉니다. 글자 찾기부터 번역까지 다시 합니다. 번역 요청을 다시 보내므로 시간이 걸립니다.' +
+            '지금 번역문은 번역본 폴더에 날짜를 붙여 백업합니다. 완성된 그림은 백업하지 않고 새 그림으로 바꿉니다. 번역을 하나도 받지 못하면 지금 번역본을 그대로 둡니다. 글자 찾기부터 번역까지 다시 합니다. 번역 요청을 다시 보내므로 시간이 걸립니다.' +
             (otherRunning ? ` 지금 하는 ‘${job.title}’ 작업이 끝난 뒤에 시작합니다.` : '')
           }
           confirmLabel={otherRunning ? '대기열에 추가' : '처음부터 다시 번역'}
@@ -623,9 +625,10 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
       )}
       {(open === 'cbz' || open === 'zip') && (
         <ConfirmDialog
-          title={book.complete ? '고친 대사를 반영하기 전입니다' : `완성한 ${book.typeset_count}쪽만 내보낼까요?`}
+          title={readyCount < pages.length ? `완성한 ${readyCount}쪽만 내보낼까요?` : running ? '지금 그림으로 내보낼까요?' : '고친 대사를 반영하기 전입니다'}
           body={[
-            !book.complete && `전체 ${book.page_count}쪽 가운데 완성한 쪽만 담습니다. 모두 담으려면 번역을 끝낸 뒤에 내보내세요.`,
+            readyCount < pages.length && `전체 ${book.page_count}쪽 가운데 완성한 쪽만 담습니다. 모두 담으려면 번역을 끝낸 뒤에 내보내세요.`,
+            running && readyCount === pages.length && '이 책을 다시 쓰는 중이라, 아직 다시 쓰지 않은 쪽은 전 그림으로 담깁니다.',
             editedCount > 0 && `고친 대사가 아직 그림에 들어가지 않은 ${editedCount}쪽은 고치기 전 그림으로 담깁니다.`,
           ].filter(Boolean).join(' ')}
           confirmLabel={open === 'cbz' ? 'CBZ로 내보내기' : 'ZIP으로 내보내기'}
@@ -647,7 +650,7 @@ export function BookScreen({ id, page, resume }: { id: string; page: number | nu
   )
 }
 
-function ProgressPanel({ job, book, stopPhase }: { job: Job; book: Book; stopPhase?: StopPhase }) {
+function ProgressPanel({ job, book, stopPhase, onFill }: { job: Job; book: Book; stopPhase?: StopPhase; onFill: () => void }) {
   const running = job.status === 'running'
   const stoppingText = job.stopping || stopPhase === 'stopping' ? '멈추는 중입니다'
     : stopPhase === 'requesting' ? '멈추기 요청 중입니다' : null
@@ -659,7 +662,7 @@ function ProgressPanel({ job, book, stopPhase }: { job: Job; book: Book; stopPha
   const firstStage = rebreak ? 'translating' : 'reading'
   const stageIndex = running ? Math.max(0, order.indexOf(job.stage === 'preparing' ? firstStage : job.stage)) : 3
 
-  if (!running) return <ResultNotice job={job} book={book} />
+  if (!running) return <ResultNotice job={job} book={book} onFill={onFill} />
   // 서버 알림 사이에도 시간이 흐르게 — 마지막 알림을 받은 뒤 지난 시간을 더한다
   const drift = Math.max(0, (now - (job.received_at ?? now)) / 1000)
   const elapsed = job.elapsed_sec + drift
@@ -780,7 +783,8 @@ function ProgressPanel({ job, book, stopPhase }: { job: Job; book: Book; stopPha
   )
 }
 
-function ResultNotice({ job, book }: { job: Job; book: Book }) {
+function ResultNotice({ job, book, onFill }: { job: Job; book: Book; onFill: () => void }) {
+  const unanswered = job.status === 'incomplete' && !job.pages.length && book.status !== 'missing' ? unansweredPages(book) : []
   let tone = 'info'
   let text = job.message
   if (job.status === 'done') {
@@ -791,11 +795,6 @@ function ResultNotice({ job, book }: { job: Job; book: Book }) {
         : job.mode === 'rebreak'
           ? '줄바꿈을 다듬어 다시 썼습니다.'
           : '번역을 모두 끝냈습니다.'
-  } else if (job.status === 'stopped' && !job.pages.length) {
-    text =
-      job.mode === 'rebreak'
-        ? '멈췄습니다. 메뉴의 ‘줄바꿈 다듬기’를 다시 누르면 이어서 합니다.'
-        : '멈췄습니다. ‘이어서 번역’을 누르면 멈춘 곳부터 다시 합니다.'
   } else if (job.status === 'incomplete') {
     tone = 'warning'
     text = incompleteLine(job, book)
@@ -819,12 +818,26 @@ function ResultNotice({ job, book }: { job: Job; book: Book }) {
             연결 확인하기
           </a>
         )}
+        {job.error_kind === 'gpu_memory' && (
+          <a className="btn small" href="#/settings/computer">
+            배치 크기 바꾸기
+          </a>
+        )}
+        <FillLink book={book} pages={unanswered} onFill={onFill} />
       </div>
       {recap && <p className="num" style={{ fontSize: 13, color: 'var(--tone)' }}>{recap}</p>}
       <Notices job={job} />
     </section>
   )
 }
+
+/** 번역을 받지 못한 대사가 남은 첫 쪽을 열어 직접 채우게 하는 단추. */
+const FillLink = ({ book, pages, onFill }: { book: Book; pages: number[]; onFill: () => void }) =>
+  pages.length > 0 && (
+    <a className="btn small" href={`#/book/${book.id}/page/${pages[0]}`} onClick={onFill}>
+      {pages.length > 1 ? `${pages[0]}쪽부터 ` : ''}직접 입력
+    </a>
+  )
 
 /** 번역을 받지 못한 대사가 있어 완성하지 못한 쪽 번호 (1부터). */
 const unansweredPages = (book: Book) =>
@@ -845,7 +858,7 @@ function incompleteLine(job: Job, book: Book): string {
   } else if (book.failed_lines) {
     const pages = unansweredPages(book)
     const where = pages.length ? ` (${pageNumbers(pages)})` : ''
-    return `번역을 받지 못한 대사가 ${book.failed_lines}개 남았습니다${where}. ‘이어서 번역’을 누르면 그 대사만 다시 요청합니다.`
+    return `번역을 받지 못한 대사가 ${book.failed_lines}개 남았습니다${where}. ‘이어서 번역’을 누르면 그 대사만 다시 요청합니다. 그래도 받지 못하면 그 쪽을 열어 직접 입력하세요.`
   } else {
     const left = (book.pages ?? []).filter((p) => !p.typeset).length
     if (left) return `아직 만들지 못한 쪽이 ${left}쪽 남았습니다. ‘이어서 번역’을 누르면 남은 쪽만 마저 합니다.`

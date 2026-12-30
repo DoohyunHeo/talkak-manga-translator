@@ -108,6 +108,8 @@ class TextElement:
     # 영문을 보존하고 남긴 글의 분리 전 글꼴 판정 위치
     style_source_box: Optional[List[float]] = None
     piece_scale: Optional[float] = None
+    # 글 찾기가 놓쳐 번역 고치기에서 사용자가 자리와 번역을 직접 넣은 글 — 읽은 원문이 없다 (original_text는 빈 글)
+    user_added: bool = False
 
     @property
     def needs_translation(self) -> bool:
@@ -125,8 +127,8 @@ class TextElement:
 
     @property
     def user_edited(self) -> bool:
-        """번역 고치기에서 번역문·줄 나누기·글자 모양을 하나라도 고친 글인가."""
-        return self.look_chosen or self.breaks_choice is not None or self.auto_text is not None
+        """번역 고치기에서 직접 넣었거나 번역문·줄 나누기·글자 모양을 하나라도 고친 글인가."""
+        return self.user_added or self.look_chosen or self.breaks_choice is not None or self.auto_text is not None
 
     @property
     def user_emptied(self) -> bool:

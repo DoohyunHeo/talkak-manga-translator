@@ -13,10 +13,10 @@ from transformers import AutoTokenizer, VisionEncoderDecoderModel
 from transformers.models.vit.image_processing_pil_vit import ViTImageProcessorPil
 
 from src import config
+from src.model_files import CPT_MODEL
 from src.ocr_spaces import preserve_latin_word_spaces
 
 logger = logging.getLogger(__name__)
-CPT_MODEL = ("muscgab/manga-ocr-base-CPT", "783a691a35530dd6d09ca6331b5d58ba9e17bc39")
 
 
 class BatchMangaOcr:

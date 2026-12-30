@@ -10,7 +10,8 @@ export type AiConnection = {
   status: AiStatus | null
   checking: boolean
   error: string // 연결 상태를 받지 못한 까닭
-  check: () => Promise<void>
+  /** anew면 번역하다가 로그인을 거절당한 AI도 다시 믿어 본다 */
+  check: (anew?: boolean) => Promise<void>
   connect: (id: string) => Promise<void>
   cancel: () => Promise<void>
 }
@@ -36,11 +37,11 @@ export function useAiConnection(onConnected: (ai: Ai) => void, onChecked?: () =>
     return value
   }, [])
 
-  const check = useCallback(async () => {
+  const check = useCallback(async (anew = false) => {
     setChecking(true)
     try {
       await read(() => api<AiStatus>('/api/ai')) // 설치 여부부터 바로 보인다
-      await post('/api/ai/check')
+      await post('/api/ai/check', { anew })
       await read(() => api<AiStatus>('/api/ai'))
       if (shown.current) handlers.current.onChecked?.()
     } catch (e) {
@@ -114,7 +115,7 @@ export function AiRow({ ai, connection, children }: { ai: Ai; connection: AiConn
     stage === 'install'
       ? `${ai.label}를 설치하는 중입니다. 인터넷 속도에 따라 몇 분 걸릴 수 있습니다.`
       : stage === 'login'
-        ? `새로 열린 로그인 창에서 ${ai.account} 계정으로 로그인하세요. 끝나면 자동으로 연결됩니다. 창이 보이지 않으면 작업 표시줄을 확인하세요.`
+        ? `새로 열린 로그인 창에서 ${ai.account} 계정으로 로그인하세요. 끝나면 자동으로 연결됩니다. 창이 보이지 않으면 작업 표시줄을 확인하세요.${status?.connecting?.again ? ' 로그인을 마쳤는데 창이 그대로 있으면 창을 닫으세요.' : ''}`
         : ai.login
           ? '연결됐습니다.'
           : !ai.found
@@ -179,7 +180,7 @@ export function CheckButton({ connection }: { connection: AiConnection }) {
   const { status, checking, check } = connection
   const busy = checking || !!status?.connecting
   return (
-    <button className="btn small" onClick={() => !busy && check()} aria-disabled={busy}>
+    <button className="btn small" onClick={() => !busy && check(true)} aria-disabled={busy}>
       {checking && <span className="spinner" aria-hidden="true" />}
       연결 확인
     </button>
@@ -194,7 +195,7 @@ export function ConnectionError({ connection }: { connection: AiConnection }) {
     <div className="notice error" role="alert">
       <AlertIcon />
       <span className="grow">연결 상태를 불러오지 못했습니다. {error}</span>
-      <button className="btn small" onClick={check} disabled={checking}>
+      <button className="btn small" onClick={() => check()} disabled={checking}>
         다시 시도
       </button>
     </div>

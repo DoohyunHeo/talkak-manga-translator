@@ -1,3 +1,5 @@
+import contextlib
+import copy
 import hashlib
 import json
 import logging
@@ -7,7 +9,7 @@ import time
 from typing import List, Optional, Tuple
 
 from src import edited_pages
-from src.data_models import PageData
+from src.data_models import PageData, TranslationStatus
 from src.page_source import read_page
 from src.serialization import (
     InvalidPageData, load_page_data_json, append_page_data_json, save_page_data_json,
@@ -92,6 +94,11 @@ def _checkpoint_has_progress(meta):
     )))
 
 
+def _translated(pages) -> bool:
+    """번역을 받은 대사가 하나라도 있는지."""
+    return any(element.translation_status == TranslationStatus.TRANSLATED for page in pages for element in page.text_elements())
+
+
 class CheckpointManager:
     """파이프라인 체크포인트 관리자. 중단된 작업을 재개할 수 있도록 메타데이터를 관리합니다."""
 
@@ -102,6 +109,7 @@ class CheckpointManager:
         self.json_path = os.path.join(output_dir, "translation_data.json")
         self._meta: Optional[dict] = None
         self._input_names = set()  # 이번 실행에서 지문을 확인한 쪽
+        self._before = None  # 새로 번역하기 전의 (기록, 대사집 내용, 번역이 있는 쪽) — undo_new_run
         self._edited = {}  # 대사를 고쳐 이번 실행에서 다시 그릴 쪽 — {이름: 고친 때} (src/edited_pages.py)
 
     def load_or_create(self, total_images: int, restart: bool = False) -> dict:
@@ -309,16 +317,45 @@ class CheckpointManager:
 
     def reset_for_new_run(self):
         """새 번역 실행을 위해 체크포인트 상태를 초기화합니다."""
+        with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+            pages = load_page_data_json(self.json_path)
+            if _translated(pages):
+                with open(self.json_path, "rb") as f:
+                    self._before = copy.deepcopy(self._meta), f.read(), {p.source_page for p in pages if _translated([p])}
+        self._backup_translations()  # 기록을 비우기 전에 — 백업하지 못하면(디스크가 꽉 찼을 때 등) 아무것도 바꾸지 않고 멈춘다
         self._meta["pass1_completed_pages"] = []
         self._meta["pass1_complete"] = False
         self._meta["pass2_completed_pages"] = []
         self._meta["pass2_complete"] = False
         self._save_meta()
-
-        self._backup_translations()
         save_page_data_json([], self.json_path)
 
         logger.info("체크포인트를 새 실행 상태로 초기화했습니다.")
+
+    def undo_new_run(self) -> bool:
+        """새로 번역했지만 번역을 하나도 받지 못하고 끝났으면 기록과 대사집을 그 전으로 되돌린다 — 전의 번역본을 계속 읽을 수 있게.
+        되돌렸으면 True."""
+        before, self._before = self._before, None
+        if before is None or self._meta.get("pass2_complete"):
+            return False
+        meta, saved, spoken = before
+        with edited_pages.editing():
+            with open(self.json_path, "rb") as f:
+                emptied = f.read() != saved  # 비우다가 멈췄으면 대사집은 그대로이고 기록만 비었다
+            if emptied:
+                if _translated(self.load_pass1_data()):
+                    return False
+                with open(self.json_path + ".tmp", "wb") as f:
+                    f.write(saved)
+                replace_file(self.json_path + ".tmp", self.json_path)
+        redrawn = spoken.intersection(self._meta["pass2_completed_pages"])  # 그사이 대사 없이 새로 쓴 쪽은 다시 쓰게 한다
+        self._meta = meta
+        if redrawn:
+            meta["pass2_completed_pages"] = [name for name in meta["pass2_completed_pages"] if name not in redrawn]
+            meta["pass2_complete"] = False
+        self._save_meta()
+        logger.info("새 번역을 받지 못해 전의 번역본을 그대로 두었습니다.")
+        return True
 
     def _backup_translations(self):
         """새로 번역하기 전에 기존 대사집을 시각이 붙은 사본으로 남긴다 (번역에는 시간·사용량이 든다)."""

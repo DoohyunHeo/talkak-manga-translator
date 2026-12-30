@@ -24,12 +24,15 @@ class ConnectError(RuntimeError):
 
 
 class _Connection:
-    def __init__(self, backend: str, process: subprocess.Popen):
+    def __init__(self, backend: str, process: subprocess.Popen, again: bool):
         self.backend = backend
+        self.again = again  # 만료된 로그인을 다시 하는 중 — 로그인 창이 닫힐 때까지 기다린다
         self.process = process
         self.cancelled = False
         self.waiter = threading.Thread(target=_wait, args=(self,), daemon=True, name="ai-connect")
 
+
+_LOGIN_UNFINISHED = 3  # launch.ps1이 다시 로그인하는 창이 로그인을 마치지 않고 닫혔을 때 내는 번호
 
 _lock = threading.Lock()
 _current: Optional[_Connection] = None
@@ -41,21 +44,26 @@ def status() -> dict:
     with _lock:
         current, failure = _current, _failure
     found = translation_cli.detect_backends()
-    connecting = current and {"id": current.backend, "stage": "login" if found[current.backend] else "install"}
+    connecting = current and {"id": current.backend, "stage": "login" if found[current.backend] else "install",
+                              "again": current.again}
     return {
         "backends": [{
             "id": backend, "service": translation_cli.BACKEND_SERVICES[backend],
             "label": translation_cli.BACKEND_LABELS[backend], "account": account,
             "found": found[backend] is not None,
             "login": translation_cli.login_state(backend, found[backend]) if found[backend] else None,
-            "command": f'powershell -ExecutionPolicy Bypass -File "{LAUNCHER}" -Connect {key}',
+            "command": f'powershell -ExecutionPolicy Bypass -File "{LAUNCHER}" -Connect {key}'
+                       + (" -Again" if translation_cli.login_was_refused(backend) else ""),
         } for backend, key, account in _CHOICES],
         "connecting": connecting, "failure": failure,
     }
 
 
-def check_logins():
-    """설치된 AI의 로그인 상태를 한꺼번에 다시 확인한다 (몇 초)."""
+def check_logins(anew: bool = False):
+    """설치된 AI의 로그인 상태를 한꺼번에 다시 확인한다 (몇 초). anew면 번역하다가 로그인을 거절당한 AI도 다시 믿어 본다."""
+    if anew:
+        for backend, _, _ in _CHOICES:
+            translation_cli.forget_refusal(backend)
     found = [(backend, path) for backend, path in translation_cli.detect_backends().items() if path]
     if found:
         with ThreadPoolExecutor(max_workers=len(found)) as pool:
@@ -73,6 +81,9 @@ def start(backend: str):
     path = translation_cli.find_executable(backend)
     if path:
         command += ["-Exe", path]
+    again = translation_cli.login_was_refused(backend)
+    if again:
+        command.append("-Again")
     with _lock:
         if _current:
             raise ConnectError("다른 AI를 연결하고 있습니다. 끝나거나 취소한 뒤에 다시 누르세요.")
@@ -81,7 +92,7 @@ def start(backend: str):
                                        env=translation_cli.child_env(backend), creationflags=subprocess.CREATE_NO_WINDOW)
         except OSError as error:
             raise ConnectError(f"연결을 시작하지 못했습니다: {error}") from error
-        _current, _failure = _Connection(backend, process), None
+        _current, _failure = _Connection(backend, process, again), None
         _current.waiter.start()
 
 
@@ -114,12 +125,16 @@ def _wait(connection: _Connection):
 def _outcome(connection: _Connection, output: bytes) -> str:
     """연결하지 못한 까닭 — 연결됐으면 빈 값."""
     label = translation_cli.BACKEND_LABELS[connection.backend]
+    unfinished = "로그인을 확인하지 못했습니다. 로그인 창에서 로그인을 끝까지 마쳤는지 확인하고 다시 누르세요."
+    if connection.process.returncode == _LOGIN_UNFINISHED:
+        return unfinished
     if connection.process.returncode != 0:
         lines = [line.strip() for line in output.decode("utf-8-sig", errors="replace").splitlines() if line.strip()]
         logger.warning("%s 연결 실패: %s", label, " / ".join(lines[-5:]))
         reason = f" ({lines[-1]})" if lines else ""
         return f"{label}를 준비하지 못했습니다. 인터넷 연결을 확인하고 다시 누르세요.{reason}"
+    translation_cli.forget_refusal(connection.backend)
     ok, message = translation_cli.check_login(connection.backend)
     if ok is False:
-        return "로그인을 확인하지 못했습니다. 로그인 창에서 로그인을 끝까지 마쳤는지 확인하고 다시 누르세요."
+        return unfinished
     return "" if ok else message

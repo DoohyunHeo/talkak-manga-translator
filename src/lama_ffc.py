@@ -21,10 +21,9 @@ import os
 import torch
 import torch.nn as nn
 
-logger = logging.getLogger(__name__)
+from src.model_files import LAMA_FILENAME, LAMA_MODEL
 
-HF_REPO_ID = "dreMaz/AnimeMangaInpainting"
-HF_FILENAME = "lama_large_512px.ckpt"
+logger = logging.getLogger(__name__)
 
 
 class FourierUnit(nn.Module):
@@ -236,10 +235,10 @@ def _native_bf16() -> bool:
 def _resolve_checkpoint(model_path: str) -> str:
     if model_path and os.path.exists(model_path):
         return model_path
-    logger.info("만화 인페인팅 체크포인트가 없어 Hugging Face에서 내려받습니다: %s", HF_REPO_ID)
+    logger.info("만화 인페인팅 체크포인트가 없어 Hugging Face에서 내려받습니다: %s", LAMA_MODEL[0])
     from huggingface_hub import hf_hub_download
     local_dir = os.path.dirname(model_path) or "data/models/anime_lama"
-    return hf_hub_download(HF_REPO_ID, HF_FILENAME, local_dir=local_dir)
+    return hf_hub_download(LAMA_MODEL[0], LAMA_FILENAME, local_dir=local_dir)
 
 
 def load_manga_lama(model_path: str, device: str) -> MangaLama:

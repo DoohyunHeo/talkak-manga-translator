@@ -70,6 +70,11 @@ export const ChevronUp = ({ size = 18 }: Props) => (
     <path d="M6 15l6-6 6 6" />
   </svg>
 )
+export const ToTopIcon = ({ size = 18 }: Props) => (
+  <svg {...base(size)}>
+    <path d="M6 5h12M6 16l6-6 6 6" />
+  </svg>
+)
 export const ChevronDown = ({ size = 18 }: Props) => (
   <svg {...base(size)}>
     <path d="M6 9l6 6 6-6" />

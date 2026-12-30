@@ -204,9 +204,10 @@ def ai_status():
 
 
 @app.post("/api/ai/check")
-def check_ai():
-    """설치된 번역 AI의 로그인 상태를 다시 확인한다 — 번역 요청은 보내지 않는다."""
-    ai_connect.check_logins()
+def check_ai(body: dict = Body(default={})):
+    """설치된 번역 AI의 로그인 상태를 다시 확인한다 — 번역 요청은 보내지 않는다. anew면 번역하다가 로그인을 거절당한 AI도 다시
+    믿어 본다."""
+    ai_connect.check_logins(anew=body.get("anew") is True)
     return ai_connect.status()
 
 
@@ -674,9 +675,10 @@ def _add_books(paths: list, folder_id) -> dict:
     result = library.add_books(found, folder)
     if result["added"] or result["resumed"]:
         app_state.preload_models()
-    failed = [{**each, "title": each["title"].encode("utf-8", "replace").decode("utf-8")} for each in failed + result["failed"]]
-    return {**{kind: [library.summary(book) for book in books] for kind, books in result.items() if kind != "failed"},
-            "failed": failed}
+    named = {"failed": failed + result.pop("failed"), "left_out": result.pop("left_out")}
+    return {**{kind: [library.summary(book) for book in books] for kind, books in result.items()},
+            **{kind: [{**each, "title": each["title"].encode("utf-8", "replace").decode("utf-8")} for each in items]
+               for kind, items in named.items()}}
 
 
 @app.post("/api/books")
@@ -726,13 +728,18 @@ def _arranging(book_ids):
 
 @app.post("/api/books/move")
 def move_books(body: dict = Body(...)):
-    """책들(book_ids)의 번역본을 책장의 다른 폴더(folder_id, 비우면 폴더 밖)로 옮긴다. 원고는 그대로 둔다."""
+    """책들(book_ids)의 번역본을 책장의 다른 폴더(folder_id, 비우면 폴더 밖)로 옮긴다. 원고는 그대로 둔다. 번역하는 중인 책은
+    옮기지 않고 failed로 알린다."""
     book_ids = _book_ids(body)
+    running, _ = jobs.active_book_ids()
     folder = _folder_or_404(body.get("folder_id")) if body.get("folder_id") else None
     moved, failed = [], []
-    with _arranging(book_ids):
+    with _arranging(book_id for book_id in book_ids if book_id != running):
         indexed = library.books_by_id()
         for book in [_book_or_404(book_id, indexed) for book_id in book_ids]:
+            if book["id"] == running:
+                failed.append({"title": book["title"], "message": "번역하는 중이라 옮기지 않았습니다. 끝나거나 멈춘 뒤에 옮기세요."})
+                continue
             try:
                 moved.append(old_library.bring(book, folder["title"] if folder else "") if book["old"]
                              else library.move_book(book, folder))
@@ -1038,16 +1045,16 @@ def save_page_lines(book_id: str, name: str, body: dict = Body(...)):
     if not isinstance(edits, dict):
         _error(400, "수정 내용의 형식이 올바르지 않습니다.")
     try:
-        changed = editor.save_page_lines(book, name, edits, body.get("version"))
+        changed, left = editor.save_page_lines(book, name, edits, body.get("version"))
     except editor.Conflict:
-        _error(409, "그사이 번역 내용이 바뀌었습니다. 쪽을 다시 열어 주세요.")
+        _error(409, "그사이 번역 내용이 바뀌어 저장하지 못했습니다. 입력한 내용은 그대로 있으니 확인하고 다시 저장하세요.")
     except KeyError as e:
         _error(404, str(e.args[0]) if e.args else "대사를 찾을 수 없습니다.")
     except ValueError as e:  # 글꼴 파일이 없거나 글자 크기가 범위 밖
         _error(400, str(e))
     # 편집 화면은 다시 쓴 뒤 대사를 새로 받는다. 기존 호출자에게는 계속 전체 내용을 준다.
     if body.get("compact") is True:
-        return {"changed": changed, "version": editor.version(book["output_dir"])}
+        return {"changed": changed, "left": left, "version": editor.version(book["output_dir"])}
     return {"changed": changed, **editor.page_lines(book, name)}
 
 
@@ -1056,6 +1063,8 @@ def _request_redraw(book: dict, name: str):
         editor.request_redraw(book, name)
     except KeyError as e:
         _error(404, e.args[0])
+    except ValueError as e:
+        _error(409, str(e))
 
 
 @app.post("/api/books/{book_id}/retypeset/{name}")
@@ -1116,7 +1125,7 @@ def add_dictionary_entry(body: dict = Body(...)):
     try:
         result = editor.add_dictionary_entry(source, target, book, old, body.get("version"))
     except editor.Conflict:
-        _error(409, "그사이 번역 내용이 바뀌었습니다. 쪽을 다시 열어 주세요.")
+        _error(409, "그사이 번역 내용이 바뀌어 저장하지 못했습니다. 입력한 내용은 그대로 있으니 확인하고 다시 저장하세요.")
     except ValueError as e:
         _error(400, str(e))
     if result["pages"] or extra:

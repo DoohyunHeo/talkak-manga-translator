@@ -22,6 +22,9 @@ BOOK_FILENAME = "book.json"  # 책장에 든 번역본 폴더의 표시이자 �
 OLD_OUTPUT_SUFFIX = "_번역"  # 예전 방식의 결과 폴더 이름 — 원고 폴더 옆 '<원고 폴더 이름>_번역'
 _DEEPEST, _MOST_DIRS = 6, 5000  # 그림을 찾아 내려가는 깊이와 살펴보는 폴더 수의 한도
 _TIME_SLACK_MS = 2  # 브라우저와 파일 시스템이 수정 시각을 끊는 자리가 달라 생기는 차이
+_DOCUMENTS, _OTHER_IMAGES = (".pdf", ".epub"), (".avif", ".heic", ".heif", ".jxl")
+_NEEDS_PAGES = "PDF와 EPUB은 바로 넣을 수 없습니다. 쪽을 그림 파일(jpg, png)로 저장한 뒤 넣어 주세요."
+_NEEDS_CONVERTING = "AVIF, HEIC, JXL 그림은 읽을 수 없습니다. JPG나 PNG로 바꾼 뒤 넣어 주세요."
 NEEDS_UNPACKING = "RAR과 7Z는 바로 넣을 수 없습니다. 압축을 풀어 폴더로 넣어 주세요. ZIP과 CBZ는 바로 넣을 수 있습니다."
 
 
@@ -31,11 +34,12 @@ class TooManyFolders(Exception):
 
 class Source(NamedTuple):
     """책 한 권의 원고 — folder는 넣을 책장 폴더의 이름(고른 것이 곧 책이면 빈 글). problem이 있으면 그 까닭으로 넣을 수 없는
-    압축 파일이다."""
+    것이다. left_out은 책 폴더의 하위 폴더에 있어 책에 들지 않는 그림의 (폴더 이름, 그림 수)들."""
     folder: str
     title: str
     path: str
     problem: str = ""
+    left_out: Tuple[Tuple[str, int], ...] = ()
 
 
 @dataclass
@@ -56,6 +60,16 @@ class _Dir:
     def is_book(self) -> bool:
         """그림이 바로 든 폴더가 책 한 권이다. 바로 든 그림보다 많은 그림이 든 하위 폴더가 있으면 표지만 따로 둔 묶음으로 본다."""
         return self.pages > 0 and self.pages >= self.most_below
+
+    @property
+    def pages_in_folders(self) -> int:
+        """이 폴더와 그 하위 폴더의 그림 수 — 압축 파일은 풀어 둔 폴더와 같은 것일 때가 많아 세지 않는다."""
+        return self.pages + sum(child.pages_in_folders for child in self.children if not child.packed)
+
+    def source(self, folder: str, title: str) -> Source:
+        """이 폴더나 압축 파일을 책 한 권으로."""
+        left = ((child.name, child.pages_in_folders) for child in self.children if not child.packed)
+        return Source(folder, title, self.path, self.problem, tuple(each for each in left if each[1]))
 
 
 def is_result_dir(folder: str) -> bool:
@@ -104,7 +118,7 @@ def find_books(picked: str, one_folder: bool = False) -> List[Source]:
     else:
         found = _look(_Dir(os.path.basename(picked), picked), _DEEPEST, budget)
     if found.is_book or found.problem:
-        return [Source("", found.name, found.path, found.problem)]
+        return [found.source("", found.name)]
     return list(_books_below(found, found.name, one_folder))
 
 
@@ -112,7 +126,7 @@ def _look(folder: _Dir, depth: int, budget: List[int]) -> _Dir:
     """폴더와 그 아래의 그림 수를 센다 — 번역본 폴더와 이 프로그램 폴더, 바로 가기로 이어진 폴더에는 들어가지 않는다. 같은
     자리에 압축을 풀어 둔 폴더가 있는 압축 파일은 뺀다 — 이름이 압축 파일과 같거나, 이름과 그림 수가 그 안의 폴더와 같다."""
     _spend(budget)
-    below, archives = [], []
+    below, archives, documents, unreadable = [], [], [], False
     try:
         with os.scandir(folder.path) as entries:
             for entry in entries:
@@ -123,6 +137,10 @@ def _look(folder: _Dir, depth: int, budget: List[int]) -> _Dir:
                     folder.pages += 1
                 elif is_packed(entry.name):
                     archives.append(entry.path)
+                elif entry.name.lower().endswith(_DOCUMENTS):
+                    documents.append(_Dir(entry.name, entry.path, problem=_NEEDS_PAGES))
+                elif entry.name.lower().endswith(_OTHER_IMAGES):
+                    unreadable = True
     except OSError:  # 열 수 없는 폴더(드라이브 맨 위의 시스템 폴더 등)
         return folder
     if depth:
@@ -131,9 +149,9 @@ def _look(folder: _Dir, depth: int, budget: List[int]) -> _Dir:
                     or os.path.normcase(child.path) == os.path.normcase(ROOT)):
                 continue
             _look(child, depth - 1, budget)
-            if child.pages or child.children:
+            if child.pages or child.children or child.problem:
                 folder.children.append(child)
-        unpacked = {os.path.normcase(child.name): child.pages for child in folder.children}
+        unpacked = {os.path.normcase(child.name): child.pages for child in folder.children if child.pages or child.most_below}
         for path in archives:
             if os.path.normcase(_stem(path)) in unpacked:
                 continue
@@ -141,6 +159,9 @@ def _look(folder: _Dir, depth: int, budget: List[int]) -> _Dir:
             inside = {os.path.basename(child.path): child.pages} if child.pages else {each.name: each.pages for each in child.children}
             if child.problem or any(unpacked.get(os.path.normcase(name)) != pages for name, pages in inside.items()):
                 folder.children.append(child)
+    folder.children += documents
+    if unreadable and not folder.pages and not folder.children:
+        folder.problem = _NEEDS_CONVERTING
     return folder
 
 
@@ -183,11 +204,11 @@ def _stem(path: str) -> str:
 
 
 def _books_below(parent: _Dir, folder: str, one_folder: bool, prefix: str = ""):
-    groups = [child for child in parent.children if not child.is_book and not child.problem]
+    groups = [child for child in parent.children if not child.is_book and not child.problem and child.most_below]
     together = one_folder or all(re.search(r"\d", child.name) for child in groups)
     for child in sorted(parent.children, key=lambda child: natural_key(child.name)):
         if child.is_book or child.problem:
-            yield Source(folder, prefix + child.name, child.path, child.problem)
+            yield child.source(folder, prefix + child.name)
         elif together:
             yield from _books_below(child, folder, True, f"{prefix}{child.name} ")
         else:
@@ -264,6 +285,11 @@ def _translated_from(output_dir: str) -> Tuple[Set[str], Dict[str, str]]:
     if not meta.get("pass1_complete"):  # 번역하다 멈춘 책은 아직 번역하지 않은 쪽도 있어야 한다
         pages.update(recorded)
     return pages, recorded
+
+
+def is_untouched(output_dir: str) -> bool:
+    """아직 한 쪽도 번역하지 않은 책인지."""
+    return not os.path.isfile(os.path.join(output_dir, META_FILENAME))
 
 
 def is_same_source(output_dir: str, folder: str) -> bool:

@@ -325,7 +325,7 @@ details.log pre { margin: 10px 0 0; max-height: 240px; overflow: auto; font-fami
   background: var(--sheet); min-width: 0; flex: 1;
 }
 .input::placeholder, textarea::placeholder { color: var(--tone); opacity: 1; }
-.error-text { font-size: 13px; font-weight: 600; color: var(--danger-ink); }
+.error-text { font-size: 13px; font-weight: 600; color: var(--danger-ink); white-space: pre-line; }
 
 /* ── 설정: 영역 목록 | 고른 영역 하나 — 둘 다 같은 굵은 먹줄 아래에서 시작한다 ── */
 .settings { display: grid; grid-template-columns: 176px minmax(0, 720px); gap: 8px 64px; align-items: start; }
@@ -464,7 +464,7 @@ code.cmd { display: block; padding: 10px 12px; background: var(--raised); border
 .toasts:empty { display: none; }
 .app:has(.reader-panel) ~ .toasts { right: 384px; } /* 고치기 칸의 저장 단추를 가리지 않게 */
 .toast { flex-shrink: 0; display: flex; align-items: flex-start; padding: 2px 2px 2px 18px; background: var(--ink); color: var(--on-ink); font-size: 14px; font-weight: 700; line-height: 1.5; box-shadow: var(--shadow-float); animation: rise var(--t-ui) var(--ease-out); max-width: min(460px, 100%); pointer-events: auto; }
-.toast .text { flex: 1; min-width: 0; padding: 10px 0; overflow-wrap: anywhere; }
+.toast .text { flex: 1; min-width: 0; max-height: 40dvh; padding: 10px 0; overflow-y: auto; overflow-wrap: anywhere; white-space: pre-line; }
 .toast button { flex-shrink: 0; height: 41px; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
 .toast button:hover { background: color-mix(in srgb, currentColor 18%, transparent); }
 .toast button:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
@@ -601,6 +601,10 @@ code.cmd { display: block; padding: 10px 12px; background: var(--raised); border
 .spot.edited { border: 2px solid #1b8fe0; background: rgba(27, 143, 224, 0.1); }
 .spot.active { border: 3px solid #0f6cb3; background: rgba(27, 143, 224, 0.14); }
 .spot.movable { cursor: move; touch-action: none; }
+/* 빠진 대사 넣기 — 쪽을 덮고 끌어서 자리를 그린다 */
+.draw-layer { position: absolute; inset: 0; z-index: 3; cursor: crosshair; touch-action: none; background: rgba(27, 143, 224, 0.06); outline: 2px solid #1b8fe0; }
+.reader[data-tabbed] .draw-layer:focus-visible { outline: 3px solid #0f6cb3; }
+.drawn { position: absolute; border: 2px solid #0f6cb3; background: rgba(27, 143, 224, 0.16); }
 .le-move { margin-top: 8px; }
 .le-link { margin-left: 6px; padding: 0; border: 0; background: none; color: #0f6cb3; font: inherit; text-decoration: underline; cursor: pointer; }
 .spot-no { position: absolute; top: -10px; left: -10px; min-width: 20px; height: 20px; padding: 0 5px; background: #0f6cb3; color: #fff; font-size: 11px; font-weight: 800; line-height: 20px; text-align: center; }
@@ -655,7 +659,8 @@ code.cmd { display: block; padding: 10px 12px; background: var(--raised); border
 .le-head { display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
 .le-title { display: flex; align-items: center; gap: 8px; }
 .le-title b { font-size: 15px; font-weight: 800; }
-.le-score { margin-left: auto; font-size: 12px; color: var(--tone); }
+.le-score { font-size: 12px; color: var(--tone); }
+.le-steps { display: flex; margin-left: auto; }
 .le-note { font-size: 12px; color: var(--warn-ink); }
 .le-field { display: flex; flex-direction: column; gap: 4px; }
 .le-label { font-size: 12px; font-weight: 700; color: var(--tone); }
@@ -750,6 +755,7 @@ code.cmd { display: block; padding: 10px 12px; background: var(--raised); border
   .zoom .menu .narrow { display: block; }
   /* 대사 칸은 아래에서 올라오는 시트 — 쪽 그림을 옆으로 밀지 않게 */
   .reader-panel { position: fixed; left: 0; right: 0; bottom: 0; z-index: 5; width: auto; max-height: 66vh; border-left: 0; border-top: 4px solid var(--ink); box-shadow: 0 -12px 32px rgba(0, 0, 0, 0.45); padding-bottom: env(safe-area-inset-bottom, 0px); }
+  .reader.drawing .line-list { display: none; } /* 자리를 그리는 동안 시트가 쪽을 덜 가리게 */
   .filmstrip { padding: 8px 8px 10px; }
   .app:has(.reader-panel) ~ .toasts { right: 0; top: 40px; bottom: auto; }
 }

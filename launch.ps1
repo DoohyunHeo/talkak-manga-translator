@@ -1,9 +1,11 @@
 ﻿# 딸깍을 켠다. 없는 것(Python, 필요한 패키지, 번역 AI 연결 프로그램)만 받아 설치하고 바로 실행한다.
 # launch.bat이 부른다. Windows에 들어 있는 PowerShell 5.1에서 돌아야 한다.
 # -Connect를 주면 프로그램은 켜지 않고 그 번역 AI의 설치와 로그인만 한다 (켜진 화면의 연결 버튼이 부른다). -Exe는 이미 찾은 실행 파일이다.
+# -Again을 주면 로그인돼 있다고 답해도 로그인 창을 연다 (저장된 로그인이 만료됐을 때).
 param(
     [ValidateSet('', 'claude', 'codex', 'agy')][string]$Connect = '',
-    [string]$Exe = ''
+    [string]$Exe = '',
+    [switch]$Again
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -365,20 +367,22 @@ function Install-Cli([string]$key) {
 function Start-CliLogin([string]$key) {
     $cli = $Clis[$key]
     $exe = Find-Cli $key
-    if (Test-Run $exe $cli.Check) { return }
+    if (-not $Again -and (Test-Run $exe $cli.Check)) { return }
     Write-Note "$($cli.Name) 로그인 창을 엽니다. $($cli.Account) 계정으로 로그인하면 자동으로 다음으로 넘어갑니다."
     $window = Start-Window $exe $cli.Login
     $deadline = (Get-Date).AddMinutes(10)
     while ((Get-Date) -lt $deadline) {
         Start-Sleep -Seconds 3
         $closed = $window.HasExited
-        if (Test-Run $exe $cli.Check) {
+        if ($closed -and $Again -and $cli.Login -and $window.ExitCode -ne 0) { break }  # 저장된 옛 로그인이 있어 로그인돼 있다고 답할 수 있다
+        if (($closed -or -not $Again) -and (Test-Run $exe $cli.Check)) {
             if (-not $window.WaitForExit(5000)) { Stop-Process -Id $window.Id -Force -ErrorAction SilentlyContinue }
             Write-Note '로그인을 확인했습니다.'
             return
         }
         if ($closed) { break }
     }
+    if ($Again) { exit 3 }
     Write-Note '로그인을 확인하지 못했습니다. 화면이 열리면 설정의 "번역"에서 다시 로그인할 수 있습니다.'
 }
 

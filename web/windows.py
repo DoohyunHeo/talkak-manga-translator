@@ -21,6 +21,13 @@ _GET_DISPLAY_NAME = 5  # IShellItem
 _FILE_SYSTEM_PATH = 0x80058000
 _APARTMENT_THREADED, LOCAL_SERVER, IN_PROCESS = 2, 4, 1
 _TOPMOST, _TOOL_WINDOW, _POPUP = 0x8, 0x80, 0x80000000
+_UNTIL_CHANGED, _SYSTEM_NEEDED = 0x80000000, 0x1  # SetThreadExecutionState
+
+
+def keep_awake():
+    """부른 스레드가 끝날 때까지 컴퓨터가 저절로 절전에 들어가지 않게 한다 — 모니터는 꺼져도 된다."""
+    if sys.platform == "win32":
+        ctypes.WinDLL("kernel32").SetThreadExecutionState(wintypes.DWORD(_UNTIL_CHANGED | _SYSTEM_NEEDED))
 
 
 # ── COM 부르기 ──

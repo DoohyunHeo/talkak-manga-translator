@@ -5,6 +5,7 @@ import { NewFolderDialog } from '../FolderDialogs'
 import { BookTile, FolderTile, shelfItems } from '../folders'
 import { go, useDocumentTitle } from '../hooks'
 import { CarryDialog, MoveOldBooks, useOldLibrary } from '../OldLibrary'
+import { usePickBooks } from '../PickBooks'
 import { Prose } from '../Prose'
 import { QueuePanel } from '../QueuePanel'
 
@@ -14,6 +15,9 @@ export function Home() {
   const { status, setStatus } = useOldLibrary()
   const [open, setOpen] = useState<null | 'folder' | 'carry'>(null)
   const items = shelfItems(books, shelfFolders)
+  const loose = items.flatMap((item) => item.book ?? []) // 폴더에 넣지 않은 책 — 여기서 골라 번역하거나 폴더로 옮긴다
+  const pick = usePickBooks(loose, '')
+  const picking = pick.picked !== null && loose.length > 0
   useDocumentTitle(items.length ? '책장' : '')
 
   const dialogs = (
@@ -73,29 +77,45 @@ export function Home() {
       <header className="shelf-head">
         <div className="titles">
           <h1 className="page-title">책장</h1>
-          <p className="num">{folders ? `폴더 ${folders}개, ${books.length}권` : `${books.length}권`}</p>
+          <p className="num" aria-live="polite">{picking ? pick.line : folders ? `폴더 ${folders}개, ${books.length}권` : `${books.length}권`}</p>
         </div>
-        <div className="actions">
-          <button className="btn" onClick={() => setOpen('folder')}>
-            새 폴더…
-          </button>
-          <AddMenu />
-        </div>
+        {picking ? (
+          pick.actions
+        ) : (
+          <div className="actions">
+            {loose.length > 0 && (
+              <button className="btn" {...pick.start}>
+                책 고르기
+              </button>
+            )}
+            <button className="btn" onClick={() => setOpen('folder')}>
+              새 폴더…
+            </button>
+            <AddMenu />
+          </div>
+        )}
       </header>
       <MoveOldBooks status={status} onStatus={setStatus} />
       <QueuePanel />
       <section aria-label="책 목록">
         <div className="shelf folders">
           {items.map((item) =>
-            item.folder ? (
+            item.book ? (
+              <BookTile
+                key={item.book.id}
+                book={item.book}
+                work={work}
+                onPick={picking ? () => pick.toggle(item.book.id) : undefined}
+                picked={pick.picked?.has(item.book.id)}
+              />
+            ) : picking ? null : ( // 고르는 동안에는 고를 수 있는 책만 보인다
               <FolderTile key={item.folder.id} folder={item.folder} work={work} />
-            ) : (
-              <BookTile key={item.book.id} book={item.book} work={work} />
             ),
           )}
         </div>
       </section>
       {dialogs}
+      {pick.dialog}
     </>
   )
 }

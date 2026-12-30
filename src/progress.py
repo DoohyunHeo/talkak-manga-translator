@@ -22,6 +22,10 @@ class EventLevel(StrEnum):
     ERROR = "error"
 
 
+class GpuMemoryShort(RuntimeError):
+    """그래픽카드 메모리가 모자라 멈췄다 — 화면에 그대로 보여 줄 수 있는 문장을 담는다."""
+
+
 @dataclass
 class ProgressEvent:
     phase: PipelinePhase

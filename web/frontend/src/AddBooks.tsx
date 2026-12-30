@@ -116,11 +116,16 @@ export function useAddBooks({ toast, refreshBooks }: Needs, { folder, blocked }:
   /** 넣은 결과를 알리고 넣은 책이 있는 화면으로 간다. */
   const finish = useCallback(
     async (result: Added, target: ShelfFolder | null) => {
-      const { added, already, linked, resumed, failed } = result
+      const { added, already, linked, resumed, failed, left_out: leftOut } = result
       const fresh = added.length + resumed.length
       const books = [...added, ...resumed, ...linked, ...already]
       await refreshBooks()
       if (failed.length) toast(failedLine(failed, '넣지'), 'error')
+      if (leftOut.length)
+        toast(
+          `하위 폴더에 있는 그림은 넣지 않았습니다: ${leftOut.map(({ title, pages }) => `‘${title}’ ${pages}쪽`).join(', ')}. 필요하면 그 폴더를 따로 넣으세요.`,
+          'error',
+        )
       const lines = []
       if (fresh > 1 || (fresh && target)) lines.push(`책 ${fresh}권을 넣었습니다.`)
       if (resumed.length) lines.push(fresh > 1 ? `그중 ${resumed.length}권은 전에 번역해 둔 것을 이어받았습니다.` : '전에 번역해 둔 것을 이어받았습니다.')

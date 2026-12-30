@@ -28,6 +28,7 @@ import time
 import unicodedata
 from collections import Counter
 from concurrent.futures import Future, ThreadPoolExecutor
+from textwrap import shorten
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from src import config, look_cues
@@ -815,7 +816,7 @@ def translate_items(session: TranslationSession, keyed_items: Dict[str, TextElem
     waiting = keyed_items.subset(key for key, element in keyed_items.items() if not _has_manual_answer(element))
     if not waiting:
         return
-    answered = set()
+    answered, reason = set(), ""
     try:
         ask(waiting, batch_note)
         missing = waiting.subset(key for key, element in waiting.items()
@@ -842,6 +843,7 @@ def translate_items(session: TranslationSession, keyed_items: Dict[str, TextElem
     except Exception as e:
         # 첫 응답을 받은 뒤 빠진 항목 요청만 실패했으면 받은 번역은 그대로 둔다
         logger.error(f"번역 요청 실패 ({MAX_ATTEMPTS}회 시도)")
+        reason = shorten(getattr(e, "reason", ""), 200, placeholder="…")
 
     failed = [key for key, element in waiting.items() if key not in answered and not _has_manual_answer(element)]
     for key in failed:
@@ -850,8 +852,9 @@ def translate_items(session: TranslationSession, keyed_items: Dict[str, TextElem
     if failed and callback:
         callback(ProgressEvent(
             PipelinePhase.TRANSLATION, len(keyed_items) - len(failed), len(keyed_items),
-            f"번역 실패 {len(failed)}개 — 다시 실행하면 이 대사만 다시 요청합니다",
-            level=EventLevel.WARNING, extras={"failed_keys": failed[:20]},
+            f"번역하지 못한 대사가 {len(failed)}개 있습니다. ‘이어서 번역’을 누르면 그 대사만 다시 요청합니다."
+            + (f" 번역 AI가 보낸 오류: {reason}" if reason else ""),
+            level=EventLevel.WARNING, extras={"failed_keys": failed[:20], "reason": reason},
         ))
 
 

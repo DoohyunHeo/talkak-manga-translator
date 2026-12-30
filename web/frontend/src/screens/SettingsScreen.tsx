@@ -393,7 +393,7 @@ function RimSetting(props: { rim: { value: number; max: number; step: number }; 
     <div className="setting-row rim">
       <div className="text">
         <b id="rim-label">말풍선 밖 글자 테두리 굵기</b>
-        <span><Prose>말풍선 밖 글자에 두르는 테두리(검은 글자의 흰 테두리, 먹칠 위 흰 글자의 검은 테두리)의 굵기를 조절합니다. 기본값은 원문 테두리와 바탕에 맞춰 자동으로 정한 굵기입니다.</Prose></span>
+        <span><Prose>말풍선 밖 글자에 두르는 테두리(검은 글자의 흰 테두리, 먹칠 위 흰 글자의 검은 테두리)의 굵기를 조절합니다. 기본값은 원문 테두리와 바탕에 맞춰 자동으로 정한 굵기입니다. 이미 번역한 책은 ‘글자만 다시 쓰기’를 해야 바뀝니다.</Prose></span>
         <RimPreview file={file} value={value} />
         <div className="embolden-bar">
           <span aria-hidden="true">없음</span>
@@ -1237,7 +1237,7 @@ export function SettingsScreen({ area }: { area: string }) {
             <div className="setting-row">
               <div className="text">
                 <b id="fit-label">좁은 말풍선은 한 번 더 짧게 번역하기</b>
-                <span><Prose>글자가 너무 작아지거나 단어가 두 줄로 나뉘는 말풍선만 번역 AI에 더 짧은 번역을 한 번 더 요청합니다. 그런 말풍선이 조금 줄어들지만, 20쪽짜리 한 화에 15초쯤 더 걸립니다.</Prose></span>
+                <span><Prose>글자가 너무 작아지거나 단어가 두 줄로 나뉘는 말풍선만 번역 AI에 더 짧은 번역을 한 번 더 요청합니다. 그런 말풍선이 조금 줄어들지만, 20쪽짜리 한 화에 15초쯤 더 걸립니다. 이미 번역한 책은 ‘처음부터 다시 번역’해야 바뀝니다.</Prose></span>
               </div>
               <button className="switch" role="switch" aria-checked={settings.fit_translation} aria-labelledby="fit-label" onClick={() => save({ fit_translation: !settings.fit_translation })}>
                 <span />
@@ -1570,7 +1570,7 @@ export function SettingsScreen({ area }: { area: string }) {
             <div className="setting-row">
               <div className="text">
                 <b id="narration-label">해설도 평범한 대사 글꼴로 쓰기</b>
-                <span><Prose>켜면 해설 글꼴로 쓰던 글자를 모두 평범한 대사 글꼴로 씁니다. 원문에서 가는 명조체로 쓴 글자, 말풍선 밖의 평범한 글자, 꼬리 없는 네모 해설 상자가 여기에 해당합니다.</Prose></span>
+                <span><Prose>켜면 해설 글꼴로 쓰던 글자를 모두 평범한 대사 글꼴로 씁니다. 원문에서 가는 명조체로 쓴 글자, 말풍선 밖의 평범한 글자, 꼬리 없는 네모 해설 상자가 여기에 해당합니다. 이미 번역한 책은 ‘글자만 다시 쓰기’를 해야 바뀝니다.</Prose></span>
                 <div className="row-sample">
                   <FontPreview file={narrationFile} sample={narrationSample} />
                 </div>
@@ -1583,7 +1583,7 @@ export function SettingsScreen({ area }: { area: string }) {
             <div className="setting-row">
               <div className="text">
                 <b id="vertical-label">좁고 긴 말풍선은 세로로 쓰기</b>
-                <span><Prose>세로쓰기는 항상 한 줄로만 씁니다. 끄면 모두 가로로 씁니다.</Prose></span>
+                <span><Prose>세로쓰기는 항상 한 줄로만 씁니다. 끄면 모두 가로로 씁니다. 이미 번역한 책은 ‘글자만 다시 쓰기’를 해야 바뀝니다.</Prose></span>
               </div>
               <button className="switch" role="switch" aria-checked={settings.vertical_text} aria-labelledby="vertical-label" onClick={() => save({ vertical_text: !settings.vertical_text })}>
                 <span />
@@ -1593,7 +1593,7 @@ export function SettingsScreen({ area }: { area: string }) {
             <div className="setting-row">
               <div className="text">
                 <b id="slant-label">뾰족한 말풍선의 외침은 기울여 쓰기</b>
-                <span><Prose>가시나 폭발처럼 뾰족한 말풍선에서 굵게 쓰는 느낌표 대사를 오른쪽으로 조금 기울여 씁니다. 굵은 대사와 중간 굵기 대사가 해당하고, 맞닿은 말풍선의 굵은 대사도 함께 기울입니다. 평범한 대사처럼 가는 글씨, 둥근 말풍선, 세로로 쓴 대사는 기울이지 않습니다. 정식 발매본도 출판사마다 달라서 기본값은 꺼짐입니다.</Prose></span>
+                <span><Prose>가시나 폭발처럼 뾰족한 말풍선에서 굵게 쓰는 느낌표 대사를 오른쪽으로 조금 기울여 씁니다. 굵은 대사와 중간 굵기 대사가 해당하고, 맞닿은 말풍선의 굵은 대사도 함께 기울입니다. 평범한 대사처럼 가는 글씨, 둥근 말풍선, 세로로 쓴 대사는 기울이지 않습니다. 정식 발매본도 출판사마다 달라서 기본값은 꺼짐입니다. 이미 번역한 책은 ‘글자만 다시 쓰기’를 해야 바뀝니다.</Prose></span>
                 <div className="row-sample">
                   <FontPreview
                     file={fromStandard || bold.synthetic || !bold.file ? fontOf('standard') : bold.file}
@@ -1659,6 +1659,14 @@ export function SettingsScreen({ area }: { area: string }) {
         {current.id === 'computer' && (
           <section className="panel" aria-labelledby="s-computer">
             <h2 id="s-computer">컴퓨터</h2>
+            {system && !system.gpu && (
+              <div className="notice warning" role="status">
+                <AlertIcon />
+                <span className="grow"><Prose>
+                  NVIDIA 그래픽카드를 찾지 못해 번역이 매우 느립니다. 그래픽카드가 있으면 NVIDIA 드라이버를 최신 버전으로 설치한 뒤 딸깍을 다시 켜세요.
+                </Prose></span>
+              </div>
+            )}
             {settings.batch_scale && (
               <div className="choice">
                 <label htmlFor="batch-scale">배치 크기</label>

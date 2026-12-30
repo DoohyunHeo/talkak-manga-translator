@@ -9,7 +9,7 @@ export type Folder = ShelfFolder & { books: Book[] }
 export type ShelfItem = { folder: Folder; book?: undefined } | { book: Book; folder?: undefined }
 
 /** 폴더 안에서 책을 놓는 차례 — 이름의 숫자 순. */
-const byTitle = (a: Book, b: Book) => a.title.localeCompare(b.title, 'ko', { numeric: true })
+export const byTitle = (a: Book, b: Book) => a.title.localeCompare(b.title, 'ko', { numeric: true })
 
 /** 폴더에 넣지 않은 책끼리 한 작품의 다른 권인지 — 이름에서 숫자만 다르다. */
 const sameSeries = (a: Book, b: Book) => /\d/.test(a.title) && a.title.replace(/\d+/g, '#') === b.title.replace(/\d+/g, '#')
@@ -88,8 +88,8 @@ export function BookTile({ book, work, onPick, picked }: TileProps) {
   )
 }
 
-/** 폴더 안에서 번역이 끝난 책 수. */
-export const finishedCount = (folder: Folder) => folder.books.filter((book) => book.status === 'done').length
+/** 폴더 안에서 번역이 끝난 책 수 — 번역을 끝낸 뒤 원본을 지웠거나 옮긴 책도 센다. */
+export const finishedCount = (folder: Folder) => folder.books.filter((book) => book.complete).length
 
 /** 폴더 한 줄 상태 — 번역 중인 책이 있으면 그 책의 진행, 아니면 몇 권 가운데 몇 권이 끝났는지. */
 function folderLine(folder: Folder, work: Work): { text: string; tone: string } {

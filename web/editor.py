@@ -3,6 +3,7 @@
 
 대사 번호는 쪽 안의 자리로 고정된다: 말풍선은 b<순서>, 말풍선 밖 글자는 f<순서> (대사집의 목록 순서 — 겹친 글이라
 화면에 나오지 않는 글의 순서는 건너뛴다).
+- 글 찾기가 놓친 글은 자리와 번역을 직접 넣는다 — 말풍선 밖 글자로 대사집의 맨 뒤에 더하고, 번역을 비우면 도로 뺀다
 - 번역을 새로 적으면 '번역됨' — 효과음처럼 건너뛴 글자도 이렇게 번역할 수 있다
 - 번역을 비우면 '번역 제외' — 원문을 지우지 않고 그대로 둔다
 - 글꼴(글꼴 폴더의 파일 이름)·글자 크기(px)·글씨체 칸·기울여 쓰기·회전 각도를 정하면 식자가 그대로 쓴다 — 비우면
@@ -17,12 +18,12 @@ import io
 import json
 import os
 import threading
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 from PIL import ExifTags, Image, UnidentifiedImageError
 
 from src import config, edited_pages, font_relative, system_fonts
-from src.data_models import AUTO_WEIGHT, TranslationStatus
+from src.data_models import AUTO_WEIGHT, TextElement, TranslationStatus
 from src.glossary import (clean_entry, dictionary_to_edit, guess_rendering, normalize_source, read_dictionary, rename,
                           save_dictionary, term_appears)
 from src.page_source import read_page
@@ -65,6 +66,10 @@ STYLE_LABELS = {"standard": "평범한 대사", "semibold": "중간 굵기 대�
                 "round": "둥근 글씨", "brush": "붓글씨"}
 ANGLE_CHOICE_RANGE = (-45, 45)  # 회전 각도로 정할 수 있는 범위 (°)
 OFFSET_CHOICE_MAX = 20000       # 글을 옮길 수 있는 가장 먼 거리 (쪽 화소)
+ADDED_PREFIX = "+"              # 직접 넣는 글의 번호 앞에 붙는 글자 — 저장하면 다른 글처럼 f<순서>가 된다
+ADDED_MAX = 50                  # 한 번에 넣을 수 있는 글 수
+ADDED_BOX_MIN = 8               # 직접 넣는 글 자리의 가장 짧은 변 (쪽 화소)
+_ADDED_LINE_PITCH = 1.3         # 직접 넣은 글의 크기를 어림할 때 글자 크기에 견준 줄 간격
 # 굵기 칸 — 대사는 굵기마다 글씨체 칸이 따로 있고, 손글씨·장식 글씨는 획 굵기를 키운다. 해설 글씨는 굵기를 고르지 않는다
 WEIGHT_LABELS = {"standard": "보통", "semibold": "중간", "shouting": "굵게"}
 FAMILY_LABELS = {"standard": "대사", **{k: v for k, v in STYLE_LABELS.items() if k not in WEIGHT_LABELS}}
@@ -196,6 +201,18 @@ def _known_looks(book: dict, pages, page) -> Dict[str, tuple]:
     return looks
 
 
+def _page_size(book: dict, name: str) -> List[int]:
+    """쪽 원본 그림의 [폭, 높이] (화소). 읽지 못하면 BookUnreadable."""
+    try:
+        with Image.open(io.BytesIO(read_page(os.path.join(book["input_dir"], name)))) as image:
+            size = list(image.size)
+            if image.getexif().get(ExifTags.Base.Orientation) in (5, 6, 7, 8):  # 눕혀 찍은 그림 — 번역과 화면은 돌려서 읽는다
+                size.reverse()
+    except (UnidentifiedImageError, Image.DecompressionBombError):
+        raise BookUnreadable("원본 그림 파일이 깨져 이 쪽을 열 수 없습니다.") from None
+    return size
+
+
 def page_lines(book: dict, name: str) -> dict:
     """쪽 하나의 대사 목록 (그림 크기·자리·원문·번역·상태·글자 모양·탐지 점수). 대사집이 없으면 대사 없이 그림 크기만.
 
@@ -204,20 +221,14 @@ def page_lines(book: dict, name: str) -> dict:
     style = 고른 글씨체(빈 값 = 자동), style_auto = 자동일 때 그리는 글씨체, weight = 고른 굵기(빈 값 = 자동), weight_auto =
     대사로 쓸 때의 자동 굵기(모르면 빈 값), slant = 기울여 쓰기(true·false, null = 자동), angle = 정한 회전 각도(null = 자동),
     angle_auto = 지난번 식자가 돌려 그린 각도(아직 안 그렸으면 원문에서 잰 기울기 — 책 단위 판정 기록, 없으면 대사집의 값),
-    score = 글자 탐지 점수(없으면 null).
+    score = 글자 탐지 점수(없으면 null), added = 사용자가 직접 넣은 글인가.
     쪽에는 고를 수 있는 글씨체 칸(styles)·칸마다 쓰는 글꼴 파일(style_fonts)·고를 수 있는 글꼴 파일(fonts)·크기 범위(size_range)·
     회전 각도 범위(angle_range)를 함께 준다.
     """
     path = _json_path(book["output_dir"])
     pages = _load_pages(path) if os.path.exists(path) else []
     page = next((p for p in pages if p.source_page == name), None)
-    try:
-        with Image.open(io.BytesIO(read_page(os.path.join(book["input_dir"], name)))) as image:
-            size = list(image.size)
-            if image.getexif().get(ExifTags.Base.Orientation) in (5, 6, 7, 8):  # 눕혀 찍은 그림 — 번역과 화면은 돌려서 읽는다
-                size.reverse()
-    except (UnidentifiedImageError, Image.DecompressionBombError):
-        raise BookUnreadable("원본 그림 파일이 깨져 이 쪽을 열 수 없습니다.") from None
+    size = _page_size(book, name)
     lines = []
     if page is not None:
         reference = dialogue_size(page.speech_bubbles)
@@ -249,6 +260,7 @@ def page_lines(book: dict, name: str) -> dict:
                 "offset": element.offset_choice,
                 "angle_auto": next((v for v in (angle_drawn, tilt) if v is not None), element.angle),
                 "score": element.detection_score,
+                "added": element.user_added,
             })
     return {"page": name, "size": size, "version": version(book["output_dir"]),
             "has_page": page is not None, "lines": lines,
@@ -257,6 +269,30 @@ def page_lines(book: dict, name: str) -> dict:
             "style_fonts": {k: os.path.basename(config.FONT_MAP.get(k, config.DEFAULT_FONT_PATH)) for k in STYLE_LABELS},
             "font_labels": font_labels(),
             "size_range": [config.MIN_FONT_SIZE, config.MAX_FONT_SIZE], "angle_range": list(ANGLE_CHOICE_RANGE)}
+
+
+def _added_line(box, text: str, size) -> TextElement:
+    """사용자가 자리(box)와 번역을 직접 넣은 글 — 자리가 올바르지 않으면 ValueError. 원문에서 잰 크기가 없으므로 번역이 그 자리를
+    채우는 크기를 원문 크기로 삼는다. size는 쪽 그림의 크기."""
+    if not isinstance(box, (list, tuple)) or len(box) != 4 or any(
+            isinstance(v, bool) or not isinstance(v, (int, float)) for v in box):
+        raise ValueError("대사를 넣을 자리가 올바르지 않습니다.")
+    left, top, right, bottom = (int(round(min(max(v, 0), edge))) for v, edge in zip(box, (*size, *size)))
+    width, height = right - left, bottom - top
+    if min(width, height) < ADDED_BOX_MIN:
+        raise ValueError("대사를 넣을 자리가 너무 작습니다. 원문을 모두 감싸게 다시 그려 주세요.")
+    letters = max(1, sum(not ch.isspace() for ch in text))
+    fitting = min((width * height / (letters * _ADDED_LINE_PITCH)) ** .5, width, height)
+    return TextElement(text_box=[left, top, right, bottom], original_text="",
+                       font_size=int(round(min(max(fitting, config.MIN_FONT_SIZE), config.MAX_FONT_SIZE))),
+                       font_style="standard", angle=0, user_added=True)
+
+
+def _drop_added(page, element):
+    """직접 넣은 글을 대사집에서 뺀다 — 겹친 글이라 따로 둔 항목(set_aside)의 순서도 함께 당긴다."""
+    at = next(index for index, item in page.numbered("freeform_texts") if item is element)
+    page.freeform_texts = [item for item in page.freeform_texts if item is not element]
+    page.set_aside = [(name, index - (name == "freeform_texts" and index > at), item) for name, index, item in page.set_aside]
 
 
 def _apply_look_edit(element, edit: dict, auto: str) -> bool:
@@ -319,31 +355,38 @@ def _apply_look_edit(element, edit: dict, auto: str) -> bool:
     return changed
 
 
-def _save_edited(book: dict, pages, names):
-    """고친 대사집을 저장한다 — names는 대사가 바뀐 쪽. 다시 그려야 한다는 기록을 먼저 남겨, 도중에 꺼져도 고친 대사가 그림에
-    들어가지 않은 채 잊히지 않게 한다."""
-    edited_pages.mark(book["output_dir"], names)
+def _save_edited(book: dict, pages, touched):
+    """고친 대사집을 저장한다 — touched는 대사가 바뀐 쪽. 다시 그려야 한다는 기록을 먼저 남겨, 도중에 꺼져도 고친 대사가 그림에
+    들어가지 않은 채 잊히지 않게 한다. 번역하지 못한 대사가 남은 쪽은 아직 그리지 않으므로 적지 않는다."""
+    edited_pages.mark(book["output_dir"], [page.source_page for page in touched if page.is_translated])
     save_page_data_json(pages, _json_path(book["output_dir"]))
 
 
 @edited_pages.editing()
 def request_redraw(book: dict, name: str):
-    """저장된 대사 그대로 이 쪽을 다시 그려야 한다고 적는다 (이미 적혀 있으면 그대로). 대사집에 없는 쪽이면 KeyError."""
+    """저장된 대사 그대로 이 쪽을 다시 그려야 한다고 적는다 (이미 적혀 있으면 그대로). 대사집에 없는 쪽이면 KeyError,
+    번역하지 못한 대사가 남은 쪽이면 ValueError."""
     if name in edited_pages.read(book["output_dir"]):
         return
     path = _json_path(book["output_dir"])
-    if not os.path.exists(path) or all(page.source_page != name for page in _load_pages(path)):
+    page = next((p for p in _load_pages(path) if p.source_page == name), None) if os.path.exists(path) else None
+    if page is None:
         raise KeyError("이 쪽은 아직 번역하지 않았습니다.")
+    if not page.is_translated:
+        raise ValueError("번역하지 못한 대사가 남아 있어 이 쪽을 아직 쓸 수 없습니다. 남은 대사의 번역을 입력하거나 원문으로 두세요.")
     edited_pages.mark(book["output_dir"], [name])
 
 
 @edited_pages.editing()
-def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], expected_version: str) -> int:
-    """고친 번역·글자 모양을 저장하고 바꾼 대사 수를 돌려준다. 불러온 뒤 대사집이 바뀌었으면 Conflict, 글자 모양 값이
-    올바르지 않으면 ValueError. 바꾼 대사가 있으면 그 쪽은 다시 그려야 하는 쪽이 된다.
+def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], expected_version: str) -> Tuple[int, int]:
+    """고친 번역·글자 모양을 저장하고 (바꾼 대사 수, 이 쪽에 남은 번역하지 못한 대사 수)를 돌려준다. 불러온 뒤 대사집이
+    바뀌었으면 Conflict, 글자 모양 값이 올바르지 않으면 ValueError. 바꾼 대사가 있으면 그 쪽은 다시 그려야 하는 쪽이 된다 —
+    번역하지 못한 대사가 남은 쪽은 다 채운 뒤에.
 
     edits = {대사 번호: 번역 글} 또는 {대사 번호: {"translation"?: 글, "font"?: 파일 이름|빈 값, "size"?: px|null,
-    "style"?: 글씨체|빈 값, "weight"?: 굵기|빈 값, "offset"?: [가로, 세로]|null, "slant"?: true|false|null, "angle"?: °|null}}."""
+    "style"?: 글씨체|빈 값, "weight"?: 굵기|빈 값, "offset"?: [가로, 세로]|null, "slant"?: true|false|null, "angle"?: °|null}}.
+    번호가 ADDED_PREFIX로 시작하면 글 찾기가 놓친 글을 새로 넣는다 — "box"(쪽 화소의 [왼쪽, 위, 오른쪽, 아래])와 "translation"이
+    있어야 한다. 직접 넣은 글의 번역을 비우면 그 글을 뺀다."""
     path = _json_path(book["output_dir"])
     if not os.path.exists(path):
         raise KeyError("이 책의 번역 내용을 찾을 수 없습니다")
@@ -355,6 +398,18 @@ def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], e
         raise KeyError("번역 내용에 없는 쪽입니다")
     elements = {key: element for key, _, _, element in _places(page)}
     looks = _known_looks(book, pages, page)
+    added = {key: edit for key, edit in edits.items() if key.startswith(ADDED_PREFIX)}
+    if added:
+        if len(added) > ADDED_MAX:
+            raise ValueError(f"대사는 한 번에 {ADDED_MAX}개까지 넣을 수 있습니다.")
+        size = _page_size(book, name)
+        for key, edit in added.items():
+            text = str(edit.get("translation") or "").strip() if isinstance(edit, dict) else ""
+            if not text:
+                raise ValueError("넣을 대사의 번역을 입력하세요.")
+            elements[key] = _added_line(edit.get("box"), text, size)
+            looks[key] = ("standard", "", None, None)
+            page.freeform_texts.append(elements[key])
     changed = 0
     for key, edit in edits.items():
         element = elements.get(key)
@@ -367,8 +422,11 @@ def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], e
             text = "\n".join(line.strip() for line in str(edit["translation"] or "").splitlines()).strip()
             current = (element.translated_text or "").strip() \
                 if element.translation_status == TranslationStatus.TRANSLATED else ""
-            if text != current:
-                if element.auto_text is not None and text == element.auto_text.strip():
+            # 번역을 받지 못한 글은 빈 번역으로 저장하면 원문으로 두기로 정한 것이다
+            if text != current or (element.needs_translation and not text):
+                if element.user_added:
+                    pass  # 직접 넣은 글에는 되돌릴 자동 번역문이 없다
+                elif element.auto_text is not None and text == element.auto_text.strip():
                     element.auto_text = None  # 자동 번역문으로 되돌렸다
                 elif element.auto_text is None:
                     element.auto_text = current  # 번역이 없던 글은 빈 글 — 비우면 처음으로 돌아간다
@@ -376,10 +434,12 @@ def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], e
                 element.breaks_choice = True if "\n" in text else None  # 줄을 나눠 적었으면 그 줄 그대로 식자한다
                 element.translation_status = TranslationStatus.TRANSLATED if text else TranslationStatus.EXCLUDED
                 touched = True
+                if element.user_added and not text:
+                    _drop_added(page, element)
         changed += touched
     if changed:
-        _save_edited(book, pages, [name])
-    return changed
+        _save_edited(book, pages, [page])
+    return changed, sum(element.needs_translation for element in page.text_elements())
 
 
 # ── 사전 ──
@@ -438,9 +498,9 @@ def add_dictionary_entry(source: str, target: str, book: Optional[dict] = None, 
             changed = {id(element) for element in rename(pages, source, old, target)}
             touched = [page for page in pages if any(id(element) in changed for element in page.text_elements())]
             if changed:
-                _save_edited(book, pages, [page.source_page for page in touched])
+                _save_edited(book, pages, touched)
         result["lines"] = len(changed)
-        result["pages"] = [page.source_page for page in _in_folder(book, touched)]
+        result["pages"] = [page.source_page for page in _in_folder(book, touched) if page.is_translated]
     with _DICTIONARY_LOCK:
         terms = _dictionary_to_edit()
         terms[source] = target

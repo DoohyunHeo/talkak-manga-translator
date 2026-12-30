@@ -2387,6 +2387,27 @@ def _glyph_masks(text_mask_model, image_rgb, boxes):
     return text_mask_model([image_rgb[y1:y2, x1:x2] for x1, y1, x2, y2 in boxes])
 
 
+# 사용자가 직접 그린 자리는 글자에 바짝 붙어 있어, 그 안만 보면 가장자리에 걸린 글자를 놓친다. 둘레를 짧은 변의 이 배만큼 넓혀 한 번 더 본다
+_ADDED_VIEW_MARGIN = 0.25
+
+
+def _with_wider_view(text_mask_model, image_rgb, entries, glyphs):
+    """직접 넣은 글의 글자 모양에 둘레까지 넓혀 본 모양을 더한다. 다른 글은 그대로 둔다."""
+    added = [index for index, (element, _) in enumerate(entries) if element.user_added and glyphs[index] is not None]
+    if not added:
+        return glyphs
+    glyphs = list(glyphs)
+    views = []
+    for index in added:
+        x1, y1, x2, y2 = entries[index][1]
+        margin = round(_ADDED_VIEW_MARGIN * min(x2 - x1, y2 - y1))
+        views.append([int(v) for v in _clip_coords_to_image(image_rgb, [x1 - margin, y1 - margin, x2 + margin, y2 + margin])])
+    for index, (left, top, _, _), wide in zip(added, views, _glyph_masks(text_mask_model, image_rgb, views)):
+        x1, y1, x2, y2 = entries[index][1]
+        glyphs[index] = glyphs[index] | wide[y1 - top:y2 - top, x1 - left:x2 - left]
+    return glyphs
+
+
 def _restore_plate(source, result, active, glyph, text):
     """판의 외곽과 면이 확실할 때 모델이 바꾼 안쪽만 판 색으로 메운다."""
     gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY)
@@ -2730,6 +2751,10 @@ def _glyphs_without_art(image_rgb, entries, glyphs, painted=False):
     kept, arts = [], []
     for (element, box), glyph in zip(entries, glyphs):
         art = None
+        if element.user_added:  # 지울 자리를 사용자가 정했다 — 그림으로 보고 남기지 않는다
+            kept.append(glyph)
+            arts.append(None)
+            continue
         if (element.look or {}).get("polarity") != "light" and glyph is not None and glyph.mean() >= _MIN_GLYPH_RATIO:
             art = art_beside_text(gray, box, glyph, _source_size(element), element.original_text, painted)
         if art is not None and np.count_nonzero(art[0] & glyph) >= ART_MIN_INK:
@@ -4224,6 +4249,7 @@ def _page_erase_plan(page_data: PageData, text_mask_model, bubble_pad: int, free
 
     # 글자 모양 마스크(넓히기 전) — 말풍선 밖 글자 지우기와 원문 글자 모양 실측에 함께 쓴다
     freeform_glyphs = _glyph_masks(text_mask_model, page_data.image_rgb, freeform_boxes)
+    freeform_glyphs = _with_wider_view(text_mask_model, page_data.image_rgb, freeform_entries, freeform_glyphs)
     held = _weak_freeform_holds(page_data, freeform_entries, freeform_glyphs, text_mask_model is not None)
     if held:
         page_data.erase_guard_holds = tuple(held.values())

@@ -91,6 +91,9 @@ _CONFIRM_SCHEMA = {
 }
 
 _AUTH_HINTS = ("authentication required", "sign in", "log in", "login")
+# 다시 로그인해야만 풀리는 거절 — 로그인을 갱신하다 연결이 끊긴 것처럼 잠깐의 오류와 가른다
+_LOGIN_GONE = re.compile(r"\b401\b|expired|revoked|not logged in|(sign|log) in again|authentication required|authentication_error"
+                         r"|invalid api key", re.I)
 _MODEL_LEVEL_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$", re.I)
 
 # 번역 CLI 이름 (로그·안내 문구)과 그 CLI로 쓰는 AI 서비스 이름
@@ -100,6 +103,14 @@ BACKEND_SERVICES = {"claude": "Claude", "codex": "ChatGPT", "antigravity": "Gemi
 _LOGIN_HELP = {backend: f"{service} 로그인이 필요합니다. 설정의 ‘번역’에서 로그인하세요."
                for backend, service in BACKEND_SERVICES.items()}
 _UNCHECKED = "로그인 상태를 확인하지 못했습니다. 인터넷 연결을 확인하고 다시 시도하세요."
+
+
+class TranslationRefused(RuntimeError):
+    """번역 AI가 오류로 답했다 — reason은 그 오류 문장."""
+
+    def __init__(self, status, reason: str):
+        super().__init__(f"번역 요청 실패 ({status}): {reason}")
+        self.reason = reason
 
 
 class TranslationUnavailable(RuntimeError):
@@ -203,11 +214,28 @@ def _run_quick(cmd: List[str], timeout_sec: int, env: Optional[dict] = None) -> 
 
 _LOGIN_CHECKS = {"antigravity": ["models"], "claude": ["auth", "status", "--json"], "codex": ["login", "status"]}
 _login_states: Dict[Tuple[str, str], Optional[bool]] = {}  # (이름, 실행 파일) → 마지막으로 확인한 로그인 여부
+# 번역 요청에서 로그인을 거절당한 AI — 상태 명령은 저장된 로그인이 있는지만 보아 만료된 로그인도 로그인됐다고 답한다
+_refused_logins = set()
+
+
+def _login_refused(backend: str, message: str) -> TranslationUnavailable:
+    if _LOGIN_GONE.search(message):
+        _refused_logins.add(backend)
+    return TranslationUnavailable(_LOGIN_HELP[backend])
+
+
+def login_was_refused(backend: str) -> bool:
+    return backend in _refused_logins
+
+
+def forget_refusal(backend: str):
+    """다시 로그인했거나 다시 확인해 달라고 했다 — 상태 명령의 답을 다시 믿는다."""
+    _refused_logins.discard(backend)
 
 
 def login_state(backend: str, executable: str) -> Optional[bool]:
     """마지막으로 확인한 로그인 여부 — 아직 확인하지 않았거나 확인하지 못했으면 None."""
-    return _login_states.get((backend, executable))
+    return False if backend in _refused_logins else _login_states.get((backend, executable))
 
 
 def check_login(backend: str, executable: Optional[str] = None, timeout_sec: int = 60) -> Tuple[Optional[bool], str]:
@@ -236,6 +264,8 @@ def _check_login(backend: str, executable: str, timeout_sec: int) -> Tuple[Optio
     if ok and backend == "claude":
         # 상태 JSON에는 계정 정보가 들어 있어 로그인 여부만 본다
         ok = bool((_parse_json_text(out.strip()) or {}).get("loggedIn"))
+    if ok and backend in _refused_logins:
+        return False, _LOGIN_HELP[backend]
     if ok:
         return True, "로그인되어 있습니다."
     if backend == "antigravity" and not any(hint in err.lower() for hint in _AUTH_HINTS):
@@ -385,10 +415,10 @@ class AntigravitySession:
             message = ((result or {}).get("error") or _agy_error(stderr_text)
                        or "\n".join(stderr_lines)[-500:] or f"exit {proc.returncode}")
             if any(hint in str(message).lower() for hint in _AUTH_HINTS):
-                raise TranslationUnavailable(_LOGIN_HELP["antigravity"])
+                raise _login_refused("antigravity", str(message))
             if limit_sec and time.time() - started >= limit - 1:
                 raise TranslationTimeout(f"번역 응답이 {limit}초 안에 오지 않았습니다")
-            raise RuntimeError(f"번역 요청 실패 ({status or proc.returncode}): {message}")
+            raise TranslationRefused(status or proc.returncode, str(message))
 
         usage = result.get("usage") or {}
         logger.info("번역 응답 %.1f초 (%s), 입력 토큰 %s / 출력 토큰 %s", time.time() - started, self.key or "대화",
@@ -507,8 +537,8 @@ class _SingleShotSession:
 
     def _failure(self, message: str, auth_hints: Sequence[str], status) -> Exception:
         if any(hint in message.lower() for hint in auth_hints):
-            return TranslationUnavailable(_LOGIN_HELP[self.backend])
-        return RuntimeError(f"번역 요청 실패 ({status}): {message[-500:]}")
+            return _login_refused(self.backend, message)
+        return TranslationRefused(status, message[-500:])
 
     def _log_usage(self, started: float, input_tokens, output_tokens):
         logger.info("번역 응답 %.1f초 (%s), 입력 토큰 %s / 출력 토큰 %s", time.time() - started, self.key or "대화",

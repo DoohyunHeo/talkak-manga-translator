@@ -2,7 +2,7 @@ import { useRef, useState } from 'react'
 import { api, post, type QueueItem, type QueueMode, type Work } from './api'
 import { useApp } from './App'
 import { ConfirmDialog } from './ConfirmDialog'
-import { AlertIcon, ChevronDown, ChevronUp } from './icons'
+import { AlertIcon, ChevronDown, ChevronUp, ToTopIcon } from './icons'
 
 /** 대기열과 알림에서 할 일을 부르는 말. */
 export const MODE_TEXT: Record<QueueMode, string> = {
@@ -37,11 +37,10 @@ export function QueuePanel() {
       requestAnimationFrame(() => document.activeElement === document.body && root.current?.focus())
     }
   }
-  const move = (index: number, by: number) => {
-    const next = index + by
-    if (next < 0 || next >= queue.length) return
+  const move = (index: number, to: number) => {
+    if (to < 0 || to >= queue.length || to === index) return
     const order = queue.map((item) => item.book_id)
-    ;[order[index], order[next]] = [order[next], order[index]]
+    order.splice(to, 0, ...order.splice(index, 1))
     change(() => post<Work>('/api/queue/order', { book_ids: order }))
   }
   const drop = (item: QueueItem) => change(() => api<Work>(`/api/queue/${item.book_id}`, { method: 'DELETE' }))
@@ -87,10 +86,13 @@ export function QueuePanel() {
                 <a href={`#/book/${item.book_id}`}>{item.title}</a>
                 <span className="what">{MODE_TEXT[item.mode]}</span>
                 <span className="queue-actions">
-                  <button className="btn small icon ghost" aria-label={`‘${item.title}’ 앞 순서로`} onClick={() => move(index, -1)} aria-disabled={index === 0}>
+                  <button className="btn small icon ghost" aria-label={`‘${item.title}’ 맨 앞으로`} title="맨 앞으로" onClick={() => move(index, 0)} aria-disabled={index === 0}>
+                    <ToTopIcon />
+                  </button>
+                  <button className="btn small icon ghost" aria-label={`‘${item.title}’ 앞 순서로`} onClick={() => move(index, index - 1)} aria-disabled={index === 0}>
                     <ChevronUp />
                   </button>
-                  <button className="btn small icon ghost" aria-label={`‘${item.title}’ 뒤 순서로`} onClick={() => move(index, 1)} aria-disabled={index === queue.length - 1}>
+                  <button className="btn small icon ghost" aria-label={`‘${item.title}’ 뒤 순서로`} onClick={() => move(index, index + 1)} aria-disabled={index === queue.length - 1}>
                     <ChevronDown />
                   </button>
                   <button className="btn small ghost" aria-label={`‘${item.title}’ 대기열에서 빼기`} onClick={() => drop(item)}>

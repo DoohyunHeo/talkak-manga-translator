@@ -12,7 +12,7 @@ from src.checkpoint import CheckpointManager
 from src.font_relative import apply_book_styles, harmonize_typeset_freeforms, prepare_book_styles
 from src.pass1_stage import Pass1Stage
 from src.pass2_stage import Pass2Stage
-from src.progress import EventLevel, ProgressCallback, ProgressEvent, PipelinePhase, StageClock, noop_callback
+from src.progress import EventLevel, GpuMemoryShort, ProgressCallback, ProgressEvent, PipelinePhase, StageClock, noop_callback
 from src.text_filters import dialogue_size, split_logo_parts
 from src.utils import list_page_images
 
@@ -32,6 +32,13 @@ class RunMode(StrEnum):
 _STYLE_FIELDS = ("font_size", "font_char_ratio", "font_style", "font_style_raw", "font_style_scores", "font_style_reason")
 
 
+def _mostly_inside(box, outer) -> bool:
+    """box의 절반 넘게 outer 안에 있는가."""
+    width = min(box[2], outer[2]) - max(box[0], outer[0])
+    height = min(box[3], outer[3]) - max(box[1], outer[1])
+    return min(width, height) > 0 and width * height * 2 > (box[2] - box[0]) * (box[3] - box[1])
+
+
 def _typeset_view_keeping_logos(page):
     """번역된 대사만 남긴 사본 — 일부만 번역된 도안 로고 조각은 빼서 로고 전체를 원문으로 둔다."""
     view = page.typeset_view()
@@ -41,7 +48,10 @@ def _typeset_view_keeping_logos(page):
         logger.info("로고 조각 %d개를 식자에서 제외합니다.", len(logo_parts))
     # 원문으로 둘 글자 자리 — 지우기가 번역된 글자 곁 조각을 더 지울 때 이 자리는 건드리지 않는다 (대사집에는 안 씀)
     kept = {id(t) for t in view.freeform_texts} | {id(b.text_element) for b in view.speech_bubbles}
-    view.untouched_boxes = [e.text_box for e in page.text_elements() if id(e) not in kept]
+    # 사용자가 그 위에 직접 넣은 글이 있으면 그 글의 자리로 보고 함께 지운다
+    added = [t.text_box for t in view.freeform_texts if t.user_added]
+    view.untouched_boxes = [e.text_box for e in page.text_elements()
+                            if id(e) not in kept and not any(_mostly_inside(e.text_box, box) for box in added)]
     return view
 
 
@@ -84,6 +94,7 @@ class MangaTranslationPipeline:
         self._early_book = None
         self._early_styles = None
         self._style_fingerprints = None
+        self._new_run = None  # 처음부터 다시 번역하는 책의 기록 — 번역을 하나도 받지 못하고 끝나면 전으로 되돌린다
 
     def _stop_requested(self) -> bool:
         return bool(self.should_stop and self.should_stop())
@@ -116,10 +127,12 @@ class MangaTranslationPipeline:
             except BaseException:
                 self.pass1_stage.abort_review()
                 raise
-        except torch.OutOfMemoryError:
+        except torch.OutOfMemoryError as error:
             model_loader.free_unused_memory()
-            raise
+            raise GpuMemoryShort("그래픽카드 메모리가 부족해 멈췄습니다. 그래픽카드를 쓰는 다른 프로그램을 닫거나, 설정의 ‘컴퓨터’에서 "
+                                 "배치 크기를 낮춘 뒤 다시 시도하세요.") from error
         finally:
+            self._keep_last_translation()
             # 다음 책이나 새 실행에 이전 판정·원고를 남기지 않는다.
             self._early_styles = None
             self._early_book = None
@@ -231,12 +244,27 @@ class MangaTranslationPipeline:
         complete = not untranslated_pages and not failed_pages and len(all_page_data) == len(image_paths)
         self._report_finish(ckpt, image_paths, only_pages, failed_pages, complete)
 
+    def _keep_last_translation(self):
+        """처음부터 다시 번역했는데 번역을 하나도 받지 못했으면 전의 번역본을 되살리고 알린다."""
+        ckpt, self._new_run = self._new_run, None
+        try:
+            kept = ckpt is not None and ckpt.undo_new_run()
+        except Exception:  # noqa: BLE001 — 되살리지 못해도 백업이 남아 있다. 원래 오류를 가리지 않는다
+            logger.error("전의 번역본을 되살리지 못했습니다. 번역은 백업 파일에 남아 있습니다.")
+            return
+        if kept:
+            self.callback(ProgressEvent(
+                PipelinePhase.LOADING_MODELS, 0, 0,
+                "새 번역을 하나도 받지 못해 전의 번역본을 그대로 두었습니다. 다시 번역하려면 ‘처음부터 다시 번역’을 다시 누르세요.",
+                level=EventLevel.WARNING, extras={"new_run_undone": True}))
+
     def _open_checkpoint(self, image_paths, mode):
         """출력 폴더의 체크포인트를 열고 입력 그림 지문을 맞춘다 — 내용이 바뀐 입력은 알린다(새로 번역이면 알리지 않는다)."""
         ckpt = CheckpointManager(self.output_dir, config.INPUT_DIR)
         ckpt.load_or_create(len(image_paths), restart=mode == RunMode.FRESH)
         if mode == RunMode.FRESH:  # 지문을 맞추기 전에 비운다 — 바뀐 쪽이 있으면 읽을 수 없는 대사집을 읽다가 멈춘다
             logger.info("새로 번역: 기존 대사집은 백업하고 처음부터 시작합니다.")
+            self._new_run = ckpt
             ckpt.reset_for_new_run()
         changed, absent = ckpt.sync_input_fingerprints(image_paths)
         if absent:
@@ -249,8 +277,8 @@ class MangaTranslationPipeline:
         if changed and mode != RunMode.FRESH:
             self.callback(ProgressEvent(
                 PipelinePhase.LOADING_MODELS, 0, 0,
-                f"내용이 바뀐 입력 {len(changed)}페이지는 이전 결과를 쓰지 않고 새로 처리합니다 "
-                f"(이전 대사집은 백업해 두었습니다)",
+                f"원본 그림이 바뀐 {len(changed)}쪽은 전의 번역을 쓰지 않고 새로 번역합니다. "
+                "전의 번역문은 번역본 폴더에 백업했습니다.",
                 level=EventLevel.WARNING, extras={"changed_pages": changed},
             ))
         return ckpt
@@ -273,8 +301,8 @@ class MangaTranslationPipeline:
                 ckpt.reset_pass2()
         all_page_data = self.pass1_stage.sort_page_data_by_input_order(ckpt.load_pass1_data(), image_paths)
         if not all_page_data:
-            message = (f"저장된 번역이 없어 {'줄바꿈을 다듬을' if rebreak else '식자만 다시 할'} 수 없습니다 — "
-                       "‘번역 시작’이나 ‘이어서 번역’으로 먼저 번역하세요")
+            message = (f"저장된 번역이 없어 {'줄바꿈을 다듬을' if rebreak else '글자만 다시 쓸'} 수 없습니다. "
+                       "‘번역 시작’이나 ‘이어서 번역’으로 먼저 번역하세요.")
             logger.warning(message)
             self.callback(ProgressEvent(PipelinePhase.COMPLETE, 0, 0, message, level=EventLevel.ERROR))
             return None
@@ -290,7 +318,7 @@ class MangaTranslationPipeline:
         if missing:
             self.callback(ProgressEvent(
                 PipelinePhase.TRANSLATION, 0, len(image_paths),
-                f"번역이 저장되지 않은 {missing}페이지는 건너뜁니다 — ‘이어서 번역’으로 번역할 수 있습니다",
+                f"아직 번역하지 않은 {missing}쪽은 건너뜁니다. ‘이어서 번역’으로 번역할 수 있습니다.",
                 level=EventLevel.WARNING,
             ))
         return all_page_data, book_pages
@@ -334,7 +362,7 @@ class MangaTranslationPipeline:
         logger.warning("번역이 끝나지 않은 %d쪽을 식자에서 제외합니다.", len(names))
         self.callback(ProgressEvent(
             PipelinePhase.TRANSLATION, 0, len(all_page_data),
-            f"번역 실패 {len(names)}페이지는 식자하지 않고 남겨 둡니다 — 다시 실행하면 남은 대사만 다시 요청합니다",
+            f"번역하지 못한 대사가 있는 {len(names)}쪽은 아직 완성하지 않았습니다. ‘이어서 번역’을 누르면 남은 대사만 다시 요청합니다.",
             level=EventLevel.WARNING,
             extras={"untranslated_pages": names},
         ))
@@ -363,7 +391,7 @@ class MangaTranslationPipeline:
         else:
             self.callback(ProgressEvent(
                 PipelinePhase.COMPLETE, 1, 1,
-                "끝나지 않은 페이지가 있습니다 — ‘이어서 번역’을 누르면 남은 것만 처리합니다",
+                "아직 완성하지 못한 쪽이 있습니다. ‘이어서 번역’을 누르면 남은 쪽만 마저 합니다.",
                 level=EventLevel.WARNING,
             ))
             logger.info("일부 페이지 미완료로 종료 (다음 실행에서 이어서 처리).")
@@ -469,7 +497,7 @@ class MangaTranslationPipeline:
         logger.info("사용자 요청으로 중단되었습니다 (체크포인트 유지).")
         self.callback(ProgressEvent(
             PipelinePhase.COMPLETE, 0, 1,
-            "중단됨 — 진행된 페이지까지 저장되었고, 다시 실행하면 이어서 진행합니다",
+            "멈췄습니다. 끝낸 쪽까지 저장했고, ‘이어서 번역’을 누르면 이어서 합니다.",
             level=EventLevel.WARNING,
         ))
 
