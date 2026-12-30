@@ -83,6 +83,62 @@ def container(input_dir: str) -> str:
     return os.path.dirname(inside[0] if inside else input_dir)
 
 
+_NUMBER = r"\d+(?:[.\-~]\d+)*"
+_NO_LETTER = r"(?![^\W\d_])"
+# 권·화 번호임이 분명한 부분 — '1권', '제3화', '第01巻', 'Vol.3', 'c012'
+_VOLUME = re.compile(
+    rf"(?:第|(?<![^\W\d_])제)?\s*{_NUMBER}\s*(?:권|화|장|편|부|회|호|집|巻|卷|話|章|編|部|回|号|集|冊){_NO_LETTER}"
+    rf"|(?<![A-Za-z])(?:(?:volume|vol|chapter|chap|ch|episode|ep|part|book|season|시즌)[\W_]*|[vcse]){_NUMBER}{_NO_LETTER}", re.IGNORECASE)
+_LAST_NUMBER = re.compile(rf"(?:^|(?<=[\W_])){_NUMBER}(?=[\W_]*$)")  # 단위 없이 이름 끝에 띄어 적은 번호 — '작품 03'
+_FINISHED = re.compile(r"(?:완결?|完結?)[\W_]*$")
+_TAG = re.compile(r"\([^()]*\)|\[[^\[\]]*\]|（[^（）]*）|【[^【】]*】")  # 작가 · 판본 등을 괄호로 묶은 것
+
+
+def _around_volume(name: str) -> Optional[Tuple[str, str, bool]]:
+    """이름을 (권·화 번호 앞의 글, 뒤의 글, 번호임이 분명한지)로 나눈다 — 번호가 없으면 None. 번호가 여럿이면 마지막 것. 괄호로 묶은
+    글만 있으면 빈 글로 본다."""
+    plain = _FINISHED.sub("", _TAG.sub(lambda tag: " " * len(tag[0]), name))
+    marked = list(_VOLUME.finditer(plain))
+    number = marked[-1] if marked else _LAST_NUMBER.search(plain)
+    if number is None:
+        return None
+    before = name[:number.start()].strip(" -_.,") if re.search(r"[^\W_]", plain[:number.start()]) else ""
+    after = plain[number.end():].strip() if re.search(r"[^\W_]", plain[number.end():]) else ""
+    return before, after, bool(marked) or number[0].startswith("0")
+
+
+def work_of(input_dir: str) -> Tuple[Optional[Tuple[str, str]], str]:
+    """원고의 작품 — (같은 작품의 권끼리 같은 값, 원고가 놓인 폴더에서 얻은 작품 이름).
+
+    '작품 1권'은 번호 앞의 글이 작품이고, 번호뿐인 '1권'은 그것이 놓인 폴더가 작품이다. 작품 이름은 폴더에서 얻었을 때만 준다. 이름만
+    보고 작품을 알 수 없으면(번호가 없거나 번호로 시작하는 '1권 부제', 바탕 화면에 바로 둔 '1권') (None, 빈 글)."""
+    inside = split_archive(input_dir)
+    place = inside[0] if inside else input_dir
+    name, from_folder = _stem(place) if inside else os.path.basename(place), False
+    while True:
+        before, after, sure = _around_volume(name) or ("", name, False)
+        if before:
+            work = before
+        elif after or from_folder and not sure:
+            work = name if from_folder else ""
+        else:  # 번호뿐인 이름
+            place = os.path.dirname(place)
+            name, from_folder = os.path.basename(place), True
+            if name and not _holds_anything(place):
+                continue
+            work = ""
+        if not work:
+            return None, ""
+        same = " ".join(re.sub(r"[\W_]+", " ", work).split()).casefold() or work
+        return (os.path.normcase(os.path.dirname(place)), same), (work if sure else name) if from_folder else ""
+
+
+def _holds_anything(folder: str) -> bool:
+    """작품과 상관없이 무엇이든 두는 곳인지 — 사용자 폴더와 그 바로 아래, 바탕 화면 · 다운로드 · 문서 폴더."""
+    home, key = os.path.normcase(os.path.expanduser("~")), os.path.normcase(folder)
+    return key == home or os.path.dirname(key) == home or key in map(os.path.normcase, windows.personal_folders())
+
+
 def follow(before: str, after: str, other: str) -> str:
     """원고가 before에서 after로 옮겨졌을 때 그 옆에 있던 다른 책의 원고 other가 있을 자리 — 옆에 있던 것이 아니면 빈 글.
     같은 폴더, 같은 압축 파일, 압축 파일들이 놓인 같은 폴더 순서로 본다."""

@@ -9,7 +9,7 @@ import { BookTile, finishedCount, groupFolders } from '../folders'
 import { go, replaceRoute, useDocumentTitle } from '../hooks'
 import { AlertIcon, ChevronLeft } from '../icons'
 import { MoreMenu } from '../MoreMenu'
-import { booksToDo, busyBooks, usePickBooks, useQueueBooks } from '../PickBooks'
+import { booksToDo, booksToRewrite, RewriteDialog, usePickBooks, useQueueBooks } from '../PickBooks'
 import { Prose } from '../Prose'
 import { QueuePanel } from '../QueuePanel'
 
@@ -55,12 +55,10 @@ export function FolderScreen({ id, query }: { id: string; query: string }) {
   }
 
   const running = job?.status === 'running'
-  const busyIds = busyBooks(work)
   const working = folder.books.some((book) => running && book.id === job.book_id)
   const todo = booksToDo(folder.books, work)
-  // 글자만 다시 쓸 수 있는 책 — 저장된 번역이 있어야 한다
   const translated = folder.books.filter((book) => book.translated_count > 0 && book.status !== 'missing')
-  const rewritable = translated.filter((book) => !busyIds.has(book.id))
+  const rewritable = booksToRewrite(folder.books, work)
   const finished = finishedCount(folder)
   const count = folder.books.length
 
@@ -210,13 +208,8 @@ export function FolderScreen({ id, query }: { id: string; query: string }) {
         />
       )}
       {open === 'retypeset' && (
-        <ConfirmDialog
-          title={`번역한 책 ${rewritable.length}권의 글자를 다시 쓸까요?`}
-          body={
-            '저장된 번역을 지금 글꼴 설정으로 그림에 다시 씁니다. 번역은 바뀌지 않고 번역 AI에 요청하지 않습니다. 책을 한 권씩 차례로 하며, 도중에 멈출 수 있습니다.' +
-            (running ? ` 지금 하는 ‘${job.title}’ 작업이 끝난 뒤에 시작합니다.` : '')
-          }
-          confirmLabel={running ? '대기열에 추가' : '글자만 다시 쓰기'}
+        <RewriteDialog
+          count={rewritable.length}
           onCancel={() => setOpen(null)}
           onConfirm={() => {
             setOpen(null)

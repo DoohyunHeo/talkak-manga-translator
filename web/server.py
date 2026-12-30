@@ -194,7 +194,7 @@ def system():
             "translation_found": active is not None,
             "translation_backend": active[0] if active else None,
             "translation_login": translation_cli.login_state(*active) if active else None,  # 아직 모르면 None
-            "gpu": gpu, "busy": jobs.is_running()}
+            "gpu": gpu, "busy": jobs.is_running(), "notices": _setting_notices()}
 
 
 @app.get("/api/ai")
@@ -283,11 +283,11 @@ def _allowed_efforts(backend: str, model: str) -> list:
 
 def _translation_backends(found: dict, wait: bool) -> list:
     """번역 CLI마다 설치 여부·위치와 고를 수 있는 모델·생각 깊이 (읽기 전용, 자동이 고르는 순서). wait가 False면 모델
-    목록을 아직 읽지 못한 CLI는 빈 목록에 ready를 False로 준다."""
+    목록을 아직 읽지 않은 CLI는 빈 목록에 ready를 False로 준다. failed는 목록을 읽지 못해 기본 모델만 있다는 뜻."""
     with ThreadPoolExecutor(max_workers=len(found)) as pool:  # 모델 목록 명령이 CLI마다 몇 초씩 걸린다
         options = dict(zip(found, pool.map(lambda b: translation_cli.backend_options(b, found[b], wait), found)))
     return [{"id": backend, "label": translation_cli.BACKEND_LABELS[backend], "found": path is not None, "path": path,
-             "ready": options[backend] is not None,
+             "ready": options[backend] is not None, "failed": bool((options[backend] or {}).get("failed")),
              "models": (options[backend] or {}).get("models", []),
              "efforts": [{"id": e, "label": EFFORT_LABELS.get(e, e)} for e in (options[backend] or {}).get("efforts", [])]}
             for backend, path in found.items()]
@@ -299,11 +299,48 @@ def _per_backend(value, what: str):
     return value.items()
 
 
+def _lost_font(c, style: str) -> str:
+    """그 칸에 골랐지만 지금은 없는 글꼴 파일의 이름 (없으면 빈 글)."""
+    return os.path.basename(c.LOST_FONTS.get(style, ""))
+
+
+def _setting_notices() -> list:
+    """고른 설정을 쓰지 못해 다른 값으로 대신하는 것 — message는 알릴 글, settings는 고칠 설정 화면의 영역(빈 글 = 모든 영역)."""
+    c = config.current()
+    notices = []
+    if c.STARTED_FROM_BROKEN_FILE:
+        notices.append({"settings": "", "message": "설정 파일이 깨져 있어 모든 설정을 기본값으로 시작했습니다. 번역 AI와 글꼴을 다시 "
+                        "확인하세요. 깨진 파일은 프로그램 폴더에 ‘config.json.날짜.corrupt’로 남겨 두었습니다."})
+    unused = {*c.PLAIN_STYLES, *(["shouting"] if c.BOLD_FROM_STANDARD else [])}
+    lost = [f"{label} ‘{_lost_font(c, style)}’" for style, label in editor.STYLE_LABELS.items()
+            if style in c.LOST_FONTS and style not in unused]
+    if lost:
+        notices.append({"settings": "fonts", "message": f"고른 글꼴 파일을 찾지 못해 다른 글꼴로 씁니다: {', '.join(lost)}. 파일을 "
+                        "글꼴 폴더에 다시 넣거나 다른 글꼴을 고르세요."})
+    return notices
+
+
+def _recheck_fonts():
+    """글꼴 파일이 그사이 없어졌거나 돌아왔으면 쓸 글꼴을 다시 정한다."""
+    with _settings_lock:
+        chosen = config.draft()
+        before = dict(chosen.FONT_MAP), dict(chosen.LOST_FONTS)
+        chosen.normalize_settings()
+        if (chosen.FONT_MAP, chosen.LOST_FONTS) != before:
+            try:
+                config.choose(chosen)
+            except OSError:
+                logger.warning("글꼴이 바뀐 것을 설정 파일에 저장하지 못했습니다.", exc_info=True)
+            else:
+                jobs.settings_chosen()
+
+
 def _settings():
     c = config.current()
     found = translation_cli.detect_backends()
     active = translation_cli.resolve_backend()
     return {
+        "notices": _setting_notices(),
         # 번역에 쓸 AI: 고른 값(auto·antigravity·claude·codex), 지금 쓰는 CLI, CLI마다 고른 모델·생각 깊이
         "translation_backend": c.TRANSLATION_BACKEND,
         "translation_choices": [{"id": k, "label": v} for k, v in TRANSLATION_CHOICE_LABELS.items()],
@@ -342,9 +379,9 @@ def _settings():
         "bold_from_standard": bool(c.BOLD_FROM_STANDARD),
         # horizontal_scale(읽기 전용)은 그 글씨체의 장평 — 미리보기가 따른다. can_turn_off(읽기 전용)는 따로 글꼴을 쓰지 않게
         # 끌 수 있는 칸인지, off는 지금 꺼 두었는지 — 끈 칸의 글은 평범한 대사처럼 굵기에 따라 대사 글꼴로 쓴다 (저장할 때는
-        # plain_styles에 {칸: 끌지})
+        # plain_styles에 {칸: 끌지}). lost(읽기 전용)는 골랐지만 파일이 없어 file로 대신하는 글꼴
         "fonts": [{"style": style, "label": label, "sample": sample,
-                   "file": os.path.basename(c.FONT_MAP.get(style, "")),
+                   "file": os.path.basename(c.FONT_MAP.get(style, "")), "lost": _lost_font(c, style),
                    "horizontal_scale": _horizontal_scale(style),
                    "can_turn_off": style in config.PLAIN_STYLE_CHOICES,
                    "off": style in c.PLAIN_STYLES} for style, label, sample in FONT_STYLES],
@@ -352,6 +389,7 @@ def _settings():
         # 가족 굵은 파일이 없어 합성 굵게로 그리는지, 굵은 파일에 합성 굵게를 더하는지(파일이 보통 글꼴보다 획이 1.25배
         # 굵지 않을 때 — font_strokes.needs_synthetic_bold), 굵은 대사의 장평
         "bold_font": {"choice": os.path.basename(c.BOLD_FONT_CHOICE) if c.BOLD_FONT_CHOICE else "",
+                      "lost": _lost_font(c, "shouting"),
                       "file": os.path.basename(c.BOLD_FONT.source) if c.BOLD_FONT else "",
                       "weight": c.BOLD_FONT.weight if c.BOLD_FONT else 0,
                       "synthetic": bool(c.BOLD_FONT.synthetic) if c.BOLD_FONT else True,
@@ -362,6 +400,7 @@ def _settings():
         # 그 배율이 굵은 대사 합성 굵기를 얼마만큼 따라가는지(share — 굵은 대사 두께 막대를 끄는 동안의 미리보기가 쓴다),
         # 중간 굵기 대사의 장평
         "middle_font": {"choice": os.path.basename(c.MIDDLE_FONT_CHOICE) if c.MIDDLE_FONT_CHOICE else "",
+                        "lost": _lost_font(c, "semibold"),
                         "file": os.path.basename(c.MIDDLE_FONT.source) if c.MIDDLE_FONT else "",
                         "weight": c.MIDDLE_FONT.weight if c.MIDDLE_FONT else 0,
                         "synthetic": bool(c.MIDDLE_FONT.synthetic) if c.MIDDLE_FONT else True,
@@ -393,12 +432,15 @@ def _settings():
 
 @app.get("/api/settings")
 def get_settings():
+    _recheck_fonts()
     return _settings()
 
 
 @app.get("/api/settings/translation-backends")
-def get_translation_backends():
-    """번역 CLI마다 고를 수 있는 모델·생각 깊이 — 목록을 다 읽을 때까지 기다린다 (몇 초)."""
+def get_translation_backends(again: bool = False):
+    """번역 CLI마다 고를 수 있는 모델·생각 깊이 — 목록을 다 읽을 때까지 기다린다 (몇 초). again이면 읽지 못한 목록을 다시 읽는다."""
+    if again:
+        translation_cli.forget_failed_options()
     return {"translation_backends": _translation_backends(translation_cli.detect_backends(), wait=True)}
 
 
@@ -491,6 +533,7 @@ def _apply_settings(c, body: dict):
             if style not in styles or filename not in files:
                 _error(400, f"글꼴 파일을 찾지 못했습니다: {filename}")
             c.FONT_MAP[style] = editor.font_path(filename)
+            c.note_lost_font(style)
     if "plain_styles" in body:  # {글씨체 칸: 따로 글꼴을 쓰지 않을지} — 적은 칸만 바꾼다
         chosen = set(c.PLAIN_STYLES)
         if not isinstance(body["plain_styles"], dict):
@@ -505,11 +548,13 @@ def _apply_settings(c, body: dict):
         if filename and filename not in set(editor.font_files()):
             _error(400, f"글꼴 파일을 찾지 못했습니다: {filename}")
         c.BOLD_FONT_CHOICE = editor.font_path(filename) if filename else ""
+        c.note_lost_font("shouting")
     if "middle_font" in body:  # 파일 이름, 빈 값 = 따로 글꼴을 쓰지 않고 평범한 대사 글꼴에서 굵기만 키우기
         filename = str(body["middle_font"] or "")
         if filename and filename not in set(editor.font_files()):
             _error(400, f"글꼴 파일을 찾지 못했습니다: {filename}")
         c.MIDDLE_FONT_CHOICE = editor.font_path(filename) if filename else ""
+        c.note_lost_font("semibold")
     if "bold_embolden" in body:  # 배율 0~최대, null = 자동
         value = body["bold_embolden"]
         if value is None:
@@ -749,6 +794,29 @@ def move_books(body: dict = Body(...)):
     return {"books": [library.summary(book) for book in moved], "failed": failed}
 
 
+@app.post("/api/books/remove")
+def remove_books(body: dict = Body(...)):
+    """책들(book_ids)의 번역본을 휴지통으로 보내 책장에서 뺀다. 원고는 그대로 둔다. 번역하는 중인 책은 빼지 않고 failed로 알린다."""
+    book_ids = _book_ids(body)
+    running, _ = jobs.active_book_ids()
+    removed, failed = [], []
+    with _arranging(book_id for book_id in book_ids if book_id != running):
+        indexed = library.books_by_id()
+        for book in [_book_or_404(book_id, indexed) for book_id in book_ids]:
+            if book["id"] == running:
+                failed.append({"title": book["title"], "message": "번역하는 중이라 빼지 않았습니다. 끝나거나 멈춘 뒤에 빼세요."})
+                continue
+            try:
+                library.remove_book(book)
+                removed.append(book["id"])
+            except (library.LibraryError, OSError) as error:
+                failed.append({"title": book["title"], "message": str(error) if isinstance(error, library.LibraryError)
+                               else "번역본을 휴지통으로 보내지 못했습니다."})
+    if removed:
+        jobs.forget(set(removed))
+    return {"removed": removed, "failed": failed}
+
+
 @app.get("/api/books/{book_id}")
 def book(book_id: str):
     state = library.book_state(_book_or_404(book_id))
@@ -762,7 +830,7 @@ def remove_book(book_id: str):
     """번역본을 휴지통으로 보내 책장에서 뺀다. 원고는 그대로 둔다."""
     with _arranging([book_id]):
         library.remove_book(_book_or_404(book_id))
-    jobs.dequeue({book_id})
+    jobs.forget({book_id})
     return {"ok": True}
 
 
@@ -842,7 +910,7 @@ def remove_folder(folder_id: str):
     ids = {book["id"] for book in library.folder_books(folder_id)}
     with _arranging(ids):
         library.remove_folder(folder)
-    jobs.dequeue(ids)
+    jobs.forget(ids)
     return {"ok": True}
 
 

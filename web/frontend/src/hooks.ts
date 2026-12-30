@@ -8,9 +8,10 @@ const renderTitle = () => {
   document.title = `${titleProgress}${titleBase ? `${titleBase} — ` : ''}TALKAK`
 }
 
-/** 창 제목을 지금 화면에 맞추고, 화면이 닫히면 앞 제목으로 돌려놓는다 (쪽 보기를 닫으면 책 제목으로). */
-export function useDocumentTitle(title: string) {
+/** 창 제목을 지금 화면에 맞추고, 화면이 닫히면 앞 제목으로 돌려놓는다. null이면 정하지 않는다 — 위에 뜬 화면이 제목을 정하는 동안. */
+export function useDocumentTitle(title: string | null) {
   useEffect(() => {
+    if (title === null) return
     const previous = titleBase
     titleBase = title
     renderTitle()

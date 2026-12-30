@@ -1,3 +1,4 @@
+from copy import copy
 from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
 from itertools import count
@@ -119,6 +120,13 @@ class TextElement:
     piece_scale: Optional[float] = None
     # 글 찾기가 놓쳐 번역 고치기에서 사용자가 자리와 번역을 직접 넣은 글 — 읽은 원문이 없다 (original_text는 빈 글)
     user_added: bool = False
+    # 번역 고치기에서 번역 없이 글자만 지우기로 한 글이면 그 전의 번역(없었으면 빈 글), 아니면 None — translation_status는 EXCLUDED라
+    # 번역도 식자도 하지 않고, 지우기만 한다
+    erased_text: Optional[str] = None
+
+    @property
+    def erase_only(self) -> bool:
+        return self.erased_text is not None
 
     @property
     def needs_translation(self) -> bool:
@@ -210,6 +218,8 @@ class PageData:
     untouched_boxes: List[List[float]] = field(default_factory=list, init=False, compare=False, repr=False)
     # 지우기 때만 확인한 원키와 원축의 반열림 상자. 대사집에는 쓰지 않는다.
     erase_guard_holds: tuple = field(default=(), init=False, compare=False, repr=False)
+    # 식자용 사본만: 식자하지 않고 지우기만 할 (말풍선들, 말풍선 밖 글들, {대사 객체 id: 번호}) (typeset_view)
+    erase_only: tuple = field(default=((), (), ()), init=False, compare=False, repr=False)
     # 식자 작업 사본만: {사본 대사 객체 id: 받은 쪽 자료의 대사} (working_copy)
     copied_from: Dict[int, TextElement] = field(default_factory=dict, init=False, compare=False, repr=False)
 
@@ -236,7 +246,7 @@ class PageData:
         return list(zip((at for at in count() if at not in gone), getattr(self, name)))
 
     def typeset_view(self) -> "PageData":
-        """번역된 대사만 남긴 사본 — 지우기·식자는 이것만 다룬다 (제외된 대사는 원문 유지).
+        """번역된 대사만 남긴 사본 — 지우기·식자는 이것만 다룬다 (제외된 대사는 원문 유지). 지우기만 할 글은 erase_only에 따로 둔다.
 
         사본의 line_keys는 {대사 객체 id: 이 쪽에서의 번호}다 — 말풍선 b<순서>·말풍선 밖 f<순서>(번역 고치기 화면과 같은
         번호)로, 사본에서 순서가 당겨진 대사도 원래 번호로 가리킨다 (대사집에는 쓰지 않는다)."""
@@ -252,6 +262,20 @@ class PageData:
         )
         view.line_keys = {id(b.text_element): f"b{i}" for i, b in self.numbered("speech_bubbles")}
         view.line_keys.update({id(t): f"f{i}" for i, t in self.numbered("freeform_texts")})
+        bubbles = [b for b in self.speech_bubbles if b.text_element.erase_only]
+        texts = [t for t in self.freeform_texts if t.erase_only]
+        view.erase_only = (bubbles, texts, {id(e): view.line_keys[id(e)] for e in [*(b.text_element for b in bubbles), *texts]})
+        return view
+
+    def erase_view(self) -> "PageData":
+        """지우기가 볼 쪽 — 지우기만 할 글(erase_only)까지 넣은 사본. 그런 글이 없으면 이 쪽 그대로."""
+        bubbles, texts, numbers = self.erase_only
+        if not bubbles and not texts:
+            return self
+        view = copy(self)
+        view.speech_bubbles = [*self.speech_bubbles, *bubbles]
+        view.freeform_texts = [*self.freeform_texts, *texts]
+        view.line_keys = {**self.line_keys, **numbers}
         return view
 
     def line_numbers(self) -> Dict[int, str]:

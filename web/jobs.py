@@ -388,6 +388,13 @@ class JobManager:
         self._save()
         self._start_next()
 
+    def forget(self, book_ids):
+        """책장에서 뺀 책들을 대기열과 끝내지 못한 책의 알림에서 지운다."""
+        with self._lock:
+            for book_id in book_ids:
+                self._forget_skipped_locked(book_id)
+        self.dequeue(book_ids)
+
     def clear_queue(self):
         with self._lock:
             self._claim = None

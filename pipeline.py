@@ -53,11 +53,17 @@ def _typeset_view_keeping_logos(page):
         view.freeform_texts = [t for t in view.freeform_texts if id(t) not in logo_parts]
         logger.info("로고 조각 %d개를 식자에서 제외합니다.", len(logo_parts))
     # 원문으로 둘 글자 자리 — 지우기가 번역된 글자 곁 조각을 더 지울 때 이 자리는 건드리지 않는다 (대사집에는 안 씀)
-    kept = {id(t) for t in view.freeform_texts} | {id(b.text_element) for b in view.speech_bubbles}
+    erased = view.erase_view()
+    kept = {id(e) for e in erased.text_elements()}
     # 사용자가 그 위에 직접 넣은 글이 있으면 그 글의 자리로 보고 함께 지운다
-    added = [t.text_box for t in view.freeform_texts if t.user_added]
+    added = [t.text_box for t in erased.freeform_texts if t.user_added]
     view.untouched_boxes = [e.text_box for e in page.text_elements()
                             if id(e) not in kept and not any(_mostly_inside(e.text_box, box) for box in added)]
+    if added:  # 늘 원문으로 두는 번호 칸과 보존 영역도 마찬가지다
+        view.label_boxes, view.panel_boxes = ([box for box in boxes if not any(_mostly_inside(box, own) for own in added)]
+                                              for boxes in (view.label_boxes, view.panel_boxes))
+        view.protected_polygons = [points for points in view.protected_polygons if not any(
+            _mostly_inside([*map(min, zip(*points)), *map(max, zip(*points))], own) for own in added)]
     return view
 
 

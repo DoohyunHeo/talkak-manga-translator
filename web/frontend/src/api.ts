@@ -116,11 +116,14 @@ export type Line = {
   rim_drawn: string
   score: number | null // 글자 탐지 점수 (예전에 번역한 책은 없음)
   added: boolean // 사용자가 자리와 번역을 직접 넣은 글
+  erase: boolean // 번역 없이 글자만 지우는 자리
+  erased: string // 글자만 지우기로 하기 전의 번역
 }
 
 /** 대사 하나에 저장할 고침 — 넣은 칸만 바꾼다. 글자 모양은 빈 값·null이면 자동으로 돌린다. */
 export type LineEdit = {
   translation?: string
+  erase?: boolean // 참이면 번역 없이 글자만 지운다
   font?: string
   size?: number | null
   style?: string
@@ -212,12 +215,17 @@ export type FontChoice = {
   label: string
   sample: string
   file: string
+  lost: string // 골랐지만 파일이 없어 file로 대신하는 글꼴 (빈 값 = 없음)
   horizontal_scale?: number
   can_turn_off?: boolean
   off?: boolean
 }
 
+/** 고른 설정을 쓰지 못해 다른 값으로 대신하는 것 — settings는 고칠 설정 영역 (빈 값 = 모든 영역). */
+export type SettingNotice = { message: string; settings: string }
+
 export type Settings = {
+  notices: SettingNotice[]
   translation_backend: string // 선택값: auto / antigravity / claude / codex
   translation_choices: Choice[]
   translation_active: string | null // 지금 실제로 쓰는 CLI
@@ -247,12 +255,12 @@ export type Settings = {
   fonts: FontChoice[]
   // 굵은 대사: choice = 고른 글꼴 파일(빈 값 = 자동, 저장할 때는 bold_font에 파일 이름이나 빈 값),
   // 나머지는 실제로 그릴 글꼴(읽기 전용) — synthetic = 자동인데 굵은 파일이 없어 보통 글꼴을 합성 굵게,
-  // emboldened = 굵은 파일이 있어도 획이 충분히 굵지 않아 합성 굵게를 더함 (synthetic이면 늘 true), horizontal_scale = 굵은 대사의 장평
-  bold_font: { choice: string; file: string; weight: number; synthetic: boolean; emboldened?: boolean; horizontal_scale?: number }
+  // lost = 골랐지만 파일이 없는 글꼴, emboldened = 굵은 파일이 있어도 획이 충분히 굵지 않아 합성 굵게를 더함 (synthetic이면 늘 true), horizontal_scale = 굵은 대사의 장평
+  bold_font: { choice: string; lost: string; file: string; weight: number; synthetic: boolean; emboldened?: boolean; horizontal_scale?: number }
   // 중간 굵기 대사(보통보다 굵고 굵은 대사보다 가는 원문): choice = 고른 글꼴 파일(빈 값 = 따로 글꼴을 쓰지 않음, 저장할
   // 때는 middle_font에 파일 이름이나 빈 값), 나머지는 실제로 그릴 글꼴(읽기 전용) — synthetic = 평범한 대사 글꼴에
   // 굵기를 더해 그림, embolden = 그때 더하는 합성 굵기 배율(파일로 그리면 0), share = 그 배율이 굵은 대사 합성 굵기를 따라가는 몫, horizontal_scale = 중간 굵기 대사의 장평
-  middle_font?: { choice: string; file: string; weight: number; synthetic: boolean; embolden: number; share?: number; horizontal_scale?: number }
+  middle_font?: { choice: string; lost: string; file: string; weight: number; synthetic: boolean; embolden: number; share?: number; horizontal_scale?: number }
   // 굵은 대사에 더하는 합성 굵기 배율: value = 지금 그릴 값(자동이면 글꼴로 정한 값), auto = 자동인지.
   // 저장할 때는 bold_embolden에 0~max 숫자, 자동은 null
   bold_embolden: { value: number; auto: boolean; max: number; step: number }
@@ -297,6 +305,7 @@ export type System = {
   translation_login: boolean | null // 그 AI에 로그인돼 있는지 — 아직 확인하지 못했으면 null
   gpu: string | null
   busy: boolean
+  notices: SettingNotice[]
 }
 
 /** 번역 AI 하나의 연결 상태 (web/ai_connect.py). */
@@ -323,6 +332,7 @@ export type TranslationBackend = {
   found: boolean
   path: string | null
   ready: boolean // 모델 목록을 다 읽었는지 — 아니면 models와 efforts가 비어 있다
+  failed: boolean // 모델 목록을 읽지 못해 기본 모델만 있다
   models: (Choice & { efforts?: Choice[] })[] // 첫 항목은 id ''(기본). efforts가 있으면 그 모델은 그 값만 받는다
   efforts: Choice[] // 비면 생각 깊이 칸을 숨긴다
 }

@@ -394,6 +394,7 @@ details.log pre { margin: 10px 0 0; max-height: 240px; overflow: auto; font-fami
   .source-note img { filter: invert(1); } /* 예문 그림은 검은 글자 — 어두운 화면에서는 밝게 */
 }
 .source-note .tag { display: inline-block; padding: 0 6px; border: 1px solid var(--ink); font-size: 11px; font-weight: 800; color: var(--ink); }
+.font-row .source-note.lost, .help.warn { font-weight: 700; color: var(--warn-ink); }
 .font-row > label .sub { display: block; font-size: 12px; font-weight: 500; line-height: 1.35; color: var(--tone); }
 .panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .panel-head .btn { flex-shrink: 0; }
@@ -660,6 +661,10 @@ code.cmd { display: block; padding: 10px 12px; background: var(--raised); border
 .panel-title b { font-size: 18px; font-weight: 900; letter-spacing: -0.02em; }
 .panel-title span { font-size: 12px; color: var(--tone); }
 .panel-empty { padding: 20px 18px; color: var(--tone); }
+.panel-tools { flex: none; display: flex; align-items: center; justify-content: space-between; min-height: 44px; padding: 4px 12px 4px 18px; border-bottom: 1px solid var(--rule); }
+.panel-tools .panel-choose { margin-left: -12px; }
+.panel-tools label, .le-check { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: 13px; font-weight: 700; cursor: pointer; }
+.panel-tools input, .le-check input { width: 18px; height: 18px; margin: 0; accent-color: var(--ink); cursor: pointer; }
 .line-list { list-style: none; margin: 0; padding: 0; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .line-list li + li { border-top: 1px solid var(--rule); }
 .line-list li.open { background: var(--raised); }
@@ -670,6 +675,10 @@ code.cmd { display: block; padding: 10px 12px; background: var(--raised); border
   .line-item:not(:disabled):hover { background: var(--raised); }
 }
 .line-no { width: 22px; height: 22px; display: grid; place-items: center; flex: none; background: var(--sunk); color: var(--ink); font-size: 11px; font-weight: 800; }
+.line-item[role='checkbox'] { grid-template-columns: 22px 22px minmax(0, 1fr); }
+.line-item[aria-checked='true'] { background: var(--raised); box-shadow: inset 3px 0 0 var(--blue); }
+.line-pick { width: 22px; height: 22px; display: grid; place-items: center; border: var(--line) solid var(--ink); background: var(--sheet); color: var(--on-ink); }
+.line-item[aria-checked='true'] .line-pick { background: var(--ink); }
 .line-list li.open .line-no { background: var(--blue-ink); color: var(--on-ink); }
 .line-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .line-meta { display: flex; gap: 8px; font-size: 11px; color: var(--tone); }
@@ -697,6 +706,7 @@ code.cmd { display: block; padding: 10px 12px; background: var(--raised); border
 .le-hint { font-size: 12px; color: var(--tone); }
 .le-original { padding: 8px 10px; border: 1px solid var(--rule); background: var(--sheet); font-family: var(--font-ja); font-size: 14px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 120px; overflow-y: auto; overscroll-behavior: contain; }
 .line-editor textarea { width: 100%; min-height: 72px; resize: vertical; padding: 8px 10px; border: 1px solid var(--control); background: var(--sheet); color: var(--ink); font-size: 15px; line-height: 1.45; }
+.line-editor textarea:disabled { min-height: 0; height: 40px; resize: none; background: var(--raised); color: var(--tone); cursor: not-allowed; }
 .le-look { padding-top: 10px; border-top: 1px solid var(--rule); }
 .le-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
 .le-grid label, .le-slant { display: flex; flex-direction: column; gap: 3px; min-width: 0; font-size: 12px; color: var(--tone); }

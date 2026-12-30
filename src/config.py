@@ -10,11 +10,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, fields
 from enum import Enum
 from threading import RLock
+from types import MappingProxyType
 from typing import Dict, List, Optional, Tuple
 
 from src import system_fonts
 from src.font_family import BoldFont, bold_partner, chosen_bold, chosen_middle, standard_bold
-from src.utils import read_json_to_rewrite
+from src.utils import read_json_to_rewrite, set_aside_broken
 
 logger = logging.getLogger(__name__)
 
@@ -328,6 +329,11 @@ class PipelineConfig:
     # 글꼴과 함께 다시 정하고 저장하지 않는다
     MIDDLE_FONT_CHOICE: str = ""
     MIDDLE_FONT: Optional[BoldFont] = None
+    # 고른 글꼴 파일이 없어 다른 글꼴로 대신하는 칸 → 고른 파일의 경로. 다른 글꼴을 고르기 전에는 config.json에 고른 값을
+    # 그대로 저장하고, 파일이 돌아오면 다시 그 글꼴을 쓴다
+    LOST_FONTS = MappingProxyType({})
+    # 설정 파일이 깨져 있어 기본 설정으로 시작했는지 (저장하지 않는다)
+    STARTED_FROM_BROKEN_FILE: bool = False
     # 굵은 대사를 평범한 대사 글꼴 파일로 그리고 굵기만 합성 굵게(BOLD_EMBOLDEN, 자동이면 1)로 키운다 — 켜면
     # BOLD_FONT_CHOICE는 쓰지 않고, 평범한 대사 글꼴을 바꾸면 함께 따라간다
     BOLD_FROM_STANDARD: bool = False
@@ -391,13 +397,37 @@ class PipelineConfig:
 
     def _replace_missing_fonts(self):
         """글씨체 칸의 글꼴 파일이 없으면 Windows에 설치된 한글 글꼴로 바꾼다 — 글꼴을 아직 넣지 않은 컴퓨터에서도 한글이
-        그려지게. 굵은 대사·중간 굵기 대사 칸은 _resolve_bold_font가 정한다."""
+        그려지게. 처음부터 정해져 있던 글꼴이 아니라 고른 글꼴이면 LOST_FONTS에 적는다. 굵은 대사·중간 굵기 대사 칸은
+        _resolve_bold_font가 정한다."""
+        defaults = PipelineConfig.__dataclass_fields__["FONT_MAP"].default_factory()
         for style, path in list(self.FONT_MAP.items()):
-            if style in ("shouting", "semibold") or os.path.isfile(str(path or "")):
+            if style in _RESOLVED_FONT_SLOTS:
                 continue
-            replacement = system_fonts.fallback(style)
-            if replacement:
-                self.FONT_MAP[style] = replacement
+            chosen = self.LOST_FONTS.get(style) or str(path or "")
+            found = self._find_font(chosen)
+            lost = not found and chosen and os.path.normpath(chosen) != os.path.normpath(defaults.get(style, ""))
+            self.note_lost_font(style, chosen if lost else "")
+            self.FONT_MAP[style] = found or system_fonts.fallback(style) or chosen
+
+    def _find_font(self, path: str) -> str:
+        """글꼴 파일의 경로 — 그 자리에 없으면 글꼴 폴더와 설치된 글꼴에서 같은 이름의 파일을 찾고, 그것도 없으면 빈 글."""
+        if not path or os.path.isfile(path):
+            return path
+        elsewhere = system_fonts.resolve(self.FONT_DIR, os.path.basename(path))
+        return elsewhere if os.path.isfile(elsewhere) else ""
+
+    def _find_choice(self, style: str, choice) -> str:
+        """따로 고른 글꼴(BOLD_FONT_CHOICE·MIDDLE_FONT_CHOICE)의 경로 — 고르지 않았거나 파일이 없으면 빈 글. 없어진 파일은
+        LOST_FONTS에 적는다."""
+        chosen = str(choice or "") or self.LOST_FONTS.get(style, "")
+        found = self._find_font(chosen)
+        self.note_lost_font(style, "" if found else chosen)
+        return found
+
+    def note_lost_font(self, style: str, path: str = ""):
+        """style 칸에 고른 글꼴 파일이 없어졌다고 LOST_FONTS에 적는다 — path가 빈 글이면 적어 둔 것을 지운다."""
+        others = {k: v for k, v in self.LOST_FONTS.items() if k != style}
+        self.LOST_FONTS = {**others, style: path} if path else others
 
     def _normalize_translation(self):
         """번역 CLI·모델·생각 깊이·동시 요청 수 — CLI가 받지 않는 값은 남겨 두지 않는다 (모델은 이름 모양만 본다)."""
@@ -419,8 +449,7 @@ class PipelineConfig:
         """굵은 대사 글꼴 = 따로 글꼴을 쓰지 않기로 했으면(BOLD_FROM_STANDARD) 평범한 대사 글꼴(합성 굵게), 아니면 고른 글꼴,
         고르지 않았거나 그 파일이 없어졌으면 평범한 대사 글꼴의 같은 가족 굵은 글꼴 (저장된 shouting 값은 쓰지 않는다)."""
         standard = self.FONT_MAP.get("standard")
-        choice = str(self.BOLD_FONT_CHOICE or "")
-        self.BOLD_FONT_CHOICE = choice if choice and os.path.isfile(choice) else ""
+        self.BOLD_FONT_CHOICE = self._find_choice("shouting", self.BOLD_FONT_CHOICE)
         if self.BOLD_FROM_STANDARD and standard:
             self.BOLD_FONT = standard_bold(standard)
             self.FONT_MAP["shouting"] = self.BOLD_FONT.path
@@ -434,8 +463,7 @@ class PipelineConfig:
 
     def _resolve_middle_font(self, standard):
         """중간 굵기 대사 글꼴 = 고른 글꼴, 고르지 않았거나 그 파일이 없어졌으면 평범한 대사 글꼴(합성 굵게)."""
-        choice = str(self.MIDDLE_FONT_CHOICE or "")
-        self.MIDDLE_FONT_CHOICE = choice if choice and os.path.isfile(choice) else ""
+        self.MIDDLE_FONT_CHOICE = self._find_choice("semibold", self.MIDDLE_FONT_CHOICE)
         if not standard:
             return
         if self.MIDDLE_FONT_CHOICE:
@@ -447,14 +475,16 @@ class PipelineConfig:
     # ── JSON 저장/로드 ──
 
     def to_dict(self) -> dict:
-        """JSON에 저장할 사용자 설정(USER_SETTINGS)만 딕셔너리로."""
+        """JSON에 저장할 사용자 설정(USER_SETTINGS)만 딕셔너리로. 파일이 없어진 글꼴은 대신 쓰는 글꼴이 아니라 고른 글꼴로 적는다."""
         d = {}
         for f in fields(self):
             if f.name in _EXCLUDED_FIELDS:
                 continue
             val = getattr(self, f.name)
             if f.name == "FONT_MAP":  # 굵은·중간 굵기 대사 글꼴은 고른 값(…_FONT_CHOICE)으로 저장한다 — 이 칸은 그때그때 정하는 값
-                val = {style: path for style, path in val.items() if style not in _RESOLVED_FONT_SLOTS}
+                val = {style: self.LOST_FONTS.get(style, path) for style, path in val.items() if style not in _RESOLVED_FONT_SLOTS}
+            elif f.name in _FONT_CHOICES:
+                val = self.LOST_FONTS.get(_FONT_CHOICES[f.name], val)
             d[f.name] = val
         return d
 
@@ -477,6 +507,7 @@ class PipelineConfig:
 
     def update_from_dict(self, d: dict):
         """딕셔너리에서 사용자 설정만 읽어 현재 설정에 반영합니다 (그 밖의 값은 코드 고정값)."""
+        self.LOST_FONTS = {}
         for f in fields(self):
             if f.name in d and f.name not in _EXCLUDED_FIELDS:
                 setattr(self, f.name, d[f.name])
@@ -504,6 +535,7 @@ _EXCLUDED_FIELDS = {f.name for f in fields(PipelineConfig)} - USER_SETTINGS
 # 글꼴 칸 — 기본 FONT_MAP의 키 (shouting·semibold는 normalize_settings가 고른 글꼴이나 standard에서 정한다)
 _FONT_SLOTS = frozenset(PipelineConfig.__dataclass_fields__["FONT_MAP"].default_factory())
 _RESOLVED_FONT_SLOTS = ("shouting", "semibold")
+_FONT_CHOICES = {"BOLD_FONT_CHOICE": "shouting", "MIDDLE_FONT_CHOICE": "semibold"}  # 따로 고르는 글꼴의 필드 → 글꼴 칸
 
 
 def _number(value, cast, default):
@@ -538,6 +570,9 @@ def _load_config() -> PipelineConfig:
             cfg.update_from_dict(data)
         else:
             logger.warning("설정 파일(config.json)이 깨져 기본 설정으로 시작합니다.")
+            if os.path.exists(CONFIG_PATH):  # JSON이지만 설정이 아닌 파일 — 읽지 못한 파일처럼 옆에 남긴다
+                set_aside_broken(CONFIG_PATH)
+            cfg.STARTED_FROM_BROKEN_FILE = True
     else:
         cfg.save()
     if os.path.exists(PROMPT_PATH):

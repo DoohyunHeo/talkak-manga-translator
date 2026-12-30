@@ -3465,7 +3465,10 @@ def inpaint_pages_in_batch(models, all_page_data: List[PageData], *, on_ready=No
     모델에 넘길 조각이 없으면 직접 칠한 곳의 필요한 복원과 테두리 계측을 마치고 반환한다.
     on_ready(쪽, 그림)는 후처리가 끝난 순서로 여러 작업자에서 부를 수 있다.
     대사를 공유하는 묶음에서는 부르지 않는다. 반환 목록은 항상 입력 순서다.
+    식자하지 않고 지우기만 할 글(PageData.erase_only)도 함께 지운다.
     """
+    received = all_page_data
+    all_page_data = [page.erase_view() for page in received]
     lama_model = models['inpainting']
     text_mask_model = models.get('text_mask')
     all_patches_to_inpaint = []
@@ -3492,8 +3495,9 @@ def inpaint_pages_in_batch(models, all_page_data: List[PageData], *, on_ready=No
             restore_original(page, result, page.image_rgb)
             for _, (x, y, r, b) in page.erase_guard_holds:
                 result[y:b, x:r] = page.image_rgb[y:b, x:r]
+            received[idx].erase_guard_holds = page.erase_guard_holds
             if on_ready is not None:
-                on_ready(page, result)
+                on_ready(received[idx], result)
         return inpainted_pages
 
     def finish_residues(indices):

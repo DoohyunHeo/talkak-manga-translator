@@ -124,6 +124,16 @@ function SourceNote({ style }: { style: string }) {
     </p>
   )
 }
+
+/** 고른 글꼴 파일이 없는 칸의 안내 — children은 지금 무엇으로 쓰는지. */
+function LostFont({ children }: { children: ReactNode }) {
+  return (
+    <p className="source-note lost">
+      <span>고른 글꼴 파일을 찾지 못했습니다. {children}</span>
+    </p>
+  )
+}
+
 const FONT_OFF = ':off:' // 따로 글꼴을 쓰지 않아 꺼진 글꼴 칸에 보이는 자리표 (Windows 파일 이름에 ':'는 못 쓴다)
 const FROM_STANDARD = '따로 글꼴을 사용하지 않고 평범한 대사 글꼴에서 굵기만 조절하기'
 const STYLE_OFF = '따로 글꼴을 사용하지 않고 평범한 대사처럼 쓰기'
@@ -953,18 +963,20 @@ export function SettingsScreen({ area }: { area: string }) {
   )
 
   // 번역 AI의 모델 목록은 몇 초 걸릴 수 있어 설정과 따로 받는다 — 받는 동안에도 다른 설정은 바로 쓸 수 있다
-  const modelsMissing = !!settings?.translation_backends.some((b) => !b.ready)
+  const [askingAgain, setAskingAgain] = useState(false) // 읽지 못한 목록을 다시 읽는 중
+  const modelsMissing = askingAgain || !!settings?.translation_backends.some((b) => !b.ready)
   useEffect(() => {
     if (!modelsMissing) setModelsError('')
     if (!modelsMissing || modelsError) return
     let shown = true
-    api<Pick<Settings, 'translation_backends'>>('/api/settings/translation-backends')
+    api<Pick<Settings, 'translation_backends'>>(`/api/settings/translation-backends${askingAgain ? '?again=true' : ''}`)
       .then((lists) => shown && setSettings((before) => before && { ...before, ...lists }))
       .catch((e) => shown && setModelsError((e as Error).message))
+      .finally(() => shown && setAskingAgain(false))
     return () => {
       shown = false
     }
-  }, [modelsMissing, modelsError])
+  }, [modelsMissing, modelsError, askingAgain])
 
   const emboldenSlider = useSliderSetting('bold_embolden', save)
   const widthSlider = useSliderSetting('dialogue_width', save)
@@ -1016,6 +1028,7 @@ export function SettingsScreen({ area }: { area: string }) {
     const label = settings.font_labels?.[file]
     return label ? `${label} (윈도우 글꼴)` : file.replace(/\.(ttf|otf|ttc)$/i, '')
   }
+  const lostOption = (file: string) => <option value={file}>파일 없음: {fontName(file)}</option>
   const fontOf = (style: string) => fonts.find((f) => f.style === style)?.file ?? ''
   const bold = settings.bold_font
   const embolden = settings.bold_embolden
@@ -1024,7 +1037,7 @@ export function SettingsScreen({ area }: { area: string }) {
   const fromStandard = settings.bold_from_standard // 서버가 이 값을 주지 않으면 체크 칸을 숨긴다
   const middle = settings.middle_font // 서버가 이 값을 주지 않으면 중간 굵기 대사 줄을 숨긴다
   // 중간 굵기 대사를 따로 글꼴 없이 평범한 대사 글꼴로 쓰는지 — 고른 글꼴이 없고, 고르려고 체크를 푼 것도 아닐 때
-  const middlePlain = !!middle && !middle.choice && !pickingMiddle
+  const middlePlain = !!middle && !middle.choice && !middle.lost && !pickingMiddle
   // 평범한 대사 글꼴에 굵기를 더해 그리는 중간 굵기 대사는 굵은 대사 두께를 서버가 준 몫(share)만큼 따라간다 — 막대를 끄는 동안은 미리보기도 그만큼
   const middleEmbolden = !middle
     ? 0
@@ -1067,6 +1080,14 @@ export function SettingsScreen({ area }: { area: string }) {
       </nav>
       <div className="settings-body">
         {loadFailure}
+        {settings.notices
+          .filter((notice) => !notice.settings || notice.settings === current.id)
+          .map((notice) => (
+            <div key={notice.message} className="notice warning" role="status">
+              <AlertIcon />
+              <span className="grow">{notice.message}</span>
+            </div>
+          ))}
         {job?.status === 'running' && (
           <div className="notice info">
             <AlertIcon />
@@ -1122,7 +1143,7 @@ export function SettingsScreen({ area }: { area: string }) {
                     style={{ alignSelf: 'flex-start', minWidth: 240 }}
                     value={modelId}
                     disabled={!target.ready}
-                    aria-describedby={target.ready ? undefined : 'translation-model-state'}
+                    aria-describedby={target.ready && !target.failed ? undefined : 'translation-model-state'}
                     onChange={(e) => save({ translation_models: { [target.id]: e.target.value } })}
                   >
                     {!modelKnown && <option value={modelId}>{modelId || '기본 모델'}</option>}
@@ -1132,9 +1153,24 @@ export function SettingsScreen({ area }: { area: string }) {
                       </option>
                     ))}
                   </select>
-                  {!target.ready && (
-                    <span className="help models-state" id="translation-model-state" role="status">
-                      {modelsError ? (
+                  {(!target.ready || target.failed) && (
+                    <span className={`help models-state${target.failed ? ' warn' : ''}`} id="translation-model-state" role="status">
+                      {target.failed ? (
+                        <>
+                          모델 목록을 읽지 못해 기본 모델만 고를 수 있습니다. 인터넷 연결과 {target.label} 로그인을 확인하세요.
+                          <button
+                            className="btn small"
+                            onClick={() => {
+                              setModelsError('')
+                              setAskingAgain(true)
+                            }}
+                            aria-disabled={askingAgain}
+                          >
+                            {askingAgain && <span className="spinner" aria-hidden="true" />}
+                            다시 시도
+                          </button>
+                        </>
+                      ) : modelsError ? (
                         <>
                           모델 목록을 불러오지 못했습니다. {modelsError}
                           <button className="btn small" onClick={() => setModelsError('')}>
@@ -1321,7 +1357,7 @@ export function SettingsScreen({ area }: { area: string }) {
             <div className="panel-head">
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
                 <h2 id="s-fonts">글꼴</h2>
-                <p className="lead"><Prose>원문 글씨의 종류에 따라 아래에서 고른 글꼴로 씁니다. 글꼴 파일(.ttf, .otf)을 글꼴 폴더에 넣으면 목록에 표시됩니다. 윈도우에 설치된 한글 글꼴도 함께 표시됩니다. 이미 번역한 책은 ‘글자만 다시 쓰기’를 해야 바뀝니다. 여러 권은 폴더의 더 보기 메뉴에서 한꺼번에 할 수 있습니다.</Prose></p>
+                <p className="lead"><Prose>원문 글씨의 종류에 따라 아래에서 고른 글꼴로 씁니다. 글꼴 파일(.ttf, .otf)을 글꼴 폴더에 넣으면 목록에 표시됩니다. 윈도우에 설치된 한글 글꼴도 함께 표시됩니다. 이미 번역한 책은 ‘글자만 다시 쓰기’를 해야 바뀝니다. 여러 권은 폴더의 더 보기 메뉴나 ‘책 고르기’에서 한꺼번에 할 수 있습니다.</Prose></p>
               </div>
               <button className="btn small" onClick={openFontFolder}>
                 <FolderIcon />
@@ -1335,11 +1371,12 @@ export function SettingsScreen({ area }: { area: string }) {
                 <select
                   id={`font-${font.style}`}
                   name={`font-${font.style}`}
-                  value={font.off ? FONT_OFF : font.file}
+                  value={font.off ? FONT_OFF : font.lost || font.file}
                   disabled={font.off}
                   onChange={(e) => save({ fonts: { [font.style]: e.target.value } })}
                 >
                   {font.off && <option value={FONT_OFF}>비활성화</option>}
+                  {font.lost && lostOption(font.lost)}
                   {!settings.font_files.includes(font.file) && <option value={font.file}>{font.file || '선택 안 함'}</option>}
                   {settings.font_files.map((file) => (
                     <option key={file} value={file}>
@@ -1358,6 +1395,7 @@ export function SettingsScreen({ area }: { area: string }) {
                         : font.horizontal_scale
                   }
                 />
+                {font.lost && !font.off && <LostFont>지금은 ‘{settings.font_labels?.[font.file] ?? fontName(font.file)}’ 글꼴로 씁니다.</LostFont>}
                 <SourceNote style={font.style} />
                 {font.can_turn_off && (
                   // 끄면 이 글씨로 판정된 글도 따로 글꼴 없이 평범한 대사처럼 쓴다 (글꼴 칸은 꺼짐)
@@ -1379,7 +1417,7 @@ export function SettingsScreen({ area }: { area: string }) {
                   <select
                     id="font-middle"
                     name="font-middle"
-                    value={middlePlain ? FONT_OFF : middle.choice}
+                    value={middlePlain ? FONT_OFF : middle.lost || middle.choice}
                     disabled={middlePlain}
                     onChange={(e) => {
                       setPickingMiddle(false)
@@ -1387,7 +1425,8 @@ export function SettingsScreen({ area }: { area: string }) {
                     }}
                   >
                     {middlePlain && <option value={FONT_OFF}>비활성화</option>}
-                    {!middlePlain && !middle.choice && (
+                    {middle.lost && lostOption(middle.lost)}
+                    {!middlePlain && !middle.choice && !middle.lost && (
                       <option value="" disabled>
                         글꼴을 고르세요
                       </option>
@@ -1406,6 +1445,7 @@ export function SettingsScreen({ area }: { area: string }) {
                     embolden={middleEmbolden}
                     scale={widthScale(middle.synthetic ? font.horizontal_scale : middle.horizontal_scale)}
                   />
+                  {middle.lost && <LostFont>지금은 평범한 대사 글꼴에 굵기를 더해 씁니다.</LostFont>}
                   <SourceNote style="middle" />
                   <label className="check embolden">
                     <input
@@ -1414,7 +1454,7 @@ export function SettingsScreen({ area }: { area: string }) {
                       checked={middlePlain}
                       onChange={(e) => {
                         setPickingMiddle(!e.target.checked)
-                        if (e.target.checked && middle.choice) save({ middle_font: '' })
+                        if (e.target.checked && (middle.choice || middle.lost)) save({ middle_font: '' })
                       }}
                     />
                     {FROM_STANDARD}
@@ -1428,11 +1468,12 @@ export function SettingsScreen({ area }: { area: string }) {
                   <select
                     id="font-bold"
                     name="font-bold"
-                    value={fromStandard ? FONT_OFF : bold.choice}
+                    value={fromStandard ? FONT_OFF : bold.lost || bold.choice}
                     disabled={fromStandard}
                     onChange={(e) => save({ bold_font: e.target.value })}
                   >
                     {fromStandard && <option value={FONT_OFF}>비활성화</option>}
+                    {bold.lost && lostOption(bold.lost)}
                     <option value="">
                       {bold.choice
                         ? '자동 (평범한 대사 글꼴의 굵은 글꼴)'
@@ -1455,6 +1496,7 @@ export function SettingsScreen({ area }: { area: string }) {
                     embolden={emboldenValue}
                     scale={widthScale(fromStandard ? font.horizontal_scale : bold.horizontal_scale)}
                   />
+                  {bold.lost && !fromStandard && <LostFont>지금은 ‘자동’으로 정한 글꼴로 씁니다.</LostFont>}
                   <SourceNote style="bold" />
                   {fromStandard !== undefined && (
                     <label className="check embolden">

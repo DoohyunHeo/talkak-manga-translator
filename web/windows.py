@@ -4,6 +4,7 @@ COM은 서버가 돌려쓰는 스레드의 상태와 섞이지 않게 부를 때
 """
 import contextlib
 import ctypes
+import functools
 import logging
 import os
 import sys
@@ -11,7 +12,7 @@ import threading
 import time
 import uuid
 from ctypes import c_void_p, wintypes
-from typing import List
+from typing import List, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,22 @@ def keep_awake():
     """부른 스레드가 끝날 때까지 컴퓨터가 저절로 절전에 들어가지 않게 한다 — 모니터는 꺼져도 된다."""
     if sys.platform == "win32":
         ctypes.WinDLL("kernel32").SetThreadExecutionState(wintypes.DWORD(_UNTIL_CHANGED | _SYSTEM_NEEDED))
+
+
+_PERSONAL_FOLDERS = (  # 바탕 화면 · 다운로드 · 문서
+    "B4BFCC3A-DB2C-424C-B029-7FE99A87C641", "374DE290-123F-4565-9164-39C4925E467B", "FDD39AD0-238F-46AF-ADB4-6C85480369C7")
+
+
+@functools.lru_cache(maxsize=1)
+def personal_folders() -> Tuple[str, ...]:
+    """바탕 화면 · 다운로드 · 문서 폴더의 위치 — 다른 드라이브나 OneDrive로 옮겨 두었으면 그 자리."""
+    found = []
+    for folder in _PERSONAL_FOLDERS:
+        path = c_void_p()
+        if ctypes.WinDLL("shell32").SHGetKnownFolderPath(guid(folder), 0, None, ctypes.byref(path)) == 0 and path:
+            found.append(ctypes.wstring_at(path))
+        ctypes.WinDLL("ole32").CoTaskMemFree(path)
+    return tuple(found)
 
 
 # ── COM 부르기 ──

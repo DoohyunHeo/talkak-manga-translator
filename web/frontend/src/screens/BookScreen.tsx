@@ -111,8 +111,6 @@ export function BookScreen({ id, page, only, resume }: { id: string; page: numbe
   // 남는다 — 같은 1초 안에 두 번 써도 버전이 달라지게 1/1000초까지 둔다
   const fresh = useMemo(() => new Map((mine?.done_pages ?? []).map((p) => [p.name, Math.round(p.at * 1000) / 1000])), [mine?.done_pages])
 
-  useDocumentTitle(book?.title ?? '')
-
   // 읽던 쪽을 적어 둔다 — 빠르게 넘기는 동안은 기다렸다가 멈춘 쪽만. 못 적어도 읽는 데는 지장이 없어 알리지 않는다
   const [readHere, setReadHere] = useState<string | null>(null) // 이 화면에서 마지막으로 본 쪽
   const readTimer = useRef(0)
@@ -137,6 +135,7 @@ export function BookScreen({ id, page, only, resume }: { id: string; page: numbe
 
   const pageCount = book?.pages?.length ?? 0
   const viewing = page !== null && page >= 1 && page <= pageCount ? page - 1 : null
+  useDocumentTitle(viewing === null ? (book?.title ?? '') : null) // 쪽을 크게 보는 동안에는 그 화면이 쪽 번호까지 적는다
 
   const bookHeader = useRef<HTMLElement>(null)
   const [readerNoticeTarget, setReaderNoticeTarget] = useState<HTMLElement | null>(null)

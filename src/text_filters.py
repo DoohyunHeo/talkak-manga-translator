@@ -269,6 +269,8 @@ def split_logo_parts(page, dialogue_size_px):
     big = [t for t in page.freeform_texts if t.font_size and t.font_size >= LOGO_MIN_SIZE_RATIO * dialogue_size_px]
     excluded = []
     for text in big:
+        if text.erase_only:
+            continue
         reason = exclusion_reason(text.original_text or "", False, text.font_size / dialogue_size_px)
         if text.translation_status == TranslationStatus.EXCLUDED and reason not in ("영문", "숫자") and not (
                 reason == "효과음" and _kana_letters(text.original_text) > 1):

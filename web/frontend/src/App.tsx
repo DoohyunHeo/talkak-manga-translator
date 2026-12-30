@@ -33,6 +33,7 @@ type AppContext = {
 }
 
 const AI_NEEDED = 428 // 번역 AI를 연결해야 할 수 있는 일 (web/server.py)
+const LOGIN_ASKS = 15 // 로그인 상태를 모를 때 다시 물어보는 횟수
 
 const Ctx = createContext<AppContext | null>(null)
 export const useApp = () => useContext(Ctx)!
@@ -101,16 +102,16 @@ export function App() {
   useEffect(() => {
     refreshSystem()
   }, [refreshSystem])
-  // 로그인 상태는 프로그램이 켜진 뒤 몇 초 지나야 안다 — 모르는 동안 몇 번만 다시 묻는다
-  const loginAsked = useRef(0)
+  // 로그인 상태는 프로그램이 켜진 뒤 몇 초 지나야 안다 — 모르는 동안 몇 번만 다시 묻는다. 처음 실행이면 그동안 화면이 기다리므로 자주 묻는다
+  const firstRun = booksLoaded && !books.length && !shelfFolders.length
+  const [loginAsked, setLoginAsked] = useState(0)
+  const loginUnknown = !!system?.translation_found && system.translation_login === null
+  const askingLogin = loginUnknown && loginAsked < LOGIN_ASKS
   useEffect(() => {
-    if (!system?.translation_found || system.translation_login !== null || loginAsked.current >= 3) return
-    const timer = window.setTimeout(() => {
-      ++loginAsked.current
-      refreshSystem()
-    }, 5000)
+    if (!askingLogin) return
+    const timer = window.setTimeout(() => refreshSystem().finally(() => setLoginAsked((asked) => asked + 1)), firstRun ? 1000 : 5000)
     return () => window.clearTimeout(timer)
-  }, [system, refreshSystem])
+  }, [askingLogin, loginAsked, firstRun, refreshSystem])
   useEffect(() => {
     shelfActive.current = true
     return () => {
@@ -161,13 +162,25 @@ export function App() {
     if (!watching) toast(fixable.message, 'error', { label: '설정 보기', run: () => go(`settings/${fixable.settings}`) })
   }, [fixable, jobId, watching, toast])
 
+  // 고른 설정을 쓰지 못하는 것(깨진 설정 파일, 없어진 글꼴)도 닫을 때까지 띄운다. 같은 글은 한 번만 — 설정 화면은 스스로 보인다
+  const warned = useRef(new Set<string>())
+  const inSettings = route[0] === 'settings'
+  useEffect(() => {
+    for (const { message, settings } of system?.notices ?? []) {
+      if (warned.current.has(message)) continue
+      warned.current.add(message)
+      if (!inSettings) toast(message, 'error', { label: '설정 보기', run: () => go(settings ? `settings/${settings}` : 'settings') })
+    }
+  }, [system, inSettings, toast])
+
   // 먹 기둥의 작업 표시는 그 책 화면 밖에서만 (책 화면에는 진행 띠가 있다)
   const showJob = !!job && dismissed !== jobId && !(route[0] === 'book' && route[1] === job.book_id)
-  // 번역 AI가 하나도 없거나, 처음 실행인데(책장이 비어 있다) 아직 로그인한 AI가 없으면 연결부터 한다. 연결돼 있으면 바로 책장으로
-  const firstRun = booksLoaded && !books.length && !shelfFolders.length
-  const needsSetup = system !== null && !skipSetup && (!system.translation_found || (firstRun && !system.translation_login))
+  // 번역 AI가 하나도 없거나, 처음 실행인데(책장이 비어 있다) 아직 로그인한 AI가 없으면 연결부터 한다. 연결돼 있으면 바로 책장으로.
+  // 로그인했는지 확인하는 동안에는 어느 화면도 먼저 보이지 않는다
+  const checkingLogin = firstRun && askingLogin && !skipSetup
+  const needsSetup = system !== null && !skipSetup && !checkingLogin && (!system.translation_found || (firstRun && !system.translation_login))
   const shownFolder = route[0] === 'folder' ? shelfFolders.find((folder) => folder.id === route[1]) ?? null : null
-  const adder = useAddBooks({ toast, refreshBooks }, { folder: shownFolder, blocked: needsSetup || !booksLoaded })
+  const adder = useAddBooks({ toast, refreshBooks }, { folder: shownFolder, blocked: needsSetup || checkingLogin || !booksLoaded })
   const shelfFailure = booksError ? (
     <div className={booksLoaded ? 'notice warning' : 'notice error'} role={booksLoaded ? 'status' : 'alert'}>
       <span className="grow">
@@ -194,6 +207,7 @@ export function App() {
     )
   else if (route[0] === 'settings') screen = <SettingsScreen area={route[1] ?? ''} />
   else if (!booksLoaded || (firstRun && !system && !systemFailed)) screen = shelfFailure ?? <p role="status">책장을 불러오는 중…</p>
+  else if (checkingLogin) screen = <p role="status">번역 AI에 로그인돼 있는지 확인하는 중…</p>
   else {
     showShelfRefreshError = true
     if (route[0] === 'folder' && route[1]) screen = <FolderScreen key={route[1]} id={route[1]} query={route[2] === 'find' ? route[3] ?? '' : ''} />

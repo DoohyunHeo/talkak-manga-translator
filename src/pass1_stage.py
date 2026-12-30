@@ -483,12 +483,14 @@ class Pass1Stage:
             manual_evidence.clear()
             self.abort_review()
             raise
-        if pending is not None:
-            try:
+        try:
+            if pending is not None:
                 self._close_pool()
+            if self._pool is not None:  # 확인할 대사가 없었어도, 그사이 짧은 번역으로 바뀐 대사의 호칭까지 맞춘다
                 self._unify_names(pages, manual_evidence=manual_evidence)
-            finally:
-                manual_evidence.clear()
+        finally:
+            manual_evidence.clear()
+        if pending is not None:
             now = time.perf_counter()
             self.clock.add("의심 대사 확인", now - waited)  # 글씨체 판정·짧은 번역과 함께 돌고 나서 더 기다린 시간만
             for key, old, new, reason in changes:
@@ -505,8 +507,6 @@ class Pass1Stage:
             self.callback(ProgressEvent(PipelinePhase.TRANSLATION, 0, 0, message, elapsed_sec=now - self._check_started,
                                         extras={"review_fixed": len(changes)}))
             self._emit_summary()
-        else:
-            manual_evidence.clear()
         for element in elements:
             if (element.translation_status == TranslationStatus.TRANSLATED
                     and element.translated_text and not element.user_edited):

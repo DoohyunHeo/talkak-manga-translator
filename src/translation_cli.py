@@ -792,7 +792,7 @@ def backend_options(backend: str, executable: Optional[str] = None, wait: bool =
     목록 명령이 없는 Claude Code는 도움말에 적힌 별칭만 둔다. 모델에 efforts가 있으면 그 모델은 그 값만 받는다
     (빈 목록 = 이름에 수준이 붙어 생각 깊이를 따로 주지 않는 모델). efforts는 기본 모델이 받는 값 — Codex는 목록의
     모든 모델이 받는 값이다. 목록은 잠시 기억해 둔다 (명령마다 몇 초 걸린다). wait가 False면 명령을 실행해야 하는
-    목록은 기다리지 않고 None.
+    목록은 기다리지 않고 None. 목록을 읽지 못했으면 failed가 True이고 models에는 CLI 기본 모델만 있다.
     """
     executable = executable or find_executable(backend)
     key = (backend, executable or "")
@@ -803,6 +803,13 @@ def backend_options(backend: str, executable: Optional[str] = None, wait: bool =
         return None
     with _listing[backend]:
         return _cached_options(key) or _read_options(key)
+
+
+def forget_failed_options():
+    """읽지 못한 모델 목록을 다음에 다시 읽게 한다."""
+    with _options_lock:
+        for key in [key for key, (_, options) in _options_cache.items() if options.get("failed")]:
+            del _options_cache[key]
 
 
 def _read_options(key: Tuple[str, str]) -> dict:
@@ -822,6 +829,7 @@ def _read_options(key: Tuple[str, str]) -> dict:
             options["efforts"] = common or options["efforts"]
     except (OSError, RuntimeError, subprocess.TimeoutExpired) as e:
         logger.info("%s 모델 목록을 읽지 못했습니다: %s", BACKEND_LABELS[backend], e)
+        options["failed"] = True
         keep = 60  # 로그인 전일 수 있어 곧 다시 본다
     with _options_lock:
         _options_cache[key] = (time.time() + keep, options)

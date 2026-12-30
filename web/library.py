@@ -426,7 +426,7 @@ def _recycle(path: str):
 # ── 책 넣기 · 옮기기 · 빼기 ──
 
 def add_books(found: List[sources.Source], folder: Optional[dict] = None) -> dict:
-    """찾은 원고마다 책장에 책을 만든다 — folder를 주면 그 폴더에, 아니면 찾은 원고가 가리키는 폴더에(없으면 만든다).
+    """찾은 원고마다 책장에 책을 만든다 — folder를 주면 그 폴더에, 아니면 그 작품의 다른 권이 든 폴더에(_shelf_for).
 
     원고는 옮기거나 복사하지 않는다. {"added": 새 책들, "already": 이미 책장에 있던 책들, "linked": 원고를 잃었던 책 가운데
     이 폴더가 그 원고라서 다시 연결한 책들, "resumed": 원고 옆에 있던 예전 방식의 번역본을 책장으로 가져와 이어 하게 된
@@ -435,6 +435,9 @@ def add_books(found: List[sources.Source], folder: Optional[dict] = None) -> dic
     with _arranging:
         linked = _link_lost([normalize(source.path) for source in found if not source.problem])
         by_source = {_key(book["input_dir"]): book for book in list_books() if book["input_dir"]}
+        homes = {}  # 작품 → 그 권들이 든 책장 폴더들 (폴더 밖이면 빈 글)
+        for book in by_source.values() if folder is None else ():
+            homes.setdefault(sources.work_of(book["input_dir"])[0], set()).add(book["folder"])
         started = time.time()
         for at, source in enumerate(found):
             path = normalize(source.path)
@@ -445,8 +448,11 @@ def add_books(found: List[sources.Source], folder: Optional[dict] = None) -> dic
                 if known is not None:
                     result["linked" if known["id"] in linked else "already"].append(known)
                     continue
-                kind, book = _add(source, path, folder, started - at / 1000)  # 책장은 최근에 연 책부터라, 함께 넣은 책은 앞 권일수록 나중으로
+                work, work_name = sources.work_of(path)
+                name = folder["title"] if folder else _shelf_for(source, work_name, homes.get(work, set()) if work else set())
+                kind, book = _add(source, path, name, started - at / 1000)  # 책장은 최근에 연 책부터라, 함께 넣은 책은 앞 권일수록 나중으로
                 by_source[_key(path)] = book
+                homes.setdefault(work, set()).add(book["folder"])
                 result[kind].append(book)
                 result["left_out"] += [{"title": name, "pages": pages} for name, pages in source.left_out]
             except LibraryError as error:
@@ -491,13 +497,25 @@ def refuse_unusable(path: str):
         raise LibraryError("폴더나 그림 파일의 이름에 깨진 글자가 있습니다. 이름을 바꾼 뒤 다시 시도하세요.") from None
 
 
-def _add(source: sources.Source, path: str, folder: Optional[dict], opened_at: float) -> Tuple[str, dict]:
+def _shelf_for(source: sources.Source, work_name: str, homes: Set[str]) -> str:
+    """새 책을 넣을 책장 폴더의 이름 — 빈 글이면 폴더 밖. work_name은 원고가 놓인 폴더에서 얻은 작품 이름, homes는 그 작품의 다른
+    권들이 든 책장 폴더들(폴더 밖이면 빈 글).
+
+    다른 권이 모두 한 폴더에 있으면 거기에 넣는다 — 책장에서 폴더 이름을 바꿨어도 따라간다. 아니면 묶음의 이름이나 원고가 놓인
+    폴더와 이름이 같은 책장 폴더에 넣고, 이름이 번호뿐인 책은 작품 이름으로 폴더를 만든다."""
+    if len(homes) == 1 and "" not in homes:
+        return next(iter(homes))
+    if source.folder:
+        return cut_name(source.folder)
+    beside = os.path.basename(sources.container(source.path))
+    if beside and os.path.isdir(os.path.join(SHELF_DIR, beside)) and not sources.is_result_dir(os.path.join(SHELF_DIR, beside)):
+        return beside
+    return cut_name(work_name) if work_name and not homes else ""
+
+
+def _add(source: sources.Source, path: str, name: str, opened_at: float) -> Tuple[str, dict]:
+    """원고를 책장 폴더 name(빈 글이면 책장 바로 아래)에 넣는다."""
     refuse_unusable(path)
-    name = folder["title"] if folder else cut_name(source.folder) if source.folder else ""
-    if not name:  # 폴더를 정하지 않은 책이라도 원고가 놓인 폴더와 이름이 같은 책장 폴더가 있으면 거기에 — 그 작품의 다른 권이다
-        beside = os.path.basename(sources.container(path))
-        if beside and os.path.isdir(os.path.join(SHELF_DIR, beside)) and not sources.is_result_dir(os.path.join(SHELF_DIR, beside)):
-            name = beside
     beside = os.path.join(os.path.dirname(path), os.path.basename(path) + sources.OLD_OUTPUT_SUFFIX)
     record = {**_new_record(path, opened_at), "pages": len(_pages_at(path))}
     owned = any(_key(book["output_dir"]) == _key(beside) for book in old_books())  # 원고 위치를 바꾼 다른 책의 번역본일 수 있다

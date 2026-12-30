@@ -4,6 +4,7 @@
 대사 번호는 쪽 안의 자리로 고정된다: 말풍선은 b<순서>, 말풍선 밖 글자는 f<순서> (대사집의 목록 순서 — 겹친 글이라
 화면에 나오지 않는 글의 순서는 건너뛴다).
 - 글 찾기가 놓친 글은 자리와 번역을 직접 넣는다 — 말풍선 밖 글자로 대사집의 맨 뒤에 더하고, 번역을 비우면 도로 뺀다
+- 번역 없이 글자만 지울 자리로 정할 수 있다 — 찾은 글은 상태가 '번역 제외'인 채로 지우고, 직접 그린 자리는 번역 없이 넣는다
 - 번역을 새로 적으면 '번역됨' — 효과음처럼 건너뛴 글자도 이렇게 번역할 수 있다
 - 번역을 비우면 '번역 제외' — 원문을 지우지 않고 그대로 둔다
 - 글꼴(글꼴 폴더의 파일 이름)·글자 크기(px)·글씨체 칸·기울여 쓰기·회전 각도·쓰는 방향·글 상자 폭·글자색·테두리색을 정하면
@@ -132,6 +133,8 @@ def _places(page):
 
 def _note(element, in_bubble: bool, reference: Optional[float] = None) -> Optional[str]:
     status = element.translation_status
+    if element.erase_only:
+        return "번역 없이 글자만 지우는 자리입니다"
     if status == TranslationStatus.FAILED or status == TranslationStatus.PENDING:
         return "번역을 받지 못한 대사입니다. 직접 입력하거나 ‘이어서 번역’으로 다시 요청할 수 있습니다"
     if status != TranslationStatus.EXCLUDED:
@@ -244,7 +247,8 @@ def page_lines(book: dict, name: str) -> dict:
     angle_auto = 지난번 식자가 돌려 그린 각도(아직 안 그렸으면 원문에서 잰 기울기 — 책 단위 판정 기록, 없으면 대사집의 값),
     direction = 정한 쓰는 방향(horizontal·vertical, 빈 값 = 자동), width = 정한 글 상자 폭(null = 자동), color·rim = 정한
     글자색과 테두리색("#rrggbb", 빈 값 = 자동, rim의 none = 테두리 없음), drawn_box·direction_drawn·color_drawn·rim_drawn = 지난번
-    식자가 그린 자리·방향·색(모르면 null이나 빈 값), score = 글자 탐지 점수(없으면 null), added = 사용자가 직접 넣은 글인가.
+    식자가 그린 자리·방향·색(모르면 null이나 빈 값), score = 글자 탐지 점수(없으면 null), added = 사용자가 직접 넣은 글인가,
+    erase = 번역 없이 글자만 지우는 자리인가, erased = 그렇게 하기 전의 번역.
     쪽에는 고를 수 있는 글씨체 칸(styles)·칸마다 쓰는 글꼴 파일(style_fonts)·고를 수 있는 글꼴 파일(fonts)·크기 범위(size_range)·
     회전 각도 범위(angle_range)·글 상자 폭 범위(width_range)를 함께 준다.
     """
@@ -289,6 +293,8 @@ def page_lines(book: dict, name: str) -> dict:
                 **shape,
                 "score": element.detection_score,
                 "added": element.user_added,
+                "erase": element.erase_only,
+                "erased": element.erased_text or "",
             })
     return {"page": name, "size": size, "version": version(book["output_dir"]),
             "has_page": page is not None, "lines": lines,
@@ -300,9 +306,21 @@ def page_lines(book: dict, name: str) -> dict:
             "width_range": [WIDTH_CHOICE_MIN, max(WIDTH_CHOICE_MIN, size[0])]}
 
 
-def _added_line(box, text: str, size) -> TextElement:
-    """사용자가 자리(box)와 번역을 직접 넣은 글 — 자리가 올바르지 않으면 ValueError. 원문에서 잰 크기가 없으므로 번역이 그 자리를
-    채우는 크기를 원문 크기로 삼는다. size는 쪽 그림의 크기."""
+def _added_size(box, text: str, page) -> int:
+    """직접 넣은 글의 원문 크기 — 원문에서 잰 크기가 없으므로 번역이 그 자리(box)를 채우는 크기로 삼는다. 번역이 없으면(지우기만
+    하는 자리) 그 쪽 글들의 크기로 어림한다."""
+    width, height = box[2] - box[0], box[3] - box[1]
+    letters = sum(not ch.isspace() for ch in text)
+    if letters:
+        size = (width * height / (letters * _ADDED_LINE_PITCH)) ** .5
+    else:
+        sizes = sorted(element.font_size for element in page.text_elements() if element.font_size and not element.user_added)
+        size = sizes[len(sizes) // 2] if sizes else config.MIN_FONT_SIZE
+    return int(round(min(max(min(size, width, height), config.MIN_FONT_SIZE), config.MAX_FONT_SIZE)))
+
+
+def _added_line(box, text: str, size, page) -> TextElement:
+    """사용자가 자리(box)를 직접 넣은 글 — 자리가 올바르지 않으면 ValueError. size는 쪽 그림의 크기."""
     if not isinstance(box, (list, tuple)) or len(box) != 4 or any(
             isinstance(v, bool) or not isinstance(v, (int, float)) for v in box):
         raise ValueError("대사를 넣을 자리가 올바르지 않습니다.")
@@ -310,10 +328,8 @@ def _added_line(box, text: str, size) -> TextElement:
     width, height = right - left, bottom - top
     if min(width, height) < ADDED_BOX_MIN:
         raise ValueError("대사를 넣을 자리가 너무 작습니다. 원문을 모두 감싸게 다시 그려 주세요.")
-    letters = max(1, sum(not ch.isspace() for ch in text))
-    fitting = min((width * height / (letters * _ADDED_LINE_PITCH)) ** .5, width, height)
-    return TextElement(text_box=[left, top, right, bottom], original_text="",
-                       font_size=int(round(min(max(fitting, config.MIN_FONT_SIZE), config.MAX_FONT_SIZE))),
+    placed = [left, top, right, bottom]
+    return TextElement(text_box=placed, original_text="", font_size=_added_size(placed, text, page),
                        font_style="standard", angle=0, user_added=True)
 
 
@@ -460,11 +476,12 @@ def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], e
     바뀌었으면 Conflict, 글자 모양 값이 올바르지 않으면 ValueError. 바꾼 대사가 있으면 그 쪽은 다시 그려야 하는 쪽이 된다 —
     번역하지 못한 대사가 남은 쪽은 다 채운 뒤에.
 
-    edits = {대사 번호: 번역 글} 또는 {대사 번호: {"translation"?: 글, "font"?: 파일 이름|빈 값, "size"?: px|null,
+    edits = {대사 번호: 번역 글} 또는 {대사 번호: {"translation"?: 글, "erase"?: true|false, "font"?: 파일 이름|빈 값, "size"?: px|null,
     "style"?: 글씨체|빈 값, "weight"?: 굵기|빈 값, "offset"?: [가로, 세로]|null, "slant"?: true|false|null, "angle"?: °|null,
     "direction"?: 쓰는 방향|빈 값, "width"?: 글 상자 폭 px|null, "color"?: "#rrggbb"|빈 값, "rim"?: "#rrggbb"|none|빈 값}}.
-    번호가 ADDED_PREFIX로 시작하면 글 찾기가 놓친 글을 새로 넣는다 — "box"(쪽 화소의 [왼쪽, 위, 오른쪽, 아래])와 "translation"이
-    있어야 한다. 직접 넣은 글의 번역을 비우면 그 글을 뺀다."""
+    번호가 ADDED_PREFIX로 시작하면 글 찾기가 놓친 글을 새로 넣는다 — "box"(쪽 화소의 [왼쪽, 위, 오른쪽, 아래])와 "translation"이나
+    "erase"가 있어야 한다. "erase"가 참이면 번역 없이 글자만 지우는 자리가 되고, 번역을 적거나 거짓으로 보내면 풀린다. 직접 넣은
+    글은 번역을 비우고 지우는 자리도 아니게 되면 뺀다."""
     path = _json_path(book["output_dir"])
     if not os.path.exists(path):
         raise KeyError("이 책의 번역 내용을 찾을 수 없습니다")
@@ -483,9 +500,10 @@ def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], e
         size = _page_size(book, name)
         for key, edit in added.items():
             text = str(edit.get("translation") or "").strip() if isinstance(edit, dict) else ""
-            if not text:
-                raise ValueError("넣을 대사의 번역을 입력하세요.")
-            elements[key] = _added_line(edit.get("box"), text, size)
+            erase = isinstance(edit, dict) and edit.get("erase") is True
+            if not text and not erase:
+                raise ValueError("넣을 대사의 번역을 입력하세요. 글자만 지우려면 ‘번역 없이 글자만 지우기’를 켜세요.")
+            elements[key] = _added_line(edit.get("box"), "" if erase else text, size, page)
             looks[key] = ("standard", "", None, None, _drawn_shape({}))
             page.freeform_texts.append(elements[key])
     changed = 0
@@ -496,23 +514,30 @@ def save_page_lines(book: dict, name: str, edits: Dict[str, Union[str, dict]], e
         if not isinstance(edit, dict):
             edit = {"translation": edit}
         touched = _apply_look_edit(element, edit, looks[key][0])
-        if "translation" in edit:
-            text = "\n".join(line.strip() for line in str(edit["translation"] or "").splitlines()).strip()
+        if "translation" in edit or "erase" in edit:
+            text = "\n".join(line.strip() for line in str(edit.get("translation") or "").splitlines()).strip()
+            erase = edit["erase"] if "erase" in edit else element.erase_only and not text
+            if not isinstance(erase, bool):
+                raise ValueError("지우기 값이 올바르지 않습니다.")
+            if erase:
+                text = ""
             current = (element.translated_text or "").strip() \
                 if element.translation_status == TranslationStatus.TRANSLATED else ""
             # 번역을 받지 못한 글은 빈 번역으로 저장하면 원문으로 두기로 정한 것이다
-            if text != current or (element.needs_translation and not text):
-                if element.user_added:
-                    pass  # 직접 넣은 글에는 되돌릴 자동 번역문이 없다
-                elif element.auto_text is not None and text == element.auto_text.strip():
+            if text != current or erase != element.erase_only or (element.needs_translation and not text):
+                if element.user_added:  # 직접 넣은 글에는 되돌릴 자동 번역문이 없다
+                    if text and element.erase_only:
+                        element.font_size = _added_size(element.text_box, text, page)
+                elif element.auto_text is not None and text == element.auto_text.strip() and not erase:
                     element.auto_text = None  # 자동 번역문으로 되돌렸다
                 elif element.auto_text is None:
                     element.auto_text = current  # 번역이 없던 글은 빈 글 — 비우면 처음으로 돌아간다
                 element.translated_text = text or None
                 element.breaks_choice = True if "\n" in text else None  # 줄을 나눠 적었으면 그 줄 그대로 식자한다
                 element.translation_status = TranslationStatus.TRANSLATED if text else TranslationStatus.EXCLUDED
+                element.erased_text = (element.erased_text or current) if erase else None
                 touched = True
-                if element.user_added and not text:
+                if element.user_added and not text and not erase:
                     _drop_added(page, element)
         changed += touched
     if changed:
