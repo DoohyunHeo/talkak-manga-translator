@@ -178,8 +178,11 @@ class Pass1Stage:
 
     def _release_read_models(self):
         """배치 크기를 줄여 쓰는 설정이면 쪽을 다 읽은 뒤 탐지·OCR 모델을 내린다 — 지우기와 식자가 그 메모리를 쓴다.
-        다음 실행의 읽기 단계가 다시 읽는다 (_ensure_pass1_models)."""
+        다음 실행의 읽기 단계가 다시 읽는다 (_ensure_pass1_models). 그 밖에는 모델을 두고 글자 읽기에 쓰던 메모리만 돌려준다."""
         if config.BATCH_SCALE >= 100:
+            hayai = getattr(self.models.get("ocr"), "hayai", None)
+            if hayai is not None:
+                hayai.release_buffers()
             return
         with self.models_lock:
             released = [name for name in ("detection", "ocr") if self.models.pop(name, None) is not None]

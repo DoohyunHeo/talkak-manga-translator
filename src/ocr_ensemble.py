@@ -207,6 +207,12 @@ class HayaiOcr:
                                escalate=False, max_new_tokens=128)
         return [preserve_latin_word_spaces(text) for text in texts]
 
+    def release_buffers(self):
+        """묶음 모양마다 만들어 둔 글자 생성용 메모리를 돌려준다. 다음에 읽을 때 다시 만든다."""
+        self.model.reset_inference_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
 
 class _GreedyConfidence:
     """탐욕 선택의 최고 로그 확률만 남겨 전체 어휘 점수를 보관하지 않는다."""
@@ -325,11 +331,11 @@ class VlMangaOcr:
         self.model.cpu()
 
     def _has_room(self, *, between_books=True):
-        # 책 보정과 지우기에 쓸 여유를 남긴다. 할당기가 잡아 둔 캐시는 여유에 더하지 않는다.
+        # 책 보정과 지우기에 쓸 3GB와 다른 프로그램이 쓸 2GB를 남긴다. 할당기가 잡아 둔 캐시는 여유에 더하지 않는다.
         try:
             free, _ = torch.cuda.mem_get_info(self.device)
             required = sum(host.nbytes for _, host in self.host_weights)
-            return free >= (max(3 * 1024**3, required) if between_books else required)
+            return free >= (max(5 * 1024**3, required) if between_books else required)
         except RuntimeError:
             return False
 
