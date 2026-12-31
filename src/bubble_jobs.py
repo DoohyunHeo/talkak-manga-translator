@@ -473,20 +473,24 @@ def _speech_geometry_cache(page_gray):
     # 같은 지운 바탕과 상자로 잰 내부·폭만 이 쪽에서 다시 쓴다.
     raw_shapes, widths = {}, {}
 
+    def paper(gray, box):
+        """안쪽이 밝게 나오는 흑백 쪽 — 검게 칠한 말풍선이면 밝기를 뒤집는다."""
+        return 255 - gray if bubble_shape.is_dark_bubble(gray, box) else gray
+
     def raw_interior(gray, box, text_box, *, bridged):
         if gray is not page_gray or gray is None:
-            return bubble_shape.bubble_interior(gray, box, text_box, bridged=bridged)
+            return bubble_shape.bubble_interior(paper(gray, box), box, text_box, bridged=bridged)
         key = (tuple(box[:4]), tuple(text_box[:4]), bridged)
         if key not in raw_shapes:
-            raw_shapes[key] = bubble_shape.bubble_interior(gray, box, text_box, bridged=bridged)
+            raw_shapes[key] = bubble_shape.bubble_interior(paper(gray, box), box, text_box, bridged=bridged)
         return raw_shapes[key]
 
     def inner_width(gray, box):
         if gray is not page_gray or gray is None:
-            return bubble_shape.inner_width(gray, box)
+            return bubble_shape.inner_width(paper(gray, box), box)
         key = tuple(box[:4])
         if key not in widths:
-            widths[key] = bubble_shape.inner_width(gray, box)
+            widths[key] = bubble_shape.inner_width(paper(gray, box), box)
         return widths[key]
 
     return raw_interior, inner_width
@@ -502,8 +506,12 @@ def _page_speech_geometry(page_data, page_gray):
     interiors = {}
     for index, box in boxes.items():
         detected = page_data.speech_bubbles[index]
-        interiors[index] = (paper_interior(page_gray, box, detected.text_element.text_box, raw_interior, inner_width)
-                            if box is detected.bubble_box else rooms[index][1] if rooms[index] else None)
+        if box is not detected.bubble_box:
+            interiors[index] = rooms[index][1] if rooms[index] else None
+        elif bubble_shape.dark_box(page_gray, box):  # 탐지 상자보다 넓은 검은 상자 — 상자 기준으로 식자한다
+            interiors[index] = None
+        else:
+            interiors[index] = paper_interior(page_gray, box, detected.text_element.text_box, raw_interior, inner_width)
     return boxes, interiors, raw_interior, inner_width
 
 
