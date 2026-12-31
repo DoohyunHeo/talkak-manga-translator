@@ -61,7 +61,7 @@ from src.utils import read_image_bgr, replace_file
 logger = logging.getLogger(__name__)
 
 STYLE_FILE = "font_style.json"
-_MEASURE_VERSION = 25
+_MEASURE_VERSION = 26
 _MEASURE_PAD_PX = 8          # 글자 폭은 상자를 이만큼 넓힌 조각에서 잰다 (가장자리에 닿는 바탕 덩어리를 가려내려고)
 _INNER_INK_MIN_SHARE = 0.3   # 가장자리에 닿지 않는 잉크가 이 비율 이상 남을 때만 바탕 덩어리를 뺀다
 _GLYPH_HINT_RATIO = 1.5
@@ -465,6 +465,36 @@ _GLYPH_VIEW_MIN_DOT = 0.10   # 한 변이 글자 크기의 이 배인 정사각�
 _GLYPH_VIEW_MIN_INK = 30     # 남은 잉크 화소가 이보다 적으면 그림을 만들지 않는다
 
 
+def _ink_parts(padded_pil, font_size, dark):
+    """조각의 잉크를 덩어리로 나눈다 — (어두운 잉크로 맞춘 회색, 잉크, 덩어리 번호, 가장자리에 닿지 않는 덩어리, 점보다 큰 덩어리)."""
+    gray = _darkness_gray(padded_pil)
+    ink, flipped = _ink(gray)
+    if dark is not None and flipped == dark:
+        ink, flipped = ~ink, not flipped
+    if flipped:
+        gray = 255 - gray
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    h, w = ink.shape
+    x, y, bw, bh, area = (stats[:, k] for k in range(5))
+    big = area >= _dot_area(font_size)
+    inner = (x > 0) & (y > 0) & (x + bw < w) & (y + bh < h)
+    big[0] = inner[0] = False
+    return gray, ink, labels, inner, big
+
+
+def _dot_area(font_size):
+    return max(6, int((_GLYPH_VIEW_MIN_DOT * max(8, font_size or _VIEW_FALLBACK_SIZE)) ** 2))
+
+
+def _edge_ink_in_box(padded_pil, font_size, box):
+    """어두운 바탕 조각의 가장자리에 닿은 흰 덩어리가 글 상자(box: 조각 안의 x1, y1, x2, y2) 안에 점보다 크게 들어와 있는가."""
+    _, _, labels, inner, _ = _ink_parts(padded_pil, font_size, dark=False)
+    x1, y1, x2, y2 = box
+    inside = np.bincount(labels[y1:y2, x1:x2].ravel(), minlength=len(inner))
+    inside[0] = 0
+    return bool((inside[~inner] >= _dot_area(font_size)).any())
+
+
 def glyph_view(padded_pil, font_size, dark=None):
     """조각에서 글자 잉크만 흰 바탕에 옮긴 회색 그림 — 잉크를 가르지 못하면 None.
 
@@ -475,18 +505,7 @@ def glyph_view(padded_pil, font_size, dark=None):
     dark(글자가 검은가)를 주면 넓이로 가르지 않고 그쪽을 잉크로 본다. 그런 조각은 바탕도 잉크와 같은 밝기라, 가장자리에 닿는
     덩어리는 늘 뺀다 (테두리 두른 글자는 테두리가 바탕과 떼어 놓는다).
     """
-    gray = _darkness_gray(padded_pil)
-    ink, flipped = _ink(gray)
-    if dark is not None and flipped == dark:
-        ink, flipped = ~ink, not flipped
-    if flipped:
-        gray = 255 - gray
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
-    h, w = ink.shape
-    x, y, bw, bh, area = (stats[:, k] for k in range(5))
-    big = area >= max(6, int((_GLYPH_VIEW_MIN_DOT * max(8, font_size or _VIEW_FALLBACK_SIZE)) ** 2))
-    inner = (x > 0) & (y > 0) & (x + bw < w) & (y + bh < h)
-    big[0] = inner[0] = False
+    gray, ink, labels, inner, big = _ink_parts(padded_pil, font_size, dark)
     kept = (inner & big)[labels]
     if dark is None and kept.sum() < _INNER_INK_MIN_SHARE * ink.sum():
         kept = big[labels]
@@ -681,10 +700,10 @@ def measure_cell(image, box, text):
 def _use_model_strokes(records, strokes, unmeasured, views, glyph_views, size_model=None):
     """조각 굵기(w)에 크기·굵기 모델 값(획 두께 ÷ 글자 칸)을 넣는다 — 대사집에 값이 없는 조각(unmeasured)은 여기서 잰다.
 
-    어두운 바탕 조각을 바꾼 그림(views: {열쇠: (그림, 외곽선 글자였는가)})은 그 그림으로 다시 재서 굵기를 바꾸고(wv 표시),
-    외곽선 글자였으면 글자 크기와 글자 폭도 바꾼다(sv 표시). 짧은 글(short)은 크기를 다시 재지 않고, 외곽선까지 잰 글자 폭만
-    채움의 폭으로 바꾼다. 글자 잉크만 남긴 그림(glyph_views: {열쇠: 그림})으로 잰 굵기는 따로 적는다(wg) — 책 기준을 잡는
-    굵기(w)는 그대로 둔다."""
+    어두운 바탕 조각을 바꾼 그림(views: {열쇠: (그림, 크기도 바꾸는가)})은 그 그림으로 다시 재서 굵기를 바꾸고(wv 표시),
+    외곽선 글자와 가장자리의 흰 자국이 걸친 말풍선 글은 글자 크기와 글자 폭도 바꾼다(sv 표시). 짧은 글(short)은 크기를 다시 재지
+    않고, 외곽선까지 잰 글자 폭만 채움의 폭으로 바꾼다. 글자 잉크만 남긴 그림(glyph_views: {열쇠: 그림})으로 잰 굵기는 따로
+    적는다(wg) — 책 기준을 잡는 굵기(w)는 그대로 둔다."""
     if unmeasured or views or glyph_views:
         from src.size_model import EM_PER_FONT_SIZE, load_size_model
         if size_model is None or not size_model.matches(config.FONT_SIZE_MODEL_PATH, config.DEVICE):
@@ -694,9 +713,9 @@ def _use_model_strokes(records, strokes, unmeasured, views, glyph_views, size_mo
                 records[key]["wg"] = round(stroke, 5)
         for key, (_, stroke) in zip(unmeasured, size_model.measure(list(unmeasured.values()))):
             strokes[key] = stroke
-        for (key, (view, outlined)), (em, stroke) in zip(views.items(), size_model.measure([v for v, _ in views.values()])):
+        for (key, (view, resize)), (em, stroke) in zip(views.items(), size_model.measure([v for v, _ in views.values()])):
             short = records[key]["short"]
-            if outlined and short:
+            if resize and short:
                 width = measure_glyph(view)[1]
                 if width:
                     if "raw_g" in records[key]:
@@ -707,7 +726,7 @@ def _use_model_strokes(records, strokes, unmeasured, views, glyph_views, size_mo
                 continue
             strokes[key] = stroke
             records[key]["wv"] = True
-            if outlined and em and not short:
+            if resize and em and not short:
                 records[key]["size"] = max(1, int(round(em / EM_PER_FONT_SIZE)))
                 records[key]["sv"] = True
                 records[key]["g"] = _view_glyph(view, records[key]["size"]) or records[key]["g"]
@@ -900,7 +919,9 @@ def _measure_book(book_pages, input_dir, size_model=None, *, only=None, captions
             if view is not None and (outlined or not records[key]["short"]):
                 views[key] = (view, outlined)
             if not outlined:
-                unclear[key] = padded, element.font_size
+                left, top = (min(_MEASURE_PAD_PX, max(0, int(v))) for v in element.text_box[:2])
+                inside = left, top, left + crop.shape[1], top + crop.shape[0]
+                unclear[key] = padded, element.font_size, None if id(element) in loose else inside
             else:
                 # 원래 조각에서는 흰 외곽선이 잉크로 잡힌다 — 세로획도 채움만 남긴 그림에서 다시 잰다
                 stem = measure_stem(view)
@@ -916,14 +937,17 @@ def _measure_book(book_pages, input_dir, size_model=None, *, only=None, captions
                 records[key]["hollow"] = True
     classify_batch()
     del model
-    for key, (padded, font_size) in unclear.items():
+    for key, (padded, font_size, box) in unclear.items():
         # 그림·톤 위의 글과 짧은 글은 모양 모델이 답한 글자색 쪽의 잉크만 남겨 잰다. 답이 검은 글자면 뒤집은 그림을 쓰지
-        # 않는다 — 어두운 바탕에 테두리나 흰 자리를 두고 쓴 검은 글자라, 뒤집으면 글자가 아니라 그 테두리가 재진다
+        # 않는다 — 어두운 바탕에 테두리나 흰 자리를 두고 쓴 검은 글자라, 뒤집으면 글자가 아니라 그 테두리가 재진다.
+        # 말풍선 가장자리나 붓 자국이 글 상자에 걸친 글도 잉크만 남겨 크기까지 다시 잰다 — 자국도 글자처럼 흰색이라 함께
+        # 재지면 글자가 실제보다 크고 가늘게 나온다
         ink = records[key].get("ink")
         dark = bool(ink) and ink[0] == max(ink)
-        view = glyph_view(padded, font_size, dark=dark) if ink and (dark or key not in views) else None
+        resize = key in views and not dark and box is not None and _edge_ink_in_box(padded, font_size, box)
+        view = glyph_view(padded, font_size, dark=dark) if ink and (dark or resize or key not in views) else None
         if view is not None:
-            views[key] = (view, False)
+            views[key] = (view, resize)
             stem = measure_stem(view)
             records[key]["v"] = round(stem, 2) if stem else None
     _use_model_strokes(records, strokes, unmeasured, views, glyph_views, size_model)
