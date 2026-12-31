@@ -2381,10 +2381,36 @@ def _flatten_plain_spots(image_rgb, inpainted_rgb, full_page_mask):
 
 
 def _glyph_masks(text_mask_model, image_rgb, boxes):
-    """박스마다 넓히기 전 글자 모양 마스크(bool). 모델이 없으면 None들."""
+    """박스마다 넓히기 전 글자 모양 마스크(bool). 모델이 없으면 None들.
+
+    모델은 조각 바깥을 검정으로 보아 쪽 끝에 닿은 글자를 놓친다. 그런 조각은 쪽 바깥을 비춰 덧대 한 번 더 보고,
+    덧댄 폭만큼의 가장자리에서 찾은 글자만 더한다."""
     if text_mask_model is None or not boxes:
         return [None] * len(boxes)
-    return text_mask_model([image_rgb[y1:y2, x1:x2] for x1, y1, x2, y2 in boxes])
+    height, width = image_rgb.shape[:2]
+    crops = [image_rgb[y1:y2, x1:x2] for x1, y1, x2, y2 in boxes]
+    mirrored, sides = [], []
+    for index, (x1, y1, x2, y2) in enumerate(boxes):
+        tall, wide = (min(int(config.INPAINT_CONTEXT_PADDING), size - 1) for size in crops[index].shape[:2])
+        top, bottom = tall * (y1 <= 0), tall * (y2 >= height)
+        left, right = wide * (x1 <= 0), wide * (x2 >= width)
+        if top or bottom or left or right:
+            mirrored.append(cv2.copyMakeBorder(crops[index], top, bottom, left, right, cv2.BORDER_REFLECT_101))
+            sides.append((index, top, bottom, left, right))
+    found = text_mask_model(crops + mirrored)
+    if not mirrored:
+        return found
+
+    def merge(masks):
+        glyphs = list(masks[:len(crops)])
+        for (index, top, bottom, left, right), mask in zip(sides, masks[len(crops):]):
+            rows, columns = glyphs[index].shape
+            edge = np.ones((rows, columns), bool)
+            edge[top:rows - bottom, left:columns - right] = False
+            glyphs[index] = glyphs[index] | (edge & mask[top:top + rows, left:left + columns])
+        return glyphs
+
+    return (lambda: merge(found())) if callable(found) else merge(found)
 
 
 # 사용자가 직접 그린 자리는 글자에 바짝 붙어 있어, 그 안만 보면 가장자리에 걸린 글자를 놓친다. 둘레를 짧은 변의 이 배만큼 넓혀 한 번 더 본다
