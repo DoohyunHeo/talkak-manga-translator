@@ -148,6 +148,15 @@ def _split_sfx(members, dual):
     return [m for m in members if not any(m is s for s in sfx)], sfx
 
 
+def _split_outside(members, surer_free, bubble_box):
+    """(본문으로 둘 블록들, 말풍선 밖에 적힌 블록들) — 말풍선 밖 글자로 더 확신했고(surer_free) 말풍선 상자 밖으로 나간 블록을
+    가른다. 본문이 남지 않으면 가르지 않는다."""
+    outside = [m for m in members if id(m) in surer_free and not is_box_inside(m.text_box, bubble_box)]
+    if len(outside) == len(members):
+        return members, []
+    return [m for m in members if not any(m is o for o in outside)], outside
+
+
 def _merge_elements(elements):
     """블록들을 한 대사로 합친다 — 글씨체·크기·기울기는 가장 큰 블록을, 탐지 점수는 가장 높은 블록을 따른다."""
     if len(elements) == 1:
@@ -311,11 +320,12 @@ def _same_box(text, other):
 
 def carry_free_scores(page_texts, free_texts):
     """같은 자리를 말풍선 밖 글자로도 잡았고 그쪽 탐지 점수가 더 높으면, 말풍선 안 글자 블록이 그 점수와 점수로 매긴 표시
-    (미덥지 않은 판독·흐린 한 글자)를 물려받는다.
+    (미덥지 않은 판독·흐린 한 글자)를 물려받는다. 물려받은 블록들의 id를 돌려준다 (_split_outside가 쓴다).
 
     두 분류로 잡은 글자는 말풍선 안 쪽만 남긴다 (drop_duplicate_free_texts). 남긴 쪽이 문턱을 겨우 넘은 상자여도 다른 분류로는
     글자라고 확신한 것이라, 낮은 점수를 그대로 두면 말풍선을 찾지 못해 말풍선 밖으로 나온 짧은 글이 그림 조각으로 버려진다.
     """
+    carried = set()
     for text in page_texts:
         if text.detection_score is None:
             continue
@@ -325,6 +335,8 @@ def carry_free_scores(page_texts, free_texts):
             best = max(surer, key=lambda free: free.detection_score)
             text.detection_score = best.detection_score
             text.unsure_reading, text.faint_kana = best.unsure_reading, best.faint_kana
+            carried.add(id(text))
+    return carried
 
 
 def drop_duplicate_free_texts(page_texts, free_texts):
@@ -378,7 +390,7 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
         page_texts = drop_repeated_texts(page_texts)
         page_texts = drop_outvoted_texts(page_texts, free_texts, page_bubbles, batch_images_rgb[page_idx])
         page_texts, free_texts = drop_partial_rereads(page_texts, free_texts)
-        carry_free_scores(page_texts, free_texts)
+        surer_free = carry_free_scores(page_texts, free_texts)
         dual = {id(t) for t in page_texts if short_reading(t.original_text)
                 and any(_reads_again(f, t) for f in free_texts)}
         free_texts = drop_duplicate_free_texts(page_texts, free_texts)
@@ -411,6 +423,10 @@ def structure_page_data(batch_paths, batch_images_rgb, all_bubbles_by_page, proc
             elif holds_list(bubble_box, free_texts):
                 titles.extend(members)  # 목록 창의 제목은 창 한가운데가 아니라 제자리에 놓는다
                 continue
+            if len(members) > 1:
+                members, outside = _split_outside(members, surer_free, bubble_box)
+                free_texts.extend(outside)  # 말풍선 테두리에 걸쳐 밖에 적은 말은 본문에 잇지 않고 제자리에 둔다
+                _add(stats, "kept_as_freeform", len(outside))
             if len(members) > 1:
                 members, sfx = _split_sfx(members, dual)
                 free_texts.extend(sfx)  # 그림에 그린 효과음은 대사로 합치지 않는다
