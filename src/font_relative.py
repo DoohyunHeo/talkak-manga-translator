@@ -55,7 +55,7 @@ from src.font_attributes import is_hollow_lettering, is_hollow_lettering_wide, o
 from src.font_strokes import OWN_WEIGHT_STYLES
 from src.glyph_metrics import estimate_text_angle
 from src.progress import PipelinePhase, ProgressEvent
-from src.speech_groups import source_px
+from src.speech_groups import linked_groups, source_px
 from src.utils import read_image_bgr, replace_file
 
 logger = logging.getLogger(__name__)
@@ -103,6 +103,14 @@ _MATE_FROM = {"round": ("shouting", "semibold"), "brush": ("shouting", "semibold
 # 말이다. 모양 모델은 한 줄만 보고 가르므로, 한쪽만 굵은 장식 글씨로 확신하면 다른 쪽도 그 글꼴에 맞춘다 (_join_same_lines)
 _SAME_LINE_CHARS = 4
 _SAME_LINE_STROKE = 1.15
+# 한 글씨로 쓴 글도 모양 모델은 글마다 따로 답해, 확률이 문턱 양쪽으로 흔들리면 한 쪽 안에서 글꼴이 갈린다. 같은 장식 글씨에 함께
+# _POOL_MIN_PROB 이상을 주었고 글자색이 같으며 획 굵기는 _POOL_STROKE배, 글자 크기는 _POOL_SIZE배 안인 글은 한 글씨로 보고, 글꼴이
+# 갈렸으면 확률을 합쳐 한 번만 판정한다 (_settle_split_shapes). 각진 글씨는 굵은 보통체와 잘 갈리지 않아 묶지 않고, 명조는
+# _join_mincho_mates와 _join_near_mincho가 맞춘다
+_POOL_MIN_PROB = 0.25
+_POOL_STROKE = 1.25
+_POOL_SIZE = 1.5
+_POOL_SHAPES = ("round", "brush", "handwriting", "pop", "horror")
 # 한 글자 대사는 획이 적어 활자도 손글씨·떨리는 글씨로 확신할 때가 있다. 그런 글씨로 따로 쓴 한 글자는 작은 말풍선을 채우거나 크게
 # 쓴 것이라, 글 폭이 말풍선 짧은 변의 이 몫에 못 미치고 같은 쪽에 같은 글씨가 없으면 보통 대사로 본다 (_plain_lone_letters)
 _LONE_LETTER_FILL = 0.49
@@ -1308,6 +1316,57 @@ def _top_shape(r, names):
     return shape, probs[shape]
 
 
+def _settle_split_shapes(choices, elements, names, texts, loose, judge):
+    """한 글씨로 쓴 글이 장식 글꼴과 다른 글꼴로 갈렸으면 모양 확률을 글자 수로 가중해 평균하고 그 확률로 다시 판정한다 (묶는
+    조건은 _POOL_MIN_PROB의 설명). 합친 확률이 문턱을 넘으면 모두 그 장식 글꼴로 쓰고, 못 넘으면 장식 글꼴로 쓰려던 말풍선 대사를
+    굵기 판정에 맡긴다. 말풍선 밖 글은 간판·표지처럼 다른 글씨가 섞여 장식 글꼴에서 내리지는 않는다.
+
+    choices: {열쇠: (글꼴 설정 키, 이유)} — 그 자리에서 고친다. texts: 번역해 식자할 조각 {열쇠: 대사 객체}, loose: 말풍선 밖 글의
+    열쇠, judge: (조각 기록, 대사 객체, 말풍선 안인가, 둥근 글꼴을 쓸 수 있는가) → (글꼴 설정 키, 이유). 다시 판정한 조각의 합친
+    기록 {열쇠: 기록}을 돌려준다."""
+    slots = {_EXTRA_SHAPE_TO_FONT_KEY.get(name) or _SHAPE_TO_FONT_KEY[name] for name in _POOL_SHAPES}
+    shares = {}
+    for key in texts:
+        r = elements[key]
+        if r.get("w") and r.get("size") and not r.get("hollow"):
+            probs = {**dict(zip(names, r["p"])), **(r.get("x") or {})}
+            shares[key] = [probs.get(name, 0.0) for name in _POOL_SHAPES]
+
+    def linked(a, b):
+        first, second = elements[a], elements[b]
+        return (any(min(pair) >= _POOL_MIN_PROB for pair in zip(shares[a], shares[b]))
+                and bool(first.get("inv")) == bool(second.get("inv")) and (a in loose) == (b in loose)
+                and max(first["w"], second["w"]) <= _POOL_STROKE * min(first["w"], second["w"])
+                and max(first["size"], second["size"]) <= _POOL_SIZE * min(first["size"], second["size"]))
+
+    pooled = {}
+    for group in linked_groups(list(shares), linked):
+        before = {choices[key][0] for key in group}
+        if len(before) == 1 or not before & slots:
+            continue
+        chars = [max(1, _char_count(texts[key])) for key in group]
+
+        def mean(values, chars=chars):
+            return sum(count * value for count, value in zip(chars, values)) / sum(chars)
+
+        extras = [elements[key].get("x") or {} for key in group]
+        shape = {"p": [mean(column) for column in zip(*(elements[key]["p"] for key in group))],
+                 "x": {name: mean([extra.get(name, 0.0) for extra in extras]) for name in set().union(*extras)}}
+        records = {key: {**elements[key], **shape} for key in group}
+        settled = {key: judge(records[key], texts[key], key not in loose, "round" in before) for key in group}
+        after = {style for style, _ in settled.values()}
+        if len(after) > 1 or not after <= slots:
+            settled = {key: item for key, item in settled.items() if choices[key][0] in slots and key not in loose}
+        choices.update(settled)
+        pooled.update({key: records[key] for key in settled})
+    # 맞출 글꼴로 확신했던 글이 모두 내려갔으면 그 글꼴에 맞춰 둔 말풍선 대사도 제 판정으로 돌린다
+    sure = {choices[key][0] for key in texts if choices[key][1] != "page_mate"}
+    for key in texts if pooled else ():
+        if choices[key][1] == "page_mate" and choices[key][0] not in sure and key not in loose:
+            choices[key] = judge(elements[key], texts[key], True, False)
+    return pooled
+
+
 def _join_page_mates(choices, elements, names, loose, typeset):
     """한 쪽 안에서 같은 글씨가 두 글꼴로 갈리지 않게, 확신이 문턱에 못 미친 조각을 그 쪽에서 모델이 확신한 글꼴에 맞춘다.
 
@@ -1598,34 +1657,42 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
     match_mincho = bold_rule is not None and not narration_as_standard and "narration" not in config.PLAIN_STYLES
     order_of = {page.source_page: i for i, page in enumerate(book_pages)}
 
+    def judge(r, element, in_bubble, round_ok):
+        return _choose(r, names, bold_rule, narration_as_standard, _char_count(element), in_bubble=in_bubble,
+                       kanji=_kanji_share(element), round_ok=round_ok)
+
     @lru_cache(maxsize=None)
     def thin_speech(i):
         return _thin_speech(book_pages[i], elements, names, bold_rule) if 0 <= i < len(book_pages) else {}
 
     for page in target_pages:
         page.book_dialogue_px = book_size  # 말풍선이 적은 쪽의 대사 크기 기준 (식자가 쓴다)
-        loose = {id(text) for text in page.freeform_texts}
-        choices, typeset, stems = {}, set(), {}
-        for element in page.text_elements():
+        # 번역 고치기에서 번역문을 비운 글도 원문의 글씨는 그대로다 — 식자하지는 않지만 함께 판정해, 고치지 않은 글의 글씨체를 지킨다
+        whole = book_pages[order_of[page.source_page]] if page.source_page in order_of else page
+        emptied = [text for text in whole.text_elements() if text.user_emptied and text.auto_text]
+        silent = {id(text) for text in emptied}
+        texts_outside = [*page.freeform_texts, *(text for text in whole.freeform_texts if id(text) in silent)]
+        loose = {id(text) for text in texts_outside}
+        outside = {_key(page.source_page, text) for text in texts_outside}
+        choices, typeset, stems = {}, {}, {}
+        for element in [*page.text_elements(), *emptied]:
             key = _key(page.source_page, element)
             r = elements.get(key)
             if r is None:
                 continue
-            style, reason = _choose(r, names, bold_rule, narration_as_standard, _char_count(element),
-                                    in_bubble=id(element) not in loose, kanji=_kanji_share(element),
-                                    round_ok=key in round_keys)
+            style, reason = judge(r, element, id(element) not in loose, key in round_keys)
             if (style in ("standard", "semibold") and id(element) in loose and bold_rule is not None
                     and _judgeable(r)):
                 stems[key] = _stem_tier(r, bold_rule, _char_count(element), _kanji_share(element))
             if style == "standard" and id(element) in loose and not narration_as_standard and not r.get("inv"):
                 style = "narration"  # 말풍선 밖 평문(해설·속말)은 해설 글꼴로 — 실제 글자색까지 보고 정하는 것은 settle_outside_voices
             choices[key] = (style, reason)
-            if element.translation_status == TranslationStatus.TRANSLATED:
-                typeset.add(key)
+            if element.translation_status == TranslationStatus.TRANSLATED or id(element) in silent:
+                typeset[key] = element
         _plain_lone_letters(page, choices, elements, bold_rule, typeset)
-        _join_page_mates(choices, elements, names,
-                         {_key(page.source_page, text) for text in page.freeform_texts}, typeset)
+        _join_page_mates(choices, elements, names, outside, typeset)
         _join_same_lines(page, choices, elements, typeset)
+        pooled = _settle_split_shapes(choices, elements, names, typeset, outside, judge)
         number = order_of.get(page.source_page)
         if match_mincho and number is not None:
             _join_mincho_mates(choices, _thin_speech(page, elements, names, bold_rule),
@@ -1639,20 +1706,21 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
                 continue
             kanji = _kanji_share(element)
             style, reason = choices[key]
+            seen = pooled.get(key, r)
             element.folded_decoration = (style == "standard" and reason == "shape_model"
                                          and id(element) not in loose and key in typeset and key not in round_keys
                                          and not element.user_edited and not element.unsure_reading
-                                         and element.line_box is None and _folded_decoration(r, names))
-            order = np.argsort(r["p"])[::-1][:3]
+                                         and element.line_box is None and _folded_decoration(seen, names))
+            order = np.argsort(seen["p"])[::-1][:3]
             element.font_style_raw = names[int(order[0])]
-            element.font_style_scores = {names[int(i)]: r["p"][int(i)] for i in order}
+            element.font_style_scores = {names[int(i)]: seen["p"][int(i)] for i in order}
             if style == "handwriting" and reason == "shape_model":
                 element.font_style_raw = "handwriting"  # 보통체에 더해 둔 붓글씨의 확률이 더 커도 1위는 손글씨다
             if style in _EXTRA_SHAPE_TO_FONT_KEY.values():
                 # 굵은 장식 글씨로 쓴 조각은 모델이 1위로 본 것도 그 분류다 (보통체에 더하기 전의 확률)
-                shape = max(r["x"], key=r["x"].get)
+                shape = max(seen["x"], key=seen["x"].get)
                 element.font_style_raw = shape
-                element.font_style_scores = {shape: r["x"][shape], **element.font_style_scores}
+                element.font_style_scores = {shape: seen["x"][shape], **element.font_style_scores}
             element.font_style_reason = reason
             element.ink_scores = tuple(r["ink"]) if r.get("ink") else None
             element.style_inverted = bool(r.get("inv"))  # 어두운 바탕을 뒤집어 잰 흰 글자 (채팅 화면 줄 묶음에 쓴다)
