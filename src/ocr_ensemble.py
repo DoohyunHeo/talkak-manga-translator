@@ -1,5 +1,6 @@
 """Supernova의 판독을 CPT와 대조하고 불일치하거나 짧은 조각을 VL로 다시 읽는다 — 두 판독이 함께 읽은 글자는 지킨다."""
 
+import bisect
 import difflib
 import itertools
 import logging
@@ -17,12 +18,14 @@ import torch
 from src.batch_manga_ocr import BatchMangaOcr
 from src.model_files import CPT_MODEL, HAYAI_MODEL, VL_MODEL, VL_SUBFOLDER
 from src.ocr_spaces import preserve_latin_word_spaces
+from src.word_readings import KANJI
 
 logger = logging.getLogger(__name__)
 
 HAYAI_VISION = ("google/siglip2-base-patch16-naflex", "b53b807d3a2d5e2b3911292f2d69e5341cdc064c")
 
-_RUBY = re.compile(r"<rt>.*?</rt>", re.DOTALL)
+_RUBY = re.compile(r"<rt>(.*?)</rt>", re.DOTALL)
+_RUBY_BASE = re.compile(f"[{KANJI}A-Za-zＡ-Ｚａ-ｚ]")   # 읽기 글자가 달리는 글자
 _SPACE = re.compile(r"\s+")
 _DOTS = re.compile(r"[.・･‥…︙︰⋯]+")
 _DASH = re.compile(r"[ー―—─‐‑–－━-]+")
@@ -227,6 +230,20 @@ class _GreedyConfidence:
         return [v if n else None for v, n in zip(means.tolist(), counts.tolist())]
 
 
+def _marked_ruby(text, tokens, chosen, decode):
+    """판독에 표시된 읽기 글자마다 (바로 앞 글, 읽기, 읽기를 이룬 토큰의 가장 낮은 로그 확률) — 앞 글은 앞선 읽기의 뒤부터다."""
+    def length(count):
+        return len(decode(tokens[:count], skip_special_tokens=True))
+
+    marks, start, counts = [], 0, range(len(tokens) + 1)
+    for match in _RUBY.finditer(text):
+        first = bisect.bisect_right(counts, match.start(1), key=length) - 1
+        last = bisect.bisect_left(counts, match.end(1), key=length)
+        marks.append((text[start:match.start()], match[1], min(chosen[first:last], default=float("-inf"))))
+        start = match.end()
+    return marks
+
+
 def _vision_lengths(encoder, args, kwargs):
     """한 포워드의 경계를 CPU에서 한 번 구해 모든 층의 Q·K·V 분할에 함께 쓴다."""
     grid = kwargs.get("grid_thw")
@@ -299,7 +316,7 @@ class VlMangaOcr:
                      "longest_edge": 1280 * 28 * 28}
 
     def __call__(self, images):
-        return [text for text, _ in self.read(images)]
+        return [text for text, _, _ in self.read(images)]
 
     def _offload(self):
         self._resident = False
@@ -349,8 +366,8 @@ class VlMangaOcr:
                 self._offload()
 
     def read(self, images, max_new_tokens=None, pixels=None):
-        """조각마다 (판독, 선택한 토큰의 평균 로그 확률). max_new_tokens를 주면 판독의 첫머리 그만큼만 만들고, pixels를 주면 한 묶음의
-        (장수 × 가장 큰 그림의 화소)를 그 안으로 줄인다."""
+        """조각마다 (판독, 선택한 토큰의 평균 로그 확률, 작게 달린 읽기 글자 — _marked_ruby). max_new_tokens를 주면 판독의 첫머리
+        그만큼만 만들고, pixels를 주면 한 묶음의 (장수 × 가장 큰 그림의 화소)를 그 안으로 줄인다."""
         if not images:
             return []
         if not self._keep_weights:
@@ -412,13 +429,19 @@ class VlMangaOcr:
         tokens = generated[:, inputs["input_ids"].shape[1]:]
         means = confidence.means(tokens, self.model.generation_config.eos_token_id)
         texts = self.processor.tokenizer.batch_decode(tokens, skip_special_tokens=True)
+        rubies = [[] for _ in texts]
+        ruby_rows = [i for i, text in enumerate(texts) if _RUBY.search(text)]
+        if ruby_rows:
+            chosen = torch.stack(confidence.chosen[:tokens.shape[1]], dim=1)[ruby_rows].tolist()
+            for i, row in zip(ruby_rows, chosen, strict=True):
+                rubies[i] = _marked_ruby(texts[i], tokens[i].tolist(), row, self.processor.tokenizer.decode)
         # 후리가나를 지운 자리는 경계로 취급해 라틴 문자 사이 공백으로 남기지 않는다.
-        return [(preserve_latin_word_spaces(_RUBY.sub("\n", text)), mean)
-                for text, mean in zip(texts, means, strict=True)]
+        return [(preserve_latin_word_spaces(_RUBY.sub("\n", text)), mean, ruby)
+                for text, mean, ruby in zip(texts, means, rubies, strict=True)]
 
 
 class CascadeOcr:
-    """원문 판독, 세 판독이 모두 엇갈렸는지, 다시 읽은 값의 확신, 세 판독이 모두 같은지를 함께 돌려준다."""
+    """원문 판독, 세 판독이 모두 엇갈렸는지, 다시 읽은 값의 확신, 세 판독이 모두 같은지, 작게 달린 읽기 글자를 함께 돌려준다."""
 
     def __init__(self, device, batch_size):
         self.hayai = HayaiOcr(device)
@@ -433,9 +456,10 @@ class CascadeOcr:
         # 글자가 있는지만 알면 되므로 판독의 첫머리만 만든다
         answers = iter(self.vl.read([view.convert("RGB") for group in views for view in group], max_new_tokens=4,
                                     pixels=self.vl.WIDE_PIXELS))
-        return [any([not (text or "").strip() for text, _ in itertools.islice(answers, len(group))]) for group in views]
+        return [any([not (text or "").strip() for text, _, _ in itertools.islice(answers, len(group))]) for group in views]
 
-    def read(self, images):
+    def read(self, images, ruby=False):
+        """ruby면 두 판독이 같은 조각도 한자나 로마자가 있으면 다시 읽어 작게 달린 읽기만 받는다 — 본문 판독과 확신은 그대로다."""
         from src.page_structure import short_reading
 
         images = [image.convert("RGB") for image in images]
@@ -443,6 +467,7 @@ class CascadeOcr:
         split = [False] * len(images)
         confidence = [None] * len(images)
         agreed = [False] * len(images)
+        rubies = [[] for _ in images]
         disputed = []
         if len(results) != len(images):
             raise ValueError("주 판독 결과 수가 그림 수와 다릅니다.")
@@ -453,11 +478,17 @@ class CascadeOcr:
                 disputed.append(i)
         if disputed:
             reread = self.vl.read([images[i] for i in disputed])
-            for i, (text, sure) in zip(disputed, reread, strict=True):
+            for i, (text, sure, marks) in zip(disputed, reread, strict=True):
+                rubies[i] = marks
                 split[i] = readings_split(checks[i], results[i], text)
                 agreed[i] = agreement_key(checks[i]) == agreement_key(results[i]) == agreement_key(text)
                 if text and not is_runaway(_SPACE.sub("", text)):
                     reading = keep_agreed(results[i], checks[i], text)
                     results[i], confidence[i] = preserve_latin_word_spaces(reading), sure
+        if ruby:
+            seen = set(disputed)
+            rest = [i for i, text in enumerate(results) if i not in seen and _RUBY_BASE.search(text)]
+            for i, (_, _, marks) in zip(rest, self.vl.read([images[i] for i in rest]), strict=True):
+                rubies[i] = marks
         logger.info("겹쳐 읽기: %d조각 중 %d조각을 한 번 더 읽었습니다.", len(images), len(disputed))
-        return results, split, confidence, agreed
+        return results, split, confidence, agreed, rubies

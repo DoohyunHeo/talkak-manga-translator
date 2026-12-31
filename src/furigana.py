@@ -13,8 +13,11 @@
   — 느낌표·말줄임표·테두리 선 같은 좁은 조각은 여기서 걸러진다
 - 틀린 읽기는 없는 것보다 나쁘다 (번역기가 이름을 그대로 따라 적는다). 사전이 아는 읽기와 같으면 그대로 믿고, 다르면
   키운 조각을 CPT로 한 번 더 읽혀 두 판독의 소리가 같을 때만 남긴다
+- 조각 전체를 읽는 모델(VL)은 본문과 읽기를 함께 읽는다. 띠를 못 찾은 읽기는 그 모델이 글자마다 또렷이 읽었을 때 싣고, 옆 단의
+  가나를 읽기로 잘못 본 쌍은 그 모델의 읽기로 거른다 (_with_marked)
 """
 import logging
+import math
 import re
 from typing import List, Optional, Sequence, Tuple
 
@@ -66,6 +69,14 @@ _SIDE_MAX_RATIO = 0.55
 _BASE_PART_GAP = 0.45      # 한 본문 단의 글자 조각(변과 방) 사이 빈틈 상한 (읽기 글자 크기 대비)
 _SIDE_BASE_MIN = 1.6       # 본문 조각의 긴 변 하한 (읽기 글자 크기 대비)
 _SECOND_READ_SCALE = 3     # 둘째 판독(CPT)에 넣기 전 읽기 조각을 키우는 배수 — 작은 가나가 정사각 입력에서 뭉개지지 않게
+# 조각 전체를 읽은 판독에 표시된 읽기 — 모든 토큰을 이 확률보다 높게 골랐을 때만 혼자서도 믿는다. 가타카나나 로마자로 단 읽기는
+# 소리가 아니라 뜻을 알려 주는 말이라 번역기가 짐작하지 못하고, 낮은 확률에서도 잘 틀리지 않는다
+_MARKED_SURE = math.log(0.9)
+_MARKED_GLOSS_SURE = math.log(0.6)
+_MARKED_GLOSS = re.compile("^[ァ-ヺー・A-Za-zＡ-Ｚａ-ｚ]+$")
+_MARKED_BASE = re.compile(f"(?:[{KANJI}]+|[A-Za-zＡ-Ｚａ-ｚ0-9０-９]+)$")
+# 뜻풀이 읽기는 한자나 로마자로도 달린다. 작은 가나나 ん으로 시작하면 앞 글자에 달린 읽기가 잘려 붙은 것이다
+_MARKED_READING = re.compile(f"^(?![ぁぃぅぇぉっゃゅょゎんァィゥェォッャュョヮンー・])[ぁ-ゖァ-ヺー・A-Za-zＡ-Ｚａ-ｚ{KANJI}]{{2,12}}$")
 
 Box = Tuple[int, int, int, int]
 
@@ -435,8 +446,66 @@ def _enlarged(image: Image.Image) -> Image.Image:
     return ImageOps.autocontrast(image.resize(size, Image.LANCZOS).convert("L"), cutoff=1).convert("RGB")
 
 
+def _marked_pairs(marks, main: str) -> List[Tuple[str, str, float]]:
+    """조각 전체의 판독에 표시된 읽기(ocr_ensemble._marked_ruby)를 (본문, 읽기, 확신)으로 — 본문은 읽기 바로 앞에 이어진 한자나
+    로마자다. 글자마다 따로 달린 읽기는 한 낱말로 잇고, 본문 판독에 없는 말은 뺀다."""
+    words, open_word = [], False
+    for lead, reading, sure in marks:
+        reading = "".join(reading.split())
+        found = _MARKED_BASE.search(lead)
+        if not found or not reading:
+            open_word = False
+            continue
+        base = found.group()
+        if open_word and found.start() == 0 and _BASE_TEXT.match(base) and _BASE_TEXT.match(words[-1][0] + base):
+            before = words.pop()
+            base, reading, sure = before[0] + base, before[1] + reading, min(before[2], sure)
+        words.append((base, reading, sure))
+        open_word = bool(_BASE_TEXT.match(base))
+    pairs = []
+    for base, reading, sure in words:
+        if main and base not in main:
+            base = _closest_window(main, base) or ""
+        if base and _MARKED_READING.match(reading) and len(reading) <= 4 * len(base) + 1:
+            pairs.append((base, reading, sure))
+    return pairs
+
+
+def _known_sound(main: str, base: str) -> str:
+    """본문을 사전대로 읽은 소리 (사전에 없으면 빈 글)."""
+    return loose_sound((dictionary_reading(main, base) if _BASE_TEXT.match(base) else None) or "")
+
+
+def _with_marked(pairs: List[Tuple[str, str]], marked, main: str) -> List[Tuple[str, str]]:
+    """따로 잘라 읽은 (본문, 읽기) 쌍에 조각 전체의 판독에 표시된 읽기(_marked_pairs)를 합친다.
+
+    - 같은 본문을 다른 소리로 읽었으면 사전대로 읽은 쪽을, 둘 다 사전과 다르면 또렷이 표시된 읽기를 믿는다.
+    - 따로 읽은 것이 없는 본문은 또렷이 표시된, 사전과 다른 읽기만 더한다 — 사전 읽기의 일부이거나 옆말의 읽기까지 붙은 것은
+      번역기가 모르는 소리가 아니다.
+    """
+    merged = list(pairs)
+    for base, reading, sure in marked:
+        if any(base != b and base in b for b, _ in merged):
+            continue  # 더 긴 말에 따로 읽은 읽기가 있다
+        known, sound = _known_sound(main, base), loose_sound(reading)
+        rivals = [(b, r) for b, r in merged if b in base]
+        clear = sure >= (_MARKED_GLOSS_SURE if _MARKED_GLOSS.match(reading) else _MARKED_SURE)
+        if not clear and not (rivals and sound == known):
+            continue
+        if not rivals and known and (sound in known or known in sound):
+            continue
+        # 낱말의 일부만 따로 읽어 사전과 맞은 쌍은 낱말 전체의 읽기를 막지 않는다
+        if any(loose_sound(r) == sound or loose_sound(r) == _known_sound(main, b) and (b == base or loose_sound(r) not in sound)
+               for b, r in rivals):
+            continue
+        merged = [pair for pair in merged if pair not in rivals]
+        merged.append((base, reading))
+    return merged
+
+
 def read_furigana(reader, second_reader, crops: Sequence[Image.Image],
-                  main_texts: Optional[Sequence[str]] = None) -> List[Optional[List[str]]]:
+                  main_texts: Optional[Sequence[str]] = None, marked: Optional[Sequence[list]] = None
+                  ) -> List[Optional[List[str]]]:
     """조각마다 '본문(읽기)' 목록 (없으면 None). reader·second_reader: PIL 목록을 받아 판독 목록을 돌려주는 모델.
 
     본문 칸과 읽기를 reader(조각을 제 비율대로 보는 모델)로 읽는다. 읽기가 사전 읽기와 같은 소리면 (탁점·작은 가나만
@@ -445,7 +514,7 @@ def read_furigana(reader, second_reader, crops: Sequence[Image.Image],
 
     main_texts는 조각마다 본문 전체의 판독 — 주면 본문 칸만 따로 잘라 읽다 틀린 한자(二十歳 → 三十歳)를 본문 판독에서 같은
     길이에 한 글자만 다른 곳으로 맞추고, 그런 곳이 없으면 그 쌍을 버린다 — 틀린 한자가 읽기와 함께 번역 요청에 실리면
-    번역도 틀린다.
+    번역도 틀린다. marked는 조각마다 조각 전체의 판독에 표시된 읽기 (ocr_ensemble의 읽기 글자).
     """
     jobs = []  # (조각 번호, 후리가나 그림, 본문 그림)
     for index, crop in enumerate(crops):
@@ -457,17 +526,15 @@ def read_furigana(reader, second_reader, crops: Sequence[Image.Image],
         for ruby, base in found:
             pad = max(2, min(ruby[2] - ruby[0], ruby[3] - ruby[1]) // 4)  # 읽기 글자 크기에 맞춘 여백
             jobs.append((index, _crop(crop, ruby, pad).convert("RGB"), _crop(crop, base, pad).convert("RGB")))
-    results: List[Optional[List[str]]] = [None] * len(crops)
-    if not jobs:
-        return results
-    texts = list(reader([image for _, ruby, base in jobs for image in (ruby, base)]))
+    mains = [text or "" for text in main_texts] if main_texts is not None else [""] * len(crops)
+    texts = list(reader([image for _, ruby, base in jobs for image in (ruby, base)])) if jobs else []
     settled = {}   # 일 번호 → (본문, 남길 읽기)
     unsure = []    # (일 번호, 본문, 첫 판독 또는 None, 사전 읽기 또는 None)
     for n, (index, _, _) in enumerate(jobs):
         # 한자 뒤에 딸려 온 히라가나(送り仮名·조사)는 뗀다 — 읽기가 단 끝까지 이어지면 조사까지 본문으로 잘려 한자만이라는
         # 검사에 걸린다
         base = _BASE_KANA_TAIL.sub("", texts[2 * n + 1].strip())
-        main = (main_texts[index] if main_texts is not None and index < len(main_texts) else None) or ""
+        main = mains[index]
         if main and base and base not in main:
             base = _closest_window(main, base) or ""
         if not (_BASE_TEXT.match(base) or _LATIN_BASE.match(base)):
@@ -487,11 +554,10 @@ def read_furigana(reader, second_reader, crops: Sequence[Image.Image],
                 settled[n] = (base, second if hiragana(second) == known else known)
             elif first and second and loose_sound(first) == loose_sound(second):
                 settled[n] = (base, first)
+    pairs: List[List[Tuple[str, str]]] = [[] for _ in crops]
     for n in sorted(settled):
-        index = jobs[n][0]
-        pair = "{}({})".format(*settled[n])
-        if results[index] is None:
-            results[index] = []
-        if pair not in results[index]:
-            results[index].append(pair)
-    return results
+        if settled[n] not in pairs[jobs[n][0]]:
+            pairs[jobs[n][0]].append(settled[n])
+    if marked is not None:
+        pairs = [_with_marked(own, _marked_pairs(marks, main), main) for own, marks, main in zip(pairs, marked, mains)]
+    return [[f"{base}({reading})" for base, reading in own] or None for own in pairs]

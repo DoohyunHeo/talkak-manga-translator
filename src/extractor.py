@@ -71,11 +71,11 @@ def _read_label_pieces(kept, images, read, unsure_below):
                 panels.add(i)
         if parts:
             groups[i] = (len(pieces), parts, item.pop("exact_label_parts", False))
-            pieces.extend({**item, "box": box, "measure_box": None} for _, box in parts)
+            pieces.extend({**item, "box": box, "measure_box": None, "ruby": []} for _, box in parts)
     if not pieces:
         return kept
 
-    texts, flags, levels, _ = read(_prepare_crops(pieces, images))
+    texts, flags, levels, *_ = read(_prepare_crops(pieces, images))
     if not len(texts) == len(flags) == len(levels) == len(pieces):
         raise ValueError("번호 조각과 재판독 수가 다릅니다.")
     result = []
@@ -145,11 +145,12 @@ def extract_text_properties(models, batch_images_rgb, text_items, stats=None, cl
     started = time.perf_counter()
     read = getattr(models["ocr"], "read", None)
     if read is not None:
-        all_ocr_results, split, confidence, agreed = read(crops_for_ocr)
+        all_ocr_results, split, confidence, agreed, rubies = read(crops_for_ocr, ruby=True)
     else:
         all_ocr_results = models["ocr"](crops_for_ocr)
         split, confidence = [False] * len(crops_for_ocr), [None] * len(crops_for_ocr)
         agreed = [True] * len(crops_for_ocr)
+        rubies = [[] for _ in crops_for_ocr]
     unsure_below = config.UNSURE_READING_LEVELS[config.ARTWORK_FILTER]
     lone_kana = config.LONE_KANA_LEVELS[config.ARTWORK_FILTER]
     ocr_elapsed = time.perf_counter() - started
@@ -191,6 +192,7 @@ def extract_text_properties(models, batch_images_rgb, text_items, stats=None, cl
             continue
         if not agreed[i]:
             doubted.append(len(kept))
+        item["ruby"] = rubies[i]
         kept.append((item, ocr_text, split[i], confidence[i]))
 
     started = time.perf_counter()
@@ -207,9 +209,10 @@ def extract_text_properties(models, batch_images_rgb, text_items, stats=None, cl
     started = time.perf_counter()
     if kept:
         manga_ocr = getattr(models["ocr"], "manga", models["ocr"])
+        marked = {"marked": [item["ruby"] for item, _, _, _ in kept]} if read is not None else {}
         ruby = read_furigana(
             getattr(models["ocr"], "hayai", manga_ocr), manga_ocr,
-            [item["crop"] for item, _, _, _ in kept], [text for _, text, _, _ in kept],
+            [item["crop"] for item, _, _, _ in kept], [text for _, text, _, _ in kept], **marked,
         )
     if clock is not None:
         clock.add("글자 읽기", ocr_elapsed + (time.perf_counter() - started))

@@ -511,7 +511,7 @@ def divide_readings(page, read, threshold):
         return
     from PIL import Image
     crops = [Image.fromarray(c) for _, plan in plans for c in plan.crops]
-    texts, flags, levels, _ = read(crops)
+    texts, flags, levels, *_ = read(crops)
     if not len(texts) == len(flags) == len(levels) == len(crops):
         return
     # 가장자리에 붙은 글은 바탕색 여백을 두고 한 번 더 읽는다. 같은 쌍의 두 판독을 섞지 않는다.
@@ -529,7 +529,7 @@ def divide_readings(page, read, threshold):
                 bg = 255 if np.median(crop) > 127 else 0
                 padded.append(Image.fromarray(np.pad(crop, ((margin, margin), (margin, margin), (0, 0)),
                                                      constant_values=bg)))
-            words, unsure, scores, _ = read(padded)
+            words, unsure, scores, *_ = read(padded)
             if not len(words) == len(unsure) == len(scores) == 2:
                 continue
         if _uncertain(unsure, scores, threshold):
