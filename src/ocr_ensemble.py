@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 HAYAI_VISION = ("google/siglip2-base-patch16-naflex", "b53b807d3a2d5e2b3911292f2d69e5341cdc064c")
 
 _RUBY = re.compile(r"<rt>(.*?)</rt>", re.DOTALL)
+_RUBY_TAG = re.compile(r"</?rt>")   # 짝 없이 남은 읽기 꼬리표
 _RUBY_BASE = re.compile(f"[{KANJI}A-Za-zＡ-Ｚａ-ｚ]")   # 읽기 글자가 달리는 글자
 _SPACE = re.compile(r"\s+")
 _DOTS = re.compile(r"[.・･‥…︙︰⋯]+")
@@ -211,6 +212,9 @@ class HayaiOcr:
         """묶음 모양마다 만들어 둔 글자 생성용 메모리를 돌려준다. 다음에 읽을 때 다시 만든다."""
         self.model.reset_inference_cache()
         if torch.cuda.is_available():
+            # 읽기 엔진은 만들 때마다 새 스트림을 쓰고, 행렬 곱셈용 작업 공간은 버린 스트림마다 남는다. 하던 계산을 마친 뒤 함께 놓는다.
+            torch.cuda.synchronize()
+            torch._C._cuda_clearCublasWorkspaces()
             torch.cuda.empty_cache()
 
 
@@ -442,7 +446,7 @@ class VlMangaOcr:
             for i, row in zip(ruby_rows, chosen, strict=True):
                 rubies[i] = _marked_ruby(texts[i], tokens[i].tolist(), row, self.processor.tokenizer.decode)
         # 후리가나를 지운 자리는 경계로 취급해 라틴 문자 사이 공백으로 남기지 않는다.
-        return [(preserve_latin_word_spaces(_RUBY.sub("\n", text)), mean, ruby)
+        return [(preserve_latin_word_spaces(_RUBY_TAG.sub("", _RUBY.sub("\n", text))), mean, ruby)
                 for text, mean, ruby in zip(texts, means, rubies, strict=True)]
 
 
