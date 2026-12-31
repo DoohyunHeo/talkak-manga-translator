@@ -214,7 +214,8 @@ class HayaiOcr:
         if torch.cuda.is_available():
             # 읽기 엔진은 만들 때마다 새 스트림을 쓰고, 행렬 곱셈용 작업 공간은 버린 스트림마다 남는다. 하던 계산을 마친 뒤 함께 놓는다.
             torch.cuda.synchronize()
-            torch._C._cuda_clearCublasWorkspaces()
+            if hasattr(torch._C, "_cuda_clearCublasWorkspaces"):   # PyTorch 내부 함수라 판이 바뀌면 없을 수 있다
+                torch._C._cuda_clearCublasWorkspaces()
             torch.cuda.empty_cache()
 
 
