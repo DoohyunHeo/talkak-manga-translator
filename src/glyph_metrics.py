@@ -446,8 +446,25 @@ def _kanji_pair_angle(gray, clean):
     return round(max(-_STEEP_MAX, min(_STEEP_MAX, tilt)))
 
 
-def freeform_body_angle(original, background, box, current, text=""):
-    """원고에서 지워진 글자 몸통으로 가로 식자의 회전각을 보완한다. text는 원문."""
+def _erased_row_angle(gray, clean):
+    """지워진 글자만 흰 종이에 옮겨 잰 가로 한 줄의 기울기. 줄과 획이 함께 기울지 않았으면 0 (_short_row_tilt).
+
+    글자와 함께 잘려 들어온 칸 선·띠는 지운 그림에도 그대로 있어 여기서는 빠진다."""
+    change = cv2.absdiff(gray, clean)
+    change[change < _ERASED_CHANGE] = 0
+    letters = 255 - change
+    glyphs, pieces = _glyph_ink(letters)
+    if glyphs is None:
+        return 0
+    return round(_unless_dots_upright(_short_row_tilt(letters, glyphs, pieces), ink_mask(letters)))
+
+
+def freeform_body_angle(original, background, box, current, text="", row_size=None):
+    """원고에서 지워진 글자로 가로 식자의 회전각을 보완한다. text는 원문.
+
+    한자 두 글자는 _kanji_pair_angle로만 잰다. 몸통으로 기울기를 찾지 못한 옆으로 긴 글은 지워진 글자만으로 다시 잰다.
+    row_size(원문 글자 크기)를 주면 원문이 한 줄일 때만 그렇게 한다 — 기운 종이나 띠에 얹힌 여러 줄은 종이와 띠의 변을 재서
+    놓는 뒤 단계에 맡긴다."""
     if abs(current) >= _BODY_MIN_TILT or original.shape != background.shape:
         return current
     x1, y1, x2, y2 = (max(0, round(v)) for v in box[:4])
@@ -457,9 +474,19 @@ def freeform_body_angle(original, background, box, current, text=""):
         return current
     gray = cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY)
     clean = cv2.cvtColor(background[y1:y2, x1:x2], cv2.COLOR_RGB2GRAY)
-    pair = _kanji_pair_angle(gray, clean) if _KANJI_PAIR.fullmatch(re.sub(r"\W", "", text)) else None
-    if pair is not None:
-        return pair
+    pair = bool(_KANJI_PAIR.fullmatch(re.sub(r"\W", "", text)))
+    angle = (_kanji_pair_angle(gray, clean) if pair else None) or _body_angle(gray, clean, current)
+    if angle or pair or w <= h:
+        return angle
+    angle = _erased_row_angle(gray, clean)
+    if angle and row_size and slanted_row_count(original, background, box, angle, row_size) != 1:
+        return current
+    return angle
+
+
+def _body_angle(gray, clean, current):
+    """지워진 글자 몸통의 줄이나 단이 기운 각도. 찾지 못하면 current."""
+    h, w = gray.shape
     if w > h and (w < 1.2 * h or current):
         return current
     ink = ink_mask(gray)

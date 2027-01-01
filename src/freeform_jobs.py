@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 from src import config
 from src.data_models import AUTO_WEIGHT
-from src.glyph_metrics import slanted_row_count, slanted_row_start
+from src.glyph_metrics import freeform_body_angle, slanted_row_count, slanted_row_start
 from src.text_layout import (
     Attachment, FREEFORM_MAX_WIDTH_RATIO, place_freeform_plan, plan_freeform_text, reads_across, rewrap_horizontal_at_size,
     apply_text_look, color_lightness, resolve_freeform_style,
@@ -445,6 +445,18 @@ def _busy_background_rim(img_pil, element, style):
 
 
 _ROW_KEEP_RATIO = 0.65  # 기운 가로 글을 원문 줄 수로 되돌릴 때 원문 크기의 이 배까지만 줄인다
+
+
+def settle_row_angles(page_data, background, rows):
+    """화면 글줄(rows — 말풍선 밖 글 번호)의 기울기를 지워진 글자로 보완한다. 화면 글줄은 크기와 시작 자리를 기울기에 맞춰
+    정하므로 자리를 잡기 전에 한다. 쪽 자료의 기울기를 고치니 작업 사본에만 쓴다."""
+    if page_data.image_rgb is None:
+        return
+    for index in rows:
+        element = page_data.freeform_texts[index]
+        if not element.line_box:
+            element.angle = freeform_body_angle(page_data.image_rgb, background, element.text_box, element.angle,
+                                                element.original_text or "")
 
 
 def source_row_start(page_data, background, element):

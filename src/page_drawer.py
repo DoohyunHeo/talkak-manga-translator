@@ -35,7 +35,7 @@ from src.freeform_groups import (
 from src.bubble_jobs import TextJob, rewrap_allowed, page_dialogue_px, plan_speech_bubbles
 from src.freeform_jobs import (
     follow_rim, freeform_neighbors, freeform_setup, keep_source_rows, limit_crowded_sizes, mark_rim_carriers,
-    settle_bare_rims, source_row_start,
+    settle_bare_rims, settle_row_angles, source_row_start,
 )
 from src.drawn_cap import cap_bubbles, cap_freeform
 from src.body_size import calibrated_freeform, match_bodies, restore_small_captions
@@ -560,7 +560,7 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
                       and element.angle_choice is None and page_data.image_rgb is not None)
         if comparable and index not in screen_rows:
             angle = freeform_body_angle(page_data.image_rgb, background, element.text_box, element.angle,
-                                        element.original_text or "")
+                                        element.original_text or "", element.judged_size or element.font_size)
             if angle == element.angle and not (fixed or forced or geometry.frame or around or index in group_of):
                 source = page_data.copied_from.get(id(page_data.freeform_texts[index]))
                 if source and source.translated_text == element.translated_text:
@@ -1299,6 +1299,7 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     unify_screen_styles(page_data, screen_groups)
     match_listed_rows(page_data, screen_groups)
     screen_rows = {i for group in screen_groups for kind, i in group if kind == "freeform"}
+    settle_row_angles(page_data, inpainted_image, screen_rows)
     for i, text in enumerate(page_data.freeform_texts):
         if i not in screen_rows and text.font_style_reason == "pop_size_reference" and not text.user_edited:
             text.font_style = "pop"
