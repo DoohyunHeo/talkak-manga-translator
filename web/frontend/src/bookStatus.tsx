@@ -14,8 +14,10 @@ export function statusLine(book: Book, { job, queue, paused }: Work): { text: st
   }
   const queuedAt = queue.findIndex((item) => item.book_id === book.id)
   if (queuedAt >= 0) {
-    if (queue[queuedAt].mode === 'edited') return { text: '고친 쪽 대기 중', tone: '' }
-    if (isPageMode(queue[queuedAt].mode)) return { text: `${queue[queuedAt].pages.length}쪽 다시 번역 대기 중`, tone: '' }
+    const { mode, pages } = queue[queuedAt]
+    const halted = paused ? ' (대기열 멈춤)' : ''
+    if (mode === 'edited') return { text: `고친 쪽 대기 중${halted}`, tone: '' }
+    if (isPageMode(mode)) return { text: `${pages.length}쪽 ${mode === 'reread' ? '다시 읽기' : '다시 번역'} 대기 중${halted}`, tone: '' }
     return { text: `${paused ? '대기열 멈춤' : '대기 중'} (${queuedAt + 1}번째)`, tone: '' }
   }
   if (book.edited_count) return { text: `고친 ${book.edited_count}쪽 반영 전`, tone: 'attention' }

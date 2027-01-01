@@ -148,9 +148,14 @@ class TextElement:
         return self.direction_choice is not None or self.width_choice is not None
 
     @property
+    def text_edited(self) -> bool:
+        """번역문을 사람이 적은 글인가 — 직접 넣었거나 자동 번역문을 고친 글. 글자 모양만 정한 글은 아니다."""
+        return self.user_added or self.auto_text is not None
+
+    @property
     def user_edited(self) -> bool:
         """번역 고치기에서 직접 넣었거나 번역문·줄 나누기·글자 모양을 하나라도 고친 글인가."""
-        return self.user_added or self.look_chosen or self.breaks_choice is not None or self.auto_text is not None
+        return self.text_edited or self.look_chosen or self.breaks_choice is not None
 
     @property
     def user_emptied(self) -> bool:
@@ -238,6 +243,11 @@ class PageData:
     def is_translated(self) -> bool:
         """모든 대사가 번역됐거나 번역 제외로 정해졌는지 (실패·대기가 남으면 False)."""
         return not any(element.needs_translation for element in self.text_elements())
+
+    @property
+    def translation_print(self) -> tuple:
+        """대사들의 (번역, 번역할지) — 이미 쓴 쪽의 대사가 그 뒤에 바뀌었는지 견준다."""
+        return tuple((element.translated_text, element.translation_status) for element in self.text_elements())
 
     def numbered(self, name: str) -> List[tuple]:
         """목록(speech_bubbles·freeform_texts)의 [(대사집에서의 순서, 항목)] — 읽을 때 뺀 항목(set_aside)의 순서는 건너뛰어,

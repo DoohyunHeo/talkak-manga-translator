@@ -659,9 +659,24 @@ def _echoes_original(original: str, text: str) -> bool:
     return bool(source) and not _has_japanese(source) and source.casefold() == _echo_text(text).casefold()
 
 
+def _read_answer(item: dict, element: TextElement, note_excludes: bool = True) -> Optional[Tuple[str, bool]]:
+    """번역이나 검토 답 한 줄의 (다듬은 번역문, 번역하지 않을 글인지) — 답으로 볼 수 없으면 None.
+
+    번역하지 않는다는 답은 skip이 참이거나, 번역문 자리에 그 뜻의 문구나 일본어가 없는 원문을 적은 것뿐이다. 그런 표시 없이 번역문이
+    비었거나 값의 모양이 다르면 답이 아니다. note_excludes가 거짓이면 글을 못 읽었다는 안내 문구도 답으로 보지 않는다."""
+    raw, skip = item.get("text"), item.get("skip")
+    if not isinstance(raw, (str, type(None))) or not isinstance(skip, (bool, type(None))):
+        return None
+    text = clean_translation(element.original_text, raw, element.furigana or ())
+    excluded = (skip is True or text in _UNTRANSLATABLE_ANSWERS or _echoes_original(element.original_text, text)
+                or note_excludes and _is_failure_note(" ".join((raw or "").split()),
+                                                      request_text(element.original_text or "").strip()))
+    return (text, excluded) if text or excluded else None
+
+
 def _apply_translations(structured: dict, keyed_items: Dict[str, TextElement], dictionary=None, *,
                         accepted_keys=None) -> List[str]:
-    """채택한 답의 번호만 돌려준다. 일본어 원문을 그대로 보낸 답은 기존의 누락 재요청에 맡긴다."""
+    """채택한 답의 번호만 돌려준다. 읽을 수 없는 답과 일본어 원문을 그대로 보낸 답은 기존의 누락 재요청에 맡긴다."""
     records = structured.get("translations") if isinstance(structured, dict) else None
     if not isinstance(records, list):
         return []
@@ -688,16 +703,11 @@ def _apply_translations(structured: dict, keyed_items: Dict[str, TextElement], d
         if _has_manual_answer(element):
             accept(key)
             continue
-        skip = item.get("skip")
-        raw = item.get("text")
-        if ((skip is not None and not isinstance(skip, bool))
-                or (raw is not None and not isinstance(raw, str))
-                or ("text" not in item and skip is not True)):
+        answer = _read_answer(item, element)
+        if answer is None:
             continue
-        text = clean_translation(element.original_text, raw, element.furigana or ())
-        excluded = (skip or not text or text in _UNTRANSLATABLE_ANSWERS
-                    or _echoes_original(element.original_text, text))
-        if not excluded and _japanese_echo(element.original_text, raw, text):
+        text, excluded = answer
+        if not excluded and _japanese_echo(element.original_text, item["text"], text):
             if not _keeps_dictionary_original(element.original_text, dictionary):
                 continue
             excluded = True
@@ -1226,48 +1236,51 @@ def apply_review(structured: dict, keyed_items: KeyedItems, dictionary=None, may
 
     보낸 대사(번역함·번역 안 함)만 고친다. 원래 번역보다 훨씬 길어진 답은 말풍선에 안 들어가므로 받지 않고,
     문장이 늘었거나 원문만큼 길던 번역이 크게 불어난 고침은 원문에 없는 말을 더한 것으로 보아 받지 않는다.
-    원문에 없는 물음표를 붙이거나, 원문에 있는 사전 표기를 빼거나, 대명사를 소리대로 적은 고침도 받지 않는다.
+    원문에 없는 물음표를 붙이거나, 대명사를 소리대로 적은 고침도 받지 않는다. 원문에 있는 사전 표기를 빼는 답은 고침이든 '번역 안 함'이든
+    받지 않는다.
     묶음마다 갈린 말 때문에만 다시 물은 대사는 그 말만 책의 표기로 바꾼 고침만 받는다 (term_splits.keeps_rest).
     may_exclude가 False면 번역한 대사를 '번역 안 함'으로 돌리는 답은 받지 않는다. label은 받지 않은 고침을 적을 때
     붙이는 단계 이름.
     """
     changes = []
     for item in (structured or {}).get("fixes", []) or []:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
             continue
-        key = str(item.get("id", "")).strip()
+        key = item["id"].strip()
         element = keyed_items.get(key)
         if (element is None or _has_manual_answer(element) or
                 element.translation_status not in (TranslationStatus.TRANSLATED, TranslationStatus.EXCLUDED)):
             continue
         before = element.translated_text if element.translation_status == TranslationStatus.TRANSLATED else None
         reason = " ".join(str(item.get("reason") or "").split())
-        raw = item.get("text")
-        text = clean_translation(element.original_text, raw, element.furigana or ())
+        answer = _read_answer(item, element, note_excludes=False)  # 못 읽었다는 문구로 있는 번역을 지우지 않는다
+        if answer is None:
+            continue
+        text, excluded = answer
         if text and text == before:
             continue  # 지금 번역을 그대로 적은 답은 두겠다는 뜻이다 — skip이 함께 와도 번역 안 함으로 돌리지 않는다
         # 새로 번역하는 글자는 원문 길이로, 고치는 번역은 원래 번역 길이로 잰다
         limit = (len(before) * 1.6 + 6) if before is not None else (len(element.original_text or "") * 2 + 6)
-        if item.get("skip") or text in _UNTRANSLATABLE_ANSWERS or _echoes_original(element.original_text, text):
+        dropped = [target for _, target in (dictionary_terms(dictionary, [request_text(element.original_text)])
+                                            if before else [])
+                   if target in before and (excluded or target not in text)]
+        if dropped:
+            logger.info(f"번역 검토: 사전 표기 {len(dropped)}개를 뺀 답은 받지 않습니다")
+            continue
+        if excluded:
             if before is None or not may_exclude:
                 continue
             element.translated_text = None
             element.translation_status = TranslationStatus.EXCLUDED
             changes.append((key, before, None, reason))
-        elif text and text != before and len(text) <= limit:
-            if _japanese_echo(element.original_text, raw, text):
+        elif len(text) <= limit:
+            if _japanese_echo(element.original_text, item["text"], text):
                 continue
             if before is not None and _adds_content(element.original_text or "", before, text):
                 logger.info("번역 검토: 원문에 없는 말을 더한 고침은 받지 않습니다")
                 continue
             if _adds_question(element.original_text, before, text):
                 logger.info("번역 검토: 원문에 없는 물음표를 붙인 고침은 받지 않습니다")
-                continue
-            dropped = [target for _, target in (dictionary_terms(dictionary, [request_text(element.original_text)])
-                                                if before else [])
-                       if target in before and target not in text]
-            if dropped:
-                logger.info(f"번역 검토: 사전 표기 {len(dropped)}개를 뺀 고침은 받지 않습니다")
                 continue
             split = keyed_items.splits.get(key)
             if split and before and not keeps_rest(before, text, split):

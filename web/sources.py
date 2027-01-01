@@ -47,10 +47,15 @@ class Source(NamedTuple):
 class _Dir:
     name: str
     path: str
-    pages: int = 0
+    images: List[Tuple[str, int]] = field(default_factory=list)  # 바로 든 그림들의 (대소문자를 가리지 않은 파일 이름, 크기)
     children: List["_Dir"] = field(default_factory=list)  # 그림이 나오는 하위 폴더와 압축 파일만
     problem: str = ""
     packed: bool = False  # 압축 파일인지
+
+    @property
+    def pages(self) -> int:
+        """바로 든 그림 수."""
+        return len(self.images)
 
     @property
     def most_below(self) -> float:
@@ -66,6 +71,16 @@ class _Dir:
     def pages_in_folders(self) -> int:
         """이 폴더와 그 하위 폴더의 그림 수 — 압축 파일은 풀어 둔 폴더와 같은 것일 때가 많아 세지 않는다."""
         return self.pages + sum(child.pages_in_folders for child in self.children if not child.packed)
+
+    def images_below(self) -> List[Tuple[str, int]]:
+        """이 폴더와 그 하위 폴더의 그림들 — pages_in_folders처럼 안에 든 압축 파일은 뺀다."""
+        return sum((child.images_below() for child in self.children if not child.packed), list(self.images))
+
+    def has_same_images(self, other: "_Dir") -> bool:
+        """같은 책을 풀어 두거나 묶은 것인지 — 그림 수가 같고 파일 이름이 모두 같거나 크기가 모두 같다. 압축을 풀면서 이름이 깨지기도
+        하고, 푼 뒤에 쪽을 손보기도 한다."""
+        mine, others = self.images_below(), other.images_below()
+        return any(sorted(image[at] for image in mine) == sorted(image[at] for image in others) for at in (0, 1))
 
     def source(self, folder: str, title: str) -> Source:
         """이 폴더나 압축 파일을 책 한 권으로."""
@@ -95,8 +110,8 @@ _FINISHED = re.compile(r"(?:완결?|完結?)[\W_]*$")
 _TAG = re.compile(r"\([^()]*\)|\[[^\[\]]*\]|（[^（）]*）|【[^【】]*】")  # 작가 · 판본 등을 괄호로 묶은 것
 
 
-def _around_volume(name: str) -> Optional[Tuple[str, str, bool]]:
-    """이름을 (권·화 번호 앞의 글, 뒤의 글, 번호임이 분명한지)로 나눈다 — 번호가 없으면 None. 번호가 여럿이면 마지막 것. 괄호로 묶은
+def _around_volume(name: str) -> Optional[Tuple[str, str, bool, Tuple[int, ...]]]:
+    """이름을 (권·화 번호 앞의 글, 뒤의 글, 번호임이 분명한지, 번호)로 나눈다 — 번호가 없으면 None. 번호가 여럿이면 마지막 것. 괄호로 묶은
     글만 있으면 빈 글로 본다."""
     plain = _FINISHED.sub("", _TAG.sub(lambda tag: " " * len(tag[0]), name))
     marked = list(_VOLUME.finditer(plain))
@@ -105,33 +120,34 @@ def _around_volume(name: str) -> Optional[Tuple[str, str, bool]]:
         return None
     before = name[:number.start()].strip(" -_.,") if re.search(r"[^\W_]", plain[:number.start()]) else ""
     after = plain[number.end():].strip() if re.search(r"[^\W_]", plain[number.end():]) else ""
-    return before, after, bool(marked) or number[0].startswith("0")
+    return before, after, bool(marked) or number[0].startswith("0"), tuple(map(int, re.findall(r"\d+", number[0])))
 
 
-def work_of(input_dir: str) -> Tuple[Optional[Tuple[str, str]], str]:
-    """원고의 작품 — (같은 작품의 권끼리 같은 값, 원고가 놓인 폴더에서 얻은 작품 이름).
+def work_of(input_dir: str) -> Tuple[Optional[Tuple[str, str]], str, Tuple[int, ...]]:
+    """원고의 작품 — (같은 작품의 권끼리 같은 값, 원고가 놓인 폴더에서 얻은 작품 이름, 권·화 번호). 같은 작품의 권끼리 같은 값은
+    (작품이 놓인 폴더, 작품 이름)이다.
 
     '작품 1권'은 번호 앞의 글이 작품이고, 번호뿐인 '1권'은 그것이 놓인 폴더가 작품이다. 작품 이름은 폴더에서 얻었을 때만 준다. 이름만
-    보고 작품을 알 수 없으면(번호가 없거나 번호로 시작하는 '1권 부제', 바탕 화면에 바로 둔 '1권') (None, 빈 글)."""
+    보고 작품을 알 수 없으면(번호가 없거나 번호로 시작하는 '1권 부제', 바탕 화면에 바로 둔 '1권') (None, 빈 글, 빈 번호)."""
     inside = split_archive(input_dir)
     place = inside[0] if inside else input_dir
-    name, from_folder = _composed(_stem(place) if inside else os.path.basename(place)), False
+    name, from_folder, volume = _composed(_stem(place) if inside else os.path.basename(place)), False, ()
     while True:
-        before, after, sure = _around_volume(name) or ("", name, False)
+        before, after, sure, number = _around_volume(name) or ("", name, False, ())
         if before:
-            work = before
+            work, volume = before, number + volume
         elif after or from_folder and not sure:
             work = name if from_folder else ""
         else:  # 번호뿐인 이름
             place = os.path.dirname(place)
-            name, from_folder = _composed(os.path.basename(place)), True
+            name, from_folder, volume = _composed(os.path.basename(place)), True, number + volume
             if name and not _holds_anything(place):
                 continue
             work = ""
         if not work:
-            return None, ""
+            return None, "", ()
         same = " ".join(re.sub(r"[\W_]+", " ", work).split()).casefold() or work
-        return (os.path.normcase(os.path.dirname(place)), same), (work if sure else name) if from_folder else ""
+        return (os.path.normcase(os.path.dirname(place)), same), (work if sure else name) if from_folder else "", volume
 
 
 def _composed(name: str) -> str:
@@ -186,7 +202,7 @@ def find_books(picked: str, one_folder: bool = False) -> List[Source]:
 
 def _look(folder: _Dir, depth: int, budget: List[int]) -> _Dir:
     """폴더와 그 아래의 그림 수를 센다 — 번역본 폴더와 이 프로그램 폴더, 바로 가기로 이어진 폴더에는 들어가지 않는다. 같은
-    자리에 압축을 풀어 둔 폴더가 있는 압축 파일은 뺀다 — 이름이 압축 파일과 같거나, 이름과 그림 수가 그 안의 폴더와 같다."""
+    자리에 압축을 풀어 둔 폴더가 있는 압축 파일은 뺀다 (_is_unpacked)."""
     _spend(budget)
     below, archives, documents, unreadable = [], [], [], False
     try:
@@ -196,7 +212,7 @@ def _look(folder: _Dir, depth: int, budget: List[int]) -> _Dir:
                     if not entry.is_symlink() and not entry.is_junction():
                         below.append(_Dir(entry.name, entry.path))
                 elif is_page_image(entry.name):
-                    folder.pages += 1
+                    folder.images.append((os.path.normcase(entry.name), entry.stat(follow_symlinks=False).st_size))
                 elif is_packed(entry.name):
                     archives.append(entry.path)
                 elif entry.name.lower().endswith(_DOCUMENTS):
@@ -213,18 +229,28 @@ def _look(folder: _Dir, depth: int, budget: List[int]) -> _Dir:
             _look(child, depth - 1, budget)
             if child.pages or child.children or child.problem:
                 folder.children.append(child)
-        unpacked = {os.path.normcase(child.name): child.pages for child in folder.children if child.pages or child.most_below}
+        unpacked = {os.path.normcase(child.name): child for child in folder.children if child.pages or child.most_below}
         for path in archives:
-            if os.path.normcase(_stem(path)) in unpacked:
-                continue
             child = _look_in_archive(path, budget)
-            inside = {os.path.basename(child.path): child.pages} if child.pages else {each.name: each.pages for each in child.children}
-            if child.problem or any(unpacked.get(os.path.normcase(name)) != pages for name, pages in inside.items()):
+            if not _is_unpacked(child, _stem(path), unpacked):
                 folder.children.append(child)
     folder.children += documents
     if unreadable and not folder.pages and not folder.children:
         folder.problem = _NEEDS_CONVERTING
     return folder
+
+
+def _is_unpacked(archive: _Dir, name: str, beside: Dict[str, _Dir]) -> bool:
+    """이름이 name인 압축 파일을 풀어 둔 폴더가 옆(beside)에 있는지 — 이름이 같은 폴더에 같은 그림이 들었거나, 압축 파일 안의 폴더마다
+    그런 폴더가 있다. 이름만 같고 그림이 다르면 다른 책이다. 쓸 수 없는 압축 파일은 이름만 본다."""
+    def unpacked(name: str, part: _Dir) -> bool:
+        folder = beside.get(os.path.normcase(name))
+        return folder is not None and (bool(part.problem) or folder.has_same_images(part))
+
+    if archive.problem or unpacked(name, archive):
+        return unpacked(name, archive)
+    inside = [(os.path.basename(archive.path), archive)] if archive.pages else [(each.name, each) for each in archive.children]
+    return all(unpacked(*each) for each in inside)
 
 
 def _spend(budget: List[int], count: int = 1):
@@ -255,7 +281,7 @@ def _look_in_archive(path: str, budget: List[int]) -> _Dir:
             if placed.setdefault(os.path.normcase(below.path), below) is below:
                 place.children.append(below)
             place = placed[os.path.normcase(below.path)]
-        place.pages = len(folder.pages)
+        place.images = [(name, page.size) for name, page in folder.pages.items()]
     while not top.pages and len(top.children) == 1:
         top = replace(top.children[0], name=top.name)
     return replace(top, packed=True)

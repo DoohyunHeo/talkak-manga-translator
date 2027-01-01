@@ -276,9 +276,12 @@ _NAME_COPULA_STEM = ("(?:이라|라고|라는|라니|라며|라던|라든|라서
                      "잖아|니까|지만|거든|구나|겠지|이야말로|야말로|이야(?!기))[가-힣]*")
 _NAME_COPULA_END = "(?:아|야|여|이여|일지도?|다|라|(?<!군)인|냐|지|란|고|든|면|서|니|죠|래|며)"
 _NAME_TAIL = re.compile(f"{_NAME_TITLE}?들?{_NAME_CASE}?{_NAME_AUX}{{0,2}}(?:{_NAME_COPULA_STEM}|{_NAME_COPULA_END})?")
-# 한 글자 표기는 흔한 낱말과 겹치기 쉬워 호칭·조사가 분명할 때만 바꾼다
-_SHORT_NAME_TAIL = re.compile("(?:씨|군|짱|쨩|님)?(?:이랑|랑|이|가|은|는|을|를|의|도|만|와|과|에게|한테|아|야|(?:이?라)(?:고|는))?"
-                              "(?:은|는|도|만|까지|부터)?")
+# 한 글자 표기는 흔한 낱말과 겹치기 쉬워 호칭·조사가 분명할 때만 바꾼다. '으로'와 '이야'는 받침 뒤에서만 조사로 본다. '로'는 '서로'나
+# '바로'처럼 다른 낱말의 끝일 때가 대부분이라 조사로 보지 않는다
+_SHORT_NAME_CASE = "이랑|랑|이|가|은|는|을|를|의|도|만|와|과|에게|한테|아|야|(?:이?라)(?:고|는)"
+_SHORT_NAME_AUX = "(?:은|는|도|만|까지|부터)?"
+_SHORT_NAME_TAIL = re.compile(f"(?:씨|군|짱|쨩|님)?(?:{_SHORT_NAME_CASE})?{_SHORT_NAME_AUX}|(?:군|짱|쨩|님)(?:으로|이야){_SHORT_NAME_AUX}")
+_SHORT_CLOSED_NAME_TAIL = re.compile(f"(?:씨|군|짱|쨩|님)?(?:{_SHORT_NAME_CASE}|으로|이야)?{_SHORT_NAME_AUX}")
 
 
 def _joined_identifier(text: str, at: int, step: int) -> bool:
@@ -293,11 +296,11 @@ def _joined_identifier(text: str, at: int, step: int) -> bool:
             and (text[other].isalnum() or text[other] == "_"))
 
 
-def _complete_name_ending(rest: str, short: bool) -> bool:
-    """이름 뒤에 붙은 한글(rest의 앞부분)이 끝까지 호칭·조사·어미로 풀리는지."""
+def _complete_name_ending(rest: str, tail: re.Pattern) -> bool:
+    """이름 뒤에 붙은 한글(rest의 앞부분)이 끝까지 호칭·조사·어미(tail)로 풀리는지."""
     match = _HANGUL_WORD.match(rest)
     return (match is not None and not _joined_identifier(rest, match.end(), 1)
-            and (_SHORT_NAME_TAIL if short else _NAME_TAIL).fullmatch(match[0]) is not None)
+            and tail.fullmatch(match[0]) is not None)
 
 
 def is_name_ending(rest: str) -> bool:
@@ -309,11 +312,12 @@ def _rendering_spots(text: str, old: str, new: str) -> List[int]:
     """번역문에서 old 표기가 낱말(이름)로 쓰인 자리들."""
     spots = []
     short = len(_hangul_comparison(old)) == 1
+    tail = _NAME_TAIL if not short else _SHORT_CLOSED_NAME_TAIL if _final_sound(old) else _SHORT_NAME_TAIL
     at = text.find(old)
     while at >= 0:
         end = at + len(old)
         rest = text[end:]
-        ends = (not rest or (_complete_name_ending(rest, short) if _is_hangul(rest[0])
+        ends = (not rest or (_complete_name_ending(rest, tail) if _is_hangul(rest[0])
                              else not _joined_identifier(text, end, 1) and (not short or not rest[0].isspace())))
         if ends and not _joined_identifier(text, at - 1, -1) and not _inside(text, at, old, new):
             spots.append(at)
@@ -365,27 +369,29 @@ def guess_rendering(pairs: Iterable[Tuple[str, str]], source: str, target: str) 
     return max(candidates)[3] if candidates else None
 
 
-def rename(pages, source: str, old: str, new: str) -> list:
-    """source가 나오는 번역문에서 낱말로 쓰인 old 표기를 new로 바꾼다 — 원문에 source가 나온 수보다 old가 많으면 그
-    대사는 그대로 둔다. 되돌릴 때 쓰는 자동 번역문도 함께 바꾼다. 바뀐 대사들을 돌려준다."""
+def rename(pages, source: str, old: str, new: str) -> Tuple[list, bool]:
+    """source가 나오는 글의 번역문과, 되돌릴 때 쓰는 자동 번역문에서 낱말로 쓰인 old 표기를 new로 바꾼다 — 원문에 source가 나온
+    수보다 old가 많으면 그 글은 그대로 둔다. (보이는 번역문이 바뀐 대사들, 자동 번역문까지 쳐서 저장할 것이 있는지)를 돌려준다."""
     source = normalize_source(source)
-    changed = []
+    shown, changed = [], False
     if not source or not old or old == new:
-        return changed
+        return shown, changed
     for page in pages:
         for element in page.text_elements():
-            if element.translation_status != TranslationStatus.TRANSLATED or not element.translated_text:
-                continue
             original = normalize_source(element.original_text)
             if source not in original or not _appears_as_word(original, source):
                 continue
             most = original.count(source)
-            element.auto_text = replace_rendering(element.auto_text or "", old, new, most) or element.auto_text
-            fixed = replace_rendering(element.translated_text, old, new, most)
-            if fixed != element.translated_text:
-                element.translated_text = fixed
-                changed.append(element)
-    return changed
+            if element.auto_text:
+                fixed = replace_rendering(element.auto_text, old, new, most)
+                changed |= fixed != element.auto_text
+                element.auto_text = fixed
+            if element.translation_status == TranslationStatus.TRANSLATED and element.translated_text:
+                fixed = replace_rendering(element.translated_text, old, new, most)
+                if fixed != element.translated_text:
+                    element.translated_text = fixed
+                    shown.append(element)
+    return shown, changed or bool(shown)
 
 
 # 소리대로 옮겼을 수 있는 원문의 말 — 가타카나 세 글자 이상(두 글자는 감탄사·흔한 말이 많다), 이어진 한자 두 글자 이상.

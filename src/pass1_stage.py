@@ -101,7 +101,7 @@ class Pass1Stage:
             self._collect_translations(ckpt, wait=True, pages=all_page_data)
             if self._pool is not None:
                 self._emit_polished()
-                self._unify_names(all_page_data, manual_evidence=manual_evidence)
+                self._unify_names(all_page_data, manual_evidence=manual_evidence, ckpt=ckpt)
             self._start_check()
             if self._check is None:
                 self._close_pool()
@@ -392,11 +392,20 @@ class Pass1Stage:
         logger.info(message)
         self.callback(ProgressEvent(PipelinePhase.TRANSLATION, 0, 0, message, extras={"polished": self._pool.polished}))
 
-    def _unify_names(self, pages, *, manual_evidence=None):
-        """같은 인물의 ちゃん 호칭 꼴(이름만 / 이름 짱)을 책에서 더 많이 쓴 꼴로 맞춘다."""
+    def _unify_names(self, pages, *, manual_evidence=None, ckpt=None):
+        """같은 인물의 ちゃん 호칭 꼴(이름만 / 이름 짱)을 책에서 더 많이 쓴 꼴로 맞춘다.
+
+        ckpt를 주면 대사가 바뀐 쪽 가운데 이미 쓴 쪽(지난 실행에서 완성한 쪽도)을 식자 완료에서 지운다 — 대사집에 저장하기 전에
+        지워, 저장한 뒤 바로 멈추거나 꺼져도 다음 실행이 새 대사로 다시 쓴다."""
+        before = {page.source_page: page.translation_print for page in pages}
         changes = unify_honorifics(pages, manual_evidence=manual_evidence)
         if not changes:
             return
+        if ckpt is not None:
+            redo = {page.source_page for page in pages if page.translation_print != before[page.source_page]
+                    and ckpt.is_pass2_done([page.source_page])}
+            if redo:  # 빈 집합을 넘기면 모든 쪽이 지워진다 (reset_pass2)
+                ckpt.reset_pass2(redo)
         message = f"호칭 꼴을 대사 {len(changes)}곳에서 맞췄습니다."
         logger.info("호칭 꼴을 대사 %d곳에서 맞췄습니다.", len(changes))
         self.callback(ProgressEvent(PipelinePhase.TRANSLATION, 0, 0, message, extras={"names_fixed": len(changes)}))
@@ -512,7 +521,7 @@ class Pass1Stage:
             self._emit_summary()
         for element in elements:
             if (element.translation_status == TranslationStatus.TRANSLATED
-                    and element.translated_text and not element.user_edited):
+                    and element.translated_text and not element.text_edited):
                 fixed = hangul_for_kana(element.translated_text)
                 if fixed != element.translated_text:
                     logger.info("번역문에 남은 일본 글자를 한글로 바꿨습니다: %d자 → %d자", len(element.translated_text), len(fixed))

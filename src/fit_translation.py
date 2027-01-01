@@ -201,7 +201,7 @@ def shorten_hard_bubbles(book_pages: List[PageData], typeset_pages: List[PageDat
             line = typeset.line_keys[id(drawn)]
             key = f"{page.source_page}:{line}"
             if (not element.translated_text or element.keeps_breaks or index not in jobs or key in seen
-                    or element.user_added or element.auto_text is not None):  # 사람이 적은 번역은 줄이지 않는다
+                    or element.text_edited):  # 사람이 적은 번역은 줄이지 않는다
                 continue
             reasons = _hard_reasons(drawn, plan, dialogue_px)
             if not reasons:

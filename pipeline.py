@@ -67,17 +67,12 @@ def _typeset_view_keeping_logos(page):
     return view
 
 
-def _translation_print(page):
-    """쪽 대사들의 (번역, 번역할지) — 먼저 쓴 쪽의 대사가 그 뒤에 바뀌었는지 견준다."""
-    return tuple((element.translated_text, element.translation_status) for element in page.text_elements())
-
-
 def _ask_again(page) -> dict:
     """쪽의 대사를 번역 전으로 되돌리고 {대사 객체 id: 되돌리기 전 값(_ANSWER_FIELDS)}을 돌려준다 — 사람이 번역을 적은 대사는 그대로
     둔다."""
     before = {}
     for element in page.text_elements():
-        if element.user_added or element.auto_text is not None:
+        if element.text_edited:
             continue
         before[id(element)] = tuple(getattr(element, name) for name in _ANSWER_FIELDS)
         element.translated_text = element.break_marks = element.breaks_choice = None
@@ -121,7 +116,7 @@ class MangaTranslationPipeline:
         )
         self.pass1_stage.while_translating = self._prepare_typesetting
         self.pass1_stage.typeset_translated = self._typeset_translated
-        # 번역 답을 기다리는 동안 먼저 쓰기 (run이 실행마다 비운다) — 먼저 쓴 쪽 {이름: 그때의 _translation_print}, 써 본 쪽
+        # 번역 답을 기다리는 동안 먼저 쓰기 (run이 실행마다 비운다) — 먼저 쓴 쪽 {이름: 그때의 translation_print}, 써 본 쪽
         # 이름, 그 실행의 (그림 경로, 체크포인트), 식자 준비를 마친 책의 쪽 (준비 전에는 None)
         self._early = {}
         self._early_tried = set()
@@ -243,12 +238,12 @@ class MangaTranslationPipeline:
             # 의심 대사 확인은 Pass 1 끝에서 뒤로 보내 두었다 — 짧은 번역(켰을 때)과 함께 돌고, 답을 기다리는 동안 확인할
             # 대사가 없는 쪽을 먼저 지우고 쓴 뒤 여기서 답을 채운다
             if config.ENABLE_FIT_TRANSLATION and not incomplete:
-                prints = {page.source_page: _translation_print(page) for page in book_pages}
+                prints = {page.source_page: page.translation_print for page in book_pages}
                 self._fit_translations(book_pages, all_page_data, ckpt)
                 self._drop_changed_early(book_pages, ckpt)  # 짧은 번역으로 바뀐 쪽 — 이번 실행에서 먼저 쓴 쪽
                 # 지난 실행에서 쓴 쪽도 짧은 번역으로 대사가 바뀌었으면 다시 쓴다
                 self._redo_written({page.source_page for page in book_pages
-                                    if _translation_print(page) != prints[page.source_page]}, ckpt)
+                                    if page.translation_print != prints[page.source_page]}, ckpt)
                 early_names = set(self._early)
             if not incomplete:
                 early_names |= self._typeset_while_checking(book_pages, all_page_data, image_paths, ckpt,
@@ -710,14 +705,14 @@ class MangaTranslationPipeline:
         self._apply_styles(self._early_book, views)
         logger.info("번역 답을 기다리는 동안 번역을 받은 %d쪽을 먼저 씁니다", len(ready))
         self._inpaint_and_draw_streaming(views, image_paths, ckpt, done_before=len(self._early), total=total)
-        self._early.update({page.source_page: _translation_print(page) for page in ready
+        self._early.update({page.source_page: page.translation_print for page in ready
                             if ckpt.is_pass2_done([page.source_page])})
 
     def _drop_changed_early(self, book_pages, ckpt):
         """먼저 쓴 쪽 가운데 그 뒤 대사가 바뀐 쪽을 식자 완료에서 지워 다시 쓰게 한다."""
         pages = {page.source_page: page for page in book_pages}
         changed = {name for name, mark in self._early.items()
-                   if name not in pages or _translation_print(pages[name]) != mark}
+                   if name not in pages or pages[name].translation_print != mark}
         if not changed:
             return
         logger.info("먼저 식자한 %d쪽을 재식자 대상으로 돌립니다.", len(changed))

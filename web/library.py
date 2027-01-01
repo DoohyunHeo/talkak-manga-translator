@@ -440,9 +440,12 @@ def add_books(found: List[sources.Source], folder: Optional[dict] = None) -> dic
     with _arranging:
         linked = _link_lost([normalize(source.path) for source in found if not source.problem])
         by_source = {_key(book["input_dir"]): book for book in list_books() if book["input_dir"]}
-        homes = {}  # 작품 → 그 권들이 든 책장 폴더들 (폴더 밖이면 빈 글)
+        shelved, arriving = {}, {}  # 작품 이름 → 그 권들의 [(작품이 놓인 폴더, 번호, 책장 폴더 — 폴더 밖이면 빈 글)], 작품 → 지금 넣을 번호들
         for book in by_source.values() if folder is None else ():
-            homes.setdefault(sources.work_of(book["input_dir"])[0], set()).add(book["folder"])
+            _note_volume(shelved, book)
+        for source in found if folder is None else ():
+            work, _, volume = sources.work_of(normalize(source.path))
+            arriving.setdefault(work, set()).add(volume)
         started = time.time()
         for at, source in enumerate(found):
             path = normalize(source.path)
@@ -453,11 +456,12 @@ def add_books(found: List[sources.Source], folder: Optional[dict] = None) -> dic
                 if known is not None:
                     result["linked" if known["id"] in linked else "already"].append(known)
                     continue
-                work, work_name = sources.work_of(path)
-                name = folder["title"] if folder else _shelf_for(source, work_name, homes.get(work, set()) if work else set())
+                work, work_name, _ = sources.work_of(path)
+                homes = _homes_of(work, shelved, arriving[work]) if work and not folder else set()
+                name = folder["title"] if folder else _shelf_for(source, work_name, homes)
                 kind, book = _add(source, path, name, started - at / 1000)  # 책장은 최근에 연 책부터라, 함께 넣은 책은 앞 권일수록 나중으로
                 by_source[_key(path)] = book
-                homes.setdefault(work, set()).add(book["folder"])
+                _note_volume(shelved, book)
                 result[kind].append(book)
                 result["left_out"] += [{"title": name, "pages": pages} for name, pages in source.left_out]
             except LibraryError as error:
@@ -501,6 +505,28 @@ def refuse_unusable(path: str):
         "".join([path, *_pages_at(path)]).encode("utf-8")
     except UnicodeEncodeError:
         raise LibraryError("폴더나 그림 파일의 이름에 깨진 글자가 있습니다. 이름을 바꾼 뒤 다시 시도하세요.") from None
+
+
+def _note_volume(shelved: Dict[str, List[tuple]], book: dict):
+    """책장에 든 책 한 권을 작품 이름별 목록에 적는다 — 이름으로 작품을 알 수 없는 책은 뺀다."""
+    work, _, volume = sources.work_of(book["input_dir"])
+    if work:
+        place, name = work
+        shelved.setdefault(name, []).append((place, volume, book["folder"]))
+
+
+def _homes_of(work: Tuple[str, str], shelved: Dict[str, List[tuple]], arriving: Set[tuple]) -> Set[str]:
+    """그 작품의 다른 권들이 든 책장 폴더들(폴더 밖이면 빈 글) — arriving은 지금 넣을 그 작품의 권 번호들.
+
+    같은 곳에 놓인 권이 책장에 없으면 다른 곳에서 넣은 같은 이름의 작품을 본다. 그 권들이 모두 한 폴더에 있고 번호가 겹치지 않을 때만
+    따라간다 — 번호가 겹치면 이름만 같은 다른 작품이거나 다른 판일 수 있다."""
+    place, name = work
+    volumes = shelved.get(name, [])
+    here = {folder for at, _, folder in volumes if at == place}
+    if here:
+        return here
+    homes = {folder for _, _, folder in volumes}
+    return homes if len(homes) == 1 and "" not in homes and arriving.isdisjoint(volume for _, volume, _ in volumes) else set()
 
 
 def _shelf_for(source: sources.Source, work_name: str, homes: Set[str]) -> str:

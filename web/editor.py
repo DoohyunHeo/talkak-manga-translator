@@ -595,12 +595,13 @@ def add_dictionary_entry(source: str, target: str, book: Optional[dict] = None, 
             if expected_version is not None and str(expected_version) != version(book["output_dir"]):
                 raise Conflict()
             pages = _load_pages(_json_path(book["output_dir"]))
-            changed = {id(element) for element in rename(pages, source, old, target)}
-            touched = [page for page in pages if any(id(element) in changed for element in page.text_elements())]
+            shown, changed = rename(pages, source, old, target)
+            redraw = {id(element) for element in shown}  # 되돌릴 자동 번역문만 바뀐 쪽은 그림이 그대로라 다시 쓰지 않는다
+            touched = [page for page in pages if any(id(element) in redraw for element in page.text_elements())]
             _save_entry(source, target)  # 책보다 먼저 — 사전을 저장하지 못하면 대사도 그대로 두고, 책만 못 쓴 것은 다시 누르면 이어진다
             if changed:
                 _save_edited(book, pages, touched)
-        result["lines"] = len(changed)
+        result["lines"] = len(shown)
         result["pages"] = [page.source_page for page in _in_folder(book, touched) if page.is_translated]
     else:
         _save_entry(source, target)
