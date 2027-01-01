@@ -6,9 +6,9 @@ import cv2
 import numpy as np
 from src import config
 from src.data_models import AUTO_WEIGHT
-from src.glyph_metrics import slanted_row_count
+from src.glyph_metrics import slanted_row_count, slanted_row_start
 from src.text_layout import (
-    FREEFORM_MAX_WIDTH_RATIO, place_freeform_plan, plan_freeform_text, reads_across, rewrap_horizontal_at_size,
+    Attachment, FREEFORM_MAX_WIDTH_RATIO, place_freeform_plan, plan_freeform_text, reads_across, rewrap_horizontal_at_size,
     apply_text_look, color_lightness, resolve_freeform_style,
 )
 from src.text_renderer import measure_text
@@ -447,13 +447,25 @@ def _busy_background_rim(img_pil, element, style):
 _ROW_KEEP_RATIO = 0.65  # 기운 가로 글을 원문 줄 수로 되돌릴 때 원문 크기의 이 배까지만 줄인다
 
 
+def source_row_start(page_data, background, element):
+    """기운 화면 글줄이 시작하던 자리 (plan_freeform_text의 row_start) — 기울지 않았거나 원문이 한 줄이 아니면 None."""
+    angle = element.angle if element.source_angle is None else element.source_angle
+    original = page_data.image_rgb
+    if original is None or abs(angle) <= config.MIN_ROTATION_ANGLE:
+        return None
+    if slanted_row_count(original, background, element.text_box, angle, element.judged_size or element.font_size) != 1:
+        return None
+    return slanted_row_start(original, background, element.text_box, angle)
+
+
 def keep_source_rows(element, plan, geometry, font_path, style, occupied, img_size, original, background):
     """기운 가로 글이 원문보다 여러 줄이면, 띠·줄 칸을 벗어나지 않게 원문 줄 수에 가깝게 다시 나눈 계획. 그럴 수 없으면 None.
 
     기운 글의 상자는 기운 만큼 높아 줄을 더 넣어도 들어가는 것처럼 보인다. 폭은 상자를 되돌려 세운 줄 폭으로 재고, 크기는
-    원문의 _ROW_KEEP_RATIO배까지만 줄인다."""
+    원문의 _ROW_KEEP_RATIO배까지만 줄인다. 화면 글줄은 원문이 한 줄일 때만 (geometry.row_start) 본다."""
     lines = plan.text.count("\n") + 1
-    if (lines < 2 or plan.vertical or geometry.frame or geometry.screen_row or abs(plan.angle) < 3
+    if (original is None or lines < 2 or plan.vertical or geometry.frame or abs(plan.angle) < 3
+            or (geometry.screen_row and geometry.row_start is None)
             or element.look_chosen or "\n" in element.translated_text or not rewrap_allowed(element)
             or not reads_across(element.text_box, plan.angle)):
         return None
@@ -464,6 +476,8 @@ def keep_source_rows(element, plan, geometry, font_path, style, occupied, img_si
     x1, y1, x2, y2 = element.text_box
     cos, sin = math.cos(math.radians(plan.angle)), abs(math.sin(math.radians(plan.angle)))
     width = ((x2 - x1) * cos - (y2 - y1) * sin) / (cos * cos - sin * sin) * FREEFORM_MAX_WIDTH_RATIO
+    if geometry.row_start is not None and geometry.attachment == Attachment.LEFT:
+        width = min(width, (x2 - geometry.row_start[0]) / cos)
     floor = max(config.MIN_FONT_SIZE, math.ceil(_ROW_KEEP_RATIO * judged))
     for allowed in range(rows, lines):
         pushed = None
@@ -473,8 +487,9 @@ def keep_source_rows(element, plan, geometry, font_path, style, occupied, img_si
             if fits and text.count("\n") < allowed and not worsens_breaks(element.translated_text, plan.text, text):
                 trial = place_freeform_plan(element, geometry, text, size, False, font_path, style,
                                             occupied, img_size)
-                # 쪽 끝이나 이웃 글에 밀려 원문 자리에서 벗어나면 더 줄여 본다
-                if math.hypot(trial.center_x - (x1 + x2) / 2, trial.center_y - (y1 + y2) / 2) <= 0.1 * size:
+                # 쪽 끝이나 이웃 글에 밀려 원문 자리에서 벗어나면 더 줄여 본다 — 화면 글줄의 원문 자리는 상자 가운데가 아니다
+                left, top, right, bottom = trial.initial_bbox if geometry.screen_row else (x1, y1, x2, y2)
+                if math.hypot(trial.center_x - (left + right) / 2, trial.center_y - (top + bottom) / 2) <= 0.1 * size:
                     return trial
                 pushed = pushed or trial
         if pushed:

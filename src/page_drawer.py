@@ -35,7 +35,7 @@ from src.freeform_groups import (
 from src.bubble_jobs import TextJob, rewrap_allowed, page_dialogue_px, plan_speech_bubbles
 from src.freeform_jobs import (
     follow_rim, freeform_neighbors, freeform_setup, keep_source_rows, limit_crowded_sizes, mark_rim_carriers,
-    settle_bare_rims,
+    settle_bare_rims, source_row_start,
 )
 from src.drawn_cap import cap_bubbles, cap_freeform
 from src.body_size import calibrated_freeform, match_bodies, restore_small_captions
@@ -520,6 +520,8 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
                                             screen_row=index in screen_rows, follow=(follow or {}).get(index),
                                             frame_gray=clean_gray, source_middle=source_ink_middle(
                                                 page_data.image_rgb, background, element.text_box),
+                                            row_start=(source_row_start(page_data, background, element)
+                                                       if index in screen_rows else None),
                                             grow=index in grown, **freeform_neighbors(page_data, index))
         if geometries is not None:
             geometries[index] = geometry
@@ -554,8 +556,9 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
         elif forced is not None and forced < plan.font_size:
             plan = follow_rim(place_freeform_plan(element, geometry, plan.text, forced, True,
                                                    font_path, style, occupied, img_size), element)
-        if (not plan.vertical and index not in screen_rows and not element.line_box
-                and element.angle_choice is None and page_data.image_rgb is not None):
+        comparable = (not plan.vertical and not element.line_box
+                      and element.angle_choice is None and page_data.image_rgb is not None)
+        if comparable and index not in screen_rows:
             angle = freeform_body_angle(page_data.image_rgb, background, element.text_box, element.angle,
                                         element.original_text or "")
             if angle == element.angle and not (fixed or forced or geometry.frame or around or index in group_of):
@@ -565,11 +568,11 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
             if angle != element.angle:
                 element = element.copy_with(angle=angle)
                 plan = _turn_freeform(element, plan, geometry, font_path, style, occupied, img_size)
-            if not (fixed or index in group_of):
-                rows = keep_source_rows(element, plan, geometry, font_path, style, occupied, img_size,
-                                        page_data.image_rgb, background)
-                if rows is not None:
-                    plan = follow_rim(rows, element)
+        if comparable and not (fixed or index in group_of):
+            rows = keep_source_rows(element, plan, geometry, font_path, style, occupied, img_size,
+                                    page_data.image_rgb, background)
+            if rows is not None:
+                plan = follow_rim(rows, element)
         if geometry.frame and geometry.frame.interior and abs(element.angle) > config.MIN_ROTATION_ANGLE:
             ink = _strip_style(plan.style, element, geometry.frame, page_data.image_rgb, clean_gray)
             if ink != plan.style or plan.vertical:

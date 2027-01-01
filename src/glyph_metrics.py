@@ -493,6 +493,31 @@ def freeform_body_angle(original, background, box, current, text=""):
     return _unless_dots_upright(angle, ink) or current
 
 
+def slanted_row_start(original, background, box, angle):
+    """기운 가로 글의 원문이 시작하던 자리 (쪽 x, y) — angle만큼 되돌려 세운 글자들의 왼쪽 끝에서 위아래 가운데. 지워진 글자가
+    없으면 None."""
+    x1, y1, x2, y2 = (max(0, int(v)) for v in box[:4])
+    before, after = original[y1:y2, x1:x2], background[y1:y2, x1:x2]
+    if before.shape != after.shape or min(before.shape[:2]) < 1:
+        return None
+    gone = cv2.absdiff(before, after).max(axis=2) > _ERASED_CHANGE
+    if np.count_nonzero(gone) < _ERASED_MIN_PX:
+        return None
+    # 상자에 걸친 그림도 가장자리가 함께 지워진다 — 글자와 밝기가 같은 그림이 바로 곁에 남은 조각은 글자가 아니다
+    before, after = (cv2.cvtColor(part, cv2.COLOR_RGB2GRAY).astype(np.int16) for part in (before, after))
+    kept = np.abs(after - np.median(before[gone])) < np.abs(after - np.median(after[gone]))
+    _, labels = cv2.connectedComponents(gone.astype(np.uint8))
+    beside = cv2.dilate(kept.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+    letters = gone & ~np.isin(labels, labels[gone & beside])
+    if np.count_nonzero(letters) < _ERASED_MIN_PX:
+        letters = gone
+    rows, cols = np.nonzero(letters)
+    cos, sin = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    along = np.partition(cols * cos - rows * sin, _ERASED_MIN_PX - 1)[_ERASED_MIN_PX - 1]
+    level = np.quantile(cols * sin + rows * cos, _ERASED_TAILS).mean()
+    return x1 + float(along * cos + level * sin), y1 + float(level * cos - along * sin)
+
+
 def slanted_row_count(original, background, box, angle, size):
     """기운 가로 글에서 지운 잉크를 angle만큼 되돌려 세운 원문 줄 수. 지운 잉크가 없으면 None."""
     x1, y1, x2, y2 = (max(0, round(v)) for v in box[:4])

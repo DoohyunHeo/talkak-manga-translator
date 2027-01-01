@@ -22,7 +22,7 @@ from src.bubble_jobs import (
     OUTLINE_MARGIN_RATIO, TextJob, ref_cap, rewrap_allowed, text_extent, is_emphasis, logger,
     page_dialogue_px,
 )
-from src.freeform_jobs import freeform_neighbors, freeform_setup
+from src.freeform_jobs import freeform_neighbors, freeform_setup, keep_source_rows, source_row_start
 from src.job_finalize import finalize_job, loses_to_column
 from src.screen_line_geometry import (
     SCREEN_SIZE_RATIO as _SCREEN_SIZE_RATIO,
@@ -264,6 +264,7 @@ def screen_group_sizes(img_pil, page_data, groups, bubble_jobs, *, page_gray=Non
         page_gray = np.asarray(img_pil.convert("L"))
     dialogue_px = page_dialogue_px(page_data)
     img_size = (img_pil.width, img_pil.height)
+    background = np.asarray(img_pil)
     sizes = {}
     for group in groups:
         planned = {}
@@ -275,8 +276,11 @@ def screen_group_sizes(img_pil, page_data, groups, bubble_jobs, *, page_gray=Non
                 planned[(kind, i)] = line_flow[i][3]
             elif page_data.freeform_texts[i].translated_text and not page_data.freeform_texts[i].size_choice:
                 element, font_path, style = freeform_setup(img_pil, page_data.freeform_texts[i], dialogue_px)
-                plan, _ = plan_freeform_text(element, [], img_size, font_path, style, page_gray=page_gray,
-                                             screen_row=True, **freeform_neighbors(page_data, i))
+                plan, geometry = plan_freeform_text(
+                    element, [], img_size, font_path, style, page_gray=page_gray, screen_row=True,
+                    row_start=source_row_start(page_data, background, element), **freeform_neighbors(page_data, i))
+                plan = keep_source_rows(element, plan, geometry, font_path, style, [], img_size,
+                                        page_data.image_rgb, background) or plan
                 if not plan.vertical:
                     planned[(kind, i)] = int(plan.font_size)
         if len(planned) < 2:

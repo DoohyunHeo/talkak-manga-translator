@@ -161,6 +161,8 @@ class FreeformGeometry:
     # 원문 글자의 세로 가운데 (쪽 y, glyph_metrics.source_ink_middle) — 세로로 길쭉하지 않은 상자에서만. 가로로 넓은 상자의 글과
     # 한 줄로 끝나는 글을 위 끝 대신 이 높이에 놓는다
     source_middle: Optional[float] = None
+    # 원문이 한 줄인 기운 화면 글줄이 시작하던 자리 (쪽 x, y — glyph_metrics.slanted_row_start) — 이 자리를 지나는 원문 줄 위에 놓는다
+    row_start: Optional[tuple] = None
     frame: Optional[Frame] = None
     grown_from: int = 0  # 빈 바탕으로 더 넓혀 키운 글의 키우기 전 크기 (_grown_on_plain) — 키우지 않았으면 0
 
@@ -1059,19 +1061,22 @@ def _shared_part(box, others):
 
 def plan_freeform_text(element, bubble_text_rects, img_size, font_path, style, page_gray=None, screen_row=False,
                        fit: Optional[FreeformFit] = None, neighbors=(), bubbles=(), follow: Optional[float] = None,
-                       frame_gray=None, source_middle: Optional[float] = None, grow=False):
+                       frame_gray=None, source_middle: Optional[float] = None, row_start: Optional[tuple] = None,
+                       grow=False):
     """(계획, 목표 영역) — 자리를 넓혔으면 목표 영역 폭은 넓힌 폭이다. screen_row: 화면 글줄 묶음에 든 줄인지
     (FreeformGeometry.screen_row), fit이 없으면 설정값. neighbors는 그 쪽의 다른 말풍선 밖 글 상자, bubbles는 말풍선 상자 —
     자리를 넓힐 때와 세로로 길쭉한 상자의 가로 덩어리를 놓을 때 피한다. follow: 같은 칸의 다른 글이 세로로 쓰일 때, 이 글도
     세로가 가로 크기의 이 배 이상이면 따라 세로로 쓴다. source_middle: 원문 글자의 세로 가운데
-    (FreeformGeometry.source_middle 값). grow: 빈 바탕으로 더 넓혀 키우는 글인지 (_grown_on_plain —
-    누가 커질지는 panel_freeform_sizes가 고른다)."""
+    (FreeformGeometry.source_middle 값). row_start: 기운 화면 글줄 한 줄이 시작하던 자리 (FreeformGeometry.row_start 값).
+    grow: 빈 바탕으로 더 넓혀 키우는 글인지 (_grown_on_plain — 누가 커질지는 panel_freeform_sizes가 고른다)."""
     fit = fit or FreeformFit.from_config()
     geometry = resolve_freeform_geometry(element, page_gray=page_gray, fit=fit, neighbors=(*neighbors, *bubbles),
                                          screen_row=screen_row, frame_gray=frame_gray)
     if (source_middle is not None and not screen_row and not is_column_box(element.text_box)
             and _shared_part(element.text_box, neighbors) <= _SOURCE_MAX_SHARED):
         geometry = replace(geometry, source_middle=source_middle)
+    if row_start is not None and screen_row:
+        geometry = replace(geometry, row_start=row_start)
     frame = geometry.frame
     if (frame and frame.angle and frame.height > frame.width and config.ENABLE_VERTICAL_TEXT
             and element.font_size and element.translated_text and not element.size_choice
@@ -1727,6 +1732,12 @@ def _freeform_plan_geometry(element, geometry, text_w, text_h, vertical, attachm
             anchor_x += seat_w / 2
         elif anchor == "rm":
             anchor_x -= seat_w / 2
+        if geometry.row_start is not None and not vertical:
+            # 왼쪽에서 시작하는 줄은 상자에 걸친 그림을 비켜 원문 첫 글자 자리에서 시작한다 — 줄 끝이 상자를 넘지 않는 만큼만
+            lean, (start_x, start_y) = math.radians(source_angle), geometry.row_start
+            if attachment == Attachment.LEFT:
+                anchor_x = max(anchor_x, min(start_x + text_w / 2 * math.cos(lean), x2 - seat_w / 2))
+            center_y = min(max(start_y - (anchor_x - start_x) * math.tan(lean), y1), y2)
         anchor = "mm"
         block_w, block_h = _turned_extent(text_w, text_h, angle)
         initial_bbox = (anchor_x - block_w / 2, center_y - block_h / 2, anchor_x + block_w / 2, center_y + block_h / 2)
