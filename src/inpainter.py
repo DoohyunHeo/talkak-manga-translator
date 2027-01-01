@@ -3092,23 +3092,25 @@ def _measure_rims(all_page_data, inpainted_pages, rim_jobs, gray_pages=()):
     """말풍선 밖 글자마다 원문 테두리 폭을 지운 그림을 바탕 삼아 재서 look["rim_px"]·["rim_polarity"]에 붙인다. 테두리 없이
     쓴 것이 확인된 글자 극성은 look["bare"]에 붙인다. 흑백 쪽(gray_pages)이 아니면 색 테두리도 재서 look["rim_tint"]에 붙인다.
 
-    지우기가 다 끝난 뒤라야 글자 뒤 바탕(지운 그림)을 안다. 흰 종이·먹칠 바탕(basis "plain")은 테두리가 바탕과 같은 색이라
-    보이지도 재지지도 않아 건너뛴다. look은 실행 중 값이라 대사집에 쓰지 않는다 (serialization).
+    지우기가 다 끝난 뒤라야 글자 뒤 바탕(지운 그림)을 안다. 흰 종이·먹칠 바탕은 테두리가 바탕과 같은 색이라 재지지 않지만
+    (read_rim), 그렇게 읽힌 글(basis "plain")에는 옅은 톤에 쓴 글도 있어 지운 바탕으로 다시 잰다. look은 실행 중 값이라 대사집에
+    쓰지 않는다 (serialization).
     """
     for page_idx, entries, glyphs in rim_jobs:
         original, erased = all_page_data[page_idx].image_rgb, inpainted_pages[page_idx]
         for index, ((element, box), glyph) in enumerate(zip(entries, glyphs)):
             look = element.look
-            plain = not look or look.get("basis") == "plain"
+            known = bool(look)
+            plain = not known or look.get("basis") == "plain"
             if glyph is None:
                 continue
-            if plain and look:
+            if plain and known:
                 # 흰 종이의 검은 글자로 읽힌 글도 검은 윤곽 속이 흰 글자인지는 모양으로 다시 본다
                 x, y, r, b = box
                 role = _letter_role(original[y:b, x:r], erased[y:b, x:r], _without_others(glyph, entries, index) > 0, look)
                 if role and role[0] == "outlined_face":
                     look["letter_role"] = role
-            if plain and page_idx in gray_pages:
+            if not known and page_idx in gray_pages:
                 continue
             source, ground, mask = _rim_crops(original, erased, box, glyph, _source_size(element))
             if page_idx not in gray_pages:
@@ -3119,8 +3121,9 @@ def _measure_rims(all_page_data, inpainted_pages, rim_jobs, gray_pages=()):
                     if look is None:
                         look = element.look = {}
                     look["rim_tint"] = rim_tint
-            if not plain:
+            if known:
                 _measure_plain_rim(look, source, ground, mask, _source_size(element))
+            if not plain:
                 x, y, r, b = box
                 own = _without_others(glyph, entries, index) > 0
                 role = _letter_role(original[y:b, x:r], erased[y:b, x:r], own, look)
