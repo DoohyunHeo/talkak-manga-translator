@@ -1391,6 +1391,21 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     return img_pil, report, drawn
 
 
+def _source_clearance(page, ground, element, job):
+    """원문 글자가 말풍선 안쪽 모양의 테두리에서 떨어진 거리(px) — 재지 못하면 0."""
+    original = page.image_rgb
+    if original is None or original.shape != ground.shape:
+        return 0
+    depth, x, y = job.interior
+    left, top, right, bottom = map(round, element.text_box[:4])
+    left, top = max(left, x, 0), max(top, y, 0)
+    right, bottom = min(right, x + depth.shape[1], ground.shape[1]), min(bottom, y + depth.shape[0], ground.shape[0])
+    if left >= right or top >= bottom:
+        return 0
+    ink = (original[top:bottom, left:right].max(axis=2) < 128) & (ground[top:bottom, left:right].min(axis=2) >= 200)
+    return float(depth[top - y:bottom - y, left - x:right - x][ink].min()) if ink.any() else 0
+
+
 def _contain_final_layers(ground, image, report, drawn, jobs, geometries, *, ground_gray=None):
     """화면 끝의 옅은 알파까지 살리고 기존 안전 영역과 이웃을 다시 검사한다."""
     import cv2
@@ -1452,6 +1467,11 @@ def _contain_final_layers(ground, image, report, drawn, jobs, geometries, *, gro
         blocked = _plate_positions(gray, edge, peers, page, None, 0)
         blocked = cv2.dilate(blocked, np.ones((3, 3), np.uint8))
         best = None
+        near = _source_clearance(page, ground, e, job) if job and job.interior and not clipped else 0
+        source_size = e.judged_size or p.font_size
+        # 원문이 테두리와 이웃한 화소(대각선까지)에 닿아 있으면 얼마나 띄워 쓴 글인지 알 수 없으므로 기본 여백을 그대로 쓴다.
+        tight = (replace(ctx, safe_rect=tuple(map(int, job.bubble_box)), interior_margin_ratio=near / source_size)
+                 if 2 ** .5 < near < OUTLINE_MARGIN_RATIO * source_size else None)
         limit = 0 if clipped else row.final.outside_px - 1
         for variant in boundary_variants(old, e, row, rect):
             for trial in boundary_choices(variant, ctx, blocked, edge, reach, limit):
@@ -1468,6 +1488,13 @@ def _contain_final_layers(ground, image, report, drawn, jobs, geometries, *, gro
                 limit = loss - 1
                 break
             if limit < 0:
+                break
+            # 원문이 테두리에 더 가까이 쓰였으면, 원문만큼 띄우고 바탕의 선과 겹치지 않는 자리가 있는 크기에서 더 줄이지 않는다
+            held = tight and next((trial for trial in boundary_choices(variant, tight, blocked, edge, reach, 0)
+                                   if not touches(trial, peers) and typeset_qa.evaluate(trial, tight).ok
+                                   and not any(_role_dark(trial, gray))), None)
+            if held:
+                best = held, typeset_qa.evaluate(held, tight)
                 break
         if best:
             if not changed and not np.array_equal(np.asarray(replay(ground, drawn)), np.asarray(image)):
