@@ -519,7 +519,7 @@ def freeform_neighbors(page_data, index):
 # 원문 글자를 줄 사이 틈 없이 놓아도 상자에 들어가지 않는 크기는 잘못 잰 크기다. 필기는 글자가 겹쳐 쓰이므로 이 배를 넘을 때만 고친다
 _CROWDED_RATIO = 1.2
 _CROWDED_MIN_CELLS = 5
-_CELL_PER_SIZE = 0.953  # 판정 크기 1에 해당하는 원문 글자 칸 (size_model.EM_PER_FONT_SIZE)
+CELL_PER_SIZE = 0.953  # 판정 크기 1에 해당하는 원문 글자 칸 (size_model.EM_PER_FONT_SIZE)
 _NO_CELL = re.compile("[^\\w]|[_ー%s]" % "".join(map(chr, (
     0x3041, 0x3043, 0x3045, 0x3047, 0x3049, 0x3063, 0x3083, 0x3085, 0x3087,
     0x30A1, 0x30A3, 0x30A5, 0x30A7, 0x30A9, 0x30C3, 0x30E3, 0x30E5, 0x30E7))))
@@ -534,7 +534,7 @@ def _fullest_size(box, text):
     short, long = sorted((float(box[2] - box[0]), float(box[3] - box[1])))
     if cells < _CROWDED_MIN_CELLS or short <= 0:
         return None
-    return max(min(short / lines, long * lines / cells) for lines in range(1, int(cells) + 1)) / _CELL_PER_SIZE
+    return max(min(short / lines, long * lines / cells) for lines in range(1, int(cells) + 1)) / CELL_PER_SIZE
 
 
 def limit_crowded_sizes(img_pil, page_data, dialogue_px, page_gray):

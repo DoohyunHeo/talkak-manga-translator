@@ -148,8 +148,8 @@ def _saved_line(saved, mine):
 
 
 def save_translations(book_pages: List[PageData], elements, json_path: str,
-                      fields=("translated_text", "translation_status")) -> int:
-    """고친 대사의 번역과 번역할지만(fields) 대사집에 쓴다 (짧은 번역·의심 대사 확인 — 줄바꿈 다듬기는 끊어 읽기 표시만).
+                      fields=("translated_text", "translation_status", "row_texts")) -> int:
+    """고친 대사의 번역과 줄마다의 번역, 번역할지만(fields) 대사집에 쓴다 (짧은 번역·의심 대사 확인 — 줄바꿈 다듬기는 끊어 읽기 표시만).
     메모리의 대사에는 책 단위 글씨체·크기 보정(font_relative.apply_book_styles)이 들어가 있어 통째로 저장하면 식자만 다시
     할 때 보정이 한 번 더 들어간다.
 

@@ -32,8 +32,8 @@ from textwrap import shorten
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from src import config, look_cues
-from src.break_marks import mark_breaks, split_break_marks
-from src.data_models import PageData, TextElement, TranslationStatus
+from src.break_marks import cut_rows, mark_breaks, split_break_marks
+from src.data_models import PageData, TextElement, TranslationStatus, letters_of
 from src.glossary import PRONOUN_TARGETS as _PRONOUN_TARGETS
 from src.glossary import (
     dictionary_lines, dictionary_terms, normalize_source, sounds_like, split_spellings, term_appears,
@@ -96,6 +96,17 @@ _FORMAT_INSTRUCTION = """## 입력과 출력 형식
   원문이 !로 끝나는 단정·외침은 되묻는 말(~다고?!)로 바꾸지 않습니다. 원문에 없는 쌍점(:)도 넣지 않습니다.
 - '번역 불가'에 해당하는 항목은 text를 빈 문자열로 두고 skip을 true로 합니다.
 - 파일을 읽거나 만들지 말고 명령도 실행하지 마세요. 번역 결과만 답합니다."""
+
+# 줄을 나눠 잰 글이 든 요청에만 붙인다 (_build_prompt)
+_ROWS_INSTRUCTION = """## 줄마다 따로인 글
+- rows가 있는 항목은 그림에서 가로로 여러 줄에 쓴 글이고, rows는 그 줄들을 위에서부터 적은 것입니다. text는 rows를 이은 글입니다.
+- 줄마다 따로인 글이면 답에도 rows를 넣습니다: 줄마다 다른 게시글·댓글·대화, 제목과 그 아래 설명, 회차와 부제, 직함과 이름, 차림표나
+  표의 항목, 상태 알림과 안내. 줄마다 같은 머리표(>>, ・, [1])나 이름표(이름:, 나이:)가 붙은 글도 그렇습니다.
+  rows에는 받은 줄과 같은 수의 번역을 같은 차례로 적습니다. 바로 앞줄에서 문장이 이어지는 줄은 앞줄에 함께 옮기고 그 자리는 빈
+  문자열("")로 둡니다. text에는 rows의 번역을 차례대로 띄어쓰기로 이은 글을 그대로 적습니다.
+- 한 문장이나 한 사람의 말이 여러 줄로 나뉜 글이면 rows를 넣지 않습니다. 줄마다 문장이 끝나도 한 사람이 이어서 하는 말이면 한 글입니다.
+  헷갈리면 넣지 않습니다.
+- rows를 받지 않은 항목의 답에는 rows를 넣지 않습니다."""
 
 _DICTIONARY_HEADER = """## 사전
 사용자가 정한 표기입니다. 아래 원문이 나오면 반드시 이 표기를 그대로 씁니다 (조사는 문장에 맞게).
@@ -496,10 +507,10 @@ class _TranslationStopped(Exception):
 
 
 def _request_with_retry(session: TranslationSession, prompt_builder: Callable[[], str],
-                        callback: Optional[Callable] = None, should_stop=None) -> dict:
+                        callback: Optional[Callable] = None, should_stop=None, **options) -> dict:
     """일시 오류는 점증 대기 후 다시 요청한다. 로그인 필요 등은 바로 올려보낸다.
 
-    프롬프트는 시도마다 다시 만든다.
+    프롬프트는 시도마다 다시 만든다. options는 session.request에 그대로 넘긴다.
     """
     for attempt in range(MAX_ATTEMPTS):
         if should_stop and should_stop():
@@ -508,7 +519,7 @@ def _request_with_retry(session: TranslationSession, prompt_builder: Callable[[]
             prompt = prompt_builder()
             if should_stop and should_stop():
                 raise _TranslationStopped
-            return session.request(prompt)
+            return session.request(prompt, **options)
         except (TranslationUnavailable, _TranslationStopped):
             raise
         except Exception as e:
@@ -606,7 +617,14 @@ def _item(key: str, element: TextElement, free: bool, look: str = "") -> dict:
         item["look"] = look
     if element.furigana:
         item["ruby"] = _ruby_pairs(text, element.furigana)
+    if element.source_rows:
+        item["rows"] = [request_text(row["text"]) for row in element.source_rows]
     return item
+
+
+def _asks_rows(keyed_items: Dict[str, TextElement]) -> bool:
+    """줄마다 나눈 번역도 물을 글이 든 요청인가."""
+    return any(element.source_rows for element in keyed_items.values())
 
 
 def _build_prompt(session: TranslationSession, keyed_items: Dict[str, TextElement], note: str,
@@ -616,6 +634,8 @@ def _build_prompt(session: TranslationSession, keyed_items: Dict[str, TextElemen
     items = [_item(key, element, key in free, look.get(key, "")) for key, element in keyed_items.items()]
     # 요청마다 새 대화라 지침과 형식을 늘 싣는다
     parts = [session.system_prompt, _FORMAT_INSTRUCTION]
+    if _asks_rows(keyed_items):
+        parts.append(_ROWS_INSTRUCTION)
     lines = dictionary_lines(dictionary, (request_text(element.original_text) for element in keyed_items.values()))
     if lines:  # 이 요청 원문에 나오는 사전 항목만
         parts.append(_DICTIONARY_HEADER + "\n" + "\n".join(lines))
@@ -674,6 +694,23 @@ def _read_answer(item: dict, element: TextElement, note_excludes: bool = True) -
     return (text, excluded) if text or excluded else None
 
 
+def _row_answer(rows, element: TextElement, text: str) -> Optional[List[str]]:
+    """답의 rows로 번역문(text)을 줄마다 나눈 글 — 줄 수가 맞고, 이은 글자가 번역문과 같고, 나눌 줄이 둘 이상일 때만. 그 밖의
+    답은 rows가 없던 것과 같이 본다 (None)."""
+    source = element.source_rows
+    if (not source or not isinstance(rows, list) or len(rows) != len(source) or not all(isinstance(row, str) for row in rows)
+            or not letters_of(rows[0]) or letters_of("".join(rows)) != letters_of(text)):
+        return None
+    spoken = [row for row in rows if row.strip()]
+    if len(spoken) < 2 or not all(map(letters_of, spoken)):
+        return None
+    parts = cut_rows(text, spoken)
+    if parts is None:
+        return None
+    parts = iter(parts)
+    return [next(parts) if row.strip() else "" for row in rows]
+
+
 def _apply_translations(structured: dict, keyed_items: Dict[str, TextElement], dictionary=None, *,
                         accepted_keys=None) -> List[str]:
     """채택한 답의 번호만 돌려준다. 읽을 수 없는 답과 일본어 원문을 그대로 보낸 답은 기존의 누락 재요청에 맡긴다."""
@@ -712,10 +749,11 @@ def _apply_translations(structured: dict, keyed_items: Dict[str, TextElement], d
                 continue
             excluded = True
         if excluded:
-            element.translated_text = None
+            element.translated_text = element.row_texts = None
             element.translation_status = TranslationStatus.EXCLUDED
         else:
             element.translated_text = text
+            element.row_texts = _row_answer(item.get("rows"), element, text)
             element.translation_status = TranslationStatus.TRANSLATED
             element.breaks_choice = None
             element.auto_text = None
@@ -829,8 +867,9 @@ def translate_items(session: TranslationSession, keyed_items: Dict[str, TextElem
                 "사전이 붙어 있으면 그 표기를 그대로 따르세요.")
 
     def ask(items, note):
+        options = {"rows": True} if _asks_rows(items) else {}
         structured = _request_with_retry(session, lambda: _build_prompt(session, items, note(), dictionary),
-                                         callback, should_stop)
+                                         callback, should_stop, **options)
         got = _apply_translations(structured, items, dictionary, accepted_keys=answered)
         if items and not got:
             logger.warning(f"번역 응답 {len(items)}개에 채택할 답이 없습니다")

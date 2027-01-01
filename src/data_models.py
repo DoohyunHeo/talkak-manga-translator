@@ -6,6 +6,8 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
+from src.utils import nfkc_without_whitespace
+
 
 class TranslationStatus(StrEnum):
     """대사 하나의 번역 상태"""
@@ -22,6 +24,11 @@ LOOK_CHOICES = ("font_choice", "size_choice", "style_choice", "slant_choice", "a
 HORIZONTAL, VERTICAL = "horizontal", "vertical"  # direction_choice의 값
 NO_RIM = "none"  # rim_choice의 값 — 테두리를 두르지 않는다
 AUTO_WEIGHT = "auto"  # weight_choice의 값 — 글씨체만 대사로 정하고(style_choice는 standard) 굵기는 원문 굵기를 따른다
+
+
+def letters_of(text: str) -> str:
+    """글자(문자·숫자·장음)만 남긴 비교용 글 — 부호와 띄어쓰기는 뺀다."""
+    return "".join(ch for ch in nfkc_without_whitespace(text) if ch.isalnum() or ch == "ー")
 
 
 @dataclass
@@ -43,6 +50,11 @@ class TextElement:
     # 줄바꿈 다듬기로 받은 글 — 번역문의 띄어쓰기 가운데 끊어 읽기 좋은 자리를 표시(|)로 바꾼 것 (끊을 자리가 없으면
     # 번역문 그대로). 표시를 띄어쓰기로 되돌린 글이 translated_text와 같을 때만 식자가 쓴다 (번역문을 고치면 저절로 안 쓴다)
     break_marks: Optional[str] = None
+    # 가로로 여러 줄을 쓴 말풍선 밖 글의 줄들 — 줄마다 {"text": 원문, "box": 쪽 좌표 상자, "height": 글자 높이, "slope": 기울기}
+    # (apart_texts.measure_rows). 이은 글자가 original_text와 같을 때만 쓴다 (source_rows)
+    read_rows: Optional[List[Dict]] = None
+    # 줄마다 따로인 글이면 번역문을 줄마다 나눈 글 — read_rows와 같은 수이고 앞줄에 이어지는 줄은 빈 글. 나뉘지 않는 글이면 None
+    row_texts: Optional[List[str]] = None
     # 번역 고치기에서 사용자가 정한 글꼴 파일 이름(글꼴 폴더 안)과 글자 크기(px) — 비면 글씨체·원문 크기로 정한다
     font_choice: Optional[str] = None
     size_choice: Optional[int] = None
@@ -131,6 +143,18 @@ class TextElement:
     @property
     def needs_translation(self) -> bool:
         return self.translation_status in (TranslationStatus.PENDING, TranslationStatus.FAILED)
+
+    @property
+    def is_row_piece(self) -> bool:
+        """줄마다 나눈 번역의 조각인가 (freeform_rows.split_translated_rows) — 자리와 기울기는 원문 줄에서 이미 정했다."""
+        return len(self.row_texts or ()) == 1
+
+    @property
+    def source_rows(self) -> List[Dict]:
+        """원문의 줄들 — 재지 않았거나 잰 뒤에 원문이 바뀌었으면 빈 목록."""
+        rows = self.read_rows or []
+        same = letters_of("".join(row["text"] for row in rows)) == letters_of(self.original_text)
+        return rows if len(rows) > 1 and same else []
 
     @property
     def keeps_breaks(self) -> bool:

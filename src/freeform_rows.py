@@ -3,6 +3,7 @@
 왼쪽·가운데·오른쪽 어느 쪽으로도 줄을 맞추지 않은 말풍선 밖 가로 글은 줄마다 자리가 따로인 글이다(계단처럼 어긋난 홍보 문구 등).
 한 덩어리로 식자하면 원문의 자리를 잃으므로, 번역은 한 글 그대로 두고 식자할 때만 줄 수만큼 나눠 줄 상자마다 한 줄씩 놓는다.
 줄을 맞춰 쓴 글은 줄마다 글자 높이가 다르거나 한 줄 안에 큰 틈이 있고 번역 경계도 확인될 때만 나눈다.
+줄마다 나눈 번역을 받은 글(TextElement.row_texts)은 줄 모양과 상관없이 그 줄들의 자리에 놓는다.
 연산자가 독립된 줄을 차지하는 계산식은 원고에서 줄을 다시 찾고 항마다 번역을 대조한다.
 일반 줄 상자는 지우기 때 원문에서 잰다(look["rows"], font_attributes.text_rows).
 """
@@ -19,15 +20,16 @@ from PIL import Image
 
 from src import config, phrase_rules, typeset_qa as qa
 from src.typeset_qa import replay_ordered_layers as _replay_ordered_layers
-from src.apart_texts import MARKS_ONLY, separate_slots
+from src.apart_texts import MARKS_ONLY, separate_slots, text_cells
 from src.bubble_jobs import page_dialogue_px
-from src.freeform_jobs import follow_rim, freeform_setup
+from src.freeform_jobs import CELL_PER_SIZE, follow_rim, freeform_neighbors, freeform_setup
 from src.text_filters import numeric_label
 from src.text_fitting import policy_floor_size
+from src.text_renderer import measure_text
 from src.text_layout import (
-    ART_BLUR_EM as _ART_BLUR_EM, ART_BLUR_MIN_PX as _ART_BLUR_MIN_PX, ART_LUMA_GAP as _ART_LUMA_GAP, reads_across as _reads_across, place_freeform_plan, resolve_freeform_geometry,
+    Attachment, ART_BLUR_EM as _ART_BLUR_EM, ART_BLUR_MIN_PX as _ART_BLUR_MIN_PX, ART_LUMA_GAP as _ART_LUMA_GAP, reads_across as _reads_across, place_freeform_plan, resolve_freeform_geometry,
 )
-from src.break_marks import tight_boundaries
+from src.break_marks import cut_rows, tight_boundaries
 from src.font_attributes import RULE_LENGTHS as _RULE_LENGTHS, color_row_looks, measure_text_look
 from src.item_lines import shared_edge as _shared_edge
 from src.numeric_parts_geometry import source_parts as _source_parts, token_pattern as _TOKEN
@@ -125,6 +127,234 @@ def split_staggered_texts(img_pil, page_data, skip=()):
                 table.update({id(piece): kept for piece in pieces})
         groups.append((members, element.angle_choice))
     return groups
+
+
+_ALIKE_ROW_RATIO = 1.3     # 글자 칸이 이 배 안인 줄들은 같은 크기로 쓴 줄이다 — 몇 자뿐인 줄은 잰 값이 흔들린다
+# 글자 칸은 줄의 폭을 글자 수로 나눈 값이다. 띄엄띄엄 쓴 줄은 그 값이 글자보다 크므로 글자 높이의 정한 배(한자가 든 줄, 가나 줄, 나머지)를
+# 넘지 않고, 덧말까지 잡혀 높이가 부푼 줄에서도 높이의 _ROW_CELL_FLOOR배보다는 작지 않다
+_ROW_CELL_CAPS = ((re.compile("[\u3400-\u9fff]"), 1.1), (re.compile("[\u3041-\u30ff]"), 1.25), (re.compile(""), 1.4))
+_ROW_CELL_FLOOR = 0.8
+_ROW_FLUSH_RATIO = 0.25    # 줄들의 끝이 줄 높이의 이 배 안으로 모이면 맞춰 쓴 끝이다
+_ROW_TAKEN_SHARE = 0.5     # 줄 상자의 이 비율을 다른 글의 상자가 덮으면 그 글이 이미 읽은 줄이다
+_ROW_SIZE_CAP = 1.25       # 줄의 판정 크기는 글자 칸의 이 배를 넘지 않는다
+_ROW_SIZE_FIELDS = ("font_size", "visible_size", "source_glyph_px", "judged_size", "unpressed_size", "drawn_cap")
+_ROW_LINE_ROOM = 1.1       # 한 줄을 놓을 상자의 높이 (글자 크기의 배, 테두리 두께는 따로 더한다)
+
+
+def _translated_rows(element):
+    """[(번역, 그 번역이 차지하는 원문 줄들), ...] — 줄마다 나눈 번역이 없거나 지금 번역문에 맞지 않으면 빈 목록."""
+    rows, texts = element.source_rows, element.row_texts or []
+    if not rows or len(rows) != len(texts) or not texts[0]:
+        return []
+    runs = []
+    for row, text in zip(rows, texts):
+        if text:
+            runs.append([row])
+        else:
+            runs[-1].append(row)
+    parts = cut_rows(element.translated_text, [text for text in texts if text]) if len(runs) > 1 else None
+    return list(zip(parts, runs)) if parts else []
+
+
+def _row_edges(rows):
+    """원문의 줄마다 (맞춰 쓴 쪽, 그 끝의 x). 쪽은 왼쪽 끝·가운데·오른쪽 끝 가운데 줄들이 가장 덜 흩어진 것이고 (같으면 왼쪽, 왼쪽 끝이
+    맞으면 오른쪽으로 보지 않는다), 끝이 맞는 이어진 줄들은 한 자리를 쓴다. 가운데에 맞춘 글에서도 왼쪽 끝만 맞는 이어진 줄들(이름 아래의
+    항목 등)은 왼쪽에 맞춘다."""
+    lefts, rights = np.array([row["box"][0] for row in rows]), np.array([row["box"][2] for row in rows])
+    slack = _ROW_FLUSH_RATIO * np.median([row["height"] for row in rows])
+    spreads = {"left": np.ptp(lefts), "center": np.ptp(lefts + rights) / 2, "right": np.ptp(rights)}
+    if spreads["left"] <= slack:
+        del spreads["right"]
+    side = min(spreads, key=spreads.get)
+    ends, edges = rights if side == "right" else lefts, []
+    while len(edges) < len(rows):
+        start = len(edges)
+        stop = next((i for i in range(start + 1, len(rows)) if abs(ends[i] - ends[start]) > slack), len(rows))
+        centered = side == "center" and np.ptp((lefts + rights)[start:stop]) / 2 <= slack
+        own = ("center", None) if centered else ("left" if side == "center" else side, float(np.median(ends[start:stop])))
+        edges += [own] * (stop - start)
+    return edges
+
+
+def _row_taken(row, boxes):
+    """다른 글의 상자(boxes)가 이미 차지한 줄인가."""
+    x1, y1, x2, y2 = row["box"]
+    area = _ROW_TAKEN_SHARE * max(1.0, (x2 - x1) * (y2 - y1))
+    return any(max(0, min(x2, box[2]) - max(x1, box[0])) * max(0, min(y2, box[3]) - max(y1, box[1])) > area for box in boxes)
+
+
+def _row_reach(img_pil, page_data, index, page_gray):
+    """글 index를 한 덩어리로 놓을 때 쓸 수 있는 가로 범위 (왼쪽, 오른쪽) — 나눈 줄도 여기까지만 넓힌다."""
+    element = freeform_setup(img_pil, page_data.freeform_texts[index], page_dialogue_px(page_data))[0]
+    geometry = resolve_freeform_geometry(element, page_gray=page_gray, frame_gray=page_gray,
+                                         neighbors=freeform_neighbors(page_data, index)["neighbors"])
+    left, right = element.text_box[0], element.text_box[2]
+    width = max(right - left, geometry.target_width, geometry.max_width or 0)
+    if geometry.attachment == Attachment.LEFT:
+        return left, left + width
+    if geometry.attachment == Attachment.RIGHT:
+        return right - width, right
+    return (left + right - width) / 2, (left + right + width) / 2
+
+
+def _run_box(rows):
+    """줄들을 모두 담은 상자."""
+    boxes = np.array([row["box"] for row in rows], float)
+    return [*boxes[:, :2].min(axis=0).tolist(), *boxes[:, 2:].max(axis=0).tolist()]
+
+
+def _set_row_widths(pieces, needs, sides, limits):
+    """조각의 상자를 쓸 수 있는 가로 범위(limits) 안에서 넓힌다 — 한 줄로 놓을 조각은 그 범위까지, 여러 줄을 차지하는 조각은 번역의 폭(needs)까지.
+    맞춰 쓴 끝은 그대로 두고, 가운데에 맞춘 줄들은 번역이 범위를 벗어나는 만큼 함께 옮긴다."""
+    centered = [((piece.text_box[0] + piece.text_box[2]) / 2, need / 2) for piece, need, side in zip(pieces, needs, sides)
+                if side == "center"]
+    shift = 0.0
+    if centered:
+        left = max(limits[0] - (center - half) for center, half in centered)
+        right = max(center + half - limits[1] for center, half in centered)
+        shift = min(max(0.0, left), -right) if left <= -right else (left - right) / 2
+    for piece, need, side in zip(pieces, needs, sides):
+        box, moved = piece.text_box, shift if side == "center" else 0.0
+        x1, x2 = box[0] + moved, box[2] + moved
+        room = {"left": limits[1] - x1, "right": x2 - limits[0],
+                "center": min(x1 + x2 - 2 * limits[0], 2 * limits[1] - x1 - x2)}[side]
+        more = max(0.0, (room if piece.bounded_piece else min(room, need)) - (x2 - x1))
+        x1, x2 = {"left": (x1, x2 + more), "right": (x1 - more, x2), "center": (x1 - more / 2, x2 + more / 2)}[side]
+        piece.text_box = [x1, box[1], x2, box[3]]
+
+
+def _row_cell(row):
+    """원문 줄에서 잰 글자 한 칸의 크기."""
+    cap = next(cap for kind, cap in _ROW_CELL_CAPS if kind.search(row["text"]))
+    width = (row["box"][2] - row["box"][0]) / max(text_cells(row["text"]), 0.5)
+    return min(max(width, _ROW_CELL_FLOOR * row["height"]), cap * row["height"])
+
+
+def _row_sizes(element, runs):
+    """줄 번역마다의 (판정 크기, 그와 같은 크기로 쓸 줄 번역들의 번호). 글자 칸이 비슷하게 이어지는 줄들은 한 크기로 보고, 모든 줄이
+    그러면 글 전체의 판정 크기를 따른다."""
+    cells = [float(np.mean([_row_cell(row) for row in rows])) / CELL_PER_SIZE for rows in runs]
+    order, sizes = sorted(range(len(runs)), key=cells.__getitem__), {}
+    while order:
+        count = next((n for n in range(1, len(order)) if cells[order[n]] > _ALIKE_ROW_RATIO * cells[order[n - 1]]), len(order))
+        alike, order = tuple(order[:count]), order[count:]
+        size = float(np.mean([cells[i] for i in alike]))
+        if count == len(runs):
+            size = min(element.font_size, _ROW_SIZE_CAP * size)
+        sizes.update({i: (size, alike) for i in alike})
+    return [sizes[i] for i in range(len(runs))]
+
+
+def _sized(piece, size):
+    """판정 크기를 size로 바꾼 조각 — 크기를 잰 다른 값들도 같은 배율로 바꾼다."""
+    ratio = size / piece.font_size
+    values = {name: getattr(piece, name) for name in _ROW_SIZE_FIELDS}
+    for name, value in values.items():
+        if value:
+            setattr(piece, name, max(1, round(value * ratio)) if isinstance(value, int) else value * ratio)
+    return piece
+
+
+def split_translated_rows(img_pil, page_data):
+    """줄마다 나눈 번역을 받은 말풍선 밖 글을 원문의 줄 자리마다 나누고 [(나눈 글 번호들, 번역 고치기에서 돌린 각도), ...]를
+    돌려준다. page_data는 식자용 사본 — 나눈 글들은 원래 글의 자리에 차례로 들어가 잇달아 그려진다. 번역 고치기에서 크기나
+    폭·방향·줄바꿈을 정한 글, 다른 글이 이미 차지한 줄이 있는 글, 한 줄씩 놓으면 글자가 너무 작아지는 글은 나누지 않는다."""
+    texts, found, page_gray = page_data.freeform_texts, [], None
+    for index, element in enumerate(texts):
+        if element.size_choice or element.layout_chosen or element.keeps_breaks or not element.font_size:
+            continue
+        parts = _translated_rows(element)
+        if not parts:
+            continue
+        rows = [row for _, run in parts for row in run]
+        others = [other.text_box for other in page_data.text_elements() if other is not element and other.translated_text]
+        if any(_row_taken(row, others) for row in rows):
+            continue
+        if page_gray is None:
+            page_gray = np.asarray(img_pil.convert("L"))
+        pieces = _row_pieces(img_pil, page_data, index, parts, page_gray)
+        if pieces:
+            found.append((index, pieces))
+    groups, moved = [], 0
+    for index, pieces in found:
+        at = index + moved
+        element = texts[at]
+        texts[at:at + 1] = pieces
+        moved += len(pieces) - 1
+        for table in (page_data.line_keys, page_data.copied_from):
+            if id(element) in table:  # 나눈 줄들이 나누기 전 대사의 번호와 본래 대사를 물려받는다
+                kept = table.pop(id(element))
+                table.update({id(piece): kept for piece in pieces})
+        turn = None if element.angle_choice is None else element.angle_choice - pieces[0].angle
+        groups.append((list(range(at, at + len(pieces))), turn))
+    return groups
+
+
+def _row_pieces(img_pil, page_data, index, parts, page_gray):
+    """글 index를 줄 번역(parts — _translated_rows)마다 나눈 조각들 — 한 줄씩 놓기에 너무 작아지면 None."""
+    element = page_data.freeform_texts[index]
+    runs = [run for _, run in parts]
+    rows = [row for run in runs for row in run]
+    angle = -round(math.degrees(math.atan(rows[0]["slope"])))
+    tilted = abs(angle) > config.MIN_ROTATION_ANGLE
+    edges = iter([("center", None)] * len(rows) if tilted else _row_edges(rows))
+    look = {key: value for key, value in (element.look or {}).items() if key not in ("rows", "row_looks")}
+    row_looks = color_row_looks(page_data, element.look) if element.look and element.look.get("rows") else ()
+    pieces, sides, sizes = [], [], _row_sizes(element, runs)
+    for (text, run), (size, alike) in zip(parts, sizes):
+        own = [next(edges) for _ in run]
+        side = own[0][0]
+        piece = element.copy_with(
+            original_text="".join(row["text"] for row in run), translated_text=text, angle=angle if tilted else element.angle,
+            text_box=_run_box(run), bounded_piece=len(run) == 1, line_ink=run[0]["height"], break_marks=None,
+            read_rows=list(run), row_texts=[text], furigana=None, angle_choice=None, look=dict(look))
+        if side != "center":
+            edge = (min if side == "left" else max)(x for at, x in own if at == side)
+            piece.text_box[0 if side == "left" else 2] = edge
+            piece.look["item_edge"] = (side, edge)
+        sides.append(side)
+        # 크기가 다른 줄이 섞인 글의 줄은 이웃 글의 크기에 맞추지 않고 제 크기를 지킨다
+        piece.split_size_aux = element.split_size_aux or len(alike) < len(parts)
+        pieces.append(_sized(piece, size))
+    if len(row_looks) == len(pieces):
+        for piece, own in zip(pieces, row_looks):
+            piece.look.update(own)
+    reach = _row_reach(img_pil, page_data, index, page_gray)
+    limits = (min(reach[0], *(row["box"][0] for row in rows)), max(reach[1], *(row["box"][2] for row in rows)))
+    return pieces if _fit_row_pieces(img_pil, page_data, pieces, [alike for _, alike in sizes], sides, limits) else None
+
+
+def _fit_row_pieces(img_pil, page_data, pieces, alike, sides, limits):
+    """조각마다 제 줄의 폭에 들어가는 크기로 맞추고(alike에 든 조각끼리는 가장 작은 크기로), 그 크기의 줄들과 테두리가 들어가게 상자의
+    높이를 정한다. 한 줄로 놓기에 너무 작아지는 조각이 있으면 거짓 — 여러 줄을 차지하는 조각은 판정 크기 그대로 상자 안에서 줄을
+    바꾼다."""
+    needs, rims, leads, drawn, dialogue_px = [], [], [], [], page_dialogue_px(page_data)
+    for piece in pieces:
+        prepared, font_path, style = freeform_setup(img_pil, piece, dialogue_px)
+        lines = None if piece.bounded_piece else split_for_rows(
+            prepared.translated_text, [row["box"][2] - row["box"][0] for row in piece.read_rows])
+        need, tall = measure_text("\n".join(lines or [prepared.translated_text]), font_path, prepared.font_size, style)
+        needs.append(need + (0 if piece.bounded_piece else 2 * style.stroke_width))
+        rims.append(style.stroke_width)
+        leads.append(max(_ROW_LINE_ROOM, tall / prepared.font_size if lines else 0.0))
+        drawn.append(prepared.font_size)
+    _set_row_widths(pieces, needs, sides, limits)
+    sizes = []
+    for piece, need, own in zip(pieces, needs, drawn):
+        size, width = own, piece.text_box[2] - piece.text_box[0]
+        if piece.bounded_piece:
+            # 읽을 수 있는 크기보다 작은 글은 식자가 키우면서 줄을 다시 나누므로, 그 크기로 키워도 한 줄에 들어가야 한다
+            size = math.floor(min(max(own, config.MIN_READABLE_TEXT_SIZE), own * width / max(need, 1.0)))
+            if size < max(config.MIN_READABLE_TEXT_SIZE, _PIECE_FLOW_FLOOR * own):
+                return False
+        sizes.append(max(1, math.floor(piece.font_size * size / own)))
+    for piece, group, rim, lead in zip(pieces, alike, rims, leads):
+        _sized(piece, min(sizes[i] for i in group))
+        left, top, right, bottom = piece.text_box
+        slack = (lead * piece.font_size + 2 * rim - (bottom - top)) / 2
+        if slack > 0:
+            piece.text_box = [left, top - slack, right, bottom + slack]
+    return True
 
 
 def level_row_sizes(groups, line_flow, sizes):

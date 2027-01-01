@@ -12,6 +12,7 @@ from typing import NamedTuple
 import cv2
 import numpy as np
 
+from src.data_models import letters_of
 from src.glyph_metrics import glyph_ink as _glyph_ink
 from src.text_filters import numeric_label
 
@@ -570,6 +571,137 @@ def divide_readings(page, read, threshold):
         free.extend(children.get(id(bubble.text_element), []))
     page.speech_bubbles = [b for b in page.speech_bubbles if id(b.text_element) not in children]
     page.freeform_texts = free
+
+
+# 줄로 볼 가장 납작한 모양(폭 ÷ 높이) — 이만한 줄이 둘은 있어야 여러 줄 글로 본다
+_ROW_MIN_ASPECT = 1.5
+_ROW_PAD_RATIO = 0.2        # 줄을 다시 읽을 때 글자 둘레에 두는 여백 (줄 높이의 배, 이웃 줄과의 가운데까지만)
+_RUBY_ROW_RATIO = 0.62      # 가나뿐이고 아래 줄 높이의 이 배보다 낮은 줄은 아래 줄에 붙은 덧말이다
+# 글자 수로 어림한 폭(전각은 줄 높이 하나, 반각은 절반)의 _ROW_LOOSE배보다 넓은 줄은 옆의 그림 선까지 잡힌 것일 수 있어 _ROW_WINDOW배로 좁혀 본다
+_ROW_LOOSE, _ROW_WINDOW = 1.9, 1.6
+_RULE_COLUMN_SHARE = 0.9    # 글 상자 높이의 이 비율이 넘게 이어진 세로줄은 글자가 아니라 칸 선이다
+_KANA_ONLY = re.compile(r"[ぁ-ゖァ-ヺー\s]+")
+
+
+class _RowStrip(NamedTuple):
+    """가로 글의 한 줄 — 왼쪽·오른쪽은 바로 세운 그림(image)의 왼쪽 끝부터 잰 글자의 양 끝, 나머지 자리는 쪽 좌표."""
+    image: np.ndarray
+    inked: np.ndarray       # 세로줄마다의 잉크 화소 수
+    left: int
+    right: int
+    top: int
+    bottom: int
+    start: int              # image의 왼쪽 끝
+    slope: float
+    middle: float           # 기울기를 돌린 가운데
+
+    def record(self, text):
+        """원문 줄의 기록 — 상자는 기울어진 줄을 모두 담는다 (TextElement.read_rows)."""
+        x1, x2 = self.start + self.left, self.start + self.right
+        ends = [self.slope * (at - self.middle) for at in (x1, x2)]
+        return {"text": text, "box": [float(x1), float(self.top + min(ends)), float(x2), float(self.bottom + max(ends))],
+                "height": float(self.bottom - self.top), "slope": float(self.slope)}
+
+
+def _row_strips(rgb, element, others=()):
+    """여러 줄로 쓴 가로 글의 줄들 [_RowStrip, ...] — 줄이 하나뿐이면 빈 목록. others는 다른 글의 상자들 — 이 글의 상자에 폭의 반이 안
+    되게 걸친 옆 글의 글자는 줄의 폭에 넣지 않는다."""
+    x, y, r, b = (int(round(v)) for v in element.text_box[:4])
+    x, y = max(0, x), max(0, y)
+    source = rgb[y:b, x:r]
+    if not source.size or r - x <= b - y or b - y < 2 * _MIN_LINE_HEIGHT:
+        return []
+    height, width = source.shape[:2]
+    bands, slope, ink = _bands(cv2.cvtColor(source, cv2.COLOR_RGB2GRAY))
+    bands = [band[:4] for band in bands
+             if band[1] - band[0] >= _MIN_LINE_HEIGHT and band[3] - band[2] >= band[1] - band[0]]
+    if sum(right - left >= _ROW_MIN_ASPECT * (end - top) for top, end, left, right in bands) < 2:
+        return []
+    ink = ink & (ink.mean(axis=0) <= _RULE_COLUMN_SHARE)
+    for box in others:
+        left, top, right, bottom = (int(round(v)) for v in box[:4])
+        left, right = max(0, left - x), min(width, right - x)
+        if 0 < right - left < width / 2:
+            rise = round(slope * ((left + right) - width) / 2)
+            ink[max(0, top - y - rise):max(0, bottom - y - rise), left:right] = False
+    strips = []
+    for i, (top, end, left, right) in enumerate(bands):
+        pad = max(2, round(_ROW_PAD_RATIO * (end - top)))
+        above = bands[i - 1][1] if i else -height
+        below = bands[i + 1][0] if i + 1 < len(bands) else 2 * height
+        first = max(0, top - min(pad, max(1, (top - above) // 2)))
+        last = min(height, end + min(pad, max(1, (below - end) // 2)))
+        columns = np.flatnonzero(ink[top:end, left:right].any(axis=0))
+        if len(columns):
+            left, right = left + int(columns[0]), left + int(columns[-1]) + 1
+        start, stop = max(0, left - pad), min(width, right + pad)
+        upright = np.array([[1., 0., -start], [-slope, 1., slope * width / 2 - first]])
+        image = cv2.warpAffine(source, upright, (stop - start, last - first), borderMode=cv2.BORDER_REPLICATE)
+        strips.append(_RowStrip(image, ink[top:end, start:stop].sum(axis=0), left - start, right - start, y + top, y + end,
+                                x + start, slope, x + width / 2))
+    return strips
+
+
+def _spoken_rows(strips, texts):
+    """[(줄, 읽은 글), ...] — 글자가 없는 줄과 아래 줄에 붙은 덧말 줄은 뺀다."""
+    tall = [strip.bottom - strip.top for strip in strips]
+    return [(strip, text) for i, (strip, text) in enumerate(zip(strips, texts)) if letters_of(text) and not (
+        i + 1 < len(strips) and tall[i] < _RUBY_ROW_RATIO * tall[i + 1] and _KANA_ONLY.fullmatch(text))]
+
+
+def text_cells(text):
+    """글이 차지하는 전각 글자 칸의 수 — 반각과, 한쪽이 비어 있는 괄호·쉼표·마침표는 반 칸."""
+    return sum(1.0 if unicodedata.east_asian_width(ch) in "WF" and unicodedata.category(ch) not in ("Ps", "Pe")
+               and ch not in "、。，．" else 0.5 for ch in text if not ch.isspace())
+
+
+def _text_window(strip, text):
+    """글자 수에 견줘 지나치게 넓은 줄에서 잉크가 가장 많이 모인 구간 (왼쪽, 오른쪽) — 넓지 않은 줄은 None."""
+    width = (strip.bottom - strip.top) * text_cells(text)
+    span = round(_ROW_WINDOW * width)
+    if strip.right - strip.left <= max(_ROW_LOOSE * width, span):
+        return None
+    total = np.concatenate(([0], np.cumsum(strip.inked)))
+    first = int(np.argmax(total[span:] - total[:-span]))
+    columns = np.flatnonzero(strip.inked[first:first + span])
+    return first + int(columns[0]), first + int(columns[-1]) + 1
+
+
+def _read_strips(images, read):
+    from PIL import Image
+    return [str(text or "").strip() for text in read(list(map(Image.fromarray, images)))[0]] if images else []
+
+
+def measure_rows(page, read):
+    """여러 줄로 쓴 말풍선 밖 가로 글을 줄마다 다시 읽어, 이은 글자가 원문과 같은 글에만 그 줄들을 적는다 (TextElement.read_rows).
+    줄마다 따로인 글인지는 번역이 정하고, 줄의 자리는 식자가 쓴다."""
+    if read is None or page.image_rgb is None:
+        return
+    found = []
+    for element in page.freeform_texts:
+        if (not element.needs_translation or element.user_edited or element.translated_text or element.line_box
+                or element.bounded_piece or not element.original_text):
+            continue
+        strips = _row_strips(page.image_rgb, element, [other.text_box for other in page.text_elements()
+                                                      if other is not element and other.text_box is not None])
+        if strips:
+            found.append((element, strips))
+    texts = iter(_read_strips([strip.image for _, strips in found for strip in strips], read))
+    rows = []
+    for element, strips in found:
+        spoken = _spoken_rows(strips, [next(texts, "") for _ in strips])
+        element.read_rows = [strip.record(text) for strip, text in spoken]
+        element.read_rows = element.source_rows or None
+        if element.read_rows:
+            rows.extend((element, i, *row) for i, row in enumerate(spoken))
+    # 옆의 그림 선까지 잡힌 줄은 글자가 모인 구간만 잘라 읽어도 같은 글자일 때 그 구간으로 좁힌다.
+    windows = [(*row, window) for row in rows if (window := _text_window(*row[2:]))]
+    pads = [max(2, round(_ROW_PAD_RATIO * (strip.bottom - strip.top))) for _, _, strip, _, _ in windows]
+    again = _read_strips([strip.image[:, max(0, left - pad):right + pad]
+                          for (_, _, strip, _, (left, right)), pad in zip(windows, pads)], read)
+    for (element, i, strip, text, (left, right)), reading in zip(windows, again):
+        if letters_of(reading) == letters_of(text):
+            element.read_rows[i] = strip._replace(left=left, right=right).record(text)
 
 
 def _protection_mask(page, shape):

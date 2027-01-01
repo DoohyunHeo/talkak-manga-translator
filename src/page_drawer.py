@@ -55,7 +55,7 @@ from src.alpha_contact import dark_background_ink_counts as _dark_background_ink
 from src.glyph_metrics import freeform_body_angle, source_ink_middle
 from src.item_lines import split_item_lines
 from src.list_rows import match_listed_rows, split_listed_texts
-from src.freeform_rows import level_row_sizes, place_separate_rows, split_staggered_texts
+from src.freeform_rows import level_row_sizes, place_separate_rows, split_staggered_texts, split_translated_rows
 from src.page_sizes import (
     apply_dialogue_consistency, grow_dialogue, grow_emphasis, grow_emphasis_at_seams, match_attached_finals,
     line_piece_flow, match_piece_colors, panel_freeform_sizes, regrow_after_upright, screen_group_sizes, screen_line_groups,
@@ -488,7 +488,7 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
     겹침 회피 대상에 '이미 그린 프리텍스트'도 누적한다 — 효과음이 군집한
     컷(효과음 연타 등)에서 프리텍스트끼리 포개지는 것 방지. screen_rows는 화면 글줄 묶음에 든 말풍선 밖 글자 번호,
     line_flow는 한 줄에서 갈라 낸 조각의 {번호: (시작 x, 폭, 크기, 줄 크기)} (line_piece_flow) — 그 자리와 폭으로 놓는다.
-    row_groups(split_staggered_texts)는 한 글에서 나눈 줄들 — 번역 고치기에서 돌리거나 옮긴 글이면 모두 제자리에
+    row_groups(split_translated_rows·split_staggered_texts)는 한 글에서 나눈 줄들 — 번역 고치기에서 돌리거나 옮긴 글이면 모두 제자리에
     맞춘 뒤 함께 돌리고 옮긴다.
     번역 고치기에서 글자 모양을 정한 글은 around(이웃 글의 렌더 결과)도 비켜 놓는다.
     grown(panel_freeform_sizes)에 든 글은 빈 바탕으로 더 넓혀 키운다. follow(_column_follow)에 든 글은 곁의 세로 글을 따른다.
@@ -518,8 +518,9 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
             element = element.copy_with(text_box=[start, element.text_box[1], start + width, element.text_box[3]])
         plan, geometry = plan_freeform_text(element, occupied, img_size, font_path, style, page_gray=page_gray,
                                             screen_row=index in screen_rows, follow=(follow or {}).get(index),
-                                            frame_gray=clean_gray, source_middle=source_ink_middle(
-                                                page_data.image_rgb, background, element.text_box),
+                                            frame_gray=clean_gray, source_middle=(
+                                                (element.text_box[1] + element.text_box[3]) / 2 if element.is_row_piece
+                                                else source_ink_middle(page_data.image_rgb, background, element.text_box)),
                                             row_start=(source_row_start(page_data, background, element)
                                                        if index in screen_rows else None),
                                             grow=index in grown, **freeform_neighbors(page_data, index))
@@ -556,7 +557,7 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
         elif forced is not None and forced < plan.font_size:
             plan = follow_rim(place_freeform_plan(element, geometry, plan.text, forced, True,
                                                    font_path, style, occupied, img_size), element)
-        comparable = (not plan.vertical and not element.line_box
+        comparable = (not plan.vertical and not element.line_box and not element.is_row_piece
                       and element.angle_choice is None and page_data.image_rgb is not None)
         if comparable and index not in screen_rows:
             angle = freeform_body_angle(page_data.image_rgb, background, element.text_box, element.angle,
@@ -1292,6 +1293,7 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
                                   else element.style_choice)
         if element.weight_choice in _WEIGHT_CHOICE_GAIN and element.font_style not in OWN_WEIGHT_STYLES:
             element.stroke_gain = _WEIGHT_CHOICE_GAIN[element.weight_choice]  # 번역 고치기에서 정한 굵기
+    row_pieces = split_translated_rows(img_pil, page_data)
     split_item_lines(page_data)
     split_listed_texts(page_data)
     reclassify_outside_lettering(img_pil, page_data)
@@ -1366,8 +1368,8 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     geometries = {}
     framed = _draw_freeform_texts(
         img_pil, inpainted_image, page_data, bubble_text_rects, finalized, report, clean_gray=page_gray,
-        screen_sizes=screen_sizes, screen_rows=screen_rows, line_flow=line_flow, row_groups=row_groups, around=around,
-        geometries=geometries, grown=grown, follow=follow,
+        screen_sizes=screen_sizes, screen_rows=screen_rows, line_flow=line_flow, row_groups=[*row_pieces, *row_groups],
+        around=around, geometries=geometries, grown=grown, follow=follow,
     )
 
     places = [("bubble", job.index) for job in bubble_jobs]

@@ -6,6 +6,7 @@
 경계를 세는 다른 셈과 같이 공백을 뺀 누적 글자 수로 적는다.
 """
 import re
+from difflib import SequenceMatcher
 from itertools import islice
 
 from src import phrase_rules
@@ -74,6 +75,42 @@ def mark_breaks(text, marked_gaps):
     if len(words) - 1 != len(marked_gaps):
         return None
     return words[0] + "".join((BREAK_MARK if marked else " ") + word for marked, word in zip(marked_gaps, words[1:]))
+
+
+def cut_rows(text, parts):
+    """번역문(text)을 줄마다의 글(parts)이 끝나는 띄어쓰기 자리에서 나눈 글들. 줄마다의 글을 받은 뒤 번역문의 낱말이나 부호가 조금
+    바뀌었으면 글자를 견주어 경계를 옮긴다. 경계 하나라도 띄어쓰기 자리로 확인되지 않으면 None."""
+    words = (text or "").split()
+    letters, joined = "".join(words), ["".join(part.split()) for part in parts]
+    if not all(joined) or len(words) < len(joined) or "\n" in text.strip():
+        return None
+    places = {}   # 글자 사이 자리 → 그 자리가 끝인 낱말의 수
+    for count, word in enumerate(words, start=1):
+        places[max(places, default=0) + len(word)] = count
+    places.pop(len(letters))
+    source = "".join(joined)
+    matcher = SequenceMatcher(None, source, letters, autojunk=False)
+    blocks = [(a, b, size) for a, b, size in matcher.get_matching_blocks() if size]
+
+    def moved(at):
+        """받은 글의 at번째 글자가 번역문에서 놓인 자리 — 바뀐 글자면 None."""
+        return next((b + at - a for a, b, size in blocks if a <= at < a + size), None)
+
+    cuts, edge = [0], 0
+    for part in joined[:-1]:
+        edge += len(part)
+        before, after = moved(edge - 1), moved(edge)
+        # 경계 양옆의 글자가 모두 남아 있으면 그 사이에 하나뿐인 띄어쓰기, 한쪽만 남아 있으면 그 글자 바로 곁의 띄어쓰기
+        low = before + 1 if before is not None else after
+        high = after if after is not None else low
+        near = [] if low is None else [at for at in places if low <= at <= high]
+        if len(near) != 1:
+            return None
+        cuts.append(places[near[0]])
+    cuts.append(len(words))
+    if any(a >= b for a, b in zip(cuts, cuts[1:])):
+        return None
+    return [" ".join(words[a:b]) for a, b in zip(cuts, cuts[1:])]
 
 
 def wants_break_marks(text, marked):

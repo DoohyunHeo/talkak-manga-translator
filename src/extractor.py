@@ -19,7 +19,7 @@ from src.numeric_rows import label_pieces, reversed_number
 from src.apart_texts import MARKS_ONLY as _MARKS_ONLY
 from src.font_analysis import measure_font_properties
 from src.furigana import read_furigana
-from src.data_models import TextElement
+from src.data_models import TextElement, letters_of
 
 logger = logging.getLogger(__name__)
 
@@ -53,13 +53,14 @@ def _line_item(item, batch_images_rgb):
     return measured
 
 
-def _exact_label_reading(text):
-    folded = "".join(unicodedata.normalize("NFKC", text).split())
-    return re.sub(r"(?<=\d)ー(?=\d)", "-", folded)
+def _label_letters(text):
+    """견줄 조각의 글자 — 숫자 사이의 장음 부호는 붙임표를 잘못 읽은 것이라 뺀다."""
+    return letters_of(re.sub(r"(?<=\d)ー(?=\d)", "-", "".join(unicodedata.normalize("NFKC", text).split())))
 
 
 def _read_label_pieces(kept, images, read, unsure_below):
-    """조각을 다시 읽어 하나라도 검증에 실패하면 원래 상자를 쓴다."""
+    """조각을 다시 읽어 하나라도 검증에 실패하면 원래 상자를 쓴다. 부호는 견주지 않는다 — 그림말은 조각으로 읽으면 빠지곤 한다.
+    조각을 모두 이은 글자가 원문과 같으면 이웃한 칸으로 넘어간 글자가 있어도 읽은 대로 받는다."""
     groups, pieces = {}, []
     panels = set()
     for i, (item, text, split, level) in enumerate(kept):
@@ -85,17 +86,20 @@ def _read_label_pieces(kept, images, read, unsure_below):
             continue
         start, parts, exact = groups[i]
         accepted = []
+        whole = letters_of("".join(s for s, _ in parts))
+        joined = letters_of("".join(text or "" for text in texts[start:start + len(parts)])) == whole
         for j, (expected, box) in enumerate(parts, start):
             actual = (texts[j] or "").strip()
+            shifted = joined and letters_of(actual) != letters_of(expected)
             if i in panels and (actual != expected or flags[j] or _unsure_reading(
                     levels[j], flags[j], pieces[j].get("score", 1.0), unsure_below)):
                 break
             if exact and (flags[j] or _unsure_reading(levels[j], flags[j], pieces[j].get("score", 1.0), unsure_below)
-                          or _exact_label_reading(actual) != _exact_label_reading(expected)):
+                          or _label_letters(actual) != _label_letters(expected)):
                 break
             if numeric_label(expected):
                 number = re.sub(r"(?<=\d)ー(?=\d)", "-", actual)
-                if not numeric_label(number) or any(c.isalpha() for c in number):
+                if not shifted and (not numeric_label(number) or any(c.isalpha() for c in number)):
                     break
                 continue
             if (not _is_valid_text(actual, box) or numeric_label(actual) or _is_long_mark_only(actual)
@@ -104,8 +108,8 @@ def _read_label_pieces(kept, images, read, unsure_below):
                 break
             score = pieces[j].get("score", 1.0)
             if (not flags[j] and not _unsure_reading(levels[j], flags[j], score, unsure_below)
-                    and len(actual) == len(expected) and len(actual) >= 3
-                    and sum(a != b for a, b in zip(actual, expected)) <= 1):
+                    and (shifted or len(actual) == len(expected) and len(actual) >= 3
+                         and sum(a != b for a, b in zip(actual, expected)) <= 1)):
                 accepted.append((pieces[j], actual, flags[j], levels[j]))
             else:
                 accepted.append((pieces[j], expected, original[2], original[3]))

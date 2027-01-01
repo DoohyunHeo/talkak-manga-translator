@@ -31,7 +31,7 @@ class RunMode(StrEnum):
 
 
 PAGE_MODES = (RunMode.RETRANSLATE, RunMode.REREAD)  # 고른 쪽(only_pages)의 번역을 새로 받는 방식
-_ANSWER_FIELDS = ("translated_text", "translation_status", "break_marks", "breaks_choice")  # 번역을 새로 받으면 바뀌는 값
+_ANSWER_FIELDS = ("translated_text", "translation_status", "break_marks", "breaks_choice", "row_texts")  # 번역을 새로 받으면 바뀌는 값
 
 # 책 단위 글씨체 판정(apply_book_styles)이 대사에 쓰는 값 — 의심 대사 확인이 번역할지를 바꾼 쪽은 판정 전 값으로 돌려
 # 다시 정한다
@@ -75,7 +75,7 @@ def _ask_again(page) -> dict:
         if element.text_edited:
             continue
         before[id(element)] = tuple(getattr(element, name) for name in _ANSWER_FIELDS)
-        element.translated_text = element.break_marks = element.breaks_choice = None
+        element.translated_text = element.break_marks = element.breaks_choice = element.row_texts = None
         element.translation_status = TranslationStatus.PENDING
     return before
 

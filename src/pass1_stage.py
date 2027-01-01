@@ -628,8 +628,9 @@ class Pass1Stage:
             )
 
             for page in untranslated_page_data:
-                apart_texts.divide_readings(page, getattr(self.models["ocr"], "read", None),
-                                           config.UNSURE_READING_LEVELS[config.ARTWORK_FILTER][0])
+                read = getattr(self.models["ocr"], "read", None)
+                apart_texts.divide_readings(page, read, config.UNSURE_READING_LEVELS[config.ARTWORK_FILTER][0])
+                apart_texts.measure_rows(page, read)
 
             # 번역은 뒤에서 — 대사집 저장은 번역을 받은 뒤 (_collect_translations)
             self._send_translation(untranslated_page_data, ckpt, new=True)

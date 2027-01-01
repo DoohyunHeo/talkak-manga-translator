@@ -3,6 +3,7 @@
 세션은 요청마다 새 대화를 열어 하위 프로세스로 실행하고, 응답 형식(JSON 스키마)을 붙여 받은 결과를 dict로 돌려준다.
 고를 수 있는 모델과 생각 깊이도 CLI에 물어 알려 준다.
 """
+import copy
 import json
 import logging
 import os
@@ -36,6 +37,16 @@ _RESPONSE_SCHEMA = {
     },
     "required": ["translations"],
 }
+
+
+def _with_rows(schema: dict) -> dict:
+    """번역 답의 항목마다 줄별 번역(rows)도 적을 수 있는 형식."""
+    made = copy.deepcopy(schema)
+    made["properties"]["translations"]["items"]["properties"]["rows"] = {"type": "array", "items": {"type": "string"}}
+    return made
+
+
+_ROWS_SCHEMA = _with_rows(_RESPONSE_SCHEMA)
 
 _REVIEW_SCHEMA = {
     "type": "object",
@@ -360,10 +371,7 @@ class AntigravitySession:
         self.last_response = ""  # 마지막 응답 본문 앞부분
         # 에이전트가 프로젝트 파일을 건드리지 않도록 빈 작업 폴더에서 실행한다
         self._workdir = tempfile.mkdtemp(prefix="talkak_agy_")
-        self._schema_path = self._write_schema("response_schema.json", _RESPONSE_SCHEMA)
-        self._review_schema_path = self._write_schema("review_schema.json", _REVIEW_SCHEMA)
-        self._shorten_schema_path = self._write_schema("shorten_schema.json", _SHORTEN_SCHEMA)
-        self._confirm_schema_path = self._write_schema("confirm_schema.json", _CONFIRM_SCHEMA)
+        self._schema_paths = {kind: self._write_schema(f"{kind}_schema.json", schema) for kind, schema in _SCHEMAS.items()}
 
     def _write_schema(self, name: str, schema: dict) -> str:
         path = os.path.join(self._workdir, name)
@@ -396,18 +404,17 @@ class AntigravitySession:
         shutil.rmtree(self._workdir, ignore_errors=True)
 
     def request(self, prompt: str, review: bool = False, shorten: bool = False, confirm: bool = False,
-                limit_sec: Optional[int] = None) -> dict:
+                limit_sec: Optional[int] = None, rows: bool = False) -> dict:
         """프롬프트 한 번을 보내고 스키마대로 받은 결과(dict)를 돌려준다. 실패하면 예외.
 
-        review=True면 고칠 항목만 받는 형식(의심 대사 확인)으로 받는다. limit_sec를 주면 그 시간 안에 끝내고 넘기면
-        TranslationTimeout을 올린다 (없으면 설정의 번역 시간 한도).
+        review=True면 고칠 항목만 받는 형식(의심 대사 확인)으로, rows=True면 줄마다 나눈 번역도 받는 형식으로 받는다.
+        limit_sec를 주면 그 시간 안에 끝내고 넘기면 TranslationTimeout을 올린다 (없으면 설정의 번역 시간 한도).
         기다리는 동안의 알림은 번역 창구를 기다리는 쪽(파이프라인)이 낸다 — 대화 여러 개가 동시에 돈다.
         """
         limit = int(limit_sec or self.timeout_sec)
         started = time.time()
         proc = subprocess.Popen(
-            self._command(self._confirm_schema_path if confirm else self._shorten_schema_path if shorten else
-                          self._review_schema_path if review else self._schema_path, limit), cwd=self._workdir,
+            self._command(self._schema_paths[_schema_kind(review, shorten, confirm, rows)], limit), cwd=self._workdir,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
@@ -445,11 +452,12 @@ class AntigravitySession:
         return structured
 
 
-_SCHEMAS = {"response": _RESPONSE_SCHEMA, "review": _REVIEW_SCHEMA, "shorten": _SHORTEN_SCHEMA, "confirm": _CONFIRM_SCHEMA}
+_SCHEMAS = {"response": _RESPONSE_SCHEMA, "rows": _ROWS_SCHEMA, "review": _REVIEW_SCHEMA, "shorten": _SHORTEN_SCHEMA,
+            "confirm": _CONFIRM_SCHEMA}
 
 
-def _schema_kind(review: bool, shorten: bool, confirm: bool) -> str:
-    return "confirm" if confirm else "shorten" if shorten else "review" if review else "response"
+def _schema_kind(review: bool, shorten: bool, confirm: bool, rows: bool = False) -> str:
+    return "confirm" if confirm else "shorten" if shorten else "review" if review else "rows" if rows else "response"
 
 
 _JSON_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
@@ -593,11 +601,11 @@ class ClaudeCodeSession(_SingleShotSession):
         return cmd
 
     def request(self, prompt: str, review: bool = False, shorten: bool = False, confirm: bool = False,
-                limit_sec: Optional[int] = None) -> dict:
+                limit_sec: Optional[int] = None, rows: bool = False) -> dict:
         """AntigravitySession.request와 같다 — 스키마대로 받은 결과(dict). 실패하면 예외."""
         limit = int(limit_sec or self.timeout_sec)
         started = time.time()
-        code, out, err = self._run(self._command(_SCHEMAS[_schema_kind(review, shorten, confirm)]), prompt, limit)
+        code, out, err = self._run(self._command(_SCHEMAS[_schema_kind(review, shorten, confirm, rows)]), prompt, limit)
         data = _last_json_object(out) or {}
         self.last_events = [str(data.get("subtype") or "결과 없음")] + (
             [f"turn×{data['num_turns']}"] if data.get("num_turns") else [])
@@ -681,13 +689,13 @@ class CodexSession(_SingleShotSession):
         return cmd + ["-"]  # 프롬프트는 표준 입력
 
     def request(self, prompt: str, review: bool = False, shorten: bool = False, confirm: bool = False,
-                limit_sec: Optional[int] = None) -> dict:
+                limit_sec: Optional[int] = None, rows: bool = False) -> dict:
         """AntigravitySession.request와 같다 — 스키마대로 받은 결과(dict). 실패하면 예외."""
         limit = int(limit_sec or self.timeout_sec)
         if os.path.exists(self._answer_path):
             os.remove(self._answer_path)
         started = time.time()
-        code, out, err = self._run(self._command(_schema_kind(review, shorten, confirm)), prompt, limit)
+        code, out, err = self._run(self._command(_schema_kind(review, shorten, confirm, rows)), prompt, limit)
         events = [event for event in (_parse_json_text(line.strip()) for line in out.splitlines()
                                       if line.strip().startswith("{")) if event]
         self.last_events = _codex_event_names(events)
@@ -711,7 +719,7 @@ class CodexSession(_SingleShotSession):
         return _drop_nulls(_json_from_text(text) or {})
 
 
-# 세 세션 모두 request(prompt, review/shorten/confirm, limit_sec)·close()와 key·name·last_events·last_response가 같다
+# 세 세션 모두 request(prompt, review/shorten/confirm/rows, limit_sec)·close()와 key·name·last_events·last_response가 같다
 TranslationSession = Union[AntigravitySession, ClaudeCodeSession, CodexSession]
 
 
@@ -751,7 +759,7 @@ def missing_backend_message(choice: Optional[str] = None) -> str:
 
 def create_session(backend: str, executable: str, system_prompt: str, model: str = "", effort: str = "",
                    timeout_sec: int = 600):
-    """고른 번역 CLI의 요청 세션 — 셋 다 request(prompt, review/shorten/confirm, limit_sec)·close()가 같다."""
+    """고른 번역 CLI의 요청 세션 — 셋 다 request(prompt, review/shorten/confirm/rows, limit_sec)·close()가 같다."""
     return _SESSION_TYPES[backend](executable, system_prompt, model=model, effort=effort, timeout_sec=timeout_sec)
 
 
