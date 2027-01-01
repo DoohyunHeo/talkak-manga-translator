@@ -2434,6 +2434,30 @@ def _with_wider_view(text_mask_model, image_rgb, entries, glyphs):
     return glyphs
 
 
+_CELL_FILL = 0.8    # 흰 덩어리가 제 상자를 이만큼 채우면 반듯한 네모로 본다
+_CELL_SPECK = 0.02  # 흰 곳 전체의 이 몫보다 작은 덩어리는 티로 본다
+_CELL_GAP = 2       # 칸 사이와 둘레의 검은 줄이 칸의 이 배보다 두꺼우면 획이 아니라 판의 바탕이다
+
+
+def _only_blank_cells(white):
+    """흰 곳이 가로세로로 줄 맞춘 네모 칸뿐이면 참 — 판에 적힌 글이 아니라 네모난 한자의 획 사이 빈칸이다."""
+    _, _, stats, _ = cv2.connectedComponentsWithStats(white.astype(np.uint8), connectivity=4)
+    cells = stats[1:][stats[1:, cv2.CC_STAT_AREA] >= _CELL_SPECK * white.sum()]
+    if not len(cells) or (cells[:, 4] < _CELL_FILL * cells[:, 2] * cells[:, 3]).any():
+        return False
+    grid = np.zeros_like(white)
+    for x, y, w, h, _ in cells:
+        grid[y:y + h, x:x + w] = True
+    places = 1
+    for line in (grid.any(axis=0), grid.any(axis=1)):
+        edges = np.flatnonzero(np.diff(np.r_[False, line, False]))
+        strokes, sides = np.diff(np.r_[0, edges, len(line)])[::2], np.diff(edges)[::2]
+        if strokes.max() > _CELL_GAP * sides.min():
+            return False
+        places *= len(sides)
+    return places == len(cells)
+
+
 def _restore_plate(source, result, active, glyph, text):
     """판의 외곽과 면이 확실할 때 모델이 바꾼 안쪽만 판 색으로 메운다."""
     gray = cv2.cvtColor(source, cv2.COLOR_RGB2GRAY)
@@ -2462,6 +2486,8 @@ def _restore_plate(source, result, active, glyph, text):
         color = _paper_median(source, paper)
         error = np.abs(source[paper].astype(np.int16) - color).max(axis=1)
         if (error <= 24).mean() < .85 or glyph[bright].mean() < .85:
+            continue
+        if _only_blank_cells((inside & ~paper)[y:y + h, x:x + w]):
             continue
         if banner and not rectangle:
             # 이름판 아래쪽에 따로 돌출한 작은 후리가나 테는 되살리지 않는다.
@@ -4200,7 +4226,10 @@ def _guard_flat_box(crop):
 
 
 def _weak_freeform_holds(page, entries, glyphs, has_mask_model):
-    """모양을 못 잰 자동 바깥글 중 이웃 raw 상자와 분리된 것만 지우지 않는다."""
+    """모양을 못 잰 자동 바깥글 중 이웃 raw 상자와 분리된 것만 지우지 않는다.
+
+    직접 넣었거나 번역문을 고친 글은 사용자가 글이 있다고 확인한 자리라 지운다. 글자색 · 크기 · 줄 나누기처럼 모양만 정한 글은
+    지울 곳을 알려 준 것이 아니므로 자동 글과 똑같이 본다."""
     if not has_mask_model or len(entries) != len(glyphs):
         return {}
     names = page.line_numbers()
@@ -4213,7 +4242,7 @@ def _weak_freeform_holds(page, entries, glyphs, has_mask_model):
     for (text, (left, top, right, bottom)), glyph in zip(entries, glyphs):
         key = names.get(id(text), "")
         if (not key.startswith("f") or not key[1:].isascii() or not key[1:].isdigit()
-                or not text.translated_text or text.user_edited or text.line_box
+                or not text.translated_text or text.text_edited or text.line_box
                 or text.bounded_piece or text.style_source_box):
             continue
         if glyph is not None:
