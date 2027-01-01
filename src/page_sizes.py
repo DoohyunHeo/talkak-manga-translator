@@ -5,15 +5,15 @@ from typing import List
 import numpy as np
 from src import config, page_consistency, typeset_qa
 from src.text_layout import (
-    plan_freeform_text, is_light_text, reads_no_worse, rewrap_horizontal_at_size, ruins_word, seam_wrap_at_size,
-    horizontal_candidate, least_across, piece_line_end, GROW_MIN_GAIN, PIECE_GAP_RATIO,
+    plan_freeform_text, is_light_text, reads_no_worse, rewrap_horizontal_at_size, seam_wrap_at_size,
+    least_across, piece_line_end, GROW_MIN_GAIN, PIECE_GAP_RATIO,
 )
 from src.text_renderer import compose_text_layer, measure_text, measure_vertical_text
 from src.fit_boundaries import GROWTH, READING, REFLOW, SPLIT_GROWTH, worsens_breaks
 from src.text_fitting import SEAM_WORD_GAIN
 from src.text_wrapping import count_midword_breaks, count_tail_breaks
 from src.speech_groups import (
-    WEIGHT_STYLES, attached_boxes, box_area, bubble_panels, joined_bubble_groups, linked_groups, same_size_px,
+    WEIGHT_STYLES, attached_boxes, bubble_panels, linked_groups, same_size_px,
     same_size_source, size_clusters, source_px, speech_px,
 )
 from src.freeform_groups import freeform_panels
@@ -28,32 +28,6 @@ from src.screen_line_geometry import (
     SCREEN_SIZE_RATIO as _SCREEN_SIZE_RATIO,
     filter_screen_groups, screen_pair_geometry,
 )
-
-# 방향을 맞추느라 지금 크기의 이 배보다 작아지면 제 방향 그대로 둔다 (가로→세로·세로→가로 모두)
-_JOINED_SWITCH_MIN = 0.9
-
-
-def unify_joined_directions(page_data, jobs, page_gray=None, joined=None):
-    """붙은 말풍선 무리 안에서 가로와 세로가 갈렸고 글자 상자가 가장 큰 조각이 가로면, 세로로 잡힌 조각의 계획을 가로로
-    바꾼다 (일감을 고친다). joined는 이 쪽에서 이미 잰 붙은 말풍선 무리 — 주지 않으면 여기서 잰다."""
-    by_index = {job.index: job for job in jobs}
-    for group in (joined_bubble_groups(page_data.speech_bubbles, page_gray) if joined is None else joined):
-        members = [by_index[i] for i in group if i in by_index]
-        if len(members) < 2 or len({job.plan.vertical for job in members}) < 2:
-            continue
-        leader = max(members, key=lambda job: box_area(job.element.text_box))
-        if leader.plan.vertical:
-            continue  # 가로 조각을 세로 조각 따라 세로로 바꾸지 않는다 — 조각마다 혼자서 방향을 골랐다
-        for job in members:
-            if not job.plan.vertical or job.fixed_size:
-                continue
-            text, size = horizontal_candidate(job.element, job.target_width, job.target_height,
-                                              job.font_path, job.style)
-            # 낱말을 망가뜨리는 가로는 쓰지 않는다 — 그 끊김을 피하려고 세로를 고른 조각이다
-            if size < _JOINED_SWITCH_MIN * job.plan.font_size or ruins_word(job.element, text):
-                continue
-            # 자리는 세로 계획이 놓인 기준점 그대로
-            job.plan = replace(job.plan, text=text, font_size=size, vertical=False, align="center", anchor="mm")
 
 
 # 말풍선 보통 대사는 지금 크기보다 최대 12% 큰 크기를 먼저 해 본다 — 안쪽 영역(여백 포함)에 들어가고 어절 끊김·붙일 짝

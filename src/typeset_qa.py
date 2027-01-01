@@ -868,7 +868,7 @@ class PageTypesetReport:
         public_strategies = (
             "none", "placement", "wrap", "size", "squeeze", "orphan", "optical",
             "recover", "separate_rows", "body_size", "inside_wall", "center_inside", "whole_words", "recover_stems",
-            "opening_lead", "opening_emphasis", "speech_lead", "placement",
+            "opening_emphasis", "placement",
         )
         for e in self.elements:
             if e.strategy == "none" and e.final.ok:

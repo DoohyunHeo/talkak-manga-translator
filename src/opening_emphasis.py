@@ -11,7 +11,6 @@ from src.bubble_jobs import OUTLINE_MARGIN_RATIO
 from src.data_models import TranslationStatus
 from src.freeform_rows import replay as _replay
 from src.job_finalize import with_text_margin as _with_text_margin
-from src.speech_lead import bands as _bands, native_pass as _native_pass, lead_target
 
 _CONTRAST = 1.4
 _COLUMN_GAP = 0.5
@@ -76,6 +75,36 @@ def _columns(original, ground, box, count):
     return int(min(c[4] for c in lead)), float(min(c[5] for c in lead)), height
 
 
+def _native_pass(rendered, ctx):
+    # 원축에서 알파가 0보다 큰 화소를 보아, 옅은 가장자리도 검수와 별도로 확인한다.
+    a = rendered.layer.getchannel("A")
+    box = a.getbbox()
+    if box is None:
+        return False
+    x, y = rendered.paste_x, rendered.paste_y
+    l, t, r, b = box
+    left, top = x + l, y + t
+    mask = np.asarray(a)[t:b, l:r] > 0
+    if qa.pixels_outside(mask, left, top, (0, 0, *ctx.img_size)):
+        return False
+    if ctx.interior is None or qa.pixels_off_shape(mask, left, top, ctx.safe_rect, ctx.interior, 1.0):
+        return False
+    for other in ctx.occupied:
+        if other.layer is None:
+            continue
+        m = other.layer.getchannel("A")
+        q = m.getbbox()
+        if q is None:
+            continue
+        px, py = other.paste_x, other.paste_y
+        ax, ay = max(left, px + q[0]), max(top, py + q[1])
+        bx, by = min(x + r, px + q[2]), min(y + b, py + q[3])
+        if (ax < bx and ay < by and np.any(mask[ay-top:by-top, ax-left:bx-left] &
+                (np.asarray(m)[ay-py:by-py, ax-px:bx-px] > 0))):
+            return False
+    return True
+
+
 def _ink_width(mask):
     """잉크 넓이의 두 배를 가로·세로 경계 길이의 합으로 나눈다."""
     padded = np.pad(mask, 1)
@@ -109,142 +138,7 @@ def _separated(old, new):
             and after[1] >= before[1] and after[2] > before[2])
 
 
-def _head_center(layer, split):
-    alpha = np.asarray(layer.layer.getchannel("A"))
-    cut = split - layer.paste_y
-    if not 0 < cut < len(alpha):
-        return None
-    ys, xs = np.nonzero(alpha[:cut] >= 128)
-    if not len(ys):
-        return None
-    return (layer.paste_x + (int(xs.min()) + int(xs.max()) + 1) / 2,
-            layer.paste_y + (int(ys.min()) + int(ys.max()) + 1) / 2)
-
-
-def _opening_offsets(old, larger, target):
-    p = old.plan
-    split = round(p.center_y - (p.text.count("\n") - 1) * p.font_size * p.style.line_spacing / 2)
-    center = _head_center(larger, split)
-    if center is None:
-        return
-    dx, up = round(target[0] - center[0]), round(center[1] - target[1])
-    # 먼저 전체 이동 후보를 견주고, 일반 배치와 같은 방식으로 뒤로 물러난다.
-    step = p.font_size / 2
-    if dx < 0 or up < 0 or max(dx, up) < step:
-        return
-    steps = max(1, round(max(dx, up) / step))
-    for i in range(steps, 0, -1):
-        offset = round(dx * i / steps), round(up * i / steps)
-        if max(offset) >= step:
-            yield offset, split, center
-
-
-# 이미 통과한 분리 첫말만 실제 흰 벽 기준의 작은 여백을 적용한다.
-_PAPER_WHITE = 224
-_OPENING_WALL_MARGIN = 0.04
-
-
-def _opening_paper(ground, job, rendered, size):
-    """바탕에서 직접 확인되는 닫힌 흰 영역만 쓰며, 빈틈을 잇거나 구멍을 메우지 않는다."""
-    dist, x, y = job.interior
-    l, t = max(0, x - size), max(0, y - size)
-    r, b = min(ground.shape[1], x + dist.shape[1] + size), min(ground.shape[0], y + dist.shape[0] + size)
-    if r <= l or b <= t:
-        return None
-    white = cv2.cvtColor(ground[t:b, l:r], cv2.COLOR_RGB2GRAY) >= _PAPER_WHITE
-    _, labels = cv2.connectedComponents(white.astype(np.uint8), connectivity=4)
-    a = np.asarray(rendered.layer.getchannel("A"))
-    ys, xs = np.nonzero(a)
-    xs, ys = xs + rendered.paste_x - l, ys + rendered.paste_y - t
-    if not len(xs) or xs.min() < 0 or ys.min() < 0 or xs.max() >= r - l or ys.max() >= b - t:
-        return None
-    identity = labels[ys[0], xs[0]]
-    if not identity or np.any(labels[ys, xs] != identity):
-        return None
-    region = labels == identity
-    if region[0].any() or region[-1].any() or region[:, 0].any() or region[:, -1].any():
-        return None
-    return cv2.distanceTransform(region.astype(np.uint8), cv2.DIST_L2, cv2.DIST_MASK_PRECISE), l, t
-
-
-def _closer_opening(ground, job, accepted, target, split, ctx, untouched):
-    """현재 안전 위치에서 시작해 분리된 첫 줄만 원고 자리 쪽으로 옮긴다."""
-    size = accepted.plan.opening[0]
-    center, bands = _head_center(accepted, split), _bands(accepted)
-    if center is None or bands is None:
-        return None
-    dx, up = round(target[0] - center[0]), round(center[1] - target[1])
-    steps = max(dx, up)
-    if min(dx, up) < 0 or not 0 < steps <= size:
-        return None
-    paper = _opening_paper(ground, job, accepted, size)
-    if paper is None:
-        return None
-    physical = replace(ctx, safe_rect=None, interior=paper,
-                       interior_margin_ratio=_OPENING_WALL_MARGIN * size / accepted.plan.font_size)
-    best = None
-    sx, sy = accepted.plan.lead_offset
-    old_distance = sum((a - b) ** 2 for a, b in zip(center, target))
-    white_margin = max(1.0, size * _OPENING_WALL_MARGIN)
-
-    def checked(rx, ry):
-        trial = qa.render_plan(replace(accepted.plan, lead_offset=(sx + rx, sy + ry)))
-        if trial.layer is None:
-            return None
-        moved = _bands(trial)
-        if (moved is None or moved[1] != bands[1]
-                or moved[0] != (bands[0][0] + rx, bands[0][1] - ry, *bands[0][2:])):
-            return None
-        head = _head_center(trial, split)
-        if head is None:
-            return None
-        distance = sum((a - b) ** 2 for a, b in zip(head, target))
-        if distance >= old_distance:
-            return None
-        quality = qa.evaluate(trial, physical)
-        if not quality.ok or not _native_pass(trial, physical):
-            return None
-        alpha = np.asarray(trial.layer.getchannel("A")) > 0
-        if qa.pixels_off_shape(alpha, trial.paste_x, trial.paste_y, None, paper, white_margin):
-            return None
-        ys, xs = np.nonzero(alpha[:split - trial.paste_y])
-        x, y = xs + trial.paste_x, ys + trial.paste_y
-        # 번역하지 않고 남긴 표식은 그린 글자층 목록에 모두 들어 있지 않을 수 있다.
-        if any(np.any((x >= box[0]) & (x < box[2]) & (y >= box[1]) & (y < box[3]))
-               for box in untouched if box is not None):
-            return None
-        return distance, trial, quality
-
-    last = (0, 0)
-    for i in range(1, steps + 1):
-        rx, ry = round(dx * i / steps), round(up * i / steps)
-        found = checked(rx, ry)
-        if found is None:
-            break
-        best = found
-        last = rx, ry
-    if best is None:
-        return None
-
-    # 대각선에서 막히면 마지막 안전 위치와 닿은 가로·세로 한 칸씩만 같은 조건으로 확인한다.
-    # 두 축 모두 더 나아갈 수 없으면 이미 통과한 자리를 그대로 둔다.
-    while last != (dx, up):
-        rx, ry = last
-        options = []
-        for x, y in ((rx + 1, ry), (rx, ry + 1)):
-            if x > dx or y > up:
-                continue
-            found = checked(x, y)
-            if found is not None and found[0] < best[0]:
-                options.append((found[0], x, y, found))
-        if not options:
-            break
-        _, x, y, best = min(options, key=lambda a: a[:3])
-        last = x, y
-    return best[1], best[2]
-
-
-def emphasize_openings(ground, image, report, drawn, jobs, excluded, claimed):
+def emphasize_openings(ground, image, report, drawn, jobs, excluded):
     page = report.page
     if page.image_rgb is None or page.image_rgb.shape != ground.shape:
         return image, drawn
@@ -282,54 +176,28 @@ def emphasize_openings(ground, image, report, drawn, jobs, excluded, claimed):
         candidate = replace(plan, opening=(size, floor), initial_bbox=None)
         row.renders += 1
         larger = qa.render_plan(candidate)
-        target = lead_target(page, ground, item, source, job, plan)
-        # 소유 묶음당 마지막 후보 하나만 적용한다. 함께 제안한 후보가 실패하면 개별 성공으로 세지 않는다.
-        if target is not None:
-            claimed.add(index)
         bound = _with_text_margin(job.safe_rect, size, job.margin_ratio)
         ctx = qa.QAContext(image.size, bound, interior=job.interior, full_ink=True,
                            interior_margin_ratio=OUTLINE_MARGIN_RATIO * size / plan.font_size,
                            occupied=tuple(layer for n, (_, _, layer) in enumerate(result) if n != at))
-        trials = _opening_offsets(old, larger, target) if target is not None else (((0, 0), 0, None),)
-        for offset, split, anchor in trials:
-            if target is not None:
-                trial = replace(candidate, lead_offset=offset)
-                row.renders += 1
-                new = qa.render_plan(trial)
-                shifted = _head_center(new, split)
-                if shifted is None or shifted != (anchor[0] + offset[0], anchor[1] - offset[1]):
-                    continue
-                if sum((a - b) ** 2 for a, b in zip(shifted, target)) >= sum(
-                        (a - b) ** 2 for a, b in zip(anchor, target)):
-                    continue
-            else:
-                new = larger
-            final = qa.evaluate(new, ctx)
-            if not new.ink_bbox or not final.ok or not _native_pass(new, ctx) or not _separated(old, new):
-                continue
-            # 검수 문턱보다 옅은 알파도 쪽 경계와 지운 바탕의 별도 검사에 넣는다.
-            al = new.layer.getchannel("A")
-            ax, ay, ar, ab = al.getbbox()
-            x, y, r, b = new.paste_x + ax, new.paste_y + ay, new.paste_x + ar, new.paste_y + ab
-            if any(other.ink_bbox and other.ink_bbox[0] <= r and x <= other.ink_bbox[2]
-                   and other.ink_bbox[1] <= b and y <= other.ink_bbox[3] for other in ctx.occupied):
-                continue
-            if x <= 0 or y <= 0 or b >= ground.shape[0] or r >= ground.shape[1]:
-                continue
-            gray = cv2.cvtColor(ground[y - 1:b + 1, x - 1:r + 1], cv2.COLOR_RGB2GRAY)
-            if np.any(cv2.erode(gray, np.ones((3, 3), np.uint8))[1:-1, 1:-1][np.asarray(al)[ay:ab, ax:ar] > 0] < 224):
-                continue
-            break
-        else:
+        final = qa.evaluate(larger, ctx)
+        if not larger.ink_bbox or not final.ok or not _native_pass(larger, ctx) or not _separated(old, larger):
+            continue
+        # 검수 문턱보다 옅은 알파도 쪽 경계와 지운 바탕의 별도 검사에 넣는다.
+        al = larger.layer.getchannel("A")
+        ax, ay, ar, ab = al.getbbox()
+        x, y, r, b = larger.paste_x + ax, larger.paste_y + ay, larger.paste_x + ar, larger.paste_y + ab
+        if any(other.ink_bbox and other.ink_bbox[0] <= r and x <= other.ink_bbox[2]
+               and other.ink_bbox[1] <= b and y <= other.ink_bbox[3] for other in ctx.occupied):
+            continue
+        if x <= 0 or y <= 0 or b >= ground.shape[0] or r >= ground.shape[1]:
+            continue
+        gray = cv2.cvtColor(ground[y - 1:b + 1, x - 1:r + 1], cv2.COLOR_RGB2GRAY)
+        if np.any(cv2.erode(gray, np.ones((3, 3), np.uint8))[1:-1, 1:-1][np.asarray(al)[ay:ab, ax:ar] > 0] < 224):
             continue
         if not changed and not np.array_equal(np.asarray(_replay(ground, drawn)), np.asarray(image)):
             return image, drawn
-        if target is not None:
-            closer = _closer_opening(ground, job, new, target, split, ctx, page.untouched_boxes)
-            if closer is not None:
-                new, final = closer
-        result[at] = ("bubble", index, new)
-        row.final, row.plan_after = final, new.plan
-        row.strategy = "opening_lead" if target is not None else "opening_emphasis"
+        result[at] = ("bubble", index, larger)
+        row.final, row.plan_after, row.strategy = final, larger.plan, "opening_emphasis"
         changed = True
     return (_replay(ground, result), result) if changed else (image, drawn)

@@ -147,9 +147,6 @@ def _line_spans(gray, ink, top, bottom):
         return []
     return [left, right]
 
-# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
-line_spans = _line_spans
-
 
 def _tone_ink(gray, polarity):
     """망점 위에 놓인 글은 짙은 획만 남기고 양옆에 걸린 그림을 뺀다."""

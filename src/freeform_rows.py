@@ -33,18 +33,12 @@ from src.break_marks import cut_rows, tight_boundaries
 from src.font_attributes import RULE_LENGTHS as _RULE_LENGTHS, color_row_looks, measure_text_look
 from src.item_lines import shared_edge as _shared_edge
 from src.numeric_parts_geometry import source_parts as _source_parts, token_pattern as _TOKEN
-
-# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
-source_parts = _source_parts
 from src.page_sizes import PIECE_FLOW_FLOOR as _PIECE_FLOW_FLOOR, piece_size_cap as _piece_size_cap, line_piece_flow
 from src.text_wrapping import count_name_breaks, count_name_halvings
 from src.freeform_row_geometry import stacked_slots as _stacked_slots
 from src.utils import is_box_inside as _box_inside
 
 _MAX_ROWS = 4
-
-# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
-MAX_ROWS = _MAX_ROWS
 _STAGGER = 1.0   # 이웃한 두 줄의 왼쪽·가운데·오른쪽 차이가 모두 줄 높이의 이 배 이상이면 어긋난 줄
 
 
@@ -368,9 +362,6 @@ def level_row_sizes(groups, line_flow, sizes):
 def _tokens(text):
     return [m[0].replace(",", "").lower() for m in _TOKEN.finditer(unicodedata.normalize("NFKC", text))]
 
-# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
-tokens = _tokens
-
 
 def _matched_parts(source, text, slots):
     """양쪽에 명시된 줄 경계와 고유한 표지로 확인된 어절 양끝만 사용한다."""
@@ -435,9 +426,6 @@ def _matched_parts(source, text, slots):
     if count_name_breaks(text, wrapped) or count_name_halvings(text, wrapped):
         return None, "name"
     return [src if numeric_label(src) else part for src, part in zip(original, parts)], "matched"
-
-# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
-matched_parts = _matched_parts
 
 
 _OPERATOR = re.compile(r"([+＋×÷=＝−])")
@@ -532,58 +520,6 @@ def _stacked_terms(page, element, drawn):
     return matched
 
 
-def _expanded_stacked_terms(page, element, drawn):
-    """원고의 독립된 기호 행과 크게 벌어진 행을 찾고 원문과 번역의 경계를 대조한다."""
-    source, text = element.original_text or "", element.translated_text
-    if not source or "\r" in source or element.furigana:
-        return
-    if not _tokens(source) and not ("\n" in source and "\n" in text):
-        return
-    bottom = round(element.text_box[3])
-    if _ROW_OPERATORS.search(source):
-        source, text, bottom = _shared_tail(page, element, drawn, source, text)
-    terms, parts = _ROW_OPERATORS.split(source), _ROW_OPERATORS.split(text)
-    if not all(p.strip() for p in terms + parts) or "\t" in text:
-        return
-    operators = unicodedata.normalize("NFKC", "".join(terms[1::2]))
-    if operators != unicodedata.normalize("NFKC", "".join(parts[1::2])):
-        return
-    x, y, right, _ = map(round, element.text_box)
-    slot_result = _stacked_slots(page, x, y, right, bottom, _reads_across=_reads_across)
-    if slot_result is None:
-        return
-    slots, marks = slot_result
-    if not operators:
-        # 이웃한 줄 사이가 양쪽 획 높이보다 넓고 원문과 번역의 경계가 대응할 때만 나눈다.
-        if marks or not 2 <= len(slots) <= _MAX_ROWS:
-            return
-        if any(b[1] - a[3] <= max(a[3] - a[1], b[3] - b[1])
-               for a, b in pairwise(s.box for s in slots)):
-            return
-        lines, _ = _matched_parts(source, text, slots)
-        if lines and ("\n" not in text or lines == text.split("\n")):
-            return list(zip(slots, lines))
-        return
-    if len(marks) != len(operators):
-        return
-    if "\n" in source:
-        rows = [line.strip() for line in source.splitlines()]
-        if len(rows) != len(slots) or not all(rows) or [rows[i] for i in marks] != terms[1::2]:
-            return
-    matched = []
-    for i, (before, after) in enumerate(pairwise([-1, *marks, len(slots)])):
-        group = slots[before+1:after]
-        lines = _term_lines(terms[2*i].strip(), parts[2*i].strip(), group)
-        if not lines:
-            return
-        matched.extend(zip(group, lines))
-        if after < len(slots):
-            matched.append((slots[after], parts[2*i+1]))
-    if "\n" in text and text.split("\n") != [line for _, line in matched]:
-        return
-    return matched
-
-
 def _separate_text(page, element, rendered, drawn, expanded=False):
     plan, text = rendered.plan, element.translated_text or ""
     look = element.look or {}
@@ -594,8 +530,7 @@ def _separate_text(page, element, rendered, drawn, expanded=False):
             or "".join(plan.text.split()) != "".join(text.split())):
         return None, "existing"
     if not look.get("row_looks") and (expanded or _OPERATOR.search(text)):
-        find_stacked = _expanded_stacked_terms if expanded else _stacked_terms
-        matched = find_stacked(page, element, drawn)
+        matched = _stacked_terms(page, element, drawn)
         if matched:
             return matched, "stacked"
     if not _reads_across(element.text_box, element.angle):
@@ -620,9 +555,6 @@ def _support(rendered):
         if bounds:
             return tuple(v + (rendered.paste_x, rendered.paste_y)[i % 2] for i, v in enumerate(bounds))
 
-# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
-support = _support
-
 
 def _inside(box, outer):
     return _box_inside(box, outer)
@@ -633,9 +565,6 @@ inside = _inside
 
 def _overlaps(a, b):
     return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
-
-# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
-overlaps = _overlaps
 
 
 def _piece_look(page, element, slot):
@@ -693,9 +622,6 @@ def _surface(gray, box, layer, previous):
         if np.any(after[1:] > before[1:]):
             return False
     return True
-
-# 다른 모듈에서도 원래 이름과 같은 객체를 사용한다.
-surface = _surface
 
 
 def _fit_piece(ground, gray, page, piece, previous, row, tallest, occupied, force=None):

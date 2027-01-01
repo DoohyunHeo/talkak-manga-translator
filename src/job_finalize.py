@@ -192,19 +192,6 @@ def _freeform_soft_variants(job: TextJob):
 _FINAL_ELLIPSIS = re.compile(r"(?<![.\d])\.{3,}(?![.\d])|(?<!・)・{3}(?!・)|[⋯…‥]")
 
 
-def _balance_rank(source, before, choice, widths):
-    """동일 행수·글씨 크기에서 실제 두 행 폭이 더 고른 선택만 고른다."""
-    mode, at, trial = choice
-    if worsens_breaks(source, before, trial, REFLOW):
-        return None
-    left, right = before.split("\n")[at:at + 2]
-    a, b = (widths(row) for row in trial.split("\n")[at:at + 2])
-    c, d = widths(left), widths(right)
-    if max(a, b) > max(c, d) or abs(a - b) >= abs(c - d):
-        return None
-    return mode, abs(a - b), max(a, b), at, trial
-
-
 def _native_alpha(layer, ys, xs):
     alpha = np.asarray(layer.layer.getchannel("A"))
     rows, cols = ys - layer.paste_y, xs - layer.paste_x
@@ -472,63 +459,6 @@ def _whole_words(plan, source, across, floor, kept=None):
                 yield replace(plan, text=text, font_size=size, line_join=None)
 
 
-def _wider_rows(old, source, ctx, gray, protected):
-    """좁은 세로 칸 양옆에서 선과 그림 앞까지만 늘리고 가로 행수를 줄인다. 늘릴 자리가 없으면 그 칸 안에서 글자 폭과 크기를
-    줄여 갈린 낱말을 붙인다."""
-    from src.text_wrapping import is_layout_equivalent
-
-    plan = old.plan
-    size = plan.font_size
-    x, y, r, b = ctx.safe_rect
-    if (b-y < 2*(r-x) or r-x > 3.2*size or plan.text.count("\n") < 4
-            or count_midword_breaks(source, plan.text) < 2 or max(plan.style.color[:3]) > 64
-            or not re.fullmatch(r"[가-힣 .!?…⋯]+", source)):
-        return
-    # 칸선을 지나 반대편 여백을 쓰지 않는다. 망점 위의 진한 획과 보호 영역은 따로 막는다.
-    reach = round(.55*size)
-    l, end = x, r
-    for col in range(x-1, max(-1, x-reach-1), -1):
-        if np.mean(gray[y:b, col] < 80) > .1 or protected[y:b, col].any():
-            break
-        l = col
-    for col in range(r, min(r+reach, gray.shape[1])):
-        if np.mean(gray[y:b, col] < 80) > .1 or protected[y:b, col].any():
-            break
-        end = col+1
-    room = replace(ctx, safe_rect=(l, y, end, b))
-    before = _dark_counts(old, gray)
-    patch = gray[y:b, l:end]
-    forbidden = (patch < 55).astype(np.uint8) | protected[y:b, l:end]
-    forbidden[:, :x-l] |= patch[:, :x-l] < 100
-    forbidden[:, r-l:] |= patch[:, r-l:] < 100
-    # 어절 경계 또는 이미 나뉘어 있던 경계만 써서 외톨이 행을 합친다.
-    compact = "".join(source.split())
-    natural = set(np.cumsum([len(w) for w in source.split()])[:-1])
-    cuts = sorted(natural | set(np.cumsum([len("".join(w.split())) for w in plan.text.splitlines()])[:-1]))
-    if len(cuts) > 10:
-        return
-    choices = []
-    for n in range(2, len(plan.text.splitlines())-2):
-        for selected in combinations(cuts, n):
-            text = "".join(("\n" if i in selected else " " if i in natural else "")+c
-                           for i, c in enumerate(compact))
-            lengths = [len(re.sub(r"\.{3,}", "…", s.replace(" ", ""))) for s in text.splitlines()]
-            if (min(lengths) < 2 or not is_layout_equivalent(source, text)
-                    or count_midword_breaks(source, text) >= count_midword_breaks(source, plan.text)
-                    or worsens_breaks(source, plan.text, text, REFLOW)):
-                continue
-            choices.append((count_midword_breaks(source, text), max(lengths), text))
-    for px in range(size, max(config.MIN_READABLE_TEXT_SIZE, policy_floor_size(size))-1, -1):
-        for ratio in (1., .9, .8, .76, .74, .72):
-            style = replace(plan.style, horizontal_scale=plan.style.horizontal_scale*ratio)
-            for _, _, text in sorted(choices):
-                if max(measure_line(line, plan.font_path, px, style) for line in text.splitlines()) > end-l:
-                    continue
-                option = replace(plan, text=text, anchor="mm", align="center", center_x=(l+end)/2,
-                                 center_y=(y+b)/2, font_size=px, style=style, line_join=None)
-                yield option, room, forbidden, before
-
-
 _PHRASE_MAX_CUTS = 12     # 이보다 줄을 바꿀 수 있는 자리가 많은 긴 글은 보지 않는다
 _PHRASE_MIN_BOND = 0.35   # 갈린 자리의 세기가 이보다 약하면 그대로 둔다 — 꾸밈절과 뒷말, 주어·목적어와 서술어 사이
 _PHRASE_MIN_GAIN = 5.0    # 줄 수가 달라지거나 글이 넓어지려면 읽기 벌점이 이만큼은 줄어야 한다
@@ -664,38 +594,6 @@ def _fit_even_rows(old, plan, ctx, protected, gray, lift=False):
         return placed
 
 
-
-
-def _place_wider(old, option, room, forbidden, before, gray, protected):
-    """옅은 알파도 포함한 실제 획으로 빈 곳을 찾고 두 농도에서 다시 확인한다."""
-    with center_native_ellipsis():
-        trial = typeset_qa.render_plan(option)
-    if not trial.ink_bbox:
-        return
-    alpha = np.asarray(trial.layer.getchannel("A"))
-    l, t, r, b = trial.layer.getchannel("A").getbbox()
-    local = alpha[t:b, l:r] > 0
-    if any(a > z for a, z in zip(local.shape, forbidden.shape)):
-        return
-    x, y, end, bottom = room.safe_rect
-    cost = cv2.matchTemplate(forbidden, local.astype(np.uint8), cv2.TM_CCORR)
-    ink = local & (np.asarray(trial.layer.convert("L"))[t:b, l:r] < 100)
-    dark = (gray[y:bottom, x:end] < 100).astype(np.uint8)
-    count = cv2.matchTemplate(dark, ink.astype(np.uint8), cv2.TM_CCORR)
-    rows, cols = np.nonzero((cost < .5) & (count < before[0]+.5))
-    dist = (cols+(r-l)/2+x-option.center_x)**2 + (rows+(b-t)/2+y-option.center_y)**2
-    for i in np.argsort(dist)[:32]:
-        u, v = int(cols[i]), int(rows[i])
-        if forbidden[v:v+b-t, u:u+r-l][local].any():
-            continue
-        placed = typeset_qa.moved(trial, (x+u-l-trial.paste_x, y+v-t-trial.paste_y))
-        full = replace(placed, ink_mask=alpha > 0, ink_offset=(0, 0), fit_mask=None)
-        if (typeset_qa.evaluate(full, room).ok and not touches(placed, room.occupied)
-                and not _protected_ink_changes(old, placed, protected)
-                and all(a <= z for a, z in zip(_dark_counts(placed, gray), before))):
-            return placed
-
-
 def _approve_marks(old, trial, ctx, gray, protected):
     """줄과 글자 칸은 그대로 두고, 점이 새로 덮는 바탕의 명암과 보호 영역을 확인한다."""
     if (trial.ink_bbox is None or trial.bbox != old.bbox or trial.layer.size != old.layer.size
@@ -767,7 +665,6 @@ def balance_final_ink(ground, image, report, drawn, whole_words=None):
         # 검사를 통과하지 못한 글은 갈린 낱말을 붙이면서 검사도 통과하는 배치로만 바꾼다
         if not row.final.ok and not split_word:
             continue
-        wraps = balanced_tail_wraps(source, plan.text) if bubble and can_wrap else ()
         punct = bool(_FINAL_ELLIPSIS.search(plan.text))
         if not can_wrap and not punct:
             continue
@@ -795,22 +692,7 @@ def balance_final_ink(ground, image, report, drawn, whole_words=None):
                                    full_ink=True)
         applied, final = [], row.final
         renders = 0
-        if wraps and interior is not None and final.ok:
-            get_width = lambda line: measure_line(line, plan.font_path, plan.font_size, plan.style)
-            ranked = sorted({rank for choice in wraps
-                             if (rank := _balance_rank(source, plan.text, choice, get_width)) is not None})
-            for _, _, _, _, text in ranked[:typeset_qa.MAX_SOFT_ALTERNATIVES]:
-                changed = replace(plan, text=text, line_join=None)
-                if not typeset_qa.is_safe_alternative(plan, changed, source):
-                    continue
-                trial = typeset_qa.render_plan(changed)
-                renders += 1
-                measured = _approve_final_ink(current, trial, ctx, original, ground, protected, rect)
-                if measured is not None:
-                    current, final = trial, measured
-                    applied.append("balanced_tail")
-                    break
-        if split_word and not applied:
+        if split_word:
             paper = 255 - gray if min(plan.style.color[:3]) > 200 else gray
             room = bubble_shape.bubble_interior(paper, rect, element.text_box)
             across = np.ptp(np.flatnonzero(room[0].max(axis=0) > 0)) if room is not None else 0
@@ -878,22 +760,7 @@ def balance_final_ink(ground, image, report, drawn, whole_words=None):
                     ctx, current, final = inside, trial, typeset_qa.evaluate(trial, inside)
                     applied.append("joined_pairs")
                     break
-        if can_wrap and not applied and not bubble:
-            options = list(_wider_rows(initial, source, ctx, gray, protected))
-            # 글이 놓인 칸을 지나는 그림 선을 모두 비켜 갈 자리가 없으면, 그 칸 안에서는 지금보다 더 덮지 않는 자리를 찾는다
-            for (option, room, forbidden, before), strict in [(o, True) for o in options] + [(o, False) for o in options]:
-                if not strict:
-                    x, y, r, b = rect
-                    left = x - room.safe_rect[0]
-                    forbidden = forbidden.copy()
-                    forbidden[:, left:left + r - x] = protected[y:b, x:r]
-                trial = _place_wider(initial, option, room, forbidden, before, gray, protected)
-                renders += 1
-                if trial is not None:
-                    current, final = trial, typeset_qa.evaluate(trial, room)
-                    applied.append("wider_rows")
-                    break
-        if (punct and "center_native_ellipsis" not in applied and "wider_rows" not in applied
+        if (punct and "center_native_ellipsis" not in applied
                 and not (element.look or {}).get("letter_role")):
             if centered_trial is not None and centered_trial.plan is current.plan:
                 trial = centered_trial

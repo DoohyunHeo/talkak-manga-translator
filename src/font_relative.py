@@ -1625,35 +1625,10 @@ def recorded_styles(book_pages, page, output_dir, input_dir):
             for element, judged in zip(page.text_elements(), view.text_elements())}
 
 
-# 자동 보통체가 합산 순위에서만 이긴 검은 대사를 표시한다. 글꼴과 책 기준은 여기서 바꾸지 않는다.
-def _folded_decoration(r, names):
-    p, extra = r["p"], r.get("x") or {}
-    if (len(p) != len(names) or len(names) != 6 or set(names) != set(_SHAPE_TO_FONT_KEY)
-            or set(extra) != _EXTRA_SHAPE_TO_FONT_KEY.keys()
-            or any(p >= _EXTRA_MIN_PROB[shape] for shape, p in extra.items()) or r.get("hollow") or r.get("inv") or r.get("dots")):
-        return False
-    if any(not math.isfinite(v) or v < 0 for v in (*p, *extra.values())):
-        return False
-    score = dict(zip(names, p))
-    folded = score["standard"]
-    if any(folded - v <= 0.0002 for k, v in score.items() if k != "standard"):
-        return False
-    score["standard"] = round(folded - sum(extra.values()), 4)
-    score.update(extra)
-    rank = sorted(score, key=score.get, reverse=True)
-    return (0 <= score["standard"] <= 0.05 and rank[0] in {"brush", "horror", "handwriting"}
-            and score[rank[0]] - score[rank[1]] > 0.0001
-            and sum(score[k] for k in ("brush", "round", "horror", "handwriting")) >= 0.85
-            and score["round"] < max(score["brush"], 0.10))
-
-
 def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=None, *,
                       prepared=None, size_model=None) -> None:
     """책 단위 판정을 메모리의 대사 객체에만 적용한다. 모델이 없으면 1단계 판정을 유지한다."""
     from src.data_models import TranslationStatus
-    for page in target_pages:
-        for element in page.text_elements():
-            element.folded_decoration = False
     if prepared is None:
         prepared = prepare_book_styles(book_pages, output_dir, input_dir, callback, size_model=size_model)
     if prepared is None:
@@ -1731,10 +1706,6 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
             kanji = _kanji_share(element)
             style, reason = choices[key]
             seen = pooled.get(key, r)
-            element.folded_decoration = (style == "standard" and reason == "shape_model"
-                                         and id(element) not in loose and key in typeset and key not in round_keys
-                                         and not element.user_edited and not element.unsure_reading
-                                         and element.line_box is None and _folded_decoration(seen, names))
             order = np.argsort(seen["p"])[::-1][:3]
             element.font_style_raw = names[int(order[0])]
             element.font_style_scores = {names[int(i)]: seen["p"][int(i)] for i in order}

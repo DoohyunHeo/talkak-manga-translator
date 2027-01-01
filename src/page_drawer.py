@@ -18,7 +18,7 @@ from PIL import Image, ImageDraw
 
 from src import config, typeset_qa
 from src.apart_texts import restore_kept_strokes, restore_original
-from src.final_ink import refine, restore_shouts, strengthen_folded, strengthen_tone_columns
+from src.final_ink import refine, restore_shouts
 from src.source_rim import mark_source_rims
 from src.reading_order import panel_frame
 from src.text_renderer import page_render_work
@@ -40,12 +40,10 @@ from src.freeform_jobs import (
 from src.drawn_cap import cap_bubbles, cap_freeform
 from src.body_size import calibrated_freeform, match_bodies, restore_small_captions
 from src.outside_pop import keep_off_originals, pull_in_spilled, settle_outside_pop
-from src.bubble_rows import place_bubble_rows
 from src.bubble_position import avoid_ink, balance_source_center, ease_contacts, part_side_texts, settle_asides
 from src.chosen_layout import finish, lay_out_bubbles, lay_out_freeform
 from src.freeform_layers import source_layers
 from src.opening_emphasis import emphasize_openings
-from src.speech_lead import place_speech_leads
 from src.stroke_restore import restore_source_strokes
 from src.job_finalize import (
     balance_final_ink, boundary_choices, boundary_reach, boundary_variants, finalize_bubble, finalize_job,
@@ -59,7 +57,7 @@ from src.freeform_rows import level_row_sizes, place_separate_rows, split_stagge
 from src.page_sizes import (
     apply_dialogue_consistency, grow_dialogue, grow_emphasis, grow_emphasis_at_seams, match_attached_finals,
     line_piece_flow, match_piece_colors, panel_freeform_sizes, regrow_after_upright, screen_group_sizes, screen_line_groups,
-    settle_piece_height, tilt_bubble_plans, unify_attached_sizes, unify_joined_directions, unify_screen_styles,
+    settle_piece_height, tilt_bubble_plans, unify_attached_sizes, unify_screen_styles,
 )
 
 
@@ -320,24 +318,6 @@ def _fit_band(old, element, box, gray, page, others, row):
                 return placed, ctx, "dark_band" if dark else "paper_band"
 
 
-def _turned_outline(original, patch, size):
-    """흰 바탕에 검은 테로 둘러싸인 넓은 흰 속이 여러 글자에서 반복되는지 본다."""
-    import cv2
-
-    if np.mean(patch >= 235) < .98:
-        return False
-    line = original.max(axis=2) < 170
-    if not .06 < line.mean() < .32:
-        return False
-    _, labels, stats, _ = cv2.connectedComponentsWithStats((~line).astype(np.uint8), connectivity=4)
-    x, y, w, h, area = stats.T
-    closed = ((x > 0) & (y > 0) & (x+w < patch.shape[1]) & (y+h < patch.shape[0])
-              & (area >= .03*size**2) & (area < size**2))
-    inside = closed[labels]
-    near = cv2.dilate(inside.astype(np.uint8), np.ones((5, 5), np.uint8))
-    return closed.sum() >= 8 and .55*line.sum() < inside.sum() < 1.6*line.sum() and near[line].mean() > .65
-
-
 def _light_plate(old, e, box, gray, page, others, row, geometry):
     x, y, r, b = box
     h, w = gray.shape
@@ -345,22 +325,6 @@ def _light_plate(old, e, box, gray, page, others, row, geometry):
     plan = old.plan
     size = plan.font_size
     patch = gray[y:b, x:r]
-    if ("\n" in plan.text and page.image_rgb is not None
-            and _turned_outline(page.image_rgb[y:b, x:r], patch, size)):
-        rect = (max(0, x-2*size), max(0, y-2*size), min(w, r+2*size), min(h, b+2*size))
-        ctx = typeset_qa.QAContext((w, h), rect, occupied=others, full_ink=True)
-        style = _role_style(plan, "outlined_face", None)
-        row.renders += 1
-        trial = typeset_qa.render_plan(replace(plan, style=style))
-        if trial.ink_bbox is None:
-            return
-        blocked = _plate_positions(gray, rect, others, page, geometry.frame, 200)
-        yy, xx = np.nonzero(np.asarray(trial.layer.getchannel("A")))
-        full = replace(trial, ink_mask=np.asarray(trial.layer.getchannel("A")) > 0, ink_offset=(0, 0), fit_mask=None)
-        if (typeset_qa.evaluate(full, ctx).ok
-                and not blocked[yy+trial.paste_y-rect[1], xx+trial.paste_x-rect[0]].any()):
-            return trial, ctx, "turned_outline"
-        return
     cx, cy = center
     distance = np.hypot(cx-plan.center_x, cy-plan.center_y)
     escaped = distance > max(2*size, (b-y)*.7)
@@ -1164,7 +1128,7 @@ def _resolve_contacts(ground, image, report, drawn, jobs, framed, *, ground_gray
                 or p.opening or p.line_join or p.lead_offset != (0, 0) or p.style.item_colors
                 or p.style.outer_color or p.style.hollow_body or max(p.style.color[:3]) >= 100
                 or (job is None and index in framed) or (job and not job.safe_rect)
-                or any(step in row.strategy for step in ("center_marks", "center_native_ellipsis", "wider_rows"))):
+                or any(step in row.strategy for step in ("center_marks", "center_native_ellipsis"))):
             return
         return old, e, row, job
 
@@ -1266,7 +1230,7 @@ def _layout_locks(report, drawn):
         if page.line_keys.get(id(e)) in piece_owners:
             (b if kind == "bubble" else f).add(index)
     b.update(e.index for e in report.elements if e.kind == "bubble"
-             and e.strategy in {"opening_lead", "opening_emphasis", "speech_lead"})
+             and e.strategy == "opening_emphasis")
     return b, f
 
 
@@ -1317,7 +1281,6 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     joined = joined_bubble_groups(page_data.speech_bubbles, page_gray)
     bubble_jobs = plan_speech_bubbles(page_data, page_gray, skip_steps, trace, joined)
     prefer_taller(bubble_jobs, img_size)
-    unify_joined_directions(page_data, bubble_jobs, page_gray, joined)
     # 한 단 세로 예비 일감도 함께 키운다 — 검수 뒤 방향을 다시 고를 때 가로와 세로를 끝내 그려질 크기로 견준다
     spares = [job.upright for job in bubble_jobs if job.upright is not None and not job.plan.vertical]
     grow_dialogue([*bubble_jobs, *spares], dialogue_px)
@@ -1386,17 +1349,10 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
                                       attached_groups, screen_bubbles, screen_rows | framed)
         if separate and final_ground:
             shaped = screen_bubbles | {i for group in (*joined, *attached_groups) for i in group}
-            img_pil, drawn = place_bubble_rows(inpainted_image, img_pil, report, drawn, bubble_jobs, shaped)
             locked_b, locked_f = _layout_locks(report, drawn)
-            speech_claimed = set()
             img_pil, drawn = emphasize_openings(
-                inpainted_image, img_pil, report, drawn, bubble_jobs, shaped | locked_b, speech_claimed)
+                inpainted_image, img_pil, report, drawn, bubble_jobs, shaped | locked_b)
             locked_b, locked_f = _layout_locks(report, drawn)
-            img_pil, drawn = place_speech_leads(
-                inpainted_image, img_pil, report, drawn, bubble_jobs,
-                (*joined, *attached_groups), screen_bubbles | locked_b, speech_claimed)
-            locked_b, locked_f = _layout_locks(report, drawn)
-            locked_b |= speech_claimed
             img_pil, drawn = refine(inpainted_image, img_pil, report, drawn, bubble_jobs, joined,
                                     attached_groups, screen_bubbles | locked_b, screen_rows | framed | locked_f)
             locked_b.update(e.index for e in report.elements if e.kind == "bubble"
@@ -1415,10 +1371,6 @@ def _draw_page(inpainted_image, page_data: PageData, skip_steps=(), trace=None, 
     if final_ground and not around and separate and not any(t.look_chosen for t in page_data.text_elements()):
         img_pil, drawn = restore_source_strokes(inpainted_image, img_pil, report, drawn, bubble_jobs,
                                                  screen_bubbles | locked_b)
-        img_pil, drawn = strengthen_folded(
-            inpainted_image, img_pil, report, drawn, bubble_jobs, shaped | locked_b)
-        img_pil, drawn = strengthen_tone_columns(
-            inpainted_image, report.page.image_rgb, img_pil, report, drawn, screen_rows | framed | locked_f)
         img_pil, drawn = avoid_ink(inpainted_image, page_gray, img_pil, report, drawn, bubble_jobs,
                                     shaped | locked_b, screen_rows | framed | locked_f)
         img_pil = _settle_plates(inpainted_image, page_gray, img_pil, report, drawn, geometries)
@@ -1469,7 +1421,7 @@ def _contain_final_layers(ground, image, report, drawn, jobs, geometries, *, gro
                 or e.offset_choice or e.angle_choice is not None or e.keeps_breaks
                 or page.line_keys.get(id(e)) in report.pieces or p.opening or p.line_join
                 or p.lead_offset != (0, 0) or p.style.item_colors or p.style.hollow_body
-                or any(key in row.strategy for key in ("center_marks", "center_native_ellipsis", "wider_rows"))):
+                or any(key in row.strategy for key in ("center_marks", "center_native_ellipsis"))):
             continue
         job = bubbles.get(index) if kind == "bubble" else None
         frame = geometries[index].frame if kind == "freeform" and index in geometries else None

@@ -212,54 +212,6 @@ def calibrated_freeform(source, plan, original, ground, occupied):
     return layer.plan if layer else plan
 
 
-def _narrow_rows(source, plan, job, ctx, original, ground, row):
-    """세로로 긴 칸에서 진입 크기의 절반 이하가 된 가로 글을 어절 단위로 다시 맞춘다."""
-    from src.alpha_contact import touches as _touches
-
-    size, judged = plan.font_size, source.judged_size
-    if (not judged or not job.entry_size or size * 2 > job.entry_size or size >= judged
-            or job.target_height < 2 * job.target_width or job.displaced or plan.align != "center"
-            or source.user_edited or source.look_chosen or source.line_box is not None or source.text_box is None
-            or plan.opening or plan.style.item_colors or plan.style.stroke_width or plan.style.slant
-            or max(plan.style.color[:3]) >= 128):
-        return None
-    target = _source_height(original, ground, source.text_box, judged)
-    height = _body_height(plan)
-    if not height or not target or target <= height:
-        return None
-    style = replace(plan.style, horizontal_scale=min(plan.style.horizontal_scale, config.DIALOGUE_WIDTH / 100),
-                    line_spacing=min(plan.style.line_spacing, 1.0))
-    # 원래 중심에서 한 글자 이내로만 옮기고 가까운 자리부터 검사한다.
-    reach = min(size, config.BUBBLE_EDGE_SAFE_MARGIN)
-    offsets = range(-reach, reach + 1)
-    shifts = sorted((x*x + y*y, x, y) for x in offsets for y in offsets if x*x + y*y <= reach*reach)
-    limit = min(int(judged), int(source.drawn_cap or judged), round(size * target / height) + 1)
-    for px in range(limit, size, -1):
-        base = replace(plan, font_size=px, style=style, initial_bbox=None)
-        if not height < _body_height(base) <= target:
-            continue
-        for text in _wraps(job, base):
-            trial = replace(base, text=text)
-            if not qa.keeps_text_and_look(base, trial, source.translated_text):
-                continue
-            row.renders += 1
-            layer = qa.render_plan(trial)
-            if not layer.ink_bbox:
-                continue
-            # 회전으로 번진 옅은 화소와 내민 부호까지 흰 종이 안에 둔다.
-            alpha = np.asarray(layer.layer.getchannel("A")) > 0
-            full = replace(layer, ink_mask=alpha, ink_offset=(0, 0), fit_mask=None)
-            ys, xs = np.nonzero(alpha)
-            for _, dx, dy in shifts:
-                if not qa.evaluate(full.shifted(dx, dy), ctx).ok:
-                    continue
-                moved = layer.shifted(dx, dy)
-                paper = ground[ys + moved.paste_y, xs + moved.paste_x]
-                if np.all(paper >= 220) and qa.evaluate(moved, ctx).ok and not _touches(moved, ctx.occupied):
-                    return moved
-    return None
-
-
 def _ink_runs(mask):
     return np.flatnonzero(np.diff(np.r_[False, mask, False])).reshape(-1, 2)
 
@@ -429,8 +381,6 @@ def match_bodies(ground, image, report, drawn, jobs, groups, screen_bubbles, fix
             new = _clear_caption(old, source, ground, others)
             if new is not None:
                 ctx = replace(ctx, safe_rect=None)
-        if new is None and job and room:
-            new = _narrow_rows(source, plan, job, ctx, page.image_rgb, ground, row)
         if new is None:
             continue
         if not changed and not np.array_equal(np.asarray(_replay(ground, drawn)), np.asarray(image)):
