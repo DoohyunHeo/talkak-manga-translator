@@ -21,7 +21,7 @@ from src.apart_texts import restore_kept_strokes, restore_original
 from src.final_ink import refine, restore_shouts, strengthen_folded, strengthen_tone_columns
 from src.source_rim import mark_source_rims
 from src.reading_order import panel_frame
-from src.text_renderer import page_vertical_work
+from src.text_renderer import page_render_work
 from src.data_models import AUTO_WEIGHT, HORIZONTAL, LOOK_CHOICES, VERTICAL, PageData, TextElement
 from src.text_layout import (
     DIRECTION_MIN_RATIO, place_freeform_plan, plan_freeform_text, is_column_box, resolve_freeform_geometry,
@@ -766,7 +766,7 @@ def _drawn_looks(page, drawn):
 
 
 @panel_frame()
-@page_vertical_work()
+@page_render_work()
 def render_page_text(inpainted_image, page_data: PageData, skip_steps=(), trace=None, *, final_ground=False):
     """번역 글자를 그리고 (이미지 배열, PageTypesetReport)를 돌려준다.
 

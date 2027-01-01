@@ -17,6 +17,7 @@ import functools
 import logging
 import math
 import re
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Tuple
 
@@ -71,16 +72,25 @@ _VERTICAL_OPENERS, _VERTICAL_CLOSERS = frozenset("「『"), frozenset("」』")
 _VERTICAL_BRACKET_ADVANCE = 0.5
 _FULL_CELL_MARKS = contextvars.ContextVar("full_cell_marks", default=False)
 _VERTICAL_WORK = contextvars.ContextVar("vertical_work", default=None)
+_LAYER_WORK = contextvars.ContextVar("layer_work", default=None)
+# 한 쪽에서 다시 쓰려고 들고 있을 글자 층의 화소 수 (RGBA로 16MB) — 넘으면 오래 안 쓴 것부터 버린다
+_LAYER_WORK_PIXELS = 4 << 20
+
+
+class _LayerWork(OrderedDict):
+    """한 쪽에서 그린 글자 층과 그 화소 수의 합"""
+    pixels = 0
 
 
 @contextlib.contextmanager
-def page_vertical_work():
-    """한 쪽의 세로 토큰과 글자 치수만 재사용한다."""
-    hold = _VERTICAL_WORK.set(({}, {}))
+def page_render_work():
+    """한 쪽의 세로 토큰과 글자 치수, 그린 글자 층을 재사용한다. 쪽이 끝나면 모두 버린다."""
+    words, layers = _VERTICAL_WORK.set(({}, {})), _LAYER_WORK.set(_LayerWork())
     try:
         yield
     finally:
-        _VERTICAL_WORK.reset(hold)
+        _VERTICAL_WORK.reset(words)
+        _LAYER_WORK.reset(layers)
 
 # 세로쓰기에서 공백 한 칸이 차지하는 높이 (글자 크기 대비)
 _VERTICAL_SPACE_RATIO = 0.35
@@ -887,7 +897,46 @@ def _layered_ink(snapshot, style, passes, scale):
     return image
 
 
-def _render_text_layer(
+def _shrunk(surface, width, height):
+    """확대해 그린 판을 (width, height)로 줄인 RGBA 이미지.
+
+    RGBA 이미지를 줄이면 색에 알파를 곱해 줄인 뒤 다시 나눈다. 판의 화소는 이미 알파를 곱한 값이라 그대로 꺼내 줄이고 끝에서 한 번만
+    나눈다. 값이 모두 같은 채널은 한 번만 줄인다 — 흰색·검은색 글은 색 채널이 서로 같다."""
+    pixels = np.empty((surface.height(), surface.width(), 4), np.uint8)
+    info = skia.ImageInfo.Make(surface.width(), surface.height(), skia.kRGBA_8888_ColorType, skia.kPremul_AlphaType)
+    if not surface.readPixels(info, pixels, pixels.strides[0], 0, 0):
+        raise RuntimeError("글자 층의 화소를 읽지 못했습니다")
+    channels, small = cv2.split(pixels), []
+    for at, channel in enumerate(channels):
+        twin = next((i for i in range(at) if np.array_equal(channels[i], channel)), None)
+        small.append(Image.fromarray(channel).resize((width, height), resample=Image.Resampling.LANCZOS)
+                     if twin is None else small[twin])
+    return Image.merge("RGBa", small).convert("RGBA")
+
+
+def _render_text_layer(text, font_path, font_size, style, align="center", hung=True, passes=None, lead_offset=(0, 0)):
+    """_draw_text_layer의 결과 — 같은 쪽에서 똑같이 그린 층이 있으면 그 사본을 돌려준다."""
+    work = _LAYER_WORK.get()
+    key = (text, font_path, font_size, tuple(vars(style).values()), align, hung, passes, lead_offset,
+           _CENTER_NATIVE_ELLIPSIS.get())
+    try:
+        drawn = work.get(key) if work is not None else None
+    except TypeError:  # 모양에 목록이 든 글은 기억하지 않는다
+        work = drawn = None
+    if drawn is not None:
+        work.move_to_end(key)
+        return (drawn[0].copy(), *drawn[1:])
+    drawn = _draw_text_layer(text, font_path, font_size, style, align, hung, passes, lead_offset)
+    if work is not None:
+        work[key] = (drawn[0].copy(), *drawn[1:])
+        work.pixels += drawn[1] * drawn[2]
+        while work.pixels > _LAYER_WORK_PIXELS:
+            _, width, height, _ = work.popitem(last=False)[1]
+            work.pixels -= width * height
+    return drawn
+
+
+def _draw_text_layer(
     text: str,
     font_path: str,
     font_size: int,
@@ -976,24 +1025,8 @@ def _render_text_layer(
             )
 
     # 글자 층의 기본 채널 차례는 기기마다 다르다 — 빨강·파랑이 바뀌지 않게 차례를 정해서 받는다
-    if (oversample > 1 and not layered and not style.item_colors
-            and oversampled_style.color == (0, 0, 0)
-            and ("stroke" not in paint_passes or oversampled_style.stroke_color == (0, 0, 0))):
-        snap_width, snap_height = layer_width * oversample, layer_height * oversample
-        if snap_width * snap_height >= 4096:
-            # 검정으로 부탁해도 컬러 글꼴이 색을 그릴 수 있다. 투명 픽셀까지 실제 RGB 0을 확인한다.
-            info = skia.ImageInfo.Make(snap_width, snap_height, skia.kRGBA_8888_ColorType, skia.kPremul_AlphaType)
-            pixels = np.empty((snap_height, snap_width, 4), dtype=np.uint8)
-            if surface.readPixels(info, pixels, pixels.strides[0], 0, 0):
-                packed = pixels.view("<u4").reshape(-1)
-                if not (np.bitwise_or.reduce(packed) & 0x00FFFFFF):
-                    # RGB 0인 확대판에서는 기존 사전곱 RGBA 축소와 같은 창으로 알파만 줄인다.
-                    alpha = Image.fromarray(pixels[:, :, 3]).resize((layer_width, layer_height),
-                                                                   resample=Image.Resampling.LANCZOS)
-                    snapshot = Image.new("RGBA", (layer_width, layer_height), (0, 0, 0, 0))
-                    snapshot.putalpha(alpha)
-                    return snapshot, layer_width, layer_height, padding
-
+    if oversample > 1 and not layered:
+        return _shrunk(surface, layer_width, layer_height), layer_width, layer_height, padding
     snapshot = Image.fromarray(surface.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType), mode="RGBA")
     if layered:
         snapshot = _layered_ink(snapshot, style, passes, oversample)
@@ -1225,6 +1258,7 @@ def compose_vertical_text_layer(
     font_size: int,
     style: TextStyle = None,
     angle: float = 0.0,
+    stop=None,
 ):
     """세로쓰기 블록 전체를 하나의 투명 레이어로 그린다. 페이지 이미지에는 합성하지 않는다.
 
@@ -1233,6 +1267,7 @@ def compose_vertical_text_layer(
     외곽선이 있으면 슬롯마다 외곽선과 본체를 따로 그려 모든 외곽선을 먼저 놓고 본체를 그 위에 놓는다 — 슬롯을
     통째로 차례로 놓으면 다음 슬롯의 외곽선이 앞 슬롯의 본체를 깎는다.
     angle(°, 양수 = 반시계)을 주면 블록 가운데를 축으로 블록째 돌린다 — 그때 bbox는 돌린 레이어 전체 사각형.
+    stop(레이어, 붙일 x, 붙일 y)을 주면 슬롯을 놓을 때마다 물어보고, 참이면 남은 슬롯을 그리지 않고 None을 돌려준다.
 
     반환값:
         (RGBA 레이어 또는 None, 붙일 x, 붙일 y, bbox)
@@ -1286,6 +1321,8 @@ def compose_vertical_text_layer(
                     bounds = body.getchannel("A").getbbox()
                     if bounds:
                         paste_y = round(cur_y + (slot_h-bounds[1]-bounds[3])/2)
+            if stop and any(stop(layer, paste_x, paste_y) for layer in layers):
+                return None
             for pieces, layer in zip(pieces_by_pass, layers, strict=True):
                 pieces.append((layer, paste_x, paste_y))
             cur_y += slot_h

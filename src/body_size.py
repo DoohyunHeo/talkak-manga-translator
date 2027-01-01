@@ -10,7 +10,7 @@ from src.bubble_jobs import OUTLINE_MARGIN_RATIO, rewrap_allowed
 from src.freeform_rows import replay as _replay
 from src.page_consistency import DIALOGUE_STYLES
 from src.fit_boundaries import worsens_breaks
-from src.text_renderer import render_text_layer as _render_text_layer
+from src.text_renderer import compose_vertical_text_layer, render_text_layer as _render_text_layer
 from src.text_wrapping import wrap_text_korean
 
 
@@ -101,6 +101,25 @@ def _plans(job, plan, size, shrink):
                 yield candidate
 
 
+def _walls(paper):
+    """어두운 선과 그 둘레 한 칸"""
+    return cv2.erode(cv2.cvtColor(paper, cv2.COLOR_RGB2GRAY), np.ones((3, 3), np.uint8)) < 128
+
+
+def _column_blocked(plan, blocked):
+    """똑바로 선 세로 글의 어느 글자든 쪽 밖이나 막힌 자리(쪽 크기의 blocked)에 닿는가. 닿는 글자가 나오면 나머지는 그리지 않는다."""
+    def hits(layer, x, y):
+        ink, (left, top) = qa.ink_mask(layer)
+        if ink is None:
+            return False
+        x, y, (h, w) = x + left, y + top, ink.shape
+        return (min(x, y) < 0 or x + w > blocked.shape[1] or y + h > blocked.shape[0]
+                or bool((blocked[y:y + h, x:x + w] & ink).any()))
+
+    return compose_vertical_text_layer(plan.text, plan.center_x, plan.center_y, plan.font_path, plan.font_size,
+                                       plan.style, stop=hits) is None
+
+
 def _clear_place(layer, ctx, ground, reach):
     """기존 자리 안에서 어두운 선과 한 칸 떨어지는 가장 가까운 위치를 찾는다. 내민 부호와 테도 검사한다."""
     if layer.ink_mask is None:
@@ -110,7 +129,7 @@ def _clear_place(layer, ctx, ground, reach):
     paper = ground[top:b + reach + 1, left:r + reach + 1]
     if paper.shape[0] < b - y or paper.shape[1] < r - x:
         return None
-    walls = cv2.erode(cv2.cvtColor(paper, cv2.COLOR_RGB2GRAY), np.ones((3, 3), np.uint8)) < 128
+    walls = _walls(paper)
     hits = cv2.matchTemplate(walls.astype(np.uint8), layer.ink_mask.astype(np.uint8), cv2.TM_CCORR)
     dy, dx = np.nonzero(hits < 0.5)
     dx, dy = dx + left - x, dy + top - y
@@ -160,10 +179,16 @@ def _fit(source, plan, job, ctx, original, ground, row):
         # 원고에서 잰 크기까지만 줄인다. 지금 글이 어두운 선에 닿아 있을 때만 그 아래를 큰 크기부터 본다.
         touching = _clear_place(qa.render_plan(plan), ctx, ground, 0) is None
         sizes = [*range(floor, limit + 1), *(range(min(floor - 1, limit), wanted - 1, -1) if touching else ())]
+    blocked = None
+    if plan.vertical and not plan.angle and not plan.opening and not reach and ctx.interior is None:
+        # 제자리에만 놓아 보는 세로 글은 글자 하나만 막혀도 안 되는 크기다
+        blocked = _walls(ground) | qa.blocked_map(ctx, (0, 0, ground.shape[1], ground.shape[0]), size)
     for px in sizes:
         for candidate in _plans(job, plan, px, shrink):
             if row is not None:
                 row.renders += 1
+            if blocked is not None and _column_blocked(candidate, blocked):
+                continue
             layer = _clear_place(qa.render_plan(candidate), ctx, ground, reach)
             if layer and abs(_body_height(candidate) - target) < abs(height - target):
                 return layer
