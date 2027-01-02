@@ -462,7 +462,7 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
         return set()
     framed = set()
     img_size = (img_pil.width, img_pil.height)
-    occupied_rects = list(bubble_text_rects)
+    occupied_rects = [(None, rect) for rect in bubble_text_rects]  # (말풍선 밖 글의 번호, 그 글이 차지한 사각형)
     drawn = []  # 이 쪽에 이미 그린 말풍선 밖 글
     # 컷 경계 스캔용 그레이스케일 (가로 확장이 옆 칸/이미지 끝을 넘지 않게)
     page_gray = np.asarray(img_pil.convert("L"))
@@ -473,7 +473,9 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
             continue
 
         fixtures = list(around) if element.look_chosen else []
-        occupied = occupied_rects + [rendered.bbox for rendered in fixtures]
+        # 한 글에서 나눈 줄끼리는 원문의 줄 간격 그대로 둔다 — 글꼴 칸의 사각형이 겹친다고 밀어내지 않고, 글자가 닿는지는 검수가 본다
+        mates = group_of[index][0] if element.is_row_piece and index in group_of else ()
+        occupied = [rect for at, rect in occupied_rects if at not in mates] + [rendered.bbox for rendered in fixtures]
         element, font_path, style = freeform_setup(img_pil, element, dialogue_px)
         style = source_layers(page_data.image_rgb, clean_gray, element, font_path, style)
         style = _bounded_piece_strip_style(page_data, clean_gray, element, style)
@@ -568,7 +570,7 @@ def _draw_freeform_texts(img_pil, background, page_data, bubble_text_rects, fina
             typeset_qa.composite(img_pil, rendered)
         finalized.append(rendered)
         drawn.append(rendered)
-        occupied_rects.append(rendered.bbox)
+        occupied_rects.append((index, rendered.bbox))
     for element, angle, spots in waiting.values():
         for at, rendered in zip(spots, typeset_qa.turned([finalized[at] for at in spots], angle)):
             finalized[at] = finish(img_pil, typeset_qa.moved(rendered, element.offset_choice), element)

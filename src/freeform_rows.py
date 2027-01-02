@@ -32,10 +32,11 @@ from src.text_layout import (
 from src.break_marks import cut_rows, tight_boundaries
 from src.font_attributes import RULE_LENGTHS as _RULE_LENGTHS, color_row_looks, measure_text_look
 from src.item_lines import shared_edge as _shared_edge
+from src.layout_boundaries import plate_gaps as _plate_gaps, wall_sides as _wall_sides
 from src.numeric_parts_geometry import source_parts as _source_parts, token_pattern as _TOKEN
 from src.page_sizes import PIECE_FLOW_FLOOR as _PIECE_FLOW_FLOOR, piece_size_cap as _piece_size_cap, line_piece_flow
 from src.text_wrapping import count_name_breaks, count_name_halvings
-from src.freeform_row_geometry import stacked_slots as _stacked_slots
+from src.freeform_row_geometry import stacked_slots as _stacked_slots, written_row
 from src.utils import is_box_inside as _box_inside
 
 _MAX_ROWS = 4
@@ -129,6 +130,10 @@ _ALIKE_ROW_RATIO = 1.3     # 글자 칸이 이 배 안인 줄들은 같은 크�
 _ROW_CELL_CAPS = ((re.compile("[\u3400-\u9fff]"), 1.1), (re.compile("[\u3041-\u30ff]"), 1.25), (re.compile(""), 1.4))
 _ROW_CELL_FLOOR = 0.8
 _ROW_FLUSH_RATIO = 0.25    # 줄들의 끝이 줄 높이의 이 배 안으로 모이면 맞춰 쓴 끝이다
+_ROW_INDENT_RATIO = 1.5    # 줄들의 왼쪽 끝이 줄 높이의 이 배 안으로 다르면 들여 쓴 줄이다
+_ROW_INDENT_SHARE = 0.5    # 들여 쓴 줄들은 왼쪽 끝이 가운데의 이 비율보다 덜 흩어진다
+_ROW_NEAR_RATIO = 3.0      # 위아래로 줄 높이의 이 배 안에 있는 이웃 글의 줄과 끝이 같은지 본다
+_ROW_BEFORE = {"left": 0.0, "center": 0.5, "right": 1.0}  # 맞춤 쪽마다, 글줄에서 자리보다 왼쪽에 놓이는 몫
 _ROW_TAKEN_SHARE = 0.5     # 줄 상자의 이 비율을 다른 글의 상자가 덮으면 그 글이 이미 읽은 줄이다
 _ROW_SIZE_CAP = 1.25       # 줄의 판정 크기는 글자 칸의 이 배를 넘지 않는다
 _ROW_SIZE_FIELDS = ("font_size", "visible_size", "source_glyph_px", "judged_size", "unpressed_size", "drawn_cap")
@@ -150,24 +155,70 @@ def _translated_rows(element):
     return list(zip(parts, runs)) if parts else []
 
 
-def _row_edges(rows):
-    """원문의 줄마다 (맞춰 쓴 쪽, 그 끝의 x). 쪽은 왼쪽 끝·가운데·오른쪽 끝 가운데 줄들이 가장 덜 흩어진 것이고 (같으면 왼쪽, 왼쪽 끝이
-    맞으면 오른쪽으로 보지 않는다), 끝이 맞는 이어진 줄들은 한 자리를 쓴다. 가운데에 맞춘 글에서도 왼쪽 끝만 맞는 이어진 줄들(이름 아래의
-    항목 등)은 왼쪽에 맞춘다."""
-    lefts, rights = np.array([row["box"][0] for row in rows]), np.array([row["box"][2] for row in rows])
-    slack = _ROW_FLUSH_RATIO * np.median([row["height"] for row in rows])
-    spreads = {"left": np.ptp(lefts), "center": np.ptp(lefts + rights) / 2, "right": np.ptp(rights)}
-    if spreads["left"] <= slack:
-        del spreads["right"]
-    side = min(spreads, key=spreads.get)
-    ends, edges = rights if side == "right" else lefts, []
+def _row_spans(rows, slope):
+    """줄마다 글줄을 따라 잰 (왼쪽 끝, 오른쪽 끝)과 글줄에 직각으로 잰 글자 높이의 가운데 — slope는 내려가는 기울기."""
+    length, spans, middles = math.hypot(1.0, slope), [], []
+    for row in rows:
+        x1, y1, x2, y2 = row["box"]
+        middle = (x1 + x2) / 2, (y1 + y2) / 2
+        reach = max(0.0, x2 - x1 - abs(slope) * row["height"]) / 2 * length
+        along = (middle[0] + slope * middle[1]) / length
+        spans.append((along - reach, along + reach))
+        middles.append((middle[1] - slope * middle[0]) / length)
+    return np.array(spans), middles
+
+
+def _near_rows(page_data, element, rows):
+    """element의 위아래 가까이에 있는 다른 말풍선 밖 글들의 줄 상자."""
+    reach = _ROW_NEAR_RATIO * np.median([row["height"] for row in rows])
+    top, bottom = min(row["box"][1] for row in rows) - reach, max(row["box"][3] for row in rows) + reach
+    boxes = [[row["box"] for row in other.source_rows] for other in page_data.freeform_texts if other is not element]
+    return [box for text in boxes if any(y2 > top and y1 < bottom for _, y1, _, y2 in text) for box in text]
+
+
+def _row_seats(rows, slope, near=()):
+    """원문의 줄마다 번역을 맞춰 쓸 (쪽, 그 끝의 자리, 글자 높이의 가운데) — 글줄을 따라, 글줄에 직각으로 잰 값(_row_spans).
+
+    가운데가 맞으면 가운데, 아니면 맞은 끝이 그 쪽이다. 왼쪽 끝이 들여 쓴 만큼만 다르고 가운데는 그보다 훨씬 흩어진 글은 줄마다 제
+    왼쪽 끝에, 어느 쪽도 맞지 않는 나머지는 줄마다 제 가운데에 놓는다 — 들여 쓴 글의 오른쪽 끝은 상자나 칸에 잘려 맞기도 하므로
+    맞춰 쓴 끝으로 보지 않는다. 가운데로 보여도 줄들이 모두 가까운 이웃 글의 줄(near)과 같은 왼쪽 끝에서 시작하고 가운데는 다르면
+    왼쪽에 맞춰 쓴 글이다. 가운데에 맞춘 글에서도 왼쪽 끝만 맞는 이어진 줄들(이름 아래의 항목 등)은 왼쪽에 맞춘다. 끝이 맞는 이어진
+    줄들은 한 자리를 쓴다."""
+    spans, middles = _row_spans(rows, slope)
+    (lefts, rights), centers = spans.T, spans.mean(axis=1)
+    height = np.median([row["height"] for row in rows])
+    slack, indent = _ROW_FLUSH_RATIO * height, _ROW_INDENT_RATIO * height
+    left, center, right = np.ptp(lefts), np.ptp(centers), np.ptp(rights)
+    side = ("center" if center <= slack else "left" if left <= max(slack, min(indent, _ROW_INDENT_SHARE * center))
+            else "right" if right <= slack and left > indent else "center")
+    if side == "center" and len(near):
+        beside = np.array(near, float)
+        alike = [(np.abs(np.subtract.outer(mine, theirs)) <= slack).any(axis=1).all()
+                 for mine, theirs in ((lefts, beside[:, 0]), (centers, (beside[:, 0] + beside[:, 2]) / 2))]
+        if alike == [True, False]:
+            side = "left"
+    ends, edges = {"left": lefts, "right": rights, "center": lefts}[side], []
     while len(edges) < len(rows):
         start = len(edges)
         stop = next((i for i in range(start + 1, len(rows)) if abs(ends[i] - ends[start]) > slack), len(rows))
-        centered = side == "center" and np.ptp((lefts + rights)[start:stop]) / 2 <= slack
+        centered = side == "center" and np.ptp(centers[start:stop]) <= slack
         own = ("center", None) if centered else ("left" if side == "center" else side, float(np.median(ends[start:stop])))
         edges += [own] * (stop - start)
-    return edges
+    for start in range(len(edges)):
+        if edges[start] == ("center", None):  # 가운데가 맞는 이어진 줄들도 한 자리를 쓴다
+            stop = next((i for i in range(start + 1, len(rows)) if edges[i] != ("center", None)
+                         or abs(centers[i] - centers[start]) > slack), len(rows))
+            edges[start:stop] = [("center", float(np.median(centers[start:stop])))] * (stop - start)
+    return [(side, along, down) for (side, along), down in zip(edges, middles)]
+
+
+def _run_seat(seats, slope):
+    """한 번역이 차지하는 줄들의 자리(_row_seats)를 하나로 모은 쪽 좌표의 (쪽, x, y) — 첫 줄과 같은 쪽에 맞춘 줄들 가운데 가장 바깥
+    끝과, 첫 줄부터 끝 줄까지의 가운데 높이 (TextElement.row_seat)."""
+    side, ends = seats[0][0], [along for at, along, _ in seats if at == seats[0][0]]
+    along = {"left": min, "right": max, "center": np.mean}[side](ends)
+    down, length = (seats[0][2] + seats[-1][2]) / 2, math.hypot(1.0, slope)
+    return side, float(along - slope * down) / length, float(slope * along + down) / length
 
 
 def _row_taken(row, boxes):
@@ -197,24 +248,85 @@ def _run_box(rows):
     return [*boxes[:, :2].min(axis=0).tolist(), *boxes[:, 2:].max(axis=0).tolist()]
 
 
-def _set_row_widths(pieces, needs, sides, limits):
+def _loose_rows(pieces, slope, near):
+    """글줄을 따라 옮겨도 되는 조각들의 번호 묶음 — 한 가운데에 맞춘 줄들은 함께, 제 끝에 혼자 놓는 줄은 따로. 여러 줄이나 가까운
+    이웃 글의 줄(near)과 맞춰 쓴 왼쪽·오른쪽 끝은 옮기지 않는다."""
+    groups = {}
+    for index, piece in enumerate(pieces):
+        side, x, y = piece.row_seat
+        groups.setdefault((side, round(x + slope * y, 3)), []).append(index)
+
+    def alone(side, piece):
+        slack, edge = _ROW_FLUSH_RATIO * piece.read_rows[0]["height"], {"left": 0, "right": 2}[side]
+        return all(abs(piece.row_seat[1] - box[edge]) > slack for box in near)
+    return [group for (side, _), group in groups.items()
+            if side == "center" or len(group) == 1 and alone(side, pieces[group[0]])]
+
+
+def _slide(piece, shift, slope):
+    """글줄을 따라 가로로 shift만큼 옮긴다 — 자리(row_seat)와 상자를 함께."""
+    (side, x, y), (x1, y1, x2, y2) = piece.row_seat, piece.text_box
+    piece.row_seat = side, x + shift, y + slope * shift
+    piece.text_box = [x1 + shift, y1 + slope * shift, x2 + shift, y2 + slope * shift]
+
+
+def _inward(left, right):
+    """왼쪽으로 left, 오른쪽으로 right만큼 벗어난 줄을 옮길 거리 — 벗어나지 않은 쪽의 값은 남은 자리만큼 음수다."""
+    return min(max(0.0, left), -right) if left <= -right else (left - right) / 2
+
+
+def _keep_off_edges(pieces, widths, near, bubbles, page_gray):
+    """번역의 폭(widths)이 같은 높이의 말풍선 상자(bubbles) 안이나 바로 옆의 칸 벽 쪽으로 원문보다 더 나가는 줄을 그만큼 물린다. 간판·문패처럼
+    테두리로 둘러싸인 판 위의 글은 양옆의 테두리가 칸 벽이 아니다."""
+    plate = _plate_gaps(page_gray, _run_box([row for piece in pieces for row in piece.read_rows]), pieces[0].font_size)
+    for group in _loose_rows(pieces, 0.0, near):
+        left, right = [], []
+        for index in group:
+            (side, x, _), (x1, y1, x2, y2) = pieces[index].row_seat, _run_box(pieces[index].read_rows)
+            start = x - _ROW_BEFORE[side] * widths[index]
+            left_wall, right_wall = (False, False) if plate else _wall_sides(page_gray, (x1, y1, x2, y2), pieces[index].font_size)
+            if left_wall:
+                left.append(x1 - start)
+            if right_wall:
+                right.append(start + widths[index] - x2)
+            for a, top, c, bottom in bubbles:
+                if min(y2, bottom) > max(y1, top):
+                    if a >= (x1 + x2) / 2:
+                        right.append(start + widths[index] - max(a, x2))
+                    elif c <= (x1 + x2) / 2:
+                        left.append(min(c, x1) - start)
+        shift = _inward(max(left, default=-math.inf), max(right, default=-math.inf))
+        for index in group:
+            _slide(pieces[index], shift, 0.0)
+
+
+def _set_row_widths(pieces, needs, slope, near, limits):
     """조각의 상자를 쓸 수 있는 가로 범위(limits) 안에서 넓힌다 — 한 줄로 놓을 조각은 그 범위까지, 여러 줄을 차지하는 조각은 번역의 폭(needs)까지.
-    맞춰 쓴 끝은 그대로 두고, 가운데에 맞춘 줄들은 번역이 범위를 벗어나는 만큼 함께 옮긴다."""
-    centered = [((piece.text_box[0] + piece.text_box[2]) / 2, need / 2) for piece, need, side in zip(pieces, needs, sides)
-                if side == "center"]
-    shift = 0.0
-    if centered:
-        left = max(limits[0] - (center - half) for center, half in centered)
-        right = max(center + half - limits[1] for center, half in centered)
-        shift = min(max(0.0, left), -right) if left <= -right else (left - right) / 2
-    for piece, need, side in zip(pieces, needs, sides):
-        box, moved = piece.text_box, shift if side == "center" else 0.0
-        x1, x2 = box[0] + moved, box[2] + moved
+    여러 줄이 맞춰 쓴 왼쪽·오른쪽 끝은 그대로 두고, 가운데에 놓는 줄은 번역이 범위를 벗어나는 만큼 글줄을 따라 옮긴다 — 한 가운데에
+    맞춘 줄들은 함께 옮긴다. 혼자 제 끝에 놓는 줄도 벗어나는 만큼, 번역의 가운데가 원문 줄의 가운데에 올 때까지는 옮긴다."""
+    for group in _loose_rows(pieces, slope, near):
+        side = pieces[group[0]].row_seat[0]
+        starts = [pieces[i].row_seat[1] - _ROW_BEFORE[side] * needs[i] for i in group]
+        shift = _inward(max(limits[0] - start for start in starts),
+                        max(start + needs[i] - limits[1] for i, start in zip(group, starts)))
+        if side != "center":
+            x1, _, x2, _ = pieces[group[0]].text_box
+            most = max(0.0, (needs[group[0]] - (x2 - x1)) / 2)
+            shift = min(max(shift, -most), most)
+        for i in group:
+            _slide(pieces[i], shift, slope)
+            if side == "center":  # 상자도 맞춘 가운데에 둔다
+                x1, y1, x2, y2 = pieces[i].text_box
+                half = (x2 - x1) / 2
+                pieces[i].text_box = [pieces[i].row_seat[1] - half, y1, pieces[i].row_seat[1] + half, y2]
+    for piece, need in zip(pieces, needs):
+        x1, y1, x2, y2 = piece.text_box
+        side = piece.row_seat[0]
         room = {"left": limits[1] - x1, "right": x2 - limits[0],
                 "center": min(x1 + x2 - 2 * limits[0], 2 * limits[1] - x1 - x2)}[side]
         more = max(0.0, (room if piece.bounded_piece else min(room, need)) - (x2 - x1))
         x1, x2 = {"left": (x1, x2 + more), "right": (x1 - more, x2), "center": (x1 - more / 2, x2 + more / 2)}[side]
-        piece.text_box = [x1, box[1], x2, box[3]]
+        piece.text_box = [x1, y1, x2, y2]
 
 
 def _row_cell(row):
@@ -269,6 +381,8 @@ def split_translated_rows(img_pil, page_data):
         pieces = _row_pieces(img_pil, page_data, index, parts, page_gray)
         if pieces:
             found.append((index, pieces))
+    for _, pieces in found:
+        _seat_neighbors(img_pil, page_data, pieces, {index for index, _ in found})
     groups, moved = [], 0
     for index, pieces in found:
         at = index + moved
@@ -284,29 +398,63 @@ def split_translated_rows(img_pil, page_data):
     return groups
 
 
+def _seat_neighbors(img_pil, page_data, pieces, taken):
+    """나눈 줄(pieces)들이 맞춰 쓴 왼쪽 끝이나 거기서 들여 쓴 만큼 안에서 시작하는 위아래 이웃의 한 줄 글도 제 원문의 왼쪽 끝에 놓는다
+    (row_seat) — 원문에서 한 목록으로 쓴 줄들이 번역에서도 나란히 선다. 그렇게 놓은 글의 위아래 이웃도 이어서 본다. 나눈 글(taken의
+    번호)과 번역 고치기에서 모양을 정한 글은 건드리지 않는다."""
+    flush = [piece for piece in pieces if piece.row_seat[0] == "left" and not piece.angle]
+    starts, listed = [piece.row_seat[1] for piece in flush], [row for piece in flush for row in piece.read_rows]
+    if not flush or page_data.image_rgb is None:
+        return
+    source, erased, rows = page_data.image_rgb, np.asarray(img_pil), {}
+    for index, element in enumerate(page_data.freeform_texts):
+        x1, y1, x2, y2 = element.text_box
+        if (index in taken or not element.translated_text or element.size_choice or element.layout_chosen or element.line_box
+                or len(element.source_rows) > 1 or abs(element.angle) > config.MIN_ROTATION_ANGLE or x2 - x1 <= y2 - y1):
+            continue
+        others = [other.text_box for other in page_data.text_elements() if other is not element]
+        row = {"text": element.original_text, "box": [x1, y1, x2, y2], "height": y2 - y1, "slope": 0.0}
+        row = written_row(source, erased, row, element.text_box, others)
+        # 상자의 높이로는 가는 획을 놓치므로, 글자의 높이를 안 뒤 한 번 더 잰다
+        rows[index] = written_row(source, erased, {**row, "box": [x1, row["box"][1], x2, row["box"][3]]}, element.text_box, others)
+
+    def beside(row, other):
+        (left, top, _, bottom), height = row["box"], other["height"]
+        return (max(height, row["height"]) <= _ALIKE_ROW_RATIO * min(height, row["height"])
+                and max(other["box"][1] - bottom, top - other["box"][3]) <= _ROW_NEAR_RATIO * height
+                and any(abs(left - start) <= _ROW_INDENT_RATIO * height for start in starts))
+    for other in listed:  # 놓은 글의 줄이 뒤에 붙어 이어서 돈다
+        for index in [index for index, row in rows.items() if beside(row, other)]:
+            row = rows.pop(index)
+            left, top, _, bottom = row["box"]
+            page_data.freeform_texts[index].row_seat = "left", left, (top + bottom) / 2
+            listed.append(row)
+
+
 def _row_pieces(img_pil, page_data, index, parts, page_gray):
     """글 index를 줄 번역(parts — _translated_rows)마다 나눈 조각들 — 한 줄씩 놓기에 너무 작아지면 None."""
     element = page_data.freeform_texts[index]
     runs = [run for _, run in parts]
-    rows = [row for run in runs for row in run]
-    angle = -round(math.degrees(math.atan(rows[0]["slope"])))
+    angle = -round(math.degrees(math.atan(runs[0][0]["slope"])))
     tilted = abs(angle) > config.MIN_ROTATION_ANGLE
-    edges = iter([("center", None)] * len(rows) if tilted else _row_edges(rows))
+    slope = float(runs[0][0]["slope"]) if tilted else 0.0
+    others = [other.text_box for other in page_data.text_elements() if other is not element]
+    source, erased = page_data.image_rgb, np.asarray(img_pil)
+    written = runs if source is None else [[written_row(source, erased, row, element.text_box, others) for row in run]
+                                           for run in runs]
+    rows = [row for run in written for row in run]
+    near = [] if tilted else _near_rows(page_data, element, rows)
+    seats = iter(_row_seats(rows, slope, near))
     look = {key: value for key, value in (element.look or {}).items() if key not in ("rows", "row_looks")}
     row_looks = color_row_looks(page_data, element.look) if element.look and element.look.get("rows") else ()
-    pieces, sides, sizes = [], [], _row_sizes(element, runs)
-    for (text, run), (size, alike) in zip(parts, sizes):
-        own = [next(edges) for _ in run]
-        side = own[0][0]
+    pieces, sizes = [], _row_sizes(element, runs)
+    for (text, run), fitted, (size, alike) in zip(parts, written, sizes):
+        own = [next(seats) for _ in run]
         piece = element.copy_with(
             original_text="".join(row["text"] for row in run), translated_text=text, angle=angle if tilted else element.angle,
-            text_box=_run_box(run), bounded_piece=len(run) == 1, line_ink=run[0]["height"], break_marks=None,
-            read_rows=list(run), row_texts=[text], furigana=None, angle_choice=None, look=dict(look))
-        if side != "center":
-            edge = (min if side == "left" else max)(x for at, x in own if at == side)
-            piece.text_box[0 if side == "left" else 2] = edge
-            piece.look["item_edge"] = (side, edge)
-        sides.append(side)
+            text_box=_run_box(fitted), bounded_piece=len(run) == 1, line_ink=run[0]["height"], break_marks=None,
+            read_rows=list(fitted), row_texts=[text], furigana=None, angle_choice=None, look=dict(look))
+        piece.row_seat = _run_seat(own, slope)
         # 크기가 다른 줄이 섞인 글의 줄은 이웃 글의 크기에 맞추지 않고 제 크기를 지킨다
         piece.split_size_aux = element.split_size_aux or len(alike) < len(parts)
         pieces.append(_sized(piece, size))
@@ -314,11 +462,13 @@ def _row_pieces(img_pil, page_data, index, parts, page_gray):
         for piece, own in zip(pieces, row_looks):
             piece.look.update(own)
     reach = _row_reach(img_pil, page_data, index, page_gray)
-    limits = (min(reach[0], *(row["box"][0] for row in rows)), max(reach[1], *(row["box"][2] for row in rows)))
-    return pieces if _fit_row_pieces(img_pil, page_data, pieces, [alike for _, alike in sizes], sides, limits) else None
+    boxes = [row["box"] for run in (*runs, *written) for row in run]
+    limits = min(reach[0], *(box[0] for box in boxes)), max(reach[1], *(box[2] for box in boxes))
+    alike = [members for _, members in sizes]
+    return pieces if _fit_row_pieces(img_pil, page_data, pieces, alike, slope, near, limits, page_gray) else None
 
 
-def _fit_row_pieces(img_pil, page_data, pieces, alike, sides, limits):
+def _fit_row_pieces(img_pil, page_data, pieces, alike, slope, near, limits, page_gray):
     """조각마다 제 줄의 폭에 들어가는 크기로 맞추고(alike에 든 조각끼리는 가장 작은 크기로), 그 크기의 줄들과 테두리가 들어가게 상자의
     높이를 정한다. 한 줄로 놓기에 너무 작아지는 조각이 있으면 거짓 — 여러 줄을 차지하는 조각은 판정 크기 그대로 상자 안에서 줄을
     바꾼다."""
@@ -332,7 +482,8 @@ def _fit_row_pieces(img_pil, page_data, pieces, alike, sides, limits):
         rims.append(style.stroke_width)
         leads.append(max(_ROW_LINE_ROOM, tall / prepared.font_size if lines else 0.0))
         drawn.append(prepared.font_size)
-    _set_row_widths(pieces, needs, sides, limits)
+    written = [(piece.row_seat, piece.text_box) for piece in pieces]
+    _set_row_widths(pieces, needs, slope, near, limits)
     sizes = []
     for piece, need, own in zip(pieces, needs, drawn):
         size, width = own, piece.text_box[2] - piece.text_box[0]
@@ -342,12 +493,20 @@ def _fit_row_pieces(img_pil, page_data, pieces, alike, sides, limits):
             if size < max(config.MIN_READABLE_TEXT_SIZE, _PIECE_FLOW_FLOOR * own):
                 return False
         sizes.append(max(1, math.floor(piece.font_size * size / own)))
-    for piece, group, rim, lead in zip(pieces, alike, rims, leads):
-        _sized(piece, min(sizes[i] for i in group))
+    widths = []
+    for piece, group, need, (piece.row_seat, piece.text_box) in zip(pieces, alike, needs, written):
+        size = min(sizes[i] for i in group)
+        widths.append(need * size / piece.font_size)
+        _sized(piece, size)
+    # 줄인 크기에서는 덜 벗어나므로, 원문의 자리에서 그 크기의 폭만큼만 다시 옮긴다
+    _set_row_widths(pieces, widths, slope, near, limits)
+    for piece, rim, lead in zip(pieces, rims, leads):
         left, top, right, bottom = piece.text_box
         slack = (lead * piece.font_size + 2 * rim - (bottom - top)) / 2
         if slack > 0:
             piece.text_box = [left, top - slack, right, bottom + slack]
+    if not slope:
+        _keep_off_edges(pieces, widths, near, [bubble.bubble_box for bubble in page_data.speech_bubbles], page_gray)
     return True
 
 
@@ -526,7 +685,7 @@ def _separate_text(page, element, rendered, drawn, expanded=False):
     if (rendered.layer is None or element.line_box or element.user_edited or element.unsure_reading
             or plan.vertical or plan.angle or len(text.split()) < 2
             or abs(element.angle) > config.MIN_ROTATION_ANGLE or look.get("item_looks") or look.get("item_edge")
-            or element.break_marks or "\r" in text
+            or element.row_seat or element.break_marks or "\r" in text
             or "".join(plan.text.split()) != "".join(text.split())):
         return None, "existing"
     if not look.get("row_looks") and (expanded or _OPERATOR.search(text)):

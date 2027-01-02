@@ -33,7 +33,8 @@ from src.text_fitting import (
 )
 from src.fit_boundaries import worsens_breaks
 from src.text_renderer import (
-    DEFAULT_STYLES, FREEFORM_STYLE, TextStyle, full_cell_marks, measure_text, measure_vertical_text,
+    DEFAULT_STYLES, FREEFORM_STYLE, TextStyle, compose_rotated_text_layer, compose_text_layer, full_cell_marks, measure_text,
+    measure_vertical_text,
 )
 from src.text_wrapping import (
     TALL_BUBBLE_MIN_CHARS, TALL_BUBBLE_RATIO, count_lone_tail_breaks, count_midword_breaks,
@@ -1744,6 +1745,33 @@ def _freeform_plan_geometry(element, geometry, text_w, text_h, vertical, attachm
     return initial_bbox, anchor_x, center_y, angle, align, anchor
 
 
+_INK_ALPHA = 128  # 글자의 끝을 잴 때 이보다 옅은 화소(번진 가장자리)는 세지 않는다
+
+
+def _seated_anchor(seat, angle, text, font_path, font_size, style):
+    """줄마다 나눈 번역의 조각을 원문 줄의 자리(TextElement.row_seat)에 놓는 (x, y, 줄 맞춤, 앵커).
+
+    글꼴이 차지하는 칸이 아니라 실제로 찍히는 글자(테두리 빼고)의 끝과 높이의 가운데를 원문 글자의 끝과 가운데에 맞춘다. 기운 글은
+    글 덩어리의 가운데를 축으로 돌려 그리므로 글줄을 따라 옮긴 가운데를 돌려준다."""
+    side, x, y = seat
+    anchor = "mm" if angle or side == "center" else {"left": "lm", "right": "rm"}[side]
+    bare = replace(style, stroke_width=0.0, outer_color=None)
+    if angle:
+        layer, left, top, _ = compose_rotated_text_layer(text, 0.0, 0.0, angle, font_path, font_size, bare, side)
+    else:
+        layer, left, top, _ = compose_text_layer(text, 0.0, 0.0, font_path, font_size, bare, side, anchor)
+    rows, columns = np.nonzero(np.asarray(layer.getchannel("A")) >= _INK_ALPHA)
+    if not len(rows):
+        return x, y, side, anchor
+    cos, sin = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    right, below = columns + left + 0.5, rows + top + 0.5
+    along, down = right * cos - below * sin, right * sin + below * cos
+    first, last = along.min() - 0.5, along.max() + 0.5
+    along = {"left": first, "center": (first + last) / 2, "right": last}[side]
+    down = (down.min() + down.max()) / 2
+    return x - along * cos - down * sin, y + along * sin - down * cos, side, anchor
+
+
 def place_freeform_plan(element, geometry, wrapped_text, font_size, vertical, font_path, style, bubble_text_rects, img_size):
     """이미 정해진 줄바꿈/크기/방향으로 프리텍스트 계획을 배치한다.
 
@@ -1757,6 +1785,11 @@ def place_freeform_plan(element, geometry, wrapped_text, font_size, vertical, fo
     initial_bbox, anchor_x, center_y, angle, align, anchor = _freeform_plan_geometry(
         element, geometry, text_w, text_h, vertical, attachment, font_size, one_line="\n" not in wrapped_text,
     )
+    if element.row_seat and not vertical and not geometry.frame:
+        anchor_x, center_y, align, anchor = _seated_anchor(element.row_seat, angle, wrapped_text, font_path, font_size, style)
+        block_w, block_h = _turned_extent(text_w, text_h, angle)
+        left = anchor_x - {"lm": 0.0, "mm": block_w / 2, "rm": block_w}[anchor]
+        initial_bbox = (left, center_y - block_h / 2, left + block_w, center_y + block_h / 2)
 
     # 회전한 줄의 빈 모서리끼리 겹쳐도 원문 자리를 지키고 실제 잉크 충돌은 검수에서 고친다.
     if geometry.frame and abs(element.angle) > config.MIN_ROTATION_ANGLE:

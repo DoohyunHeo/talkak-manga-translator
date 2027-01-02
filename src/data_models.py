@@ -109,6 +109,8 @@ class TextElement:
     stroke_gain: Optional[float] = field(default=None, init=False, compare=False, repr=False)    # 손글씨·장식 글씨의 획을 키울 몫 (0~1)
     auto_style: Optional[str] = field(default=None, init=False, compare=False, repr=False)       # style_choice로 바꾸기 전의 글씨체
     source_angle: Optional[float] = field(default=None, init=False, compare=False, repr=False)   # angle_choice로 바꾸기 전의 기울기
+    # 줄마다 나눈 번역의 조각이 맞춰 쓸 (쪽, x, y) — 원문 줄의 왼쪽 끝·가운데·오른쪽 끝과 글자 높이의 가운데 (freeform_rows)
+    row_seat: Optional[tuple] = field(default=None, init=False, compare=False, repr=False)
     # 글자 읽기(extractor)가 붙이고 쪽 구조화(page_structure)가 읽는다 — 두 판독이 달라 다시 읽었는데 그 판독의 확신이 낮다
     unsure_reading: bool = field(default=False, init=False, compare=False, repr=False)
     # 글자 읽기가 붙이고 번역할 대사 모으기(translator.prepare_items)가 읽는다 — 부호 없는 가나 한 글자인데 탐지 점수도 확신도 낮다
