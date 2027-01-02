@@ -26,7 +26,7 @@ LAYERS = [
         "text_filters", "artwork_guard", "freeform_frame", "source_rim", "ocr_spaces", "phrase_worker",
         "phrase_rules", "break_marks", "color_stats", "font_attributes", "word_readings", "apart_texts", "list_rows", "numeric_rows",
         "freeform_row_geometry", "alpha_contact"]),
-    ("원고·식자·저장 공용 구조", ["page_block_geometry", "page_structure", "speech_groups"]),
+    ("원고·식자·저장 공용 구조", ["page_block_geometry", "partition_cells", "page_structure", "speech_groups"]),
     ("글자 그리기", ["text_renderer", "font_strokes"]),
     ("줄바꿈·맞춤·계획", ["text_wrapping", "fit_boundaries", "text_fitting", "layout_boundaries", "text_layout",
         "item_lines", "numeric_parts_geometry"]),

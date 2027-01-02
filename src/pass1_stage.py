@@ -12,7 +12,7 @@ from typing import Callable, Dict, List, Optional, Sequence
 
 import cv2
 
-from src import apart_texts, config, detection, extractor, list_rows, page_structure, model_loader, translator
+from src import apart_texts, config, detection, extractor, list_rows, page_structure, partition_cells, model_loader, translator
 from src.data_models import PageData, TranslationStatus
 from src.glossary import read_dictionary, unify_honorifics
 from src.kana_hangul import hangul_for_kana
@@ -691,6 +691,8 @@ class Pass1Stage:
         bubble_count = sum(len(page_bubbles) for page_bubbles in all_bubbles_by_page)
         merged_text_items = detection.merge_text_boxes(all_text_items)
         merged_text_items = list_rows.split_listed_boxes(merged_text_items, all_text_items, batch_images_rgb)
+        merged_text_items = partition_cells.split_partitioned_texts(
+            merged_text_items, batch_images_rgb, all_bubbles_by_page, bubble_scores)
         merged_text_items = apart_texts.split_apart_texts(merged_text_items, batch_images_rgb, all_bubbles_by_page)
         merged_text_items = detection.reach_ellipses(merged_text_items, batch_images_rgb, all_bubbles_by_page)
         merged_box_count = len(merged_text_items)
