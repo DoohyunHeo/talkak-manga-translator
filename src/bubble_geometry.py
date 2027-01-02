@@ -163,6 +163,8 @@ def own_room(page_gray, bubble, bubbles):
         return None
     labels = bubble_shape.white_regions(page_gray[y1:y2, x1:x2])
     room = _region_under(labels, text, x1, y1)
+    if room and len(covered) == 1 and _region_under(labels, covered[0], x1, y1) == room:
+        return _stacked_room(page_gray, box, text, covered[0])
     if not room or any(_region_under(labels, other, x1, y1) in (0, room) for other in covered):
         return None
     region = labels == room
@@ -173,6 +175,24 @@ def own_room(page_gray, bubble, bubbles):
         return None
     paper = np.zeros_like(page_gray)
     paper[y1:y2, x1:x2][region] = 255
+    return own, bubble_shape.bubble_interior(paper, own, text, bridged=True)
+
+
+def _stacked_room(page_gray, box, text, other):
+    """한 상자 안에서 위아래로 떨어진 소제목과 본문을 저마다 말풍선으로 잡았을 때, 상자 가운데가 다른 글의 자리이면 자기 글이 놓인
+    높이만 쓰는 (상자, 안쪽 거리 지도) — own_room의 꼴. 글이 놓인 차례가 뒤집히지 않게 한다. 아니면 None."""
+    gap = max(other[1] - text[3], text[1] - other[3])
+    if gap < 0 or not _holds_center(other, box):
+        return None
+    left, right = max(0, int(box[0])), min(page_gray.shape[1], int(box[2]))
+    top, bottom = max(0, int(text[1] - gap)), min(page_gray.shape[0], int(text[3] + gap))
+    labels = bubble_shape.white_regions(page_gray[top:bottom, left:right])
+    room = _region_under(labels, text, left, top)
+    if not room:
+        return None
+    paper = np.zeros_like(page_gray)
+    paper[top:bottom, left:right][labels == room] = 255
+    own = [left, top, right, bottom]
     return own, bubble_shape.bubble_interior(paper, own, text, bridged=True)
 
 

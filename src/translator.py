@@ -45,7 +45,7 @@ from src.reading_order import reading_order
 from src.term_splits import TermLine, TermSplit, keeps_rest, split_terms
 from src.text_filters import (
     dialogue_size, exclusion_reason, faint_mark, lone_dash, numeric_label, spoken_words, split_sfx_parts,
-    torn_lettering,
+    spread_marks, torn_lettering,
 )
 from src.translation_cli import TranslationSession, TranslationTimeout, TranslationUnavailable
 from src.utils import nfkc_without_whitespace as _nfkc_without_whitespace
@@ -809,7 +809,8 @@ def prepare_items(pages: List[PageData], page_numbers: Optional[Sequence[int]] =
             parted = element.style_source_box is not None
             reason = exclusion_reason(element.original_text, in_bubble=id(element) not in freeform, size_ratio=ratio,
                                       keep_sfx=config.TRANSLATE_SFX or parted, spoken=spoken)
-            reason = reason or ("효과음" if id(element) in scattered and not parted else "그림" if faint_mark(element, ratio)
+            drawn = faint_mark(element, ratio) or spread_marks(element, config.LONE_KANA_LEVELS[config.ARTWORK_FILTER][0])
+            reason = reason or ("효과음" if id(element) in scattered and not parted else "그림" if drawn
                                 else "기호" if lone_dash(element) else None)
             if reason:
                 element.translation_status = TranslationStatus.EXCLUDED  # 효과음·부속물은 원본 그대로 둔다

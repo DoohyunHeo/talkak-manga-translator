@@ -52,6 +52,7 @@ _LIGHT_GUARD_SHARE = 0.15  # 흰 글자 판정 전: 흰색에 둘러싸인 검�
 # '검은 채움+흰 외곽선' 가설에서: 흰 글자의 속 빈 곳(口·の)은 볼록한 덩어리이고 글자 획은 그렇지 않다. 둘러싸인 검은
 # 덩어리의 넓이 ÷ 볼록 껍질 넓이(넓이 가중 평균)가 이 값 아래일 때만 채움(글자 획)으로 본다
 _FILL_MAX_SOLIDITY = 0.9
+_LINE_MIN_ASPECT = 6       # 글자 한 칸보다 길고 폭의 이 배 이상 긴 덩어리는 줄표·장음의 곧은 획으로 본다 (_long_lines)
 _LIGHT_BAND_FIRST_RING_MIN = 0.3  # 검은 채움을 두른 굵은 흰 외곽선은 채움 옆 첫 줄에 중간 밝기가 더 많이 섞인다
 # 검은 채움을 두른 흰 외곽선은 자리마다 폭이 달라 띠 끝이 한두 줄에 걸쳐 흐려진다 — 이 가설은 _BAND_SOLID로 띠를
 # 찾지 못하면 이어진다고 보는 비율을 이만큼 낮춰 한 번 더 본다 (흐려지는 줄을 띠 바깥의 바탕으로 세지 않게)
@@ -67,6 +68,15 @@ _VIEW_MAX_LONE_LIGHT = 0.15  # 채움만 남긴 그림을 만들 때: 흰 픽셀
 # 그림 위에 쓴 글은 띠 바깥에 흰 옷·흰 여백이 많아 외곽선이 있어도 조금만 떨어진다. 통과하면 글자색만 검은색으로 보고(근거
 # "halo") 외곽선은 모르는 것으로 둔다: 흰 종이 위 검은 글자도 통과하므로 외곽선을 두르면 곁의 선을 덮는다
 _HALO_BAND_DROP = 0.1
+
+
+def _long_lines(ink, cell_px):
+    """잉크 가운데 글자 한 칸(cell_px)보다 긴 곧은 획(줄표·장음)의 마스크."""
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink.astype(np.uint8), connectivity=8)
+    sides = stats[:, [cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT]]
+    long = sides.max(axis=1) >= np.maximum(cell_px, _LINE_MIN_ASPECT * sides.min(axis=1))
+    long[0] = False
+    return long[labels]
 
 
 def _fill_solidity(enclosed):
@@ -129,12 +139,13 @@ def _band_hugs_fill(enclosed, stroke_cls, region, width, stroke_shaped=False, co
 
 
 def _outline_test(fill_cls, stroke_cls, region, font_size, max_px, first_ring_min=_FIRST_RING_MIN, max_solidity=None,
-                  band_solid=(_BAND_SOLID,), band_drop=_BAND_DROP, coverage=_BAND_COVERAGE):
+                  band_solid=(_BAND_SOLID,), band_drop=_BAND_DROP, coverage=_BAND_COVERAGE, skip_lines=False):
     """fill_cls 채움을 stroke_cls 테두리가 둘러싼 글자인가 → (두께 px 또는 None, 둘러싸인 채움 픽셀 수, 통과했을 때의
     둘러싸인 채움 마스크).
 
     max_solidity를 주면 둘러싸인 채움이 그보다 볼록할 때(글자 획이 아니라 속 빈 곳) 외곽선으로 보지 않는다. 이 검사를
-    통과한 채움은 획 모양이므로 띠보다 두꺼워도 채움으로 본다.
+    통과한 채움은 획 모양이므로 띠보다 두꺼워도 채움으로 본다. skip_lines면 긴 줄표·장음은 이 검사에서 뺀다 — 곧은 줄은
+    볼록하지만 글자의 속 빈 곳일 수 없다.
     band_solid는 채움 둘레 한 줄을 띠가 이어진 줄로 보는 테두리 색 비율들 — 앞에서부터 보고 처음 통과한 폭을 쓴다.
     band_drop은 띠 바깥에서 테두리 색 비율이 떨어져야 하는 폭, coverage는 테두리 색 픽셀 중 채움에 붙어 있어야 하는 비율."""
     # 테두리 색을 지나지 않고 조각 가장자리에서 닿는 픽셀
@@ -151,7 +162,8 @@ def _outline_test(fill_cls, stroke_cls, region, font_size, max_px, first_ring_mi
     enclosed_px = int(enclosed.sum())
     if enclosed_px < _MIN_FILL_PX:
         return None, enclosed_px, None
-    if max_solidity is not None and _fill_solidity(enclosed) > max_solidity:
+    if max_solidity is not None and _fill_solidity(
+            enclosed & ~_long_lines(enclosed, font_size) if skip_lines else enclosed) > max_solidity:
         return None, enclosed_px, None
     fractions = _ring_fractions(enclosed, stroke_cls, max_px)
     # 채움 바로 옆 첫 줄은 안티에일리어싱으로 중간 밝기가 섞여 기준을 낮춘다
@@ -178,16 +190,41 @@ def _fill_thickness(gray, enclosed, dark):
     return round(2.0 * float(fill.sum()) / edge, 2) if edge else 0.0
 
 
-def outlined_fill_view(crop_rgb, font_size):
+def _on_dark_ground(dark, light):
+    """흰 것을 지나지 않고 조각 가장자리에서 닿는 곳(글자의 흰 외곽선 밖)이 어두운 바탕인가."""
+    _, labels = cv2.connectedComponents((~light).astype(np.uint8), connectivity=4)
+    edge = np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))
+    ground = np.isin(labels, edge[edge > 0])
+    return int(ground.sum()) >= _MIN_OUTSIDE_PX and float(dark[ground].mean()) >= _DARK_GROUND
+
+
+def rimmed_letters_view(crop_rgb, font_size):
+    """어두운 바탕에 흰 외곽선을 두르고 쓴 검은 글자 조각의 (채움만 남긴 그림, 긴 줄을 뺐는가) — 아니면 (None, False).
+
+    outlined_fill_view보다 너그럽게 본다: 흰 픽셀이 채움에 붙은 비율은 measure_text_look의 어두운 바탕 기준을 쓰고(요미가나의
+    흰 외곽선이 섞여도 된다), 긴 줄표·장음은 속 빈 곳으로 보지 않는다. 긴 줄은 글자의 크기와 획을 흐리므로 그림에서도 뺀다."""
+    gray = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2GRAY)
+    if not _on_dark_ground(gray <= _DARK, gray >= _LIGHT):
+        return None, False
+    view = outlined_fill_view(crop_rgb, font_size, coverage=_DARK_GROUND_COVERAGE, skip_lines=True)
+    if view is None:
+        return None, False
+    lines = _long_lines(view < _LIGHT, font_size)
+    view[lines] = 255
+    return view, bool(lines.any())
+
+
+def outlined_fill_view(crop_rgb, font_size, **test):
     """흰 외곽선 두른 검은 글자 조각이면 채움(글자 획)만 남긴 흰 바탕 회색 그림, 아니면 None.
 
     글자 마스크 없이 조각 전체에서 '검은 채움+흰 외곽선' 가설을 본다 — 줄무늬·그림 바탕처럼 흰 것이 글자 밖에도 많은
     조각은 통과하지 못한다. 크기·굵기 모델은 외곽선 두른 글자를 배우지 않아 외곽선까지 글자로 잰다 — 이 그림으로 바꿔 잰다.
+    test로 검사(_outline_test)의 기준을 바꿀 수 있다.
     """
     gray = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2GRAY)
     dark, light = gray <= _DARK, gray >= _LIGHT
     max_px = max(3, int(round(_MAX_OUTLINE_RATIO * max(1, int(font_size)))))
-    width, _, enclosed = _outline_test(dark, light, np.ones(gray.shape, bool), font_size, max_px, **_DARK_FILL_TEST)
+    width, _, enclosed = _outline_test(dark, light, np.ones(gray.shape, bool), font_size, max_px, **_DARK_FILL_TEST, **test)
     if width is None:
         return None
     near = cv2.dilate(enclosed.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0

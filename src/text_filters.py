@@ -224,6 +224,20 @@ def faint_mark(element, size_ratio: Optional[float]) -> bool:
     return element.faint_kana and size_ratio is not None and size_ratio < 1.0
 
 
+_SPREAD_RATIO = 4.0   # 한 글자의 상자는 긴 변이 글자 크기의 이 배를 넘지 않는다
+
+
+def spread_marks(element, max_score: float) -> bool:
+    """떨어져 있는 선 여러 개(얼굴의 두 눈과 입, 흩어진 무늬)를 가나 한 글자로 읽은 그림인가 — 부호 없는 가나 한 글자인데 상자가
+    글자 크기보다 훨씬 넓다. 상자를 헐겁게 잡은 대사도 있어 max_score보다 낮은 탐지 점수만 본다."""
+    norm = unicodedata.normalize("NFKC", element.original_text or "").strip()
+    if (len(norm) != 1 or not "ぁ" <= norm <= "ヺ" or not element.font_size
+            or element.detection_score is None or element.detection_score >= max_score):
+        return False
+    x1, y1, x2, y2 = element.text_box[:4]
+    return max(x2 - x1, y2 - y1) > _SPREAD_RATIO * element.font_size
+
+
 _DASH_ONLY = re.compile(r"[ー.・⋯!?]*ー[ー.・⋯!?]*")
 _DASH_MIN_STRETCH = 2.2   # 줄표만 쓴 글의 상자는 높이가 너비의 이 배 이상이다
 
