@@ -941,9 +941,12 @@ DARK_BACKGROUND_LUMA = 100  # 이보다 어두운 픽셀을 먹칠로 본다
 def look_for_font(look, font_path, font_size):
     """그 글꼴로 그릴 때 따를 원문 글자 모양. 속 빈(외곽선) 글꼴은 테두리가 글자 몸통을 채우므로, 외곽선을 확인한 글과 글씨체
     모델이 흰 글로 답한 글이면 글자색과 테두리색을 맞바꾸고 테두리 폭을 획 속을 메울 만큼으로 둔다 — 몸통과 외곽선의 색이 원문과 같아진다.
-    속 빈 글꼴은 원문 글자색(tint)과 색 테두리(rim_tint)를 따르지 않는다. 그 밖의 글꼴·모양은 그대로."""
+    한 가지 색으로 칠한 글(tint)은 속 빈 글꼴의 몸통을 그 색으로 채우도록 표시한다("filled"). 그 밖의 속 빈 글꼴은 색 테두리
+    (rim_tint)를 따르지 않는다. 그 밖의 글꼴·모양은 그대로."""
     if look and (look.get("tint") or look.get("rim_tint")) and hollow_font(font_path)[0]:
-        look = {key: value for key, value in look.items() if key not in ("tint", "rim_tint")}
+        if look.get("tint"):
+            return {**look, "filled": True}
+        look = {key: value for key, value in look.items() if key != "rim_tint"}
     filled = bool(look) and look.get("basis") == "model" and look.get("polarity") == "light"
     if not look or not look.get("polarity") or not (look.get("outline") or filled):
         return look

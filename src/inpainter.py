@@ -16,8 +16,8 @@ from src import config
 from src.data_models import PageData
 from src.freeform_frame import find_frame
 from src.font_attributes import (
-    distinct_tints, is_grayscale as _is_grayscale,
-    letter_polarity, measure_text_look, measure_text_tint, measure_tint_rim, measure_white_stroke, read_flat_white, read_rim,
+    distinct_tints, is_colored_lettering, is_grayscale as _is_grayscale,
+    letter_polarity, measure_text_look, measure_text_tint, measure_tint_rim, measure_white_stroke, read_flat_white, read_letter_paint, read_rim,
     rim_window_px, text_rows,
 )
 
@@ -2975,14 +2975,20 @@ def _rim_crops(original, erased, box, glyph, font_size):
 def _measure_bubble_rims(all_page_data, inpainted_pages, bubble_jobs):
     """흰 종이·먹칠이 아닌 바탕의 말풍선 글마다 검은 글자에 두른 흰 테두리의 폭을 지운 그림을 바탕 삼아 재서
     look["rim_px"]·["rim_polarity"]에 붙인다. 테두리 없이 쓴 것이 확인된 글자 극성은 look["bare"]에 붙인다. 고른 바탕에 쓴 흰 글은
-    글자색을 흰색으로 정한다 (_settle_flat_white)."""
+    글자색을 흰색으로 정한다 (_settle_flat_white). 유채색 글은 지운 그림으로 몸통색과 테두리색을 채운다."""
     for page_idx, entries, glyphs in bubble_jobs:
         original, erased = all_page_data[page_idx].image_rgb, inpainted_pages[page_idx]
         for (element, box), glyph in zip(entries, glyphs):
             look = element.look
-            if glyph is None or not look or look.get("basis") == "plain":
+            if glyph is None or not look:
                 continue
             crops = _rim_crops(original, erased, box, glyph, _source_size(element))
+            if is_colored_lettering(element.ink_scores):
+                paint = read_letter_paint(*crops, _source_size(element)) or {}
+                if paint.get("tint"):
+                    look["tint"] = {**paint["tint"], **(look.get("tint") or {})}
+            if look.get("basis") == "plain":
+                continue
             if _settle_flat_white(look, *crops, _source_size(element)) or look.get("polarity") == "light":
                 continue
             rim, bare = read_rim(*crops, _source_size(element))
@@ -3029,13 +3035,28 @@ def _settle_flat_white(look, source, ground, mask, size):
     return True
 
 
+def _settle_letter_paint(look, source, ground, mask, size):
+    """유채색 글인데 몸통색을 재지 못한 글의 글자색을 지운 그림으로 다시 정해 look에 붙이고, 색 테두리를 돌려준다. 몸통색을 이미
+    잰 글에는 글자에 닿은 희거나 검은 테두리의 색만 더한다."""
+    paint = read_letter_paint(source, ground, mask, size) or {}
+    if look.get("tint"):
+        look["tint"] = {**paint.get("tint", {}), **look["tint"]}
+        return None
+    if paint.get("tint"):
+        look["tint"] = paint["tint"]
+        if paint["bare"]:
+            look["bare"] = ("dark" if sum(paint["tint"]["rgb"]) < 3 * 128 else "light",)
+        return measure_tint_rim(source, ground, mask, size, paint["tint"]["rgb"])
+    return paint.get("rim_tint")
+
+
 def _measure_plain_rim(look, source, ground, mask, size):
     """무채색 테두리와 흰 글자의 획을 글상자와 각 줄에서 같은 기준으로 잰다."""
     rim, bare = read_rim(source, ground, mask, size, look.get("polarity"))
     if rim is not None:
         look["rim_px"], look["rim_polarity"] = rim
     if bare:
-        look["bare"] = bare
+        look["bare"] = tuple(dict.fromkeys((*look.get("bare", ()), *bare)))
     if look.get("basis") == "model" and look["polarity"] == "light" and not look.get("tint") and not look.get("rim_tint"):
         white = measure_white_stroke(source, ground, mask, size)
         if white:
@@ -3116,7 +3137,8 @@ def _letter_role(source, ground, own, look):
 
 def _measure_rims(all_page_data, inpainted_pages, rim_jobs, gray_pages=()):
     """말풍선 밖 글자마다 원문 테두리 폭을 지운 그림을 바탕 삼아 재서 look["rim_px"]·["rim_polarity"]에 붙인다. 테두리 없이
-    쓴 것이 확인된 글자 극성은 look["bare"]에 붙인다. 흑백 쪽(gray_pages)이 아니면 색 테두리도 재서 look["rim_tint"]에 붙인다.
+    쓴 것이 확인된 글자 극성은 look["bare"]에 붙인다. 흑백 쪽(gray_pages)이 아니면 색 테두리도 재서 look["rim_tint"]에 붙이고,
+    색 테두리가 없는 유채색 글은 지운 그림으로 몸통색과 희거나 검은 테두리색을 채운다 (_settle_letter_paint).
 
     지우기가 다 끝난 뒤라야 글자 뒤 바탕(지운 그림)을 안다. 흰 종이·먹칠 바탕은 테두리가 바탕과 같은 색이라 재지지 않지만
     (read_rim), 그렇게 읽힌 글(basis "plain")에는 옅은 톤에 쓴 글도 있어 지운 바탕으로 다시 잰다. look은 실행 중 값이라 대사집에
@@ -3143,6 +3165,9 @@ def _measure_rims(all_page_data, inpainted_pages, rim_jobs, gray_pages=()):
                 if look and look.get("rows"):
                     _measure_row_looks(original, erased, element, box, _without_others(glyph, entries, index))
                 rim_tint = measure_tint_rim(source, ground, mask, _source_size(element), ((look or {}).get("tint") or {}).get("rgb"))
+                if rim_tint is None and known and is_colored_lettering(element.ink_scores):
+                    own = _rim_crops(original, erased, box, _without_others(glyph, entries, index), _source_size(element))[2]
+                    rim_tint = _settle_letter_paint(look, source, ground, own, _source_size(element))
                 if rim_tint is not None:
                     if look is None:
                         look = element.look = {}

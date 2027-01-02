@@ -283,6 +283,11 @@ def letter_polarity(ink_scores):
     return ("dark", "light", None)[int(np.argmax(ink_scores))] if ink_scores else None
 
 
+def is_colored_lettering(ink_scores):
+    """글씨 모양 모델이 유채색 글이라 답했는가."""
+    return bool(ink_scores) and letter_polarity(ink_scores) is None
+
+
 def measure_text_look(crop_rgb, glyph_mask, font_size, freeform=False, polarity=None):
     """원문 글자 모양 {polarity, outline, outline_px, basis} — 모르면 None. 외곽선을 확인한 글은 채움의 획 두께
     fill_px도 함께 준다 (식자가 테두리와 획의 비율을 본다).
@@ -678,6 +683,34 @@ def _plate_share(same, body, size):
     return plate / total
 
 
+def _peak_hue(hue, chroma, seed):
+    """씨앗 화소의 으뜸 색조에 드는 화소."""
+    bins = np.histogram(hue[seed], bins=36, range=(0, 360), weights=chroma[seed])[0]
+    peak = (int(np.argmax(bins + np.roll(bins, 1) + np.roll(bins, -1))) + 0.5) * 10.0
+    return np.abs((hue - peak + 180.0) % 360.0 - 180.0) <= _TINT_HUE_WINDOW
+
+
+def _lab_rgb(color):
+    """Lab 색의 RGB 값."""
+    lab = np.clip([[[color[0] * 2.55, color[1] + 128.0, color[2] + 128.0]]], 0, 255).astype(np.uint8)
+    return tuple(int(v) for v in cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)[0, 0])
+
+
+def _painted(planes, distance, body, center, mask8, size, ground):
+    """몸통 화소(body)와 그 가운뎃값(center)으로 정한 칠할 색, 그 밝기, 글자 둘레의 밝기 — ground는 둘레를 잴 수 없을 때의 밝기."""
+    L, a, b = planes
+    paint = tuple(center)
+    if int(body.sum()) >= 10:
+        pure = body & (distance >= float(np.percentile(distance[body], _TINT_PURE_PERCENTILE)))
+        pure_a, pure_b = float(np.median(a[pure])), float(np.median(b[pure]))
+        if float(np.hypot(pure_a, pure_b)) >= float(np.hypot(center[1], center[2])):
+            paint = (float(np.median(L[pure])), pure_a, pure_b)
+    reach = int(max(2, round(_TINT_RING_RATIO * size)))
+    ring = (cv2.dilate(mask8, _ellipse(2 * reach + 3)) > 0) & ~(cv2.dilate(mask8, _ellipse(3)) > 0)
+    around = float(np.median(L[ring])) if int(ring.sum()) >= 20 else ground
+    return {"rgb": _lab_rgb(paint), "lightness": round(paint[0], 1), "ground": round(around, 1)}
+
+
 def measure_text_tint(crop_rgb, glyph_mask, font_size):
     """원문 글자가 한 가지 색으로 칠해져 있으면 {"rgb": 칠할 색, "lightness": 그 색의 밝기 L, "ground": 글자 둘레의 밝기 L},
     무채색 글·여러 색 글·색 판 위의 글이면 None."""
@@ -715,9 +748,7 @@ def measure_text_tint(crop_rgb, glyph_mask, font_size):
     if int(seed.sum()) < 10:
         return None
     hue = np.degrees(np.arctan2(b, a)) % 360.0
-    bins = np.histogram(hue[seed], bins=36, range=(0, 360), weights=chroma[seed])[0]
-    peak = (int(np.argmax(bins + np.roll(bins, 1) + np.roll(bins, -1))) + 0.5) * 10.0
-    near = seed & (np.abs((hue - peak + 180.0) % 360.0 - 180.0) <= _TINT_HUE_WINDOW)
+    near = seed & _peak_hue(hue, chroma, seed)
     body_l, body_a, body_b = float(np.median(L[near])), float(np.median(a[near])), float(np.median(b[near]))
     body_c = float(np.hypot(body_a, body_b))
     if body_c < _TINT_MIN_CHROMA or float(np.hypot(body_a - ground[1], body_b - ground[2])) < _TINT_MIN_APART:
@@ -734,18 +765,7 @@ def measure_text_tint(crop_rgb, glyph_mask, font_size):
         return None
     if _plate_share(same, inside, size) >= _TINT_MAX_PLATE:
         return None
-    paint = (body_l, body_a, body_b)
-    if int(body.sum()) >= 10:
-        pure = body & (distance >= float(np.percentile(distance[body], _TINT_PURE_PERCENTILE)))
-        pure_a, pure_b = float(np.median(a[pure])), float(np.median(b[pure]))
-        if float(np.hypot(pure_a, pure_b)) >= body_c:
-            paint = (float(np.median(L[pure])), pure_a, pure_b)
-    reach = int(max(2, round(_TINT_RING_RATIO * size)))
-    ring = (cv2.dilate(mask8, _ellipse(2 * reach + 3)) > 0) & ~(cv2.dilate(mask8, _ellipse(3)) > 0)
-    around = float(np.median(L[ring])) if int(ring.sum()) >= 20 else ground[0]
-    lab = np.clip([[[paint[0] * 2.55, paint[1] + 128.0, paint[2] + 128.0]]], 0, 255).astype(np.uint8)
-    rgb = tuple(int(v) for v in cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)[0, 0])
-    return {"rgb": rgb, "lightness": round(paint[0], 1), "ground": round(around, 1)}
+    return _painted((L, a, b), distance, body, (body_l, body_a, body_b), mask8, size, ground[0])
 
 
 # ── 원문 색 테두리 ────────────────────────────────────────────────────────────
@@ -827,10 +847,142 @@ def measure_tint_rim(orig_rgb, erased_rgb, glyph_mask, font_size, tint_rgb=None)
         if (np.hypot(rim[1], rim[2]) < _TINT_RIM_MIN_CHROMA or score <= best_score
                 or abs(rim[0] - float(np.median(L[fill]))) < _TINT_RIM_CONTRAST):
             continue
-        lab = np.clip([[[rim[0] * 2.55, rim[1] + 128.0, rim[2] + 128.0]]], 0, 255).astype(np.uint8)
-        best = {"rgb": tuple(int(v) for v in cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)[0, 0]), "px": float(width + 1), "fill": name}
+        best = {"rgb": _lab_rgb(rim), "px": float(width + 1), "fill": name}
         best_score = score
     return best
+
+
+# ── 지운 그림으로 다시 정하는 글자색 ────────────────────────────────────────────
+# 글자 마스크에는 글자를 두른 테두리와 색 판이 함께 들어, 한 색의 몫만 보면 흰 테두리를 두른 색 글자를 여러 색 글로 읽는다.
+# 지운 그림을 바탕 삼으면 지워진 화소만 남으므로, 그 색들 가운데 어느 것이 글자인지를 자리로 가린다:
+#   · 다른 색 잉크를 속에 가둔 덩어리는 글자를 두른 테두리나 판이다 — 글자에서 뺀다
+#   · 글자색은 글자 크기만 한 칸의 절반이 넘는 곳에 나타난다 (낱말 하나만 색이 다른 글, 여러 색 글 제외)
+#   · 글자는 테두리·판보다 마스크 안쪽에 있다 — 그런 색이 여럿이면 가장 안쪽의 색이 글자다
+#   · 글자에 닿은 둘레색을 글자 밝기까지 어둡게 한 색과의 (a, b) 거리가 _TINT_MIN_APART 이상이다 — 누런 종이·세피아·스캔
+#     잡색 위의 검은 잉크는 종이색이 비쳐 색을 띠지만 그 선을 벗어나지 않는다
+# 글씨 모양 모델이 유채색 글이라 답한 글에만 쓴다 — 무채색으로 읽은 글의 둘레 그림에서 색을 줍지 않는다
+_PAINT_HUES = 3                 # 으뜸 색조를 이만큼까지 차례로 본다
+_PAINT_CELL_INK = 0.06          # 칸 넓이의 이 몫만큼은 잉크가 있어야 글자가 든 칸이다
+_PAINT_CELL_SHARE = 0.15        # 칸의 잉크 가운데 이 몫 이상이면 그 색이 나타난 칸이다
+_PAINT_MIN_CELLS = 0.5
+_PAINT_HELD_SHARE = 0.15        # 속에 가둔 다른 색 잉크가 덩어리 넓이의 이 몫 이상이면 두른 것이다
+_PAINT_MIN_PART = 12            # 이보다 작은 덩어리(px)는 두른 것인지 보지 않는다
+
+
+def _holding_parts(same, ink, planes):
+    """(same 가운데 다른 색 잉크를 속에 가둔 덩어리 — 글자를 두른 테두리·판, 그 속의 잉크). 속의 색이 덩어리 바깥에도
+    이어지면 글자의 빈 속으로 비친 테두리이므로 가둔 것으로 세지 않는다."""
+    height, width = same.shape
+    holding, inside = np.zeros_like(same), np.zeros_like(same)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(same.astype(np.uint8), connectivity=8)
+    for index, (x, y, w, h, area) in enumerate(stats[1:], 1):
+        if area < _PAINT_MIN_PART:
+            continue
+        view = np.s_[max(0, y - 3):min(height, y + h + 3), max(0, x - 3):min(width, x + w + 3)]
+        part = cv2.copyMakeBorder((labels[view] == index).astype(np.uint8), 3, 3, 3, 3, cv2.BORDER_CONSTANT, value=0)
+        contours, _ = cv2.findContours(part, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        solid = cv2.drawContours(np.zeros_like(part), contours, -1, 1, -1)
+        rim = (cv2.dilate(solid, _ellipse(5)) > cv2.dilate(solid, _ellipse(3)))[3:-3, 3:-3]
+        held = (solid > part)[3:-3, 3:-3] & ink[view]
+        if held.sum() < _PAINT_HELD_SHARE * area:
+            continue
+        inner = [float(np.median(plane[view][held])) for plane in planes]
+        gap = np.sqrt(sum((plane[view] - value) ** 2 for plane, value in zip(planes, inner)))
+        if rim.any() and np.mean((ink[view] & (gap <= _TINT_RIM_CONTRAST))[rim]) >= _RIM_COVER:
+            continue
+        holding[view] |= labels[view] == index
+        inside[view] |= held
+    return holding, inside
+
+
+def read_letter_paint(orig_rgb, erased_rgb, glyph_mask, font_size):
+    """유채색 글의 글자색을 지운 그림을 바탕 삼아 다시 정한다 (세 조각은 같은 자리·크기).
+
+    한 가지 색으로 칠한 글이면 {"tint": measure_text_tint와 같은 값, 글자에 닿은 테두리가 희거나 검으면 그 색 "rim"도,
+    "bare": 테두리 없이 썼는가}, 한 가지 색 판이나 테두리가 두른 흰 글이면 {"rim_tint": measure_tint_rim과 같은 값},
+    여러 색이 섞였거나 검은 글이면 None."""
+    mask = glyph_mask.astype(bool)
+    L, a, b = planes = _lab_planes(orig_rgb)
+    back = _lab_planes(cv2.blur(erased_rgb, (5, 5)))
+    chroma = np.hypot(a, b)
+    distance = np.sqrt(sum((plane - under) ** 2 for plane, under in zip(planes, back)))
+    ink = mask & (distance >= _TINT_MIN_DISTANCE)
+    if ink.sum() < _MIN_FILL_PX:
+        return None
+    size = float(font_size or 20)
+    side = max(6, int(round(size)))
+    ys, xs = np.nonzero(ink)
+    column, row = (xs - xs.min()) // side, (ys - ys.min()) // side
+    cell = row * (column.max() + 1) + column
+    filled = np.bincount(cell)
+    lettered = filled >= _PAINT_CELL_INK * side * side
+    if not lettered.any():
+        return None
+
+    def spread(part):
+        """그 색이 나타난 칸의 몫."""
+        return float(np.mean(np.bincount(cell, part[ys, xs], len(filled))[lettered] >= _PAINT_CELL_SHARE * filled[lettered]))
+
+    colors = {"light": ink & (chroma < _TINT_RIM_FILL_CHROMA) & (L >= _TINT_RIM_FILL_LIGHTNESS[1]),
+              "dark": ink & (chroma < _TINT_RIM_FILL_CHROMA) & (L <= _TINT_RIM_FILL_LIGHTNESS[0])}
+    hue = np.degrees(np.arctan2(b, a)) % 360.0
+    left = ink & (chroma >= _TINT_SEED_CHROMA)
+    for index in range(_PAINT_HUES):
+        if left.sum() < _MIN_FILL_PX:
+            break
+        near = left & _peak_hue(hue, chroma, left)
+        same = ink & _near_color(L, a, b, chroma, [float(np.median(plane[near])) for plane in planes], _TINT_SAME_LIGHTNESS)
+        colors[index] = same
+        left &= ~near & ~same
+    depth = cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, 3)
+    found = []
+    for name, part in colors.items():
+        holding, inside = _holding_parts(part, ink, planes)
+        body = part & ~holding
+        rest = ink & ~part & ~inside
+        if body.any() and spread(body) > _PAINT_MIN_CELLS:
+            deeper = float(depth[body].mean() / max(0.01, depth[rest].mean())) if rest.any() else np.inf
+            if deeper > 1.0:
+                found.append((deeper, name, body))
+    if not found:
+        return None
+    _, name, body = max(found, key=lambda item: item[0])
+    if name == "dark":
+        return None
+    # 글자에 닿은 띠는 획만 한 덩어리에서 잰다 — 바탕 무늬의 점이 섞이면 띠가 아니라 무늬의 둘레를 보게 된다
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(body.astype(np.uint8), connectivity=8)
+    strokes = stats[:, cv2.CC_STAT_AREA] >= max(_PAINT_MIN_PART, (_MIN_FILL_COMPONENT_RATIO * size) ** 2)
+    beyond = cv2.distanceTransform((~(body & strokes[labels])).astype(np.uint8), cv2.DIST_L2, 5)
+    beside = (beyond > 1) & (beyond <= 3) & ~body
+    if not beside.any():
+        return None
+    if name == "light":
+        around = beside & (chroma >= _TINT_RIM_MIN_CHROMA)
+        if not around.any():
+            return None
+        color = [float(np.median(plane[around])) for plane in planes]
+        ring = _near_color(L, a, b, chroma, color, _TINT_RIM_SAME_LIGHTNESS)
+        if (ring[beside].mean() < _RIM_COVER or spread(ring) < _TINT_RIM_SHARE
+                or float(np.median(L[body])) - color[0] < _WHITE_LIFT):
+            return None  # 한 가지 색이 글자마다 두르지 않았거나 그 색으로 둘러도 흰 글자가 드러나지 않는다
+        return {"rim_tint": {"rgb": _lab_rgb(color), "px": 2.0, "fill": "light"}}
+    center = [float(np.median(plane[body])) for plane in planes]
+    under = [float(np.median(plane[beside])) for plane in planes]
+    shade = min(1.0, center[0] / max(1.0, under[0]))
+    if (np.hypot(center[1], center[2]) < _TINT_MIN_CHROMA
+            or np.hypot(center[1] - shade * under[1], center[2] - shade * under[2]) < _TINT_MIN_APART):
+        return None
+    # 획 가장자리는 바탕이나 글자에 닿은 색과 섞여 있으므로 둘 모두에서 먼 화소의 색을 중심으로 몸통을 다시 고른다
+    apart = np.minimum(distance, np.sqrt(sum((plane - value) ** 2 for plane, value in zip(planes, under))))
+    pure = body & (apart >= float(np.percentile(apart[body], _TINT_PURE_PERCENTILE)))
+    again = ink & ~(colors[name] & ~body) & _near_color(
+        L, a, b, chroma, [float(np.median(plane[pure])) for plane in planes], _TINT_SAME_LIGHTNESS)
+    center = [float(np.median(plane[again])) for plane in planes]
+    tint = _painted(planes, apart, again, center, mask.astype(np.uint8), size, under[0])
+    for level, part, lightness in ((255, colors["light"], 100.0), (0, colors["dark"], 0.0)):
+        if part[beside].mean() >= _RIM_COVER and abs(tint["lightness"] - lightness) >= _TINT_RIM_CONTRAST:
+            tint["rim"] = (level,) * 3
+    return {"tint": tint, "bare": bool(np.mean(distance[beside] >= _TINT_MIN_DISTANCE) < _RIM_BARE_COVER)}
 
 
 RULE_LENGTHS = _RULE_LENGTHS

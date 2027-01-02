@@ -243,7 +243,8 @@ _LOOK_MAX_OUTLINE_RATIO = 0.12  # 글자 크기 대비 최대 두께 — 두꺼�
 
 # 원문 글자색 따르기 — 한 가지 색으로 칠한 글(look["tint"], font_attributes.measure_text_tint)은 몸통을 그 색으로 그린다.
 # 테두리는 몸통이 글자 둘레보다 어두우면 흰색, 밝으면 검은색 — 글자를 둘레에서 떼어 주는 쪽이다. 원문에서 외곽선을 확인한
-# 글은 흑백 실측이 정한 테두리색이 몸통색과 밝기 차 _TINT_RIM_CONTRAST 이상일 때 그 색을 그대로 둔다
+# 글은 흑백 실측이 정한 테두리색이 몸통색과 밝기 차 _TINT_RIM_CONTRAST 이상일 때 그 색을 그대로 두고, 지운 그림으로 글자에 닿은
+# 희거나 검은 테두리를 확인한 글은(look["tint"]["rim"]) 그 색으로 두른다
 _TINT_RIM_CONTRAST = 25.0
 
 
@@ -266,7 +267,8 @@ def apply_text_look(style, look, freeform, font_size=None, stroke_px=None):
     if (shaded is not None and look.get("outline")
             and abs(tint["lightness"] - color_lightness(shaded.stroke_color)) >= _TINT_RIM_CONTRAST):
         rim = tuple(int(v) for v in shaded.stroke_color[:3])
-    return replace(shaded or style, color=tuple(int(v) for v in tint["rgb"]), stroke_color=rim)
+    return replace(shaded or style, color=tuple(int(v) for v in tint["rgb"]), stroke_color=tint.get("rim") or rim,
+                   hollow_body=bool(look.get("filled")))
 
 
 def _shade_look(style, look, freeform, font_size, stroke_px):

@@ -441,7 +441,8 @@ def _busy_background_rim(img_pil, element, style):
     dark = float((region < DARK_BACKGROUND_LUMA).mean())
     if not (_BUSY_DARK[0] <= dark < _BUSY_DARK[1]):
         return style
-    return replace(style, stroke_width=width, stroke_color=(255, 255, 255))
+    rim = ((element.look or {}).get("tint") or {}).get("rim")  # 원문에서 글자에 닿은 테두리를 확인한 색 글은 그 색으로
+    return replace(style, stroke_width=width, stroke_color=rim or (255, 255, 255))
 
 
 _ROW_KEEP_RATIO = 0.65  # 기운 가로 글을 원문 줄 수로 되돌릴 때 원문 크기의 이 배까지만 줄인다
