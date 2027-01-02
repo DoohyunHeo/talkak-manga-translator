@@ -654,7 +654,8 @@ def text_cells(text):
 
 
 def _text_window(strip, text):
-    """글자 수에 견줘 지나치게 넓은 줄에서 잉크가 가장 많이 모인 구간 (왼쪽, 오른쪽) — 넓지 않은 줄은 None."""
+    """글자 수에 견줘 지나치게 넓은 줄에서 잉크가 가장 많이 모인 구간 (왼쪽, 오른쪽) — 넓지 않은 줄과, 옆 글의 글자를 빼면 잉크가
+    남지 않는 줄은 None."""
     width = (strip.bottom - strip.top) * text_cells(text)
     span = round(_ROW_WINDOW * width)
     if strip.right - strip.left <= max(_ROW_LOOSE * width, span):
@@ -662,6 +663,8 @@ def _text_window(strip, text):
     total = np.concatenate(([0], np.cumsum(strip.inked)))
     first = int(np.argmax(total[span:] - total[:-span]))
     columns = np.flatnonzero(strip.inked[first:first + span])
+    if not len(columns):
+        return None
     return first + int(columns[0]), first + int(columns[-1]) + 1
 
 
@@ -813,11 +816,19 @@ def measure_rows(page, read):
                 element.read_rows[i] = row
 
 
+def fill_protected(page, mask, origin=(0, 0)):
+    """원고 그대로 두는 영역(PageData.protected_polygons)을 mask에 1로 칠한다 — origin은 mask 왼쪽 위의 쪽 좌표. 점이 없는 도형은
+    건너뛴다."""
+    for polygon in page.protected_polygons:
+        points = np.asarray(polygon, np.int32)
+        if points.size:
+            cv2.fillConvexPoly(mask, points - origin, 1)
+
+
 def _protection_mask(page, shape):
     if page.protected_polygons:
         mask = np.zeros(shape[:2], np.uint8)
-        for polygon in page.protected_polygons:
-            cv2.fillConvexPoly(mask, np.asarray(polygon, np.int32), 1)
+        fill_protected(page, mask)
         return mask.astype(bool)
 
 

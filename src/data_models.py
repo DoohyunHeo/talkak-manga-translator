@@ -2,6 +2,8 @@ from copy import copy
 from dataclasses import dataclass, field, fields, replace
 from enum import StrEnum
 from itertools import count
+import math
+from numbers import Real
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -24,6 +26,15 @@ LOOK_CHOICES = ("font_choice", "size_choice", "style_choice", "slant_choice", "a
 HORIZONTAL, VERTICAL = "horizontal", "vertical"  # direction_choice의 값
 NO_RIM = "none"  # rim_choice의 값 — 테두리를 두르지 않는다
 AUTO_WEIGHT = "auto"  # weight_choice의 값 — 글씨체만 대사로 정하고(style_choice는 standard) 굵기는 원문 굵기를 따른다
+
+
+def _is_row(row) -> bool:
+    """원문 한 줄의 기록(TextElement.read_rows)이 갖춰졌는가 — 빠지거나 모양이 다른 값이 있으면 쓰지 않는다."""
+    def numbers(*values):
+        return all(isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value) for value in values)
+
+    return (isinstance(row, dict) and isinstance(row.get("text"), str) and isinstance(row.get("box"), (list, tuple))
+            and len(row["box"]) == 4 and numbers(*row["box"], row.get("height"), row.get("slope")) and row["height"] > 0)
 
 
 def letters_of(text: str) -> str:
@@ -152,10 +163,11 @@ class TextElement:
 
     @property
     def source_rows(self) -> List[Dict]:
-        """원문의 줄들 — 재지 않았거나 잰 뒤에 원문이 바뀌었으면 빈 목록."""
-        rows = self.read_rows or []
-        same = letters_of("".join(row["text"] for row in rows)) == letters_of(self.original_text)
-        return rows if len(rows) > 1 and same else []
+        """원문의 줄들 — 재지 않았거나, 갖춰지지 않은 기록이 섞였거나, 잰 뒤에 원문이 바뀌었으면 빈 목록."""
+        rows = self.read_rows
+        if not isinstance(rows, (list, tuple)) or len(rows) < 2 or not all(map(_is_row, rows)):
+            return []
+        return rows if letters_of("".join(row["text"] for row in rows)) == letters_of(self.original_text) else []
 
     @property
     def keeps_breaks(self) -> bool:

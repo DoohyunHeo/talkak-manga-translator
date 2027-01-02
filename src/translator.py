@@ -1284,7 +1284,8 @@ def apply_review(structured: dict, keyed_items: KeyedItems, dictionary=None, may
     붙이는 단계 이름.
     """
     changes = []
-    for item in (structured or {}).get("fixes", []) or []:
+    fixes = structured.get("fixes") if isinstance(structured, dict) else None
+    for item in fixes if isinstance(fixes, list) else ():
         if not isinstance(item, dict) or not isinstance(item.get("id"), str):
             continue
         key = item["id"].strip()
@@ -1740,15 +1741,18 @@ class TranslationPool:
             subset = subset.subset(key for key, element in subset.items() if not _has_manual_answer(element))
             later = {key: (element.translated_text, element.translation_status) for key, element in subset.items()
                      if (element.translated_text, element.translation_status) != sent[key]}
-            for key in later:
-                subset[key].translated_text, subset[key].translation_status = sent[key]
-            applied = apply_review(structured, subset, self.dictionary)
-            fixed = {change[0] for change in applied}
-            for key, (text, status) in later.items():
-                if key in fixed:
-                    logger.info("의심 대사 확인에서 고친 번역을 짧은 대안 대신 씁니다")
-                else:
-                    subset[key].translated_text, subset[key].translation_status = text, status
+            applied = []
+            try:
+                for key in later:
+                    subset[key].translated_text, subset[key].translation_status = sent[key]
+                applied = apply_review(structured, subset, self.dictionary)
+            finally:  # 답을 채우지 못해도 견주려고 잠시 넣은 옛 번역을 남기지 않는다
+                fixed = {change[0] for change in applied}
+                for key, (text, status) in later.items():
+                    if key in fixed:
+                        logger.info("의심 대사 확인에서 고친 번역을 짧은 대안 대신 씁니다")
+                    else:
+                        subset[key].translated_text, subset[key].translation_status = text, status
             changes += applied
         return changes
 

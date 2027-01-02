@@ -9,6 +9,7 @@ import numpy as np
 from PIL import Image
 
 from src import bubble_shape, config, phrase_rules, typeset_qa
+from src.apart_texts import fill_protected
 from src.alpha_contact import (
     dark_background_ink_counts as _dark_background_ink_counts,
     dark_background_ink_counts_at as _dark_background_ink_counts_at,
@@ -710,8 +711,7 @@ def balance_final_ink(ground, image, report, drawn, whole_words=None):
                 r, b = min(width, int(np.ceil(r))), min(height, int(np.ceil(b)))
                 if r > x and b > y:
                     protected[y:b, x:r] = 1
-            for polygon in page.protected_polygons:
-                cv2.fillConvexPoly(protected, np.asarray(polygon, np.int32), 1)
+            fill_protected(page, protected)
         others = tuple(layer for k, (_, _, layer) in enumerate(result) if k != at)
         interior = None
         if gray is None:

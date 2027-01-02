@@ -7,6 +7,8 @@ import json
 import os
 import re
 import unicodedata
+import zlib
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from typing import Dict, List, NamedTuple, Optional, Set, Tuple
 
@@ -43,11 +45,29 @@ class Source(NamedTuple):
     left_out: Tuple[Tuple[str, int], ...] = ()
 
 
+class _Image(NamedTuple):
+    """그림 하나 — 폴더에 든 것은 경로(path)를, 압축 파일에 든 것은 거기 적힌 CRC-32(crc)를 가진다."""
+    size: int
+    path: str = ""
+    crc: Optional[int] = None
+
+    @property
+    def content(self) -> Tuple[int, int]:
+        """내용이 같은 그림끼리 같은 값 — 폴더의 그림은 이때 읽는다."""
+        if self.crc is not None:
+            return self.size, self.crc
+        crc = 0
+        with open(self.path, "rb") as file:
+            while chunk := file.read(1 << 20):
+                crc = zlib.crc32(chunk, crc)
+        return self.size, crc
+
+
 @dataclass
 class _Dir:
     name: str
     path: str
-    images: List[Tuple[str, int]] = field(default_factory=list)  # 바로 든 그림들의 (대소문자를 가리지 않은 파일 이름, 크기)
+    images: List[_Image] = field(default_factory=list)  # 바로 든 그림들
     children: List["_Dir"] = field(default_factory=list)  # 그림이 나오는 하위 폴더와 압축 파일만
     problem: str = ""
     packed: bool = False  # 압축 파일인지
@@ -72,15 +92,26 @@ class _Dir:
         """이 폴더와 그 하위 폴더의 그림 수 — 압축 파일은 풀어 둔 폴더와 같은 것일 때가 많아 세지 않는다."""
         return self.pages + sum(child.pages_in_folders for child in self.children if not child.packed)
 
-    def images_below(self) -> List[Tuple[str, int]]:
+    def images_below(self) -> List[_Image]:
         """이 폴더와 그 하위 폴더의 그림들 — pages_in_folders처럼 안에 든 압축 파일은 뺀다."""
         return sum((child.images_below() for child in self.children if not child.packed), list(self.images))
 
     def has_same_images(self, other: "_Dir") -> bool:
-        """같은 책을 풀어 두거나 묶은 것인지 — 그림 수가 같고 파일 이름이 모두 같거나 크기가 모두 같다. 압축을 풀면서 이름이 깨지기도
-        하고, 푼 뒤에 쪽을 손보기도 한다."""
+        """같은 책을 풀어 두거나 묶은 것인지 — 든 그림의 내용이 모두 같다. 이름은 보지 않는다 — 압축을 풀면서 깨지기도 하고, 쪽 번호만
+        적은 이름은 다른 책끼리도 같다. 그림은 크기가 모두 같을 때만 읽으며, 읽지 못하면 다른 책으로 본다."""
         mine, others = self.images_below(), other.images_below()
-        return any(sorted(image[at] for image in mine) == sorted(image[at] for image in others) for at in (0, 1))
+        if sorted(image.size for image in mine) != sorted(image.size for image in others):
+            return False
+        try:
+            left = Counter(image.content for image in others)
+            for image in mine:
+                content = image.content
+                if not left[content]:
+                    return False
+                left[content] -= 1
+        except OSError:
+            return False
+        return True
 
     def source(self, folder: str, title: str) -> Source:
         """이 폴더나 압축 파일을 책 한 권으로."""
@@ -212,7 +243,7 @@ def _look(folder: _Dir, depth: int, budget: List[int]) -> _Dir:
                     if not entry.is_symlink() and not entry.is_junction():
                         below.append(_Dir(entry.name, entry.path))
                 elif is_page_image(entry.name):
-                    folder.images.append((os.path.normcase(entry.name), entry.stat(follow_symlinks=False).st_size))
+                    folder.images.append(_Image(entry.stat(follow_symlinks=False).st_size, entry.path))
                 elif is_packed(entry.name):
                     archives.append(entry.path)
                 elif entry.name.lower().endswith(_DOCUMENTS):
@@ -281,7 +312,7 @@ def _look_in_archive(path: str, budget: List[int]) -> _Dir:
             if placed.setdefault(os.path.normcase(below.path), below) is below:
                 place.children.append(below)
             place = placed[os.path.normcase(below.path)]
-        place.images = [(name, page.size) for name, page in folder.pages.items()]
+        place.images = [_Image(page.size, crc=page.checksum) for page in folder.pages.values()]
     while not top.pages and len(top.children) == 1:
         top = replace(top.children[0], name=top.name)
     return replace(top, packed=True)

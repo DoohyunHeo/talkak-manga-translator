@@ -880,20 +880,26 @@ def _body_mask(alpha):
     return mask
 
 
-def _layered_ink(snapshot, style, passes, scale):
-    """확대된 획에서 바깥 테, 안쪽 테, 채움 순으로 합성한다."""
-    alpha = np.asarray(snapshot.getchannel("A"))
-    body = _body_mask(alpha) if style.hollow_body else alpha
-    image = Image.new("RGBA", snapshot.size)
+def _layered_ink(sheets, style, passes, scale):
+    """확대된 획에서 바깥 테, 안쪽 테, 채움 순으로 합성한다. sheets는 {(글자색, 테두리색): 그 색의 줄들만 그린 판} — 모든 줄의 테를
+    먼저 두르고 채움을 나중에 얹어, 색이 다른 줄의 테가 옆 줄의 글자를 덮지 않는다."""
+    bodies = {}
+    for ink, sheet in sheets.items():
+        alpha = np.asarray(sheet.getchannel("A"))
+        bodies[ink] = _body_mask(alpha) if style.hollow_body else alpha
+    image = Image.new("RGBA", next(iter(sheets.values())).size)
     if style.stroke_width and (passes is None or "stroke" in passes or "outer" in passes):
-        distance = cv2.distanceTransform((body < 128).astype(np.uint8), cv2.DIST_L2, 5)
+        distances = {ink: cv2.distanceTransform((body < 128).astype(np.uint8), cv2.DIST_L2, 5) for ink, body in bodies.items()}
         radius = style.stroke_width * scale / 2
         if style.outer_color is not None and (passes is None or "outer" in passes):
-            image.paste((*style.outer_color, 255), mask=Image.fromarray(distance <= radius))
+            for distance in distances.values():
+                image.paste((*style.outer_color, 255), mask=Image.fromarray(distance <= radius))
         if passes is None or "stroke" in passes:
-            image.paste((*style.stroke_color, 255), mask=Image.fromarray(distance <= radius * style.inner_share))
+            for (_, rim), distance in distances.items():
+                image.paste((*rim, 255), mask=Image.fromarray(distance <= radius * style.inner_share))
     if passes is None or "fill" in passes:
-        image.paste((*style.color, 255), mask=Image.fromarray(body))
+        for (fill, _), body in bodies.items():
+            image.paste((*fill, 255), mask=Image.fromarray(body))
     return image
 
 
@@ -980,9 +986,14 @@ def _draw_text_layer(
     right, up = lead_offset
     layer_width += right
     layer_height += up
-    surface = skia.Surface(layer_width * oversample, layer_height * oversample)
-    canvas = surface.getCanvas()
-    canvas.clear(skia.ColorTRANSPARENT)
+    surfaces = {}
+
+    def surface_of(ink):
+        """그 (글자색, 테두리색)의 줄을 그릴 판 — 획을 겹쳐 합성하는 글만 색마다 나눈다 (_layered_ink)."""
+        if ink not in surfaces:
+            surfaces[ink] = skia.Surface(layer_width * oversample, layer_height * oversample)
+            surfaces[ink].getCanvas().clear(skia.ColorTRANSPARENT)
+        return surfaces[ink]
 
     start_x = padding * oversample
     start_y = padding * oversample
@@ -991,6 +1002,7 @@ def _draw_text_layer(
     colors = _item_line_colors(text, style.item_colors) if style.item_colors else ()
     paint_passes = passes or (("stroke", "fill") if oversampled_style.stroke_width > 0 else ("fill",))
     layered = style.hollow_body or style.outer_color is not None
+    base = tuple(style.color), tuple(style.stroke_color)
     if layered:
         paint_passes = ("fill",)
     markers = ()
@@ -1018,18 +1030,21 @@ def _draw_text_layer(
             if colors and colors[line_index][0] is not None:
                 fill, rim = colors[line_index]
                 paint_style = replace(paint_style, color=fill, stroke_color=rim)
+            ink = (tuple(paint_style.color), tuple(paint_style.stroke_color)) if layered else base
             _paint_line_runs(
-                canvas, runs, x_offset, baseline_y,
+                surface_of(ink).getCanvas(), runs, x_offset, baseline_y,
                 layout["font_size"], layout["style_key"], paint_style, kind,
                 markers[line_index] if markers else None, font_path,
             )
 
-    # 글자 층의 기본 채널 차례는 기기마다 다르다 — 빨강·파랑이 바뀌지 않게 차례를 정해서 받는다
+    if not surfaces:  # 그릴 글자가 없는 글
+        surface_of(base)
     if oversample > 1 and not layered:
-        return _shrunk(surface, layer_width, layer_height), layer_width, layer_height, padding
-    snapshot = Image.fromarray(surface.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType), mode="RGBA")
-    if layered:
-        snapshot = _layered_ink(snapshot, style, passes, oversample)
+        return _shrunk(surfaces[base], layer_width, layer_height), layer_width, layer_height, padding
+    # 글자 층의 기본 채널 차례는 기기마다 다르다 — 빨강·파랑이 바뀌지 않게 차례를 정해서 받는다
+    sheets = {ink: Image.fromarray(surface.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType), mode="RGBA")
+              for ink, surface in surfaces.items()}
+    snapshot = _layered_ink(sheets, style, passes, oversample) if layered else sheets[base]
     if oversample > 1:
         snapshot = snapshot.resize((layer_width, layer_height), resample=Image.Resampling.LANCZOS)
 

@@ -164,12 +164,14 @@ def forget_pages(output_dir: str, names) -> None:
 
 
 def shorten_hard_bubbles(book_pages: List[PageData], typeset_pages: List[PageData], output_dir: str, input_dir: str,
-                         json_path: str, session_factory: Callable, dictionary=None) -> Optional[dict]:
+                         json_path: str, session_factory: Callable, dictionary=None,
+                         before_save: Optional[Callable] = None) -> Optional[dict]:
     """처리 이력에 없는 어려운 말풍선의 짧은 대안을 받아 나아진 것만 번역에 넣는다. 새 후보가 없으면 None.
 
     typeset_pages는 글씨체까지 정한 식자용 쪽(대사는 book_pages와 같은 객체). 바꾼 번역은 json_path(대사집)에 저장한다 —
     저장하지 못하면 바꾼 번역을 되돌리고 그 오류를 올린다 (대사집에 없는 번역으로 식자하지 않는다).
-    dictionary(원문 → 표기)는 요청에 붙이고, 사전 표기를 뺀 대안은 쓰지 않는다.
+    dictionary(원문 → 표기)는 요청에 붙이고, 사전 표기를 뺀 대안은 쓰지 않는다. before_save는 대사집에 저장하기 바로 전에 번역이
+    바뀐 쪽 이름들로 부른다.
     """
     record_path = os.path.join(output_dir, FIT_FILE)
     record = _read_record(record_path)
@@ -243,6 +245,8 @@ def shorten_hard_bubbles(book_pages: List[PageData], typeset_pages: List[PageDat
     adopted = [c for c in candidates if c.get("best")]
     if adopted:
         try:
+            if before_save is not None:
+                before_save({typeset_pages[c["page"] - 1].source_page for c in adopted})
             save_translations(book_pages, [c["element"] for c in adopted], json_path)
         except Exception:
             for c in adopted:

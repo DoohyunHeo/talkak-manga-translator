@@ -574,6 +574,8 @@ def _off_limits(element, panels, bubbles, original, ground, gray, kept=()):
         erased = cv2.absdiff(original[home], ground[home]).max(axis=2) > _ERASED_CHANGE
     for bubble in bubbles:
         window, shape, lined = _bubble_shapes(bubble, gray)
+        if not shape.size:  # 쪽 밖의 말풍선
+            continue
         inside = np.zeros_like(area)
         inside[window] = shape
         if inside[home][_source_strokes(erased, home, bubble)].mean() < _SPILL_SHARE:

@@ -206,20 +206,20 @@ class MangaTranslationPipeline:
         translating = mode in (RunMode.RESUME, RunMode.FRESH)
         if not all_page_data:
             if translating:
-                self._finish_check_and_redo(book_pages or [], ckpt)
+                self._finish_check(book_pages or [], ckpt)
             logger.info("처리할 데이터가 없어 파이프라인을 종료합니다.")
             return
 
         if self._stop_requested():
             if translating:
-                self._finish_check_and_redo(book_pages, ckpt)
+                self._finish_check(book_pages, ckpt)
             self._emit_stopped()
             return
 
         all_page_data, untranslated_pages = self._drop_untranslated(all_page_data)
         if untranslated_pages and not all_page_data:
             if translating:
-                self._finish_check_and_redo(book_pages, ckpt)
+                self._finish_check(book_pages, ckpt)
             logger.warning("번역된 페이지가 없어 식자 단계를 건너뜁니다.")
             return
 
@@ -238,19 +238,13 @@ class MangaTranslationPipeline:
             # 의심 대사 확인은 Pass 1 끝에서 뒤로 보내 두었다 — 짧은 번역(켰을 때)과 함께 돌고, 답을 기다리는 동안 확인할
             # 대사가 없는 쪽을 먼저 지우고 쓴 뒤 여기서 답을 채운다
             if config.ENABLE_FIT_TRANSLATION and not incomplete:
-                prints = {page.source_page: page.translation_print for page in book_pages}
                 self._fit_translations(book_pages, all_page_data, ckpt)
-                self._drop_changed_early(book_pages, ckpt)  # 짧은 번역으로 바뀐 쪽 — 이번 실행에서 먼저 쓴 쪽
-                # 지난 실행에서 쓴 쪽도 짧은 번역으로 대사가 바뀌었으면 다시 쓴다
-                self._redo_written({page.source_page for page in book_pages
-                                    if page.translation_print != prints[page.source_page]}, ckpt)
                 early_names = set(self._early)
             if not incomplete:
                 early_names |= self._typeset_while_checking(book_pages, all_page_data, image_paths, ckpt,
                                                             done_before=len(early_names))
             all_page_data, changed_pages = self._finish_check(book_pages, ckpt, all_page_data, styles)
-            # 확인·인명 표기 맞추기로 대사가 바뀐 쪽은 다시 쓴다 — 이번에 먼저 쓴 쪽이든 지난 실행에서 쓴 쪽이든
-            early_names -= self._redo_written(changed_pages, ckpt)
+            early_names -= changed_pages
         elif mode in PAGE_MODES and config.ENABLE_FIT_TRANSLATION and not incomplete:
             self._fit_translations(book_pages, all_page_data, ckpt, again=only_pages)
         pages_to_process = ckpt.get_pass2_remaining_pages(all_page_data)
@@ -523,10 +517,17 @@ class MangaTranslationPipeline:
             logger.info("일부 페이지 미완료로 종료 (다음 실행에서 이어서 처리).")
 
     def _fit_translations(self, book_pages, typeset_pages, ckpt, again=()):
-        """미처리된 어려운 말풍선의 짧은 번역을 요청한다 (ENABLE_FIT_TRANSLATION). 실패하면 받은 번역을 유지한다. again은 번역을
-        새로 받아 전의 처리 이력을 버릴 쪽들."""
+        """미처리된 어려운 말풍선의 짧은 번역을 요청한다 (ENABLE_FIT_TRANSLATION). 실패하면 받은 번역을 유지한다. 대사가 바뀐 쪽은
+        이번에 먼저 쓴 쪽이든 지난 실행에서 쓴 쪽이든 대사집에 저장하기 전에 다시 쓸 쪽으로 돌린다. again은 번역을 새로 받아 전의
+        처리 이력을 버릴 쪽들."""
         if self._stop_requested():
             return
+
+        def redo(names):
+            self._redo_written(names, ckpt)
+            for name in names:
+                self._early.pop(name, None)
+
         self.callback(ProgressEvent(PipelinePhase.TRANSLATION, 0, 0, "좁은 말풍선에 맞춰 짧은 번역을 받는 중...",
                                     extras={"fit_started": True}))
         try:
@@ -534,7 +535,7 @@ class MangaTranslationPipeline:
             with self.clock.measure("짧은 번역"):
                 record = fit_translation.shorten_hard_bubbles(
                     book_pages, typeset_pages, self.output_dir, config.INPUT_DIR, ckpt.json_path,
-                    model_loader.load_translator_session, self.pass1_stage.dictionary(),
+                    model_loader.load_translator_session, self.pass1_stage.dictionary(), before_save=redo,
                 )
         except Exception as exc:  # noqa: BLE001 — 다듬기일 뿐, 실패해도 받은 번역으로 식자한다
             logger.warning("말풍선 번역 줄이기를 완료하지 못했습니다.")
@@ -568,21 +569,18 @@ class MangaTranslationPipeline:
 
     @staticmethod
     def _redo_written(changed_pages, ckpt) -> set:
-        """대사가 바뀐 쪽 가운데 이미 쓴 쪽을 식자 완료에서 지워 다시 쓰게 한다 — 지운 쪽 이름."""
+        """대사가 바뀐 쪽 가운데 이미 쓴 쪽을 식자 완료에서 지워 다시 쓰게 한다 — 지운 쪽 이름. 바뀐 대사를 대사집에 저장하기 전에
+        불러, 저장한 뒤 바로 꺼져도 다음 실행이 새 대사로 다시 쓴다."""
         redo = {name for name in changed_pages if ckpt.is_pass2_done([name])}
         if redo:  # 빈 집합을 넘기면 모든 쪽이 지워진다 (reset_pass2)
             logger.info("다시 식자할 %d쪽을 체크포인트에서 미완료로 표시합니다.", len(redo))
             ckpt.reset_pass2(redo)
         return redo
 
-    def _finish_check_and_redo(self, book_pages, ckpt):
-        """식자 없이 끝내는 길에서 의심 대사 확인의 답을 채운다 — 확인이 대사를 고친 쪽 가운데 이미 쓴 쪽은 다음 실행이 다시
-        쓰게 식자 완료에서 지운다 (그러지 않으면 대사집은 고친 번역, 그림은 옛 번역으로 남는다)."""
-        _, changed_pages = self._finish_check(book_pages, ckpt)
-        self._redo_written(changed_pages, ckpt)
-
     def _finish_check(self, book_pages, ckpt, typeset_pages=None, styles=None):
-        """뒤에서 돈 의심 대사 확인의 답을 채우고 바뀐 번역만 대사집에 쓴다 — (식자용 쪽, 대사가 바뀐 쪽 이름).
+        """뒤에서 돈 의심 대사 확인의 답을 채우고 바뀐 번역만 대사집에 쓴다 — (식자용 쪽, 대사가 바뀐 쪽 이름). 확인이나 인명 표기
+        맞추기로 대사가 바뀐 쪽 가운데 이미 쓴 쪽은 저장하기 전에 식자 완료에서 지워 다시 쓰게 한다 — 그러지 않으면 대사집은 고친
+        번역, 그림은 옛 번역으로 남는다.
 
         식자용 쪽(typeset_pages)을 주면, 확인이 번역할지를 바꾼(빼거나 되살린) 쪽만 다시 만들어 글씨체 판정 전 값(styles)에서
         다시 판정한 목록을 돌려준다. 대사가 바뀐 쪽에는 번역할지가 바뀐 쪽도 든다."""
@@ -590,6 +588,7 @@ class MangaTranslationPipeline:
         changed_ids = {id(element) for element in changed}
         changed_pages = set(flipped) | {page.source_page for page in book_pages
                                         if any(id(element) in changed_ids for element in page.text_elements())}
+        self._redo_written(changed_pages, ckpt)
         if changed:
             try:
                 serialization.save_translations(book_pages, changed, ckpt.json_path)

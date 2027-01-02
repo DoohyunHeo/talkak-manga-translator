@@ -371,7 +371,8 @@ def guess_rendering(pairs: Iterable[Tuple[str, str]], source: str, target: str) 
 
 def rename(pages, source: str, old: str, new: str) -> Tuple[list, bool]:
     """source가 나오는 글의 번역문과, 되돌릴 때 쓰는 자동 번역문에서 낱말로 쓰인 old 표기를 new로 바꾼다 — 원문에 source가 나온
-    수보다 old가 많으면 그 글은 그대로 둔다. (보이는 번역문이 바뀐 대사들, 자동 번역문까지 쳐서 저장할 것이 있는지)를 돌려준다."""
+    수보다 old가 많으면 그 글은 그대로 둔다. 글자만 지우기로 숨겨 둔 번역문은 자동 번역문 그대로일 때만 함께 바꾸고, 사람이 고친
+    것은 둔다. (보이는 번역문이 바뀐 대사들, 자동 번역문까지 쳐서 저장할 것이 있는지)를 돌려준다."""
     source = normalize_source(source)
     shown, changed = [], False
     if not source or not old or old == new:
@@ -385,6 +386,8 @@ def rename(pages, source: str, old: str, new: str) -> Tuple[list, bool]:
             if element.auto_text:
                 fixed = replace_rendering(element.auto_text, old, new, most)
                 changed |= fixed != element.auto_text
+                if element.erased_text and element.erased_text.strip() == element.auto_text.strip():
+                    element.erased_text = fixed
                 element.auto_text = fixed
             if element.translation_status == TranslationStatus.TRANSLATED and element.translated_text:
                 fixed = replace_rendering(element.translated_text, old, new, most)
@@ -665,11 +668,21 @@ def _same_name(run: str, source: str) -> bool:
     return run == source or (run.endswith(source) and not _KATAKANA_CHAR.match(source[0]))
 
 
-def unify_honorifics(pages, *, manual_evidence=None) -> List[Tuple[str, str, str]]:
+def _drops_term(dictionary: Optional[Dict[str, str]], original: str, before: str, after: str) -> bool:
+    """번역문을 before에서 after로 바꾸면 원문에 나오는 사전 항목의 표기가 줄어드는가 — ちゃん까지 적은 항목은 짱을 붙였는지도 표기다."""
+    for source, target in dictionary_terms(dictionary, [original]):
+        written = re.compile(re.escape(target) + ("(?! ?[짱쨩])" if _CHAN in source else ""))
+        if len(written.findall(after)) < len(written.findall(before)):
+            return True
+    return False
+
+
+def unify_honorifics(pages, *, manual_evidence=None, dictionary=None) -> List[Tuple[str, str, str]]:
     """같은 인물의 ちゃん 호칭을 책 전체에서 한 꼴로 맞춘다 — 쪽마다 '이름'과 '이름 짱'이 섞이지 않게.
 
     ちゃん 하나에 '이름 짱' 하나로 옮긴 대사에서 원문 이름과 한국어 이름을 짝짓고, 그 이름이 나오는
     대사들 가운데 더 많이 쓴 꼴(같으면 앞 쪽에서 쓴 꼴)로 나머지를 고친다. 한 대사에 아는 이름이 둘 이상이면 건드리지 않는다.
+    원문에 나오는 사전(dictionary) 표기를 깨는 고침은 하지 않는다 — 사람이 정한 표기가 많이 쓴 꼴보다 앞선다.
     고친 대사마다 (원문 이름+ちゃん, 옛 표기, 새 표기)를 돌려준다.
     """
     # 사람이 고친 대사는 쓰지 않는다. 현재 수동 편집과 일치할 때만 가상으로 맞춘 글을 판정 근거로 쓴다.
@@ -738,6 +751,8 @@ def unify_honorifics(pages, *, manual_evidence=None) -> List[Tuple[str, str, str
                 spaced = text
                 for suffix in (" 짱", " 쨩"):
                     spaced = replace_rendering(spaced, name + suffix, name + suffix.strip())
+                if _drops_term(dictionary, element.original_text, text, spaced):
+                    spaced = text
                 if spaced != text and element.user_edited:
                     project(element, spaced)
                 elif spaced != text:
@@ -761,6 +776,8 @@ def unify_honorifics(pages, *, manual_evidence=None) -> List[Tuple[str, str, str
                 fixed = text
                 for suffix in (" 짱", "짱", " 쨩", "쨩"):
                     fixed = replace_rendering(fixed, name + suffix, name)
+            if _drops_term(dictionary, element.original_text, text, fixed):
+                continue
             if fixed != text and element.user_edited:
                 project(element, fixed)
             elif fixed != text:

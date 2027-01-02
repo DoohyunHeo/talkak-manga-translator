@@ -393,12 +393,13 @@ class Pass1Stage:
         self.callback(ProgressEvent(PipelinePhase.TRANSLATION, 0, 0, message, extras={"polished": self._pool.polished}))
 
     def _unify_names(self, pages, *, manual_evidence=None, ckpt=None):
-        """같은 인물의 ちゃん 호칭 꼴(이름만 / 이름 짱)을 책에서 더 많이 쓴 꼴로 맞춘다.
+        """같은 인물의 ちゃん 호칭 꼴(이름만 / 이름 짱)을 책에서 더 많이 쓴 꼴로 맞춘다. 이번 번역에 쓴 사전의 표기는 깨지 않는다.
 
         ckpt를 주면 대사가 바뀐 쪽 가운데 이미 쓴 쪽(지난 실행에서 완성한 쪽도)을 식자 완료에서 지운다 — 대사집에 저장하기 전에
         지워, 저장한 뒤 바로 멈추거나 꺼져도 다음 실행이 새 대사로 다시 쓴다."""
         before = {page.source_page: page.translation_print for page in pages}
-        changes = unify_honorifics(pages, manual_evidence=manual_evidence)
+        changes = unify_honorifics(pages, manual_evidence=manual_evidence,
+                                   dictionary=self._pool.dictionary if self._pool is not None else None)
         if not changes:
             return
         if ckpt is not None:

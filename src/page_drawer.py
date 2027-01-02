@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from src import config, typeset_qa
-from src.apart_texts import restore_kept_strokes, restore_original
+from src.apart_texts import fill_protected, restore_kept_strokes, restore_original
 from src.final_ink import refine, restore_shouts
 from src.source_rim import mark_source_rims
 from src.reading_order import panel_frame
@@ -156,8 +156,7 @@ def _plate_positions(gray, rect, others, page, frame, minimum):
     for left, top, right, bottom in (*page.label_boxes, *page.panel_boxes, *page.untouched_boxes,
                                      *(box for _, box in page.erase_guard_holds)):
         cv2.rectangle(blocked, (int(left)-x, int(top)-y), (int(right)-x, int(bottom)-y), 1, -1)
-    for poly in page.protected_polygons:
-        cv2.fillConvexPoly(blocked, np.asarray(poly, np.int32) - (x, y), 1)
+    fill_protected(page, blocked, (x, y))
     for other in others:
         if other.layer is None:
             continue
@@ -889,8 +888,7 @@ def _recover_roles(ground, image, report, drawn, *, ground_gray=None):
             protected = np.zeros_like(gray)
             for x, y, r, b in (*page.label_boxes, *page.panel_boxes, *page.untouched_boxes):
                 cv2.rectangle(protected, (int(x), int(y)), (int(r), int(b)), 1, -1)
-            for polygon in page.protected_polygons:
-                cv2.fillConvexPoly(protected, np.asarray(polygon, np.int32), 1)
+            fill_protected(page, protected)
         others = tuple(t for i, (_, _, t) in enumerate(drawn) if i != at)
         reach = round(plan.font_size * .27) if role == "strong_face" else 0
         x, y, r, b = old.ink_bbox
