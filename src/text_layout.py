@@ -469,7 +469,8 @@ def is_chat_line(element):
 
 
 def _single_line_fit(element, target_width, font_path, style, within_box=True):
-    """한 줄로 들어가는 가장 큰 크기 (원문 크기·최대 글자 크기 이하), 너무 작아지면 None.
+    """한 줄로 들어가는 가장 큰 크기 (원문 크기·최대 글자 크기 이하), 너무 작아지면 None. 위아래에 원고 줄을 남긴 한 줄은 줄을 바꾸면
+    남긴 줄을 덮으므로 읽을 수 있는 크기까지 줄인다.
 
     폭은 원래 상자 폭에서 끝 여백(글자 크기의 _CHAT_END_MARGIN배)을 뺀 만큼까지만 — 띠 끝에 붙지 않게. within_box가
     거짓이면 목표 폭을 그대로 쓴다 (한 줄에서 갈라 낸 조각 — 목표 폭이 다음 조각 앞까지다).
@@ -485,7 +486,8 @@ def _single_line_fit(element, target_width, font_path, style, within_box=True):
         size = int(size * room(size) / max(width, 1.0))
         while size > 1 and measure_text(element.translated_text, font_path, size, style)[0] > room(size):
             size -= 1
-    return size if size >= max(config.MIN_READABLE_TEXT_SIZE, _CHAT_MIN_SIZE_RATIO * element.font_size) else None
+    least = 0 if element.bounded_piece and element.style_source_box else _CHAT_MIN_SIZE_RATIO * element.font_size
+    return size if size >= max(config.MIN_READABLE_TEXT_SIZE, least) else None
 
 
 # 글은 가로가 기본이다. 한 단 세로는 가로로 쓰느라 글씨가 작아 보이거나 놓을 자리가 마땅치 않을 때만 쓴다 — 가로가 원문 크기와 세로
@@ -809,7 +811,10 @@ def resolve_freeform_geometry(element, page_gray=None, fit: Optional[FreeformFit
     # - 테두리로 둘러싸인 판 위의 글은 양옆 테두리 사이 가운데에 두고 테두리 앞까지만 넓힌다 (_plate_gaps)
     # - 한 줄에서 갈라 낸 조각은 제 상자 왼쪽 끝에서 시작하고, 다음 조각 앞까지만 쓴다 (_piece_reach)
     if element.bounded_piece and not element.line_box:
-        # 위아래로 갈린 독립 줄은 띠나 옆 칸의 벽 대신 자기 줄의 중심에 맞춘다.
+        # 위아래로 갈린 독립 줄은 띠나 옆 칸의 벽 대신 자기 줄의 중심에 맞추고, 갈리기 전 글의 폭까지 양옆으로 고르게 쓴다.
+        if element.style_source_box:
+            middle = (element.text_box[0] + element.text_box[2]) / 2
+            box_width = max(box_width, 2 * min(middle - element.style_source_box[0], element.style_source_box[2] - middle))
         return FreeformGeometry(box_width, box_height, Attachment.NONE)
     reach = _piece_reach(element, neighbors)
     if reach is not None:

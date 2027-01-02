@@ -1743,7 +1743,8 @@ def apply_book_styles(book_pages, target_pages, output_dir, input_dir, callback=
             element.weight_score = (_free_weight(r, bold_rule, _char_count(element))
                                     if judged and id(element) in loose else None)
             element.stem_tier, element.plain_style = stems.get(key), None
-            element.angle = r.get("tilt", element.angle)
+            # 여러 줄에서 떼어 낸 한 줄은 글자가 적어 기울기를 못 찾기 쉽다 — 그때는 줄 전체에서 잰 기울기를 지킨다
+            element.angle = r.get("tilt") or (element.angle if "tilt" not in r or element.style_source_box else 0)
             if r.get("sv") and r.get("size") and element.font_size and r["size"] != element.font_size:
                 if element.font_char_ratio:
                     element.font_char_ratio *= r["size"] / element.font_size

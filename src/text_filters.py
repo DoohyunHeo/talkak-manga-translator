@@ -112,6 +112,22 @@ def spoken_words(bubbles) -> frozenset:
     return frozenset(words)
 
 
+JAPANESE = re.compile("[\u3041-\u3096\u30a1-\u30fa\u3005\u3400-\u9fff\uf900-\ufaff]")
+
+
+def _without_long_marks(norm: str) -> str:
+    """가나와 한자가 없는 숫자·로마자 표기에서는 긴소리표로 읽은 붙임표를 붙임표로 바꾼다."""
+    if JAPANESE.search(norm) or not any(ch.isalnum() and ch != "ー" for ch in norm):
+        return norm
+    return norm.replace("ー", "-")
+
+
+def foreign_text(text: str) -> bool:
+    """가나와 한자 없이 숫자나 로마자로만 쓴 글인가 — 글자 없이 부호만 있는 글은 아니다."""
+    norm = unicodedata.normalize("NFKC", text or "")
+    return not JAPANESE.search(norm) and exclusion_reason(norm, False) in ("숫자", "영문", "부속물")
+
+
 def exclusion_reason(text: str, in_bubble: bool, size_ratio: Optional[float] = None,
                      keep_sfx: bool = False, spoken=frozenset()) -> Optional[str]:
     """번역하지 않을 글자면 그 이유("기호"/"부속물"/"숫자"/"영문"/"효과음"), 아니면 None.
@@ -119,7 +135,7 @@ def exclusion_reason(text: str, in_bubble: bool, size_ratio: Optional[float] = N
     size_ratio = 이 글자 크기 ÷ 쪽 말풍선 대사 크기(dialogue_size). 모르거나 작으면 글자 짜임이 효과음일 때만 효과음으로 본다.
     keep_sfx면 효과음도 번역하므로 "효과음"은 돌려주지 않는다. spoken(spoken_words)에 든 낱말은 크게 써도 효과음으로 보지 않는다.
     """
-    norm = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or ""))
+    norm = _without_long_marks(re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or "")))
     # 가나·한자·영숫자가 하나도 없는 대사(…, !?, ・・・, ♡)는 번역도 식자도 하지 않고 원본 그대로 둔다
     if norm and not any(ch.isalnum() for ch in norm):
         return "기호"

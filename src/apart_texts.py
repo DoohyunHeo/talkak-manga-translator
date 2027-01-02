@@ -7,6 +7,7 @@
 """
 import re
 import unicodedata
+from difflib import SequenceMatcher
 from typing import NamedTuple
 
 import cv2
@@ -14,7 +15,7 @@ import numpy as np
 
 from src.data_models import letters_of
 from src.glyph_metrics import glyph_ink as _glyph_ink
-from src.text_filters import numeric_label
+from src.text_filters import JAPANESE, foreign_text, numeric_label
 
 MARKS_ONLY = re.compile(r"[\d\s\.\-\+\*/=@#%&:;,!?\(\)\[\]{}<>\"\'`~^|\\/_]+")
 
@@ -323,7 +324,7 @@ def _compact(text):
 
 
 def _latin_side(text):
-    if not re.search("[一-鿿]", text):
+    if not re.search("[一-鿿ァ-ヺ]", text):
         return
     for i in (0, 1):
         patterns = [_LATIN, _JAPANESE + "{2,}"]
@@ -669,9 +670,106 @@ def _read_strips(images, read):
     return [str(text or "").strip() for text in read(list(map(Image.fromarray, images)))[0]] if images else []
 
 
+# 원문의 일본어 가운데 줄마다 읽은 글에서도 같은 차례로 나온 글자가 이 비율은 되어야 줄의 경계를 믿는다
+_ROW_AGREEMENT = 0.6
+# 한 문장이 줄을 넘어 이어지는 자리 — 앞줄이 조사나 쉼표로 끝나거나 뒷줄이 조사나 부호로 시작한다
+_SENTENCE_OPEN = re.compile(r"[がをはにでとのもへ、,]$")
+_SENTENCE_REST = re.compile(r"[がをはにでとのもへ、。,]")
+
+
+def _source_parts(source, texts):
+    """원문을 줄마다 읽은 글(texts)에 맞춰 나눈 글들 — 원문에 없는 줄은 빈 글."""
+    plain, texts = list(map(_compact, source)), list(map(_compact, texts))
+    blocks = SequenceMatcher(None, "".join(texts), "".join(plain), autojunk=False).get_matching_blocks()
+    ends = np.cumsum([0, *map(len, plain)])  # 원문의 글자마다 모양을 맞춘 글에서 시작하는 자리
+    cuts, end = [0], 0
+    for text in texts[:-1]:
+        end += len(text)
+        cut = next(at + max(0, end - start) for start, at, size in blocks if end <= start + size)
+        cuts.append(int(np.searchsorted(ends, cut)))
+    return [source[start:stop].strip() for start, stop in zip(cuts, [*cuts[1:], len(source)])]
+
+
+def _rows_agree(source, texts):
+    """원문의 일본어가 줄마다 읽은 글에도 같은 차례로 들어 있는가."""
+    own, read = ("".join(JAPANESE.findall(text)) for text in (source, "".join(texts)))
+    same = sum(block.size for block in SequenceMatcher(None, own, read, autojunk=False).get_matching_blocks())
+    return same >= _ROW_AGREEMENT * len(own)
+
+
+def _row_kinds(strips, texts, parts):
+    """줄마다 일본어 줄(True)·외국어 줄(False)·덧말(None) — 원문에 없고 아래 줄보다 눈에 띄게 작은 외국어 줄은 일본어 줄에 딸린 것으로 본다."""
+    spoken = {id(strip) for strip, _ in _spoken_rows(strips, texts)}
+    tall = [strip.bottom - strip.top for strip in strips]
+    return [None if id(strip) not in spoken else not foreign_text(text) or (
+                not part and i + 1 < len(strips) and tall[i] < _RUBY_ROW_RATIO * tall[i + 1])
+            for i, (strip, text, part) in enumerate(zip(strips, texts, parts))]
+
+
+def _slanted(strip, left, top, right, bottom):
+    """바로 세운 자리를 줄의 기울기로 되돌린 네 꼭짓점 (쪽 좌표)."""
+    return [[round(x), round(y + strip.slope * (x - strip.middle))]
+            for x, y in ((left, top), (right, top), (right, bottom), (left, bottom))]
+
+
+def _japanese_rows(page, element, strips, texts):
+    """숫자나 로마자로만 쓴 줄이 섞인 글에서 일본어 줄만 남긴 글들 [(글, [(줄, 읽은 글), ...]), ...]. 뺀 줄은 원고 그대로 두는 영역
+    (PageData.protected_polygons)에 넣는다. 뺄 줄이 없거나, 줄 판독이 원문과 어긋나거나, 한 문장이 그 줄을 거쳐 이어지면 None."""
+    rows = [(strip, text) for strip, text in zip(strips, texts) if letters_of(text)]
+    if not JAPANESE.search(element.original_text) or not any(foreign_text(text) for _, text in rows):
+        return None
+    strips, texts = zip(*rows)
+    parts = _source_parts(element.original_text, texts)
+    kinds = _row_kinds(strips, texts, parts)
+    if False not in kinds or not _rows_agree(element.original_text, texts):
+        return None
+    if any(kind is False and JAPANESE.search(part) for kind, part in zip(kinds, parts)):
+        return None
+    if True not in kinds:  # 로마자로 쓴 글에 읽는 법만 일본어로 달았다
+        foreign = "".join(part for kind, part in zip(kinds, parts) if kind is False)
+        return [(element.copy_with(original_text=foreign), [])] if foreign else None
+    order = [i for i, kind in enumerate(kinds) if kind is not None]
+    for i, j in zip(order, order[1:]):
+        if kinds[i] != kinds[j] and (_SENTENCE_REST.match(parts[j]) if kinds[j] else _SENTENCE_OPEN.search(parts[i])):
+            return None
+    x, y, r, b = (int(round(v)) for v in element.text_box[:4])
+    lean = abs(strips[0].slope) * (r - x) / 2  # 기울어진 줄이 글 상자의 위아래 모서리까지 덮게 한다
+    pieces, edge = [], y - lean
+    while order:
+        count = next((n for n, i in enumerate(order) if kinds[i] != kinds[order[0]]), len(order))
+        run, order = order[:count], order[count:]
+        last = strips[run[-1]]
+        gap = strips[order[0]].top - last.bottom if order else 0
+        # 글 상자는 이웃 줄과의 가운데에서 나누고, 원고 그대로 두는 영역은 외국어 줄의 글자에만 바짝 두른다
+        pad = min(max(2, round(_ROW_PAD_RATIO * (last.bottom - last.top))), max(1, gap // 2))
+        stop = last.bottom + pad if order else b + lean
+        if not kinds[run[0]]:
+            for strip in (strips[i] for i in run):
+                page.protected_polygons.append(_slanted(strip, max(x, strip.start + strip.left - pad), strip.top - pad,
+                                                        min(r, strip.start + strip.right + pad), strip.bottom + pad))
+            edge = stop
+            continue
+        own = [strips[i] for i in run]
+        side = max(2, round(_ROW_PAD_RATIO * max(strip.bottom - strip.top for strip in own)))
+        corners = np.array(_slanted(last, max(x, min(s.start + s.left for s in own) - side), edge,
+                                    min(r, max(s.start + s.right for s in own) + side), stop))
+        (left, top), (right, bottom) = corners.min(axis=0).tolist(), corners.max(axis=0).tolist()
+        edge = stop
+        single = len(run) == 1
+        size = min(element.font_size, own[0].image.shape[0]) if single else element.font_size
+        piece = element.copy_with(
+            original_text="".join(parts[i] for i in run), text_box=[left, max(y, top), right, min(b, bottom)],
+            font_size=size, freeform_raw_size=size, style_source_box=list(element.text_box),
+            angle=-round(np.degrees(np.arctan(last.slope))), bounded_piece=single,
+            line_mid=(own[0].top + own[0].bottom) / 2 + last.slope * ((left + right) / 2 - last.middle) if single else None,
+            line_ink=float(own[0].bottom - own[0].top) if single else None)
+        pieces.append((piece, [(strips[i], texts[i]) for i in run]))
+    return pieces
+
+
 def measure_rows(page, read):
-    """여러 줄로 쓴 말풍선 밖 가로 글을 줄마다 다시 읽어, 이은 글자가 원문과 같은 글에만 그 줄들을 적는다 (TextElement.read_rows).
-    줄마다 따로인 글인지는 번역이 정하고, 줄의 자리는 식자가 쓴다."""
+    """여러 줄로 쓴 말풍선 밖 가로 글을 줄마다 다시 읽어, 숫자나 로마자로만 쓴 줄은 글에서 빼고(_japanese_rows), 이은 글자가 원문과 같은
+    글에만 그 줄들을 적는다 (TextElement.read_rows). 줄마다 따로인 글인지는 번역이 정하고, 줄의 자리는 식자가 쓴다."""
     if read is None or page.image_rgb is None:
         return
     found = []
@@ -684,12 +782,21 @@ def measure_rows(page, read):
         if strips:
             found.append((element, strips))
     texts = iter(_read_strips([strip.image for _, strips in found for strip in strips], read))
-    rows = []
+    parted, measured, rows = {}, [], []
     for element, strips in found:
-        spoken = _spoken_rows(strips, [next(texts, "") for _ in strips])
+        own = [next(texts, "") for _ in strips]
+        pieces = _japanese_rows(page, element, strips, own)
+        if pieces is None:
+            measured.append((element, _spoken_rows(strips, own)))
+        else:
+            parted[id(element)] = [piece for piece, _ in pieces]
+            measured.extend(pieces)
+    if parted:
+        page.freeform_texts = [piece for text in page.freeform_texts for piece in parted.get(id(text), [text])]
+    for element, spoken in measured:
         element.read_rows = [strip.record(text) for strip, text in spoken]
         element.read_rows = element.source_rows or None
-        if element.read_rows:
+        if element.read_rows or element.bounded_piece:
             rows.extend((element, i, *row) for i, row in enumerate(spoken))
     # 옆의 그림 선까지 잡힌 줄은 글자가 모인 구간만 잘라 읽어도 같은 글자일 때 그 구간으로 좁힌다.
     windows = [(*row, window) for row in rows if (window := _text_window(*row[2:]))]
@@ -698,7 +805,12 @@ def measure_rows(page, read):
                           for (_, _, strip, _, (left, right)), pad in zip(windows, pads)], read)
     for (element, i, strip, text, (left, right)), reading in zip(windows, again):
         if letters_of(reading) == letters_of(text):
-            element.read_rows[i] = strip._replace(left=left, right=right).record(text)
+            row = strip._replace(left=left, right=right).record(text)
+            if element.bounded_piece:  # 글에서 떼어 낸 한 줄은 글 상자를 좁힌다
+                (x1, y1, x2, y2), (x, y, r, b), pad = row["box"], element.text_box, max(2, round(_ROW_PAD_RATIO * row["height"]))
+                element.text_box = [max(x, x1 - pad), max(y, y1 - pad), min(r, x2 + pad), min(b, y2 + pad)]
+            else:
+                element.read_rows[i] = row
 
 
 def _protection_mask(page, shape):

@@ -805,9 +805,11 @@ def prepare_items(pages: List[PageData], page_numbers: Optional[Sequence[int]] =
                 element.translation_status = TranslationStatus.EXCLUDED  # 읽힌 글자가 없음
                 continue
             ratio = element.font_size / reference if reference and element.font_size else None
+            # 숫자나 로마자로 쓴 줄을 떼고 남은 글은 간판이나 이름표의 이름이라, 가나로만 남아도 효과음으로 보지 않는다
+            parted = element.style_source_box is not None
             reason = exclusion_reason(element.original_text, in_bubble=id(element) not in freeform, size_ratio=ratio,
-                                      keep_sfx=config.TRANSLATE_SFX, spoken=spoken)
-            reason = reason or ("효과음" if id(element) in scattered else "그림" if faint_mark(element, ratio)
+                                      keep_sfx=config.TRANSLATE_SFX or parted, spoken=spoken)
+            reason = reason or ("효과음" if id(element) in scattered and not parted else "그림" if faint_mark(element, ratio)
                                 else "기호" if lone_dash(element) else None)
             if reason:
                 element.translation_status = TranslationStatus.EXCLUDED  # 효과음·부속물은 원본 그대로 둔다
