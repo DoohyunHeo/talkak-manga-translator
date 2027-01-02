@@ -450,6 +450,7 @@ _SHAPE_MARGIN = 2 * _LINE_MAX  # 말풍선 모양과 두른 선을 담으려고 
 _ERASED_CHANGE = 40      # 원고와 지운 그림의 채널 차이가 이보다 크면 지워진 획
 _SPILL_FLOOR = 0.6       # 넘친 글을 줄이는 한도 ÷ 원문 글자 크기
 _SPILL_FLOOR_GROUND = 0.85  # 칸이나 말풍선은 넘지 않고 어두운 바탕 옆의 흰 곳에만 걸친 글의 한도
+_SPILL_FLOOR_LINE = 0.85  # 말풍선 선에만 길게 걸친 글의 한도 ÷ 지금 크기
 _SPILL_EASY = 0.7        # 진한 그림을 덜 덮으려고 더 줄여 보는 한도 ÷ 지금 크기
 _SPILL_REACH = 1.0       # 넘친 글을 옮기는 한도 ÷ 지금 글자 크기
 _SPILL_GAP = 0.06        # 다시 놓을 때 넘으면 안 되는 곳과 둘 틈 ÷ 원문 글자 크기
@@ -549,16 +550,17 @@ def _own_sheet(element, original, ground, gray):
 
 
 def _off_limits(element, panels, bubbles, original, ground, gray, kept=()):
-    """글이 넘어가면 안 되는 곳 (제 칸의 밖과 원고 글이 닿지 않던 말풍선 안, 거기에 원문으로 남겨 둔 것을 더한 것). 남겨 둔 것은
-    번역하지 않은 글 상자(kept)와, 어두운 바탕에 쓴 글이면 원고 글이 닿지 않던 흰 덩어리(효과음의 말풍선)다. 원고 글이 걸쳐
-    있던 흰 덩어리는 글을 얹은 그림이라 막지 않는다. 원고 글이 있던 상자는 뺀다 — 기운 글의 상자는 모서리가 옆 말풍선 안까지
-    들어가므로, 말풍선은 상자가 아니라 획이 닿았는지로 가르고 닿지 않은 말풍선은 상자 안에서도 막는다."""
+    """(글이 넘어가면 안 되는 곳 — 제 칸의 밖과 원고 글이 닿지 않던 말풍선 안, 거기에 원문으로 남겨 둔 것을 더한 것, 그 말풍선
+    안쪽의 가장자리 한 화소). 남겨 둔 것은 번역하지 않은 글 상자(kept)와, 어두운 바탕에 쓴 글이면 원고 글이 닿지 않던 흰
+    덩어리(효과음의 말풍선)다. 원고 글이 걸쳐 있던 흰 덩어리는 글을 얹은 그림이라 막지 않는다. 원고 글이 있던 상자는 뺀다 — 기운
+    글의 상자는 모서리가 옆 말풍선 안까지 들어가므로, 말풍선은 상자가 아니라 획이 닿았는지로 가르고 닿지 않은 말풍선은 상자
+    안에서도 막는다."""
     height, width = gray.shape
     x, y, r, b = element.text_box[:4]
     left, top, right, bottom = max(0, int(x)), max(0, int(y)), min(width, round(r)), min(height, round(b))
     if left >= right or top >= bottom:
         return None
-    area = np.zeros(gray.shape, np.uint8)
+    area, rims = np.zeros(gray.shape, np.uint8), np.zeros(gray.shape, bool)
     slack = 0.1 * element.font_size
     if panels:
         u, v, s, t = panels[panel_of(element.text_box, panels)].box
@@ -576,6 +578,7 @@ def _off_limits(element, panels, bubbles, original, ground, gray, kept=()):
         inside[window] = shape
         if inside[home][_source_strokes(erased, home, bubble)].mean() < _SPILL_SHARE:
             area[window] |= lined
+            rims[window] |= shape > cv2.erode(shape, np.ones((3, 3), np.uint8))
     whole = area.copy()
     for u, v, s, t in (box[:4] for box in kept):
         if not (u <= (x + r) / 2 <= s and v <= (y + b) / 2 <= t):
@@ -588,12 +591,12 @@ def _off_limits(element, panels, bubbles, original, ground, gray, kept=()):
         apart[blobs[home]] = 0
         whole |= apart[blobs]
     whole[home] = area[home]
-    return area, whole
+    return area, whole, rims
 
 
-def _pull_in(old, area, drawing, occupied, floor, reach):
+def _pull_in(old, area, drawing, occupied, floor, reach, enough=0.0):
     """넘친 글을 가까이 옮기거나 줄여 area를 비운 배치, 한도까지 줄여도 다 비울 수 없으면 가장 적게 넘치는 배치."""
-    clear = _clear_spot(old, area, drawing, occupied, floor, reach)
+    clear = _clear_spot(old, area, drawing, occupied, floor, reach, enough)
     return _least_spilled(old, area, drawing, occupied, floor, reach) if clear is None else clear
 
 
@@ -632,14 +635,15 @@ def _least_spilled(old, area, drawing, occupied, floor, reach):
     return best
 
 
-def _clear_spot(old, area, drawing, occupied, floor, reach):
-    """넘친 글을 가까이 옮기거나 줄여 area를 비운 배치 — 줄바꿈은 그대로 둔다. 진한 그림을 가장 덜 덮는 크기를 고른다."""
+def _clear_spot(old, area, drawing, occupied, floor, reach, enough=0.0):
+    """넘친 글을 가까이 옮기거나 줄여 area를 비운 배치 — 줄바꿈은 그대로 둔다. 진한 그림을 가장 덜 덮는 크기를 고르되, 덮는 몫이
+    enough보다 작아지면 더 줄이지 않는다."""
     plan, best = old.plan, None
     height, width = area.shape
     x, y, r, b = old.ink_bbox
     middle = (x + r) / 2, (y + b) / 2
     for size in range(plan.font_size, floor - 1, -1):
-        if best is not None and (best[0] < 0.01 or size < _SPILL_EASY * plan.font_size):
+        if best is not None and (best[0] < max(0.01, enough) or size < _SPILL_EASY * plan.font_size):
             break
         layer = old if size == plan.font_size else qa.render_plan(replace(plan, font_size=size, line_join=None))
         ink = alpha_mask(layer)
@@ -686,14 +690,20 @@ def _back_inside(ground, gray, report, i, old, others, first=False):
     limits = _off_limits(element, panels, page.speech_bubbles, page.image_rgb, ground, gray, page.untouched_boxes)
     if limits is None:
         return None
-    beyond, area = limits
+    beyond, area, rims = limits
     ys, xs = np.nonzero(alpha_mask(old))
     ys, xs = np.clip(ys + old.paste_y, 0, area.shape[0] - 1), np.clip(xs + old.paste_x, 0, area.shape[1] - 1)
     ratio = _SPILL_FLOOR if beyond[ys, xs].mean() >= _SPILL_SHARE else _SPILL_FLOOR_GROUND
     floor = max(config.MIN_READABLE_TEXT_SIZE, round(ratio * (element.judged_size or element.font_size)))
     reach = max(2, round(_SPILL_REACH * plan.font_size))
     moored = (area[ys, xs] > beyond[ys, xs] if first else area[ys, xs]).mean() < _SPILL_SHARE
-    slight = False
+    slight = along = False
+    if moored and not first and np.count_nonzero(rims[ys, xs]) >= plan.font_size:
+        line = cv2.dilate(rims.astype(np.uint8), np.ones((2 * _LINE_MAX + 1, 2 * _LINE_MAX + 1), np.uint8)) > 0
+        if np.any(line[ys, xs] & (gray[ys, xs] < 100)):
+            # 말풍선 가장자리를 따라 글자 하나만큼 걸치며 선을 덮으면 넘친 몫은 작아도 선이 지워져 보인다 — 옮기고, 조금만 줄인다
+            moored, along = False, True
+            floor = min(plan.font_size, max(config.MIN_READABLE_TEXT_SIZE, int(np.ceil(_SPILL_FLOOR_LINE * plan.font_size))))
     if moored:
         # 원고 글보다 더 종이에서 벗어났으면 종이 안으로 옮긴다 — 세로글을 가로로 눕히며 늘어난 폭의 절반까지는 옮겨도 된다
         own = None if first else _own_sheet(element, page.image_rgb, ground, gray)
@@ -710,7 +720,9 @@ def _back_inside(ground, gray, report, i, old, others, first=False):
     light = max(plan.style.color[:3]) > 128 and np.median(gray[y:b, x:r]) <= _SPILL_GROUND[1]
     drawing = gray > _SPILL_GROUND[1] if light else gray < 100
     gap = 2 * max(2, round(_SPILL_GAP * element.font_size)) + 1
-    new = _pull_in(old, cv2.dilate(area, np.ones((gap, gap), np.uint8)), drawing, others, floor, reach)
+    # 선에만 걸친 글은 그림을 지금보다 더 덮지 않는 가장 큰 글자로 둔다
+    enough = float(drawing[ys, xs].mean()) if along else 0.0
+    new = _pull_in(old, cv2.dilate(area, np.ones((gap, gap), np.uint8)), drawing, others, floor, reach, enough)
     if slight and new is not None:
         # 칸의 빈 배경에 얹은 글은 옆 그림에 살짝 닿아도 된다 — 원고 자리에서 글자 하나보다 멀어지면서까지 피하지 않는다
         (x, y, r, b), (u, v, s, t) = old.ink_bbox, new.ink_bbox

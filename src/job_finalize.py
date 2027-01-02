@@ -372,6 +372,7 @@ _WHOLE_WORDS_MIN_SCALE = 0.9   # 갈린 낱말을 붙이려고 글자를 줄이�
 _WHOLE_WORDS_TAIL_SCALE = 0.95 # 띄어 써도 되는 보조용언 앞에서만 갈린 말을 붙이려고 글자를 줄이는 한도
 _WHOLE_WORDS_DEEP_SCALE = 0.8  # 형태소 한가운데가 갈려 뜻이 끊긴 낱말을 붙일 때의 한도 — 원문 크기의 정책 하한도 지킨다
 _WHOLE_WORDS_TRIALS = 6        # 크기마다 그려 볼 배치 수
+_WHOLE_WORDS_NARROW = 0.75     # 낱말을 모두 붙이려고 글자 폭을 좁히는 한도 ÷ 지금 폭
 
 
 def _row_cuts(source, text):
@@ -457,6 +458,36 @@ def _whole_words(plan, source, across, floor, kept=None):
                     ranked.append((broken, moved, widest, text))
             for *_, text in sorted(ranked)[:_WHOLE_WORDS_TRIALS]:
                 yield replace(plan, text=text, font_size=size, line_join=None)
+
+
+def _narrowed_words(plan, source, across):
+    """글자 크기는 그대로 두고 폭만 좁혀 모든 낱말을 온전하게 한 줄에 둔 배치를 낸다 — 폭이 넓은 것부터, 같은 폭에서는 읽기 좋은
+    것부터. 설정할 수 있는 가장 좁은 폭까지만 좁힌다. 붙여 읽는 자리에서는 끊지 않고, 줄 수는 늘리지 않되 한 줄로 펴지도
+    않는다 (양옆이 꽉 차고 위아래가 빈다)."""
+    spaces, whole, now = _row_cuts(source, plan.text)
+    bonds, close = tight_boundaries(source), glued_boundaries(source) | close_pair_offsets(source)
+    cuts = sorted(at for at in whole - close if at in now or bonds.get(at, 0.) < _PHRASE_MIN_BOND)
+    compact, texts = "".join(source.split()), []
+    # 줄표를 줄인 글처럼 글자 수가 원문과 다르면 갈린 자리를 맞춰 볼 수 없다
+    if len(cuts) > _WHOLE_WORDS_MAX_CUTS or len("".join(plan.text.split())) != len(compact):
+        return
+    for count in range(1, len(now) + 1):
+        for chosen in map(set, combinations(cuts, count)):
+            text = "".join(("\n" if at in chosen else " " if at in spaces else "") + char for at, char in enumerate(compact))
+            if (not count_midword_breaks(source, text) and _lone_rows(text) <= _lone_rows(plan.text)
+                    and typeset_qa.is_safe_alternative(plan, replace(plan, text=text, line_join=None), source, REFLOW)):
+                texts.append((_reading_cost(source, text), text))
+    full, narrowest = plan.style.horizontal_scale, config.DIALOGUE_WIDTH_RANGE[0] / 100
+    for width in ((full + narrowest) / 2, narrowest):
+        if not _WHOLE_WORDS_NARROW * full <= width < full:
+            continue
+        style, ranked = replace(plan.style, horizontal_scale=width), []
+        for cost, text in texts:
+            widths = [measure_line(row, plan.font_path, plan.font_size, style) for row in text.splitlines()]
+            if max(widths) < across:
+                ranked.append((cost + 2 * np.std(widths) / plan.font_size, text))
+        for _, text in sorted(ranked)[:_WHOLE_WORDS_TRIALS]:
+            yield replace(plan, text=text, style=style, line_join=None)
 
 
 _PHRASE_MAX_CUTS = 12     # 이보다 줄을 바꿀 수 있는 자리가 많은 긴 글은 보지 않는다
@@ -707,6 +738,15 @@ def balance_final_ink(ground, image, report, drawn, whole_words=None):
                     ctx, current, final = inside, trial, typeset_qa.evaluate(trial, inside)
                     applied.append("whole_words")
                     break
+            # 그래도 형태소 한가운데가 갈려 있으면 폭을 좁혀 모두 붙인다
+            if _row_cuts(source, current.plan.text)[2] & _seam_cuts(source)[1]:
+                for option in _narrowed_words(replace(plan, text=current.plan.text), source, across):
+                    trial = _fit_even_rows(initial, option, inside, protected, gray)
+                    renders += 1
+                    if trial is not None:
+                        ctx, current, final = inside, trial, typeset_qa.evaluate(trial, inside)
+                        applied.append("narrowed_words")
+                        break
         if not final.ok:
             continue
         centered_trial = None
